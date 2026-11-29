@@ -143,18 +143,18 @@ bb-browser site 36kr/newsflash
 ## 同时也是完整的浏览器自动化工具
 
 ```bash
-bb-browser open https://example.com
-bb-browser snapshot -i                # 可访问性树
-bb-browser click @3                   # 点击元素
-bb-browser fill @5 "hello"            # 填写输入框
-bb-browser upload @5 "./file.png"     # 上传本地文件
-bb-browser eval "document.title"      # 执行 JS
-bb-browser fetch URL --json           # 带登录态的 fetch
-bb-browser network requests --with-body --json  # 抓包
-bb-browser screenshot                 # 截图
+bb-browser open https://example.com    # 输出 tabId，如 8c08
+bb-browser snap -i --tab 8c08          # 可访问性树
+bb-browser click @3 --tab 8c08         # 点击元素
+bb-browser fill @5 "hello" --tab 8c08  # 填写输入框
+bb-browser upload @5 "./file.png" --tab 8c08   # 上传本地文件
+bb-browser eval "document.title" --tab 8c08    # 执行 JS
+bb-browser eval "fetch('/api/me').then(r=>r.json())" --tab 8c08  # 带登录态的请求
+bb-browser network requests --with-body --json --tab 8c08        # 抓包
+bb-browser screenshot page.png --tab 8c08      # 截图
 ```
 
-所有命令支持 `--json` 输出、`--jq <expr>` 内联过滤、和 `--tab <id>` 多标签页并发操作。
+除 `open` / `tab` / `site` / `daemon` 外，所有命令都必须带 `--tab <id>`（`open` 输出的 tabId）。所有命令支持 `--json` 输出和 `--jq <expr>` 内联过滤。
 
 ```bash
 bb-browser site xueqiu/hot-stock 5 --jq '.items[] | {name, changePercent}'

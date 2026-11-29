@@ -143,18 +143,18 @@ Six platforms, six dimensions, structured JSON. Faster and broader than any huma
 ## Also a full browser automation tool
 
 ```bash
-bb-browser open https://example.com
-bb-browser snapshot -i                # accessibility tree
-bb-browser click @3                   # click element
-bb-browser fill @5 "hello"            # fill input
-bb-browser upload @5 "./file.png"     # upload file
-bb-browser eval "document.title"      # run JS
-bb-browser fetch URL --json           # authenticated fetch
-bb-browser network requests --with-body --json  # capture traffic
-bb-browser screenshot                 # take screenshot
+bb-browser open https://example.com    # prints tabId, e.g. 8c08
+bb-browser snap -i --tab 8c08          # accessibility tree
+bb-browser click @3 --tab 8c08         # click element
+bb-browser fill @5 "hello" --tab 8c08  # fill input
+bb-browser upload @5 "./file.png" --tab 8c08   # upload file
+bb-browser eval "document.title" --tab 8c08    # run JS
+bb-browser eval "fetch('/api/me').then(r=>r.json())" --tab 8c08  # authenticated fetch
+bb-browser network requests --with-body --json --tab 8c08        # capture traffic
+bb-browser screenshot page.png --tab 8c08      # take screenshot
 ```
 
-All commands support `--json` output, `--jq <expr>` for inline filtering, and `--tab <id>` for concurrent multi-tab operations.
+Every command except `open` / `tab` / `site` / `daemon` requires `--tab <id>` (the tabId printed by `open`). All commands support `--json` output and `--jq <expr>` for inline filtering.
 
 ```bash
 bb-browser site xueqiu/hot-stock 5 --jq '.items[] | {name, changePercent}'
