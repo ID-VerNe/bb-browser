@@ -18,17 +18,19 @@ bb-browser 使用紧凑的元素引用（ref），大幅减少 AI Agent 的上�
 每次交互 ~200-400 tokens
 ```
 
-## Snapshot 命令
+## snap 命令
+
+命令名是 `snap`（不是 `snapshot`），且**必须带 `--tab <tabId>`**。
 
 ```bash
 # 完整快照（显示页面结构）
-bb-browser snapshot
+bb-browser snap --tab 8c08
 
 # 只显示可交互元素（推荐）
-bb-browser snapshot -i
+bb-browser snap -i --tab 8c08
 
 # JSON 格式输出
-bb-browser snapshot -i --json
+bb-browser snap -i --json --tab 8c08
 ```
 
 ## 快照输出格式
@@ -57,20 +59,20 @@ URL: https://example.com
 
 ## 使用 Ref
 
-有了 ref 后直接操作：
+有了 ref 后直接操作（同样要带 `--tab`）：
 
 ```bash
 # 点击登录按钮
-bb-browser click @6
+bb-browser click @6 --tab 8c08
 
 # 填写邮箱
-bb-browser fill @10 "user@example.com"
+bb-browser fill @10 "user@example.com" --tab 8c08
 
 # 填写密码
-bb-browser fill @11 "password123"
+bb-browser fill @11 "password123" --tab 8c08
 
 # 提交表单
-bb-browser click @12
+bb-browser click @12 --tab 8c08
 ```
 
 ## Ref 生命周期
@@ -79,14 +81,14 @@ bb-browser click @12
 
 ```bash
 # 获取初始快照
-bb-browser snapshot -i
+bb-browser snap -i --tab 8c08
 # @1 [button] "下一页"
 
 # 点击触发页面变化
-bb-browser click @1
+bb-browser click @1 --tab 8c08
 
 # 必须重新获取快照！
-bb-browser snapshot -i
+bb-browser snap -i --tab 8c08
 # @1 [h1] "第二页"  ← 现在是不同的元素
 ```
 
@@ -99,41 +101,42 @@ bb-browser snapshot -i
 
 ## 最佳实践
 
-### 1. 操作前先 Snapshot
+### 1. 操作前先 Snap
 
 ```bash
 # 正确
-bb-browser open https://example.com
-bb-browser snapshot -i          # 先获取 ref
-bb-browser click @1             # 再使用
+bb-browser open https://example.com     # → tabId: 8c08
+bb-browser snap -i --tab 8c08           # 先获取 ref
+bb-browser click @1 --tab 8c08          # 再使用
 
 # 错误
 bb-browser open https://example.com
-bb-browser click @1             # ref 不存在！
+bb-browser click @1 --tab 8c08          # ref 不存在！
 ```
 
-### 2. 导航后重新 Snapshot
+### 2. 导航后重新 Snap
 
 ```bash
-bb-browser click @5             # 导航到新页面
-bb-browser snapshot -i          # 获取新页面的 ref
-bb-browser click @1             # 使用新的 ref
+bb-browser click @5 --tab 8c08          # 导航到新页面
+bb-browser snap -i --tab 8c08           # 获取新页面的 ref
+bb-browser click @1 --tab 8c08          # 使用新的 ref
 ```
 
-### 3. 动态变化后重新 Snapshot
+### 3. 动态变化后重新 Snap
 
 ```bash
-bb-browser click @1             # 打开下拉菜单
-bb-browser snapshot -i          # 获取菜单项的 ref
-bb-browser click @7             # 选择菜单项
+bb-browser click @1 --tab 8c08          # 打开下拉菜单
+bb-browser snap -i --tab 8c08           # 获取菜单项的 ref
+bb-browser click @7 --tab 8c08          # 选择菜单项
 ```
 
 ### 4. 等待加载完成
 
+CLI 没有 `wait` 命令，用 `sleep` 或直接轮询快照：
+
 ```bash
-bb-browser click @3             # 触发 AJAX 加载
-bb-browser wait 1000            # 等待加载
-bb-browser snapshot -i          # 获取新内容的 ref
+bb-browser click @3 --tab 8c08          # 触发 AJAX 加载
+sleep 1 && bb-browser snap -i --tab 8c08   # 再看新内容的 ref
 ```
 
 ## Ref 格式说明
@@ -169,7 +172,7 @@ bb-browser snapshot -i          # 获取新内容的 ref
 
 ```bash
 # 重新获取快照
-bb-browser snapshot -i
+bb-browser snap -i --tab 8c08
 ```
 
 ### 元素不在快照中
@@ -178,12 +181,11 @@ bb-browser snapshot -i
 
 ```bash
 # 滚动到底部
-bb-browser scroll down
-bb-browser snapshot -i
+bb-browser scroll down --tab 8c08
+bb-browser snap -i --tab 8c08
 
 # 或等待动态内容
-bb-browser wait 2000
-bb-browser snapshot -i
+sleep 2 && bb-browser snap -i --tab 8c08
 ```
 
 ### 快照太长
@@ -192,10 +194,10 @@ bb-browser snapshot -i
 
 ```bash
 # 完整快照可能很长
-bb-browser snapshot
+bb-browser snap --tab 8c08
 
 # 只显示可交互元素（推荐）
-bb-browser snapshot -i
+bb-browser snap -i --tab 8c08
 ```
 
 ### 需要操作不可交互元素
@@ -203,21 +205,21 @@ bb-browser snapshot -i
 使用 `eval` 直接执行 JavaScript：
 
 ```bash
-bb-browser eval "document.querySelector('.hidden-element').click()"
+bb-browser eval "document.querySelector('.hidden-element').click()" --tab 8c08
 ```
 
 ## 调试技巧
 
 ```bash
 # 查看完整页面结构
-bb-browser snapshot
+bb-browser snap --tab 8c08
 
 # 只看可交互元素
-bb-browser snapshot -i
+bb-browser snap -i --tab 8c08
 
 # JSON 格式便于解析
-bb-browser snapshot -i --json
+bb-browser snap -i --json --tab 8c08
 
 # 获取特定元素的文本
-bb-browser get text @5
+bb-browser get text @5 --tab 8c08
 ```

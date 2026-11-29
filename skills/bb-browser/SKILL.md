@@ -1,10 +1,29 @@
 ---
 name: bb-browser
-description: 强大的信息获取与浏览器自动化工具。通过浏览器 + 用户登录态，获取公域和私域信息。可访问任意网页、内部系统、登录后页面，执行表单填写、信息提取、页面操作。支持 site 系统（36 平台 103 命令一键调用）、带登录态的 fetch、网络请求拦截与 mock、操作录制等高级功能。
+description: 所有需要浏览器的操作都用这个工具。通过真实浏览器 + 用户登录态访问任意网页、内部系统、登录后页面，执行信息获取、表单填写、点击、数据提取、截图、测试与自动化。也用于打开/调试本地开发页面（如 http://localhost:8000），以及 site 系统（36 平台 103 命令一键调用）、带登录态的 fetch、网络请求拦截与 mock、操作录制等高级功能。
 allowed-tools: Bash(bb-browser:*)
 ---
 
 # bb-browser - 信息获取与浏览器自动化
+
+## 首次使用（必做，不可跳过）
+
+**无论之前是否打开过浏览器，本会话第一次使用 bb-browser 必须先执行：**
+
+```bash
+bb-browser open http://localhost:8000
+```
+
+这条命令用于初始化浏览器连接 / 扩展通道，**必须先执行它，否则后续任何命令都会报错**。
+执行完这条再打开或操作目标页面，例如：
+
+```bash
+bb-browser open http://localhost:8000   # 第一步，固定命令，必做
+bb-browser open <目标URL>                # 第二步，再打开真正要操作的页面
+```
+
+注意：即使用户第一句就是要打开别的网址，也要先跑 `bb-browser open http://localhost:8000`，
+再跑目标 URL 的 `open`。这是硬性前置步骤，不是可选项。
 
 ## 核心价值
 
@@ -18,17 +37,22 @@ allowed-tools: Bash(bb-browser:*)
 
 ## 快速开始
 
+`open` 会返回 tabId（4 位短 ID，如 `8c08`）。**除 `open` / `tab` / `site` / `daemon` / `guide` / `star` / `status` 外，其余命令都必须带 `--tab <tabId>`，否则报 `Missing --tab`。**
+
 ```bash
-bb-browser open <url>        # 打开页面（新 tab）
-bb-browser snapshot -i       # 获取可交互元素
-bb-browser click @5          # 点击元素
-bb-browser fill @3 "text"    # 填写输入框
-bb-browser close             # 完成后关闭 tab
+bb-browser open http://localhost:8000   # 首次使用必做，先初始化连接
+bb-browser open <url>                   # 打开页面，输出里带 tabId（如 8c08）
+bb-browser snap -i --tab 8c08           # 获取可交互元素（返回 @ref）
+bb-browser click @5 --tab 8c08          # 点击元素
+bb-browser fill @3 "text" --tab 8c08    # 填写输入框
+bb-browser close --tab 8c08             # 完成后关闭 tab
 ```
+
+拿不准 tabId 时先跑 `bb-browser tab list`。
 
 ## Site 系统 — 把任何网站变成命令行 API
 
-site 系统是 bb-browser 的核心特性，通过 adapter 将网站功能 CLI 化，覆盖 36+ 平台。
+site 系统是 bb-browser 的核心特性，通过 adapter 将网站功能 CLI 化，覆盖 36+ 平台。site 命令不需要 `--tab`。
 
 ```bash
 # 常用命令
@@ -53,184 +77,206 @@ adapter 自动处理 tab 管理（查找匹配域名的 tab 或新建），自�
 详细用法和 36 平台完整列表：参见 [references/site-system.md](references/site-system.md)
 创建自定义 adapter：参见 [references/adapter-development.md](references/adapter-development.md)
 
-## fetch — 带登录态的 curl
+## 带登录态的请求（eval + fetch）
 
-在浏览器上下文中执行 fetch，自动携带 Cookie 和登录态。
+CLI **没有独立的 `fetch` 子命令**。需要带 Cookie / 登录态发请求时，在页面上下文里用 `eval` 执行 `fetch`：
 
 ```bash
-bb-browser fetch <url>                                    # GET 请求
-bb-browser fetch <url> --method POST --body '{"k":"v"}'   # POST 请求
-bb-browser fetch <url> --headers '{"Auth":"Bearer xxx"}'  # 自定义请求头
-bb-browser fetch <url> --output data.json                 # 保存到文件
-bb-browser fetch /api/me.json                             # 相对路径（用当前 tab 的 origin）
+# GET，返回 status
+bb-browser eval "fetch('/api/me.json').then(r=>r.status)" --tab 8c08
+
+# GET，取响应文本 / JSON（自动等待 Promise 完成）
+bb-browser eval "fetch('/api/me.json').then(r=>r.json())" --tab 8c08
+bb-browser eval "fetch('/api/list').then(r=>r.text()).then(t=>t.slice(0,2000))" --tab 8c08
+
+# POST
+bb-browser eval "fetch('/api/x',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({k:'v'})}).then(r=>r.json())" --tab 8c08
 ```
 
-自动域名路由：绝对路径自动查找匹配 tab 或新建；相对路径使用当前 tab。
+注意：
+- `eval` 支持 `Promise`（内部 `awaitPromise=true`），但**不支持顶层 `await`**，要写成 `.then(...)` 链
+- 相对路径基于该 tab 的 origin；跨域请求受页面 CORS 约束
+- `eval` 可用 `--tab <id>` 或 `--domain <host>` 定位（二选一，必填）
 
 详细用法：参见 [references/fetch-and-network.md](references/fetch-and-network.md)
 
 ## Tab 管理规范
 
-操作完成后必须关闭自己打开的 tab。
+操作完成后必须关闭自己打开的 tab。tabId 从 `open` 的输出或 `bb-browser tab list` 获取（形如 `8c08`，不是序号）。
 
 ```bash
 # 单 tab 场景
-bb-browser open https://example.com    # 打开新 tab
-bb-browser snapshot -i
-bb-browser click @5
-bb-browser close                        # 完成后关闭
+bb-browser open https://example.com       # 打开新 tab，记下 tabId
+bb-browser snap -i --tab 8c08
+bb-browser click @5 --tab 8c08
+bb-browser close --tab 8c08                # 完成后关闭
 
-# 多 tab 场景
-bb-browser open https://site-a.com     # tabId: 123
-bb-browser open https://site-b.com     # tabId: 456
-# ... 操作 ...
-bb-browser tab close                    # 关闭当前 tab
-bb-browser tab close                    # 关闭剩余 tab
+# 多 tab 场景：每个 tab 用自己的 tabId 分别操作
+bb-browser open https://site-a.com         # tabId: 8c08
+bb-browser open https://site-b.com         # tabId: 343f
+bb-browser snap -i --tab 8c08
+bb-browser snap -i --tab 343f
+bb-browser close --tab 8c08
+bb-browser close --tab 343f
 
-# 指定 tab 操作
-bb-browser open https://example.com --tab current  # 在当前 tab 打开（不新建）
-bb-browser open https://example.com --tab 123      # 在指定 tabId 打开
+# 在已有 tab 里导航（不新建）
+bb-browser open https://example.com --tab 8c08   # 在指定 tab 打开
+bb-browser goto https://example.com/next --tab 8c08  # 保持上下文跳转
 ```
+
+`tab` 只有两个子命令：`tab list`、`tab new [url]`。没有 `tab select` / `tab close <index>`，切 tab 靠 `--tab`，关 tab 用 `close --tab <id>`。
 
 ## 核心工作流
 
-1. `open` 打开页面
-2. `snapshot -i` 查看可操作元素（返回 @ref）
-3. 用 `@ref` 执行操作（click, fill, etc.）
-4. 页面变化后重新 `snapshot -i`
-5. 任务完成后 `close` 关闭 tab
+1. `open` 打开页面，拿到 tabId
+2. `snap -i --tab <id>` 查看可操作元素（返回 @ref）
+3. 用 `@ref` 执行操作（`click` / `fill` 等，均带 `--tab`）
+4. 页面变化后重新 `snap -i`
+5. 任务完成后 `close --tab <id>` 关闭 tab
 
 ## 命令速查
 
 ### 导航
 
 ```bash
-bb-browser open <url>                # 打开 URL（新 tab）
-bb-browser open <url> --tab current  # 在当前 tab 打开
-bb-browser back                      # 后退
-bb-browser forward                   # 前进
-bb-browser refresh                   # 刷新
-bb-browser close                     # 关闭当前 tab
+bb-browser open <url>                     # 打开 URL（新 tab，返回 tabId）
+bb-browser open <url> --tab <id>          # 在指定 tab 打开
+bb-browser goto <url> --tab <id>          # 在当前 tab 导航（保持上下文）
+bb-browser back --tab <id>                # 后退
+bb-browser forward --tab <id>             # 前进
+bb-browser reload --tab <id>              # 刷新
+bb-browser close --tab <id>               # 关闭 tab
 ```
 
 ### 快照
 
 ```bash
-bb-browser snapshot             # 完整页面结构
-bb-browser snapshot -i          # 只显示可交互元素（推荐）
-bb-browser snapshot -c          # 移除空结构节点
-bb-browser snapshot -d 3        # 限制树深度为 3 层
-bb-browser snapshot -s ".main"  # 限定 CSS 选择器范围
-bb-browser snapshot --json      # JSON 格式输出
-# 选项可组合：bb-browser snapshot -i -c -d 5
+bb-browser snap --tab <id>              # 完整页面结构
+bb-browser snap -i --tab <id>           # 只显示可交互元素（推荐）
+bb-browser snap -c --tab <id>           # 移除空结构节点
+bb-browser snap -d 3 --tab <id>         # 限制树深度为 3 层
+bb-browser snap -s ".main" --tab <id>   # 限定 CSS 选择器范围
+bb-browser snap --json --tab <id>       # JSON 格式输出
+# 选项可组合：bb-browser snap -i -c -d 5 --tab <id>
 ```
 
 ### 元素交互
 
 ```bash
-bb-browser click @5             # 点击
-bb-browser hover @5             # 悬停
-bb-browser fill @3 "text"       # 清空并填写
-bb-browser type @3 "text"       # 追加输入（不清空）
-bb-browser check @7             # 勾选复选框
-bb-browser uncheck @7           # 取消勾选
-bb-browser select @4 "option"   # 下拉选择
-bb-browser upload @2 /path/to/file.png              # 上传单个本地文件
-bb-browser upload @2 /path/to/a.jpg /path/to/b.jpg  # 上传多个文件
-bb-browser upload "input[type=file]" /path/to/file  # 按 CSS 选择器上传
-bb-browser press Enter          # 按键
-bb-browser press Control+a      # 组合键
-bb-browser scroll down          # 向下滚动（默认 300px）
-bb-browser scroll up 500        # 向上滚动 500px
+bb-browser click @5 --tab <id>             # 点击
+bb-browser hover @5 --tab <id>             # 悬停
+bb-browser fill @3 "text" --tab <id>       # 清空并填写
+bb-browser type @3 "text" --tab <id>       # 追加输入（不清空）
+bb-browser check @7 --tab <id>             # 勾选复选框
+bb-browser uncheck @7 --tab <id>           # 取消勾选
+bb-browser select @4 "option" --tab <id>   # 下拉选择
+bb-browser upload @2 /path/file.png --tab <id>              # 上传单个本地文件
+bb-browser upload @2 /a.jpg /b.jpg --tab <id>               # 上传多个文件
+bb-browser upload "input[type=file]" /path/file --tab <id>  # 按 CSS 选择器上传
+bb-browser press Enter --tab <id>          # 按键
+bb-browser press Control+a --tab <id>      # 组合键
+bb-browser scroll down --tab <id>          # 向下滚动（默认 300px）
+bb-browser scroll up 500 --tab <id>        # 向上滚动 500px
 ```
 
 ### 获取信息
 
 ```bash
-bb-browser get text @5          # 获取元素文本
-bb-browser get url              # 获取当前 URL
-bb-browser get title            # 获取页面标题
+bb-browser get text @5 --tab <id>       # 获取元素文本
+bb-browser get url --tab <id>           # 获取当前 URL
+bb-browser get title --tab <id>         # 获取页面标题
+bb-browser get value @3 --tab <id>      # 获取输入框的值
+bb-browser get html @5 --tab <id>       # 获取元素 HTML
 ```
 
 ### Tab 管理
 
 ```bash
-bb-browser tab                  # 列出所有 tab
-bb-browser tab new [url]        # 新建 tab
-bb-browser tab 2                # 切换到第 2 个 tab（按 index）
-bb-browser tab select --id 123  # 切换到指定 tabId 的 tab
-bb-browser tab close            # 关闭当前 tab
-bb-browser tab close 3          # 关闭第 3 个 tab（按 index）
-bb-browser tab close --id 123   # 关闭指定 tabId 的 tab
+bb-browser tab list             # 列出所有 tab（含 tabId、当前标记 *）
+bb-browser tab new [url]        # 新建 tab，返回 tabId
 ```
 
 ### 截图
 
 ```bash
-bb-browser screenshot           # 截图（自动保存）
-bb-browser screenshot path.png  # 截图到指定路径
+bb-browser screenshot --tab <id>             # 截图（自动保存）
+bb-browser screenshot path.png --tab <id>    # 截图到指定路径
 ```
 
-### 等待
+### 等待页面加载
+
+CLI **没有 `wait` 命令**。需要等页面/元素就绪时，用 shell `sleep` 加 `snap` 轮询：
 
 ```bash
-bb-browser wait 2000            # 等待 2 秒
-bb-browser wait @5              # 等待元素出现
+sleep 2 && bb-browser snap -i --tab <id>      # 等 2 秒再看结构
+bb-browser snap -s ".result-list" --tab <id>  # 或直接看目标容器是否出现
 ```
 
 ### JavaScript
 
 ```bash
-bb-browser eval "document.title"              # 执行 JS
-bb-browser eval "window.scrollTo(0, 1000)"    # 滚动到指定位置
+bb-browser eval "document.title" --tab <id>             # 执行 JS
+bb-browser eval "window.scrollTo(0, 1000)" --tab <id>   # 滚动到指定位置
+bb-browser eval "document.title" --domain example.com   # 按域名路由
 ```
 
 ### Frame 切换
 
 ```bash
-bb-browser frame "#iframe-id"   # 切换到 iframe
-bb-browser frame main           # 返回主 frame
+bb-browser frame "#iframe-id" --tab <id>   # 切换到 iframe
+bb-browser frame main --tab <id>           # 返回主 frame
 ```
 
 ### 对话框处理
 
 ```bash
-bb-browser dialog accept        # 确认对话框
-bb-browser dialog dismiss       # 取消对话框
-bb-browser dialog accept "text" # 确认并输入（prompt）
+bb-browser dialog accept --tab <id>          # 确认对话框
+bb-browser dialog dismiss --tab <id>         # 取消对话框
+bb-browser dialog accept "text" --tab <id>   # 确认并输入（prompt）
 ```
 
 ### 网络与调试
 
 ```bash
-bb-browser network requests                        # 查看网络请求
-bb-browser network requests "api" --with-body       # 过滤 + 完整请求/响应体
-bb-browser network route "*analytics*" --abort      # 拦截并阻止请求
-bb-browser network route "*/api/user" --body '{}'   # 拦截并 mock 响应
-bb-browser network unroute                          # 移除所有拦截规则
-bb-browser network clear                            # 清空请求记录
-bb-browser console                                  # 查看控制台消息
-bb-browser console --clear                          # 清空控制台
-bb-browser errors                                   # 查看 JS 错误
-bb-browser errors --clear                           # 清空错误记录
-bb-browser trace start                              # 开始录制用户操作
-bb-browser trace stop                               # 停止录制，输出事件列表
-bb-browser trace status                             # 查看录制状态
+bb-browser network requests --tab <id>                     # 查看网络请求
+bb-browser network requests "api" --with-body --tab <id>   # 过滤 + 完整请求/响应体
+bb-browser network route "*analytics*" --abort --tab <id>  # 拦截并阻止请求
+bb-browser network route "*/api/user" --body '{}' --tab <id>  # 拦截并 mock 响应
+bb-browser network unroute --tab <id>                      # 移除所有拦截规则
+bb-browser network clear --tab <id>                        # 清空请求记录
+bb-browser console --tab <id>                              # 查看控制台消息
+bb-browser console --clear --tab <id>                      # 清空控制台
+bb-browser errors --tab <id>                               # 查看 JS 错误
+bb-browser errors --clear --tab <id>                        # 清空错误记录
+bb-browser cookies --tab <id>                              # 查看页面 cookies
+bb-browser cookies --filter "session" --tab <id>           # 过滤 cookies
+bb-browser source grep "api.example" --tab <id>            # 搜索已加载 JS 源码
+bb-browser trace start --tab <id>                          # 开始录制（操作+网络时间线）
+bb-browser trace events --tab <id>                         # 查看时间线
+bb-browser trace body <requestId> --tab <id>               # 取某请求的 response body
+bb-browser trace stop                                      # 停止录制
+bb-browser trace status                                    # 查看录制状态
 ```
+
+增量查询用 `--since <seq>`（network / console / errors / trace events 支持）。
 
 详细的 network 高级用法：参见 [references/fetch-and-network.md](references/fetch-and-network.md)
 
 ## 全局选项
 
 ```bash
+--tab <tabId>        # 指定标签页 ID —— 除 open/tab/site/daemon 等少数命令外均为必填
 --json               # 以 JSON 格式输出（所有命令通用）
---tab <tabId>        # 指定操作的标签页 ID（几乎所有命令通用）
+--since <seq>        # 增量查询（network/console/errors/trace events）
+--filter <str>       # URL 或文字过滤
+--limit <n>          # 限制返回条数
+--jq <expr>          # 对 JSON 输出应用 jq 过滤
 --mcp                # 启动 MCP server（用于 Claude Code / Cursor 等 AI 工具）
 ```
 
 ## Ref 使用说明
 
-snapshot 返回的 `@ref` 是元素的临时标识：
+snap 返回的 `@ref` 是元素的临时标识：
 
 ```
 @1 [button] "提交"
@@ -239,8 +285,8 @@ snapshot 返回的 `@ref` 是元素的临时标识：
 ```
 
 注意：
-- 页面导航后 ref 失效，需重新 snapshot
-- 动态内容加载后需重新 snapshot
+- 页面导航后 ref 失效，需重新 snap
+- 动态内容加载后需重新 snap
 - ref 格式：`@1`, `@2`, `@3`...
 
 详细说明：参见 [references/snapshot-refs.md](references/snapshot-refs.md)
@@ -253,7 +299,7 @@ bb-browser open https://site-a.com &
 bb-browser open https://site-b.com &
 bb-browser open https://site-c.com &
 wait
-# 每个返回独立的 tabId，互不干扰
+# 每个返回独立的 tabId，互不干扰；后续操作各自带上自己的 --tab
 ```
 
 ## 信息提取 vs 页面操作
@@ -266,33 +312,33 @@ wait
 
 ```bash
 # 微信公众号文章
-bb-browser eval "document.querySelector('#js_content').innerText"
+bb-browser eval "document.querySelector('#js_content').innerText" --tab <id>
 
 # 知乎回答
-bb-browser eval "document.querySelector('.RichContent-inner').innerText"
+bb-browser eval "document.querySelector('.RichContent-inner').innerText" --tab <id>
 
 # 通用：获取页面主体文本
-bb-browser eval "document.body.innerText.substring(0, 5000)"
+bb-browser eval "document.body.innerText.substring(0, 5000)" --tab <id>
 
 # 获取所有链接
-bb-browser eval "[...document.querySelectorAll('a')].map(a => a.href).join('\n')"
+bb-browser eval "[...document.querySelectorAll('a')].map(a => a.href).join('\n')" --tab <id>
 ```
 
-有些网站 DOM 嵌套很深，snapshot 输出冗长，`eval` 直接提取文本更高效。
+有些网站 DOM 嵌套很深，snap 输出冗长，`eval` 直接提取文本更高效。
 
-### 操作页面元素（用 snapshot -i）
+### 操作页面元素（用 snap -i）
 
-当需要点击、填写、选择时，用 `snapshot -i` 获取可交互元素：
+当需要点击、填写、选择时，用 `snap -i` 获取可交互元素：
 
 ```bash
-bb-browser snapshot -i
+bb-browser snap -i --tab <id>
 # @1 [button] "登录"
 # @2 [input] placeholder="用户名"
 # @3 [input type="password"]
 
-bb-browser fill @2 "username"
-bb-browser fill @3 "password"
-bb-browser click @1
+bb-browser fill @2 "username" --tab <id>
+bb-browser fill @3 "password" --tab <id>
+bb-browser click @1 --tab <id>
 ```
 
 `-i` 只显示可交互元素，过滤掉大量无关内容。
@@ -323,32 +369,33 @@ bb-browser --mcp
 ### 表单填写
 
 ```bash
-bb-browser open https://example.com/form
-bb-browser snapshot -i
-bb-browser fill @1 "张三"
-bb-browser fill @2 "zhangsan@example.com"
-bb-browser click @3
-bb-browser wait 2000
-bb-browser close
+bb-browser open https://example.com/form      # 记下 tabId
+bb-browser snap -i --tab <id>
+bb-browser fill @1 "张三" --tab <id>
+bb-browser fill @2 "zhangsan@example.com" --tab <id>
+bb-browser click @3 --tab <id>
+sleep 2
+bb-browser snap -i --tab <id>                  # 确认结果
+bb-browser close --tab <id>
 ```
 
 ### 信息提取
 
 ```bash
 bb-browser open https://example.com/dashboard
-bb-browser snapshot -i
-bb-browser get text @5
-bb-browser screenshot report.png
-bb-browser close
+bb-browser snap -i --tab <id>
+bb-browser get text @5 --tab <id>
+bb-browser screenshot report.png --tab <id>
+bb-browser close --tab <id>
 ```
 
 ### 批量操作
 
 ```bash
 for url in "url1" "url2" "url3"; do
-  bb-browser open "$url"
-  bb-browser snapshot -i --json
-  bb-browser close
+  TID=$(bb-browser open "$url" | sed -n 's/^tab: //p')
+  bb-browser snap -i --json --tab "$TID"
+  bb-browser close --tab "$TID"
 done
 ```
 
@@ -358,5 +405,5 @@ done
 |------|------|
 | [references/site-system.md](references/site-system.md) | Site 系统完整指南：35 平台列表、命令用法、自动 tab 管理 |
 | [references/adapter-development.md](references/adapter-development.md) | Adapter 开发指南：API 逆向、三层复杂度、元数据格式 |
-| [references/fetch-and-network.md](references/fetch-and-network.md) | Fetch 与 Network 高级功能：带登录态请求、请求拦截与 mock |
+| [references/fetch-and-network.md](references/fetch-and-network.md) | 网络抓取与拦截：eval+fetch、network route、mock |
 | [references/snapshot-refs.md](references/snapshot-refs.md) | Ref 生命周期、最佳实践、常见问题 |
