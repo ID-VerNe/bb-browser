@@ -360,6 +360,7 @@ export function createChromeManager(): ChromeManager {
         `--remote-debugging-port=${port}`,
         `--user-data-dir=${userDataDir}`,
         `--window-size=${windowSize}`,
+        "--window-position=-3200,-3200",
         "--no-first-run",
         "--disable-default-apps",
         "--no-sandbox",
@@ -373,6 +374,7 @@ export function createChromeManager(): ChromeManager {
       const child = spawn(binary, args, {
         stdio: ["ignore", "pipe", "pipe"],
         detached: false,
+        windowsHide: true,
       });
 
       child.stderr?.on("data", (data: Buffer) => {

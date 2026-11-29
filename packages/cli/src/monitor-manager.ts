@@ -167,6 +167,7 @@ export async function ensureMonitorRunning(): Promise<{ port: number; token: str
   ], {
     detached: true,
     stdio: "ignore",
+    windowsHide: true,
   });
   child.unref();
 

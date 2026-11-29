@@ -212,7 +212,7 @@ async function ensureStreamer(): Promise<void> {
   }
 
   console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${args.join(" ")}`);
-  const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   streamerProcess = child;
 
   child.on("error", (err) => {
