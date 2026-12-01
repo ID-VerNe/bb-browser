@@ -110,6 +110,7 @@ pinix invoke browser network --action requests --excludeStatic true --tab <id>
 7. **`seq` 全局单调递增**，不可回退。
 8. **Daemon 启动时清理旧进程**。`cleanupStaleDaemon()` 确保不残留。
 9. **`network route` 走 Fetch domain，懒启用**。规则存在 `TabState.networkRoutes`，只有 `abort`/`fulfill` 规则会被映射成 `Fetch.enable` 的 pattern，最后一条移除时 `Fetch.disable`。禁止用 `patterns: ["*"]` 全量暂停再 continue —— 那会给每个请求加一次往返。新增拦截类型时改 `network-routes.ts`，不要散落在 dispatch 分支里。
+10. **Hub invoke 视为不可信来源**。`dispatchRequest(cdp, req, { source })` 的 `source` 区分 `cli`（本地，受信）与 `hub`（远程，不可信）。Hub 不校验调用者，所以敏感命令（`eval`/`cookies`/`source`/`network`/`trace`/`console`/`upload`）默认对远程关闭，URL scheme 也只放行 http/https/about:blank。新增命令时思考：远程调用这个命令会造成什么后果？把校验加在 `security.ts`，不要散落在 dispatch 分支里。URL 校验按 Chrome 的归一化语义做（先剥 TAB/LF/CR/NUL），且 `host:port` 只有在冒号前不是已知 scheme 时才当主机 —— 顺序反了 `javascript:0/x` 会被当成 host `javascript` 放行。
 
 ## Hub Clip 注册
 

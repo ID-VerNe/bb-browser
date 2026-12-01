@@ -1,0 +1,810 @@
+/**
+ * Security regression tests for the daemon's invoke paths.
+ *
+ * Covers the three findings in issue #246:
+ *   1. clip data path traversal (clipName / data path must stay inside root)
+ *   2. missing caller authorization on the Hub provider
+ *   3. file:// and other dangerous schemes reaching CDP
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Request } from "@bb-browser/shared";
+import { COMMANDS } from "@bb-browser/shared";
+import { dispatchRequest } from "../command-dispatch.js";
+import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
+import { TabStateManager } from "../tab-state.js";
+import {
+  assertHubCommandAllowed,
+  assertNavigableUrl,
+  assertRemoteUrlPublic,
+  isPrivateHost,
+  parseHostname,
+  REMOTE_ALLOWED_COMMANDS,
+  REMOTE_SENSITIVE_COMMANDS,
+  resolveWithinRoot,
+  sanitizeClipName,
+  verifyClipToken,
+} from "../security.js";
+import { HubBridge } from "../hub-bridge.js";
+import { HttpServer, isLoopbackOrigin } from "../http-server.js";
+
+// ---------------------------------------------------------------------------
+// 1. clipName / data path containment
+// ---------------------------------------------------------------------------
+
+describe("sanitizeClipName", () => {
+  it("accepts real clip aliases", () => {
+    for (const name of ["browser", "todo-a3f1", "clip_1", "v0.14.2", "A"]) {
+      assert.equal(sanitizeClipName(name), name);
+    }
+  });
+
+  it("rejects traversal and separator payloads", () => {
+    const payloads = [
+      "../etc",
+      "..",
+      ".",
+      "../../dist",
+      "/etc/passwd",
+      "a/b",
+      "..\\windows",
+      "C:\\Windows",
+      "clip name",
+      "",
+      "   ",
+      "clip\u0000name",
+      "a".repeat(65),
+      // Windows aliases these to devices, and strips the trailing dot.
+      "CON",
+      "nul.txt",
+      "browser.",
+      "com1",
+    ];
+    for (const payload of payloads) {
+      assert.throws(() => sanitizeClipName(payload), /clip name|required/i, `accepted: ${JSON.stringify(payload)}`);
+    }
+  });
+
+  it("rejects non-string input", () => {
+    assert.throws(() => sanitizeClipName(undefined), /required/i);
+    assert.throws(() => sanitizeClipName(42), /required/i);
+  });
+});
+
+describe("resolveWithinRoot", () => {
+  it("resolves nested paths inside the root", () => {
+    const root = join(tmpdir(), "bb-sec-root");
+    const nested = resolveWithinRoot(root, "screenshots", "1.png");
+    assert.ok(nested.startsWith(root));
+    assert.equal(resolveWithinRoot(root), root);
+  });
+
+  it("rejects escaping segments and absolute paths", () => {
+    const root = join(tmpdir(), "bb-sec-root");
+    assert.throws(() => resolveWithinRoot(root, "../outside"), /escapes/);
+    assert.throws(() => resolveWithinRoot(root, "a", "../../outside"), /escapes/);
+    assert.throws(() => resolveWithinRoot(root, "/etc/passwd"), /escapes/);
+    if (process.platform === "win32") {
+      assert.throws(() => resolveWithinRoot(root, "C:\\Windows\\win.ini"), /escapes/);
+    }
+  });
+
+  it("rejects symlink escapes", (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-sec-symlink-"));
+    const root = join(base, "data");
+    const outside = join(base, "outside");
+    mkdirSync(root, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "secret.txt"), "secret");
+    try {
+      try {
+        symlinkSync(outside, join(root, "link"), "dir");
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+      assert.throws(() => resolveWithinRoot(root, "link", "secret.txt"), /escapes/);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. caller authorization
+// ---------------------------------------------------------------------------
+
+describe("assertHubCommandAllowed", () => {
+  it("blocks state-leaking commands for remote callers", () => {
+    for (const command of REMOTE_SENSITIVE_COMMANDS) {
+      assert.throws(() => assertHubCommandAllowed(command, {}), /not available to remote callers/);
+    }
+  });
+
+  it("allows ordinary browser commands", () => {
+    for (const command of ["open", "snap", "click", "fill", "tab_list", "stream.start", "site_run"]) {
+      assert.doesNotThrow(() => assertHubCommandAllowed(command, {}));
+    }
+  });
+
+  it("denies unknown commands by default", () => {
+    assert.throws(() => assertHubCommandAllowed("someFutureCommand", {}), /not classified as remote-safe/);
+    assert.throws(() => assertHubCommandAllowed("", {}), /not classified as remote-safe/);
+  });
+
+  it("classifies every command in COMMANDS as allowed or sensitive", () => {
+    const allowed = new Set<string>(REMOTE_ALLOWED_COMMANDS);
+    const sensitive = new Set<string>(REMOTE_SENSITIVE_COMMANDS);
+    const unclassified = COMMANDS.map((c) => c.method).filter(
+      (method) => !allowed.has(method) && !sensitive.has(method),
+    );
+    assert.deepEqual(
+      unclassified,
+      [],
+      `add new commands to REMOTE_ALLOWED_COMMANDS or REMOTE_SENSITIVE_COMMANDS in security.ts: ${unclassified.join(", ")}`,
+    );
+  });
+
+  it("honours the opt-in env flag", () => {
+    assert.doesNotThrow(() => assertHubCommandAllowed("eval", { BB_ALLOW_SENSITIVE_REMOTE: "1" }));
+  });
+
+  it("covers the stream commands, which are not in COMMANDS", () => {
+    // stream.* is registered from a separate list, so the completeness check
+    // above cannot see them — deleting one from the allowlist must still fail.
+    for (const command of ["stream.start", "stream.answer", "stream.close", "stream.switch"]) {
+      assert.ok((REMOTE_ALLOWED_COMMANDS as readonly string[]).includes(command), `${command} missing from the allowlist`);
+      assert.doesNotThrow(() => assertHubCommandAllowed(command, {}));
+    }
+  });
+});
+
+describe("verifyClipToken", () => {
+  it("is a no-op when no token is configured", () => {
+    assert.doesNotThrow(() => verifyClipToken(undefined, {}));
+    assert.doesNotThrow(() => verifyClipToken("anything", {}));
+  });
+
+  it("accepts the configured token", () => {
+    assert.doesNotThrow(() => verifyClipToken("s3cret", { BB_CLIP_TOKEN: "s3cret" }));
+    assert.doesNotThrow(() => verifyClipToken("s3cret", { PINIX_CLIP_TOKEN: "s3cret" }));
+  });
+
+  it("rejects missing or wrong tokens", () => {
+    assert.throws(() => verifyClipToken(undefined, { BB_CLIP_TOKEN: "s3cret" }), /Invalid clip token/);
+    assert.throws(() => verifyClipToken("", { BB_CLIP_TOKEN: "s3cret" }), /Invalid clip token/);
+    assert.throws(() => verifyClipToken("wrong", { BB_CLIP_TOKEN: "s3cret" }), /Invalid clip token/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. URL policy
+// ---------------------------------------------------------------------------
+
+describe("assertNavigableUrl", () => {
+  it("allows http(s) and about:blank for every caller", () => {
+    for (const source of ["cli", "hub"] as const) {
+      assert.doesNotThrow(() => assertNavigableUrl("https://example.com", source));
+      assert.doesNotThrow(() => assertNavigableUrl("about:blank", source));
+      assert.doesNotThrow(() => assertNavigableUrl("example.com", source));
+      assert.doesNotThrow(() => assertNavigableUrl("  https://example.com  ", source));
+    }
+    // Local CLI keeps loopback access (dev servers)
+    assert.doesNotThrow(() => assertNavigableUrl("http://127.0.0.1:3000", "cli"));
+    assert.doesNotThrow(() => assertNavigableUrl("http://localhost:8000/app", "cli"));
+  });
+
+  it("keeps remote callers off loopback and private networks", () => {
+    const blocked = [
+      "http://127.0.0.1:19824/status",
+      "http://localhost:8080/admin",
+      "http://app.localhost/",
+      "http://10.1.2.3/",
+      "http://172.16.0.1/",
+      "http://192.168.1.1/",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[::1]:9000/",
+      "http://[fd00::1]/",
+    ];
+    for (const url of blocked) {
+      assert.throws(() => assertNavigableUrl(url, "hub"), /Host not allowed for remote/, `accepted: ${url}`);
+    }
+    // Public hosts stay reachable
+    assert.doesNotThrow(() => assertNavigableUrl("http://8.8.8.8/", "hub"));
+    assert.doesNotThrow(() => assertNavigableUrl("https://172.32.0.1/", "hub"));
+  });
+
+  it("honours the private-network opt-in", () => {
+    process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE = "1";
+    try {
+      assert.doesNotThrow(() => assertNavigableUrl("http://127.0.0.1:3000", "hub"));
+    } finally {
+      delete process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
+    }
+  });
+
+  it("blocks file:// for remote callers but not locally", () => {
+    assert.doesNotThrow(() => assertNavigableUrl("file:///etc/hostname", "cli"));
+    assert.throws(() => assertNavigableUrl("file:///etc/hostname", "hub"), /not allowed for remote/);
+    assert.throws(() => assertNavigableUrl("FILE:///C:/Windows/win.ini", "hub"), /not allowed for remote/);
+    assert.throws(() => assertNavigableUrl("  File:///etc/passwd", "hub"), /not allowed for remote/);
+  });
+
+  it("blocks script and data schemes for every caller", () => {
+    const payloads = [
+      "javascript:alert(1)",
+      "JavaScript:alert(1)",
+      " javascript:alert(1)",
+      "\tjavascript:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "view-source:file:///etc/hostname",
+      "blob:https://example.com/uuid",
+      "chrome://settings",
+      "devtools://devtools/bundled/inspector.html",
+    ];
+    for (const source of ["cli", "hub"] as const) {
+      for (const payload of payloads) {
+        assert.throws(() => assertNavigableUrl(payload, source), /Scheme not allowed/, `${source} accepted: ${payload}`);
+      }
+    }
+  });
+
+  it("does not mistake a scheme for host:port", () => {
+    // `javascript:0/…`, `data:80/…` and `vbscript:1` all have the shape of
+    // `host:port`, and an early return there handed raw script to CDP.
+    const payloads = [
+      "javascript:0/(window.__pwn=6)",
+      "javascript:1",
+      "javascript:0/1",
+      "JavaScript:0/x",
+      "vbscript:1",
+      "data:80/<script>alert(1)</script>",
+      "data:80/x",
+      "chrome:1/x",
+      // Unknown-scheme names that also look like host:port: blocked as schemes
+      // rather than shrugged off as a hostname we cannot vouch for.
+      "webcal:1/x",
+      "skype:1/x",
+      "pwa:1/x",
+      "isolated-app:1/x",
+      "chrome-devtools:1",
+    ];
+    for (const source of ["cli", "hub"] as const) {
+      for (const payload of payloads) {
+        assert.throws(
+          () => assertNavigableUrl(payload, source),
+          /Scheme not allowed/,
+          `${source} accepted: ${payload}`,
+        );
+      }
+    }
+  });
+
+  it("blocks about: pages other than blank", () => {
+    assert.throws(() => assertNavigableUrl("about:settings", "hub"), /Scheme not allowed/);
+    assert.throws(() => assertNavigableUrl("about:srcdoc", "hub"), /Scheme not allowed/);
+  });
+
+  it("still allows scheme-less hosts and explicit ports", () => {
+    // `host:port` is not a scheme — reading it as one rejected dev servers.
+    for (const source of ["cli", "hub"] as const) {
+      assert.doesNotThrow(() => assertNavigableUrl("localhost:3000", source));
+      assert.doesNotThrow(() => assertNavigableUrl("example.com:8443/app", source));
+      assert.doesNotThrow(() => assertNavigableUrl("8.8.8.8:53", source));
+    }
+  });
+
+  it("blocks schemes hidden behind Chrome's ignored characters", () => {
+    // Chrome strips TAB/LF/CR/NUL anywhere in the URL before parsing, so these
+    // all run as javascript: even though they do not look like it.
+    const payloads = [
+      "java\tscript:alert(1)",
+      "java\nscript:alert(1)",
+      "java\rscript:alert(1)",
+      "\u0000javascript:alert(1)",
+      " \t\n javascript:alert(1)",
+      "jav\tascript:alert(1)",
+    ];
+    for (const source of ["cli", "hub"] as const) {
+      for (const payload of payloads) {
+        assert.throws(
+          () => assertNavigableUrl(payload, source),
+          /Scheme not allowed/,
+          `${source} accepted: ${JSON.stringify(payload)}`,
+        );
+      }
+    }
+  });
+
+  it("blocks IPv4-mapped and compressed IPv6 private ranges", () => {
+    const blocked = [
+      "http://[::ffff:127.0.0.1]/",
+      "http://[::ffff:10.0.0.1]/",
+      "http://[fd::1]/",
+      "http://[fc::1]/",
+      "http://[fe80::1]/",
+      "http://[::1]/",
+      "http://localhost.:8080/", // FQDN spelling of localhost
+      "http://127.0.0.1.:8080/",
+      "http://127.0.0.1.nip.io/", // only caught after DNS — see assertRemoteUrlPublic
+    ];
+    for (const url of blocked.slice(0, -1)) {
+      assert.throws(() => assertNavigableUrl(url, "hub"), /Host not allowed for remote/, `accepted: ${url}`);
+    }
+    // A hostname that merely *looks* local is not a literal IP; DNS decides.
+    assert.doesNotThrow(() => assertNavigableUrl("http://127.0.0.1.nip.io/", "hub"));
+  });
+
+  it("rejects empty input", () => {
+    assert.throws(() => assertNavigableUrl("   ", "cli"), /Missing url/);
+    assert.throws(() => assertNavigableUrl(undefined, "cli"), /Missing url/);
+  });
+});
+
+describe("isPrivateHost", () => {
+  it("flags loopback, RFC1918, CGNAT, link-local and IPv6 local ranges", () => {
+    const privateHosts = [
+      "localhost",
+      "app.localhost",
+      "127.0.0.1",
+      "127.1.2.3",
+      "0.0.0.0",
+      "10.0.0.1",
+      "172.16.0.1",
+      "172.31.255.255",
+      "192.168.0.1",
+      "169.254.169.254",
+      "100.64.0.1",
+      "::1",
+      "::",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "::ffff:192.168.1.1",
+      "fd00::1",
+      "fd::1",
+      "fc::1",
+      "fe80::1",
+      "fe80:1234::1",
+    ];
+    for (const host of privateHosts) {
+      assert.equal(isPrivateHost(host), true, `missed: ${host}`);
+    }
+  });
+
+  it("leaves public addresses alone", () => {
+    for (const host of ["8.8.8.8", "1.1.1.1", "172.32.0.1", "11.0.0.1", "example.com", "::ffff:8.8.8.8", "2001:db8::1"]) {
+      assert.equal(isPrivateHost(host), false, `false positive: ${host}`);
+    }
+  });
+});
+
+describe("assertRemoteUrlPublic", () => {
+  const noDns = async () => {
+    throw new Error("no DNS in tests");
+  };
+
+  it("rejects private literals without needing DNS", async () => {
+    for (const url of ["http://127.0.0.1:19824/status", "http://[::ffff:127.0.0.1]/", "localhost:3000"]) {
+      await assert.rejects(assertRemoteUrlPublic(url, {}, noDns), /Host not allowed for remote/, `accepted: ${url}`);
+    }
+  });
+
+  it("rejects hostnames that resolve to a private address", async () => {
+    // 127.0.0.1.nip.io and friends answer with loopback; a literal-only check
+    // misses every one of them.
+    await assert.rejects(
+      assertRemoteUrlPublic("http://rebind.example/", {}, async () => ["127.0.0.1"]),
+      /rebind\.example \(127\.0\.0\.1\)/,
+    );
+    await assert.rejects(
+      assertRemoteUrlPublic("https://rebind.example/", {}, async () => ["8.8.8.8", "10.1.2.3"]),
+      /10\.1\.2\.3/,
+    );
+    await assert.rejects(
+      assertRemoteUrlPublic("https://rebind.example/", {}, async () => ["::ffff:192.168.1.9"]),
+      /Host not allowed/,
+    );
+  });
+
+  it("allows hostnames that resolve to public addresses", async () => {
+    await assert.doesNotThrow(() =>
+      assertRemoteUrlPublic("https://example.com/", {}, async () => ["93.184.216.34"]),
+    );
+  });
+
+  it("treats a resolver failure as non-fatal", async () => {
+    await assert.doesNotThrow(() => assertRemoteUrlPublic("https://example.com/", {}, noDns));
+  });
+
+  it("honours the private-network opt-in", async () => {
+    await assert.doesNotThrow(() =>
+      assertRemoteUrlPublic("http://127.0.0.1:3000", { BB_ALLOW_PRIVATE_NETWORK_REMOTE: "1" }, noDns),
+    );
+  });
+});
+
+describe("parseHostname", () => {
+  it("normalises brackets and case", () => {
+    // WHATWG URL rewrites a dotted IPv4 tail into hex.
+    assert.equal(parseHostname("http://[::FFFF:127.0.0.1]/"), "::ffff:7f00:1");
+    assert.equal(parseHostname("https://Example.COM/x"), "example.com");
+    assert.equal(parseHostname("not a url"), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Dispatch-level: remote invokes must not reach CDP
+// ---------------------------------------------------------------------------
+
+class FakeCdp {
+  readonly tabManager = new TabStateManager();
+  readonly targetId = "target-existing";
+  readonly connected = true;
+  readonly host = "127.0.0.1";
+  readonly port = 9222;
+  readonly target: CdpTargetInfo = {
+    id: this.targetId,
+    type: "page",
+    title: "Existing",
+    url: "https://old.example",
+  };
+  currentTargetId: string | undefined = this.target.id;
+  pageCommands: Array<{ method: string; params: Record<string, unknown> }> = [];
+  browserCommands: Array<{ method: string; params: Record<string, unknown> }> = [];
+
+  constructor() {
+    this.tabManager.addTab(this.target.id);
+  }
+
+  async waitUntilReady(): Promise<void> {}
+
+  async getTargets(): Promise<CdpTargetInfo[]> {
+    return [this.target];
+  }
+
+  async ensurePageTarget(): Promise<CdpTargetInfo> {
+    return this.target;
+  }
+
+  async pageCommand<T = unknown>(_targetId: string, method: string, params: Record<string, unknown> = {}): Promise<T> {
+    this.pageCommands.push({ method, params });
+    return {} as T;
+  }
+
+  async browserCommand<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    this.browserCommands.push({ method, params });
+    if (method === "Target.createTarget") return { targetId: this.target.id } as T;
+    return {} as T;
+  }
+
+  async evaluate<T = unknown>(): Promise<T> {
+    return undefined as T;
+  }
+}
+
+function fakeConnection(): CdpConnection {
+  return new FakeCdp() as unknown as CdpConnection;
+}
+
+describe("dispatchRequest url policy", () => {
+  it("rejects a remote open of file:// without touching CDP", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(
+      cdp,
+      { method: "open", url: "file:///etc/hostname", tabId: "targ" } as Request,
+      { source: "hub" },
+    );
+
+    assert.ok(response.error, "expected an error response");
+    assert.match(response.error!.message, /not allowed for remote/i);
+    assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0);
+  });
+
+  it("rejects a remote tab_new of file:// without creating a target", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(
+      cdp,
+      { method: "tab_new", url: "file:///etc/hostname" } as Request,
+      { source: "hub" },
+    );
+
+    assert.ok(response.error);
+    assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0);
+  });
+
+  it("still allows a local CLI open of file://", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(
+      cdp,
+      { method: "open", url: "file:///tmp/report.html", tabId: "targ" } as Request,
+      { source: "cli" },
+    );
+
+    assert.equal(response.error, undefined);
+    const navigations = (cdp as unknown as FakeCdp).pageCommands.filter((c) => c.method === "Page.navigate");
+    assert.equal(navigations.length, 1);
+    assert.equal(navigations[0].params.url, "file:///tmp/report.html");
+  });
+
+  it("rejects javascript: navigation for remote and local callers", async () => {
+    for (const source of ["cli", "hub"] as const) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "open", url: "javascript:alert(1)", tabId: "targ" } as Request,
+        { source },
+      );
+      assert.ok(response.error, `${source} accepted javascript:`);
+      assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0);
+    }
+  });
+
+  it("allows ordinary remote https navigation", async () => {
+    const cdp = fakeConnection();
+    // Literal public IP: no DNS, so the test stays hermetic.
+    const response = await dispatchRequest(
+      cdp,
+      { method: "open", url: "http://8.8.8.8/", tabId: "targ" } as Request,
+      { source: "hub" },
+    );
+
+    assert.equal(response.error, undefined);
+    const navigations = (cdp as unknown as FakeCdp).pageCommands.filter((c) => c.method === "Page.navigate");
+    assert.equal(navigations.length, 1);
+  });
+
+  it("rejects remote loopback / IPv4-mapped targets before navigating", async () => {
+    for (const url of ["http://127.0.0.1:19824/status", "http://[::ffff:127.0.0.1]/", "localhost:3000"]) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "open", url, tabId: "targ" } as Request,
+        { source: "hub" },
+      );
+      assert.ok(response.error, `hub accepted ${url}`);
+      assert.match(response.error!.message, /Host not allowed for remote/);
+      assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${url} reached CDP`);
+    }
+  });
+
+  it("rejects remote tab_new and goto of loopback targets", async () => {
+    // `open` is not the only navigation entry point; each one needs the guard.
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["tab_new", { method: "tab_new", url: "http://127.0.0.1:9222/json" }],
+      ["goto", { method: "goto", url: "127.0.0.1:19824", tabId: "targ" }],
+    ];
+    for (const [label, request] of cases) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(cdp, request as Request, { source: "hub" });
+      assert.ok(response.error, `${label} accepted a loopback target`);
+      assert.match(response.error!.message, /Host not allowed for remote/);
+      assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${label} reached CDP`);
+      assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `${label} created a target`);
+    }
+  });
+
+  it("rejects a remote javascript: url that looks like host:port", async () => {
+    const cdp = fakeConnection();
+    const payload = "javascript:0/(window.__pwn=6)";
+    const response = await dispatchRequest(
+      cdp,
+      { method: "open", url: payload, tabId: "targ" } as Request,
+      { source: "hub" },
+    );
+    assert.ok(response.error, "hub accepted javascript: disguised as host:port");
+    assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0);
+  });
+
+  it("lets local CLI open loopback dev servers", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(
+      cdp,
+      { method: "goto", url: "localhost:3000/app", tabId: "targ" } as Request,
+      { source: "cli" },
+    );
+
+    assert.equal(response.error, undefined);
+    const navigations = (cdp as unknown as FakeCdp).pageCommands.filter((c) => c.method === "Page.navigate");
+    assert.equal(navigations.length, 1);
+    assert.equal(navigations[0].params.url, "https://localhost:3000/app");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hub layer: the gate must live on the real invoke/data entry points
+// ---------------------------------------------------------------------------
+
+/** Captures what HubBridge pushes back to the Hub. */
+class CaptureQueue {
+  readonly messages: any[] = [];
+  push(message: unknown): void {
+    this.messages.push(message);
+  }
+  /** The single result payload of an invoke or data command. */
+  result(): { case?: string; value?: { requestId?: string; error?: { message?: string } } } {
+    const payload = this.messages[0]?.payload;
+    assert.ok(payload, "bridge produced no result");
+    return payload;
+  }
+  errorMessage(): string {
+    const payload = this.result();
+    return payload.value?.error?.message ?? "";
+  }
+}
+
+function makeBridge(): { bridge: HubBridge; cdp: FakeCdp } {
+  const fake = new FakeCdp();
+  const bridge = new HubBridge({ hubUrl: "http://127.0.0.1:1", cdp: fake as unknown as CdpConnection });
+  return { bridge, cdp: fake };
+}
+
+async function invoke(
+  bridge: HubBridge,
+  inv: Record<string, unknown>,
+): Promise<CaptureQueue> {
+  const queue = new CaptureQueue();
+  // handleInvoke expects the protobuf bytes field, not a string.
+  const input = typeof inv.input === "string" ? new TextEncoder().encode(inv.input) : inv.input;
+  await (bridge as unknown as { handleInvoke: (q: unknown, i: unknown) => Promise<void> }).handleInvoke(
+    queue,
+    { requestId: "req-1", clipName: "browser", command: "open", ...inv, input },
+  );
+  return queue;
+}
+
+async function sendData(bridge: HubBridge, cmd: Record<string, unknown>): Promise<CaptureQueue> {
+  const queue = new CaptureQueue();
+  await (bridge as unknown as { handleData: (q: unknown, c: unknown) => Promise<void> }).handleData(
+    queue,
+    { requestId: "req-2", clipName: "browser", operation: "list", path: "", ...cmd },
+  );
+  return queue;
+}
+
+async function withClipToken<T>(token: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const previous = process.env.BB_CLIP_TOKEN;
+  if (token === undefined) delete process.env.BB_CLIP_TOKEN;
+  else process.env.BB_CLIP_TOKEN = token;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.BB_CLIP_TOKEN;
+    else process.env.BB_CLIP_TOKEN = previous;
+  }
+}
+
+describe("HubBridge invoke gate", () => {
+  it("refuses an invoke with the wrong clip token", async () => {
+    await withClipToken("s3cret", async () => {
+      const { bridge, cdp } = makeBridge();
+      const queue = await invoke(bridge, { clipToken: "wrong", input: '{"url":"http://8.8.8.8/"}' });
+      assert.match(queue.errorMessage(), /Invalid clip token/);
+      assert.equal(cdp.pageCommands.length, 0);
+    });
+  });
+
+  it("refuses an invoke with no clip token when one is configured", async () => {
+    await withClipToken("s3cret", async () => {
+      const { bridge } = makeBridge();
+      const queue = await invoke(bridge, { input: '{"url":"http://8.8.8.8/"}' });
+      assert.match(queue.errorMessage(), /Invalid clip token/);
+    });
+  });
+
+  it("refuses state-leaking commands even with a valid token", async () => {
+    await withClipToken("s3cret", async () => {
+      for (const command of ["cookies", "eval", "network", "source", "console"]) {
+        const { bridge, cdp } = makeBridge();
+        const queue = await invoke(bridge, { clipToken: "s3cret", command, input: "{}" });
+        assert.match(queue.errorMessage(), /not available to remote callers/, `${command} was allowed`);
+        assert.equal(cdp.pageCommands.length, 0);
+        assert.equal(cdp.browserCommands.length, 0);
+      }
+    });
+  });
+
+  it("runs an allowed command through the hub-sourced dispatch path", async () => {
+    await withClipToken("s3cret", async () => {
+      const { bridge, cdp } = makeBridge();
+      const queue = await invoke(bridge, { clipToken: "s3cret", input: '{"url":"http://8.8.8.8/","tab":"targ"}' });
+      assert.equal(queue.errorMessage(), "");
+      const navigations = cdp.pageCommands.filter((c) => c.method === "Page.navigate");
+      assert.equal(navigations.length, 1);
+      assert.equal(navigations[0].params.url, "http://8.8.8.8/");
+    });
+  });
+
+  it("applies the remote host policy to allowed commands", async () => {
+    const { bridge, cdp } = makeBridge();
+    const queue = await invoke(bridge, { input: '{"url":"http://127.0.0.1:19824/status","tab":"targ"}' });
+    assert.match(queue.errorMessage(), /Host not allowed for remote/);
+    assert.equal(cdp.pageCommands.length, 0);
+  });
+});
+
+describe("HubBridge data gate", () => {
+  it("refuses data I/O with a bad token", async () => {
+    await withClipToken("s3cret", async () => {
+      const { bridge } = makeBridge();
+      const queue = await sendData(bridge, { clipToken: "wrong" });
+      assert.match(queue.errorMessage(), /Invalid clip token/);
+    });
+  });
+
+  it("keeps clip data paths inside the per-clip directory", async () => {
+    await withClipToken(undefined, async () => {
+      for (const [field, value] of [
+        ["clipName", "../../evil"],
+        ["path", "../../../etc/passwd"],
+        ["path", "..\\..\\windows"],
+      ] as const) {
+        const { bridge } = makeBridge();
+        const queue = await sendData(bridge, { [field]: value });
+        assert.notEqual(queue.errorMessage(), "", `${field}=${value} was accepted`);
+        assert.match(queue.errorMessage(), /Invalid clip name|escapes|Unknown clip/i, `${field}=${value}`);
+      }
+    });
+  });
+
+  it("refuses data I/O for a clip this daemon does not serve", async () => {
+    await withClipToken(undefined, async () => {
+      const { bridge } = makeBridge();
+      const queue = await sendData(bridge, { clipName: "some-other-clip", operation: "delete", path: "state.json" });
+      assert.match(queue.errorMessage(), /Unknown clip/);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Daemon HTTP surface: cross-origin callers must be refused
+// ---------------------------------------------------------------------------
+
+describe("isLoopbackOrigin", () => {
+  it("accepts only http(s) loopback origins", () => {
+    for (const origin of ["http://127.0.0.1:3000", "http://localhost", "https://[::1]:8443"]) {
+      assert.equal(isLoopbackOrigin(origin), true, `rejected ${origin}`);
+    }
+    for (const origin of [
+      "https://evil.example",
+      "null",
+      "file://",
+      "http://127.0.0.1.evil.example",
+      "chrome-extension://abcdef",
+    ]) {
+      assert.equal(isLoopbackOrigin(origin), false, `accepted ${origin}`);
+    }
+  });
+});
+
+describe("daemon http server CORS", () => {
+  it("403s a non-loopback Origin and keeps serving the CLI", async () => {
+    const server = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      cdp: fakeConnection(),
+    });
+    await server.start();
+    const bound = (server as unknown as { server: { address(): { port: number } } }).server.address();
+    const base = `http://127.0.0.1:${bound.port}`;
+    try {
+      const crossOrigin = await fetch(`${base}/status`, { headers: { Origin: "https://evil.example" } });
+      assert.equal(crossOrigin.status, 403);
+      assert.equal(crossOrigin.headers.get("access-control-allow-origin"), null);
+
+      const local = await fetch(`${base}/status`, { headers: { Origin: "http://localhost:3000" } });
+      assert.equal(local.status, 200);
+      assert.equal(local.headers.get("access-control-allow-origin"), "http://localhost:3000");
+      assert.notEqual(local.headers.get("access-control-allow-origin"), "*");
+
+      const noOrigin = await fetch(`${base}/status`);
+      assert.equal(noOrigin.status, 200, "local CLI requests must keep working");
+    } finally {
+      await server.stop();
+    }
+  });
+});

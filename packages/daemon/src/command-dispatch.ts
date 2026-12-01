@@ -29,6 +29,7 @@ import {
   upsertRoute,
   withRouteLock,
 } from "./network-routes.js";
+import { assertNavigableUrl, assertRemoteUrlPublic, type InvokeSource } from "./security.js";
 
 // ---------------------------------------------------------------------------
 // Network interception plumbing
@@ -47,6 +48,11 @@ function tabSender(cdp: CdpConnection, tab: TabState) {
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+export interface DispatchOptions {
+  /** Origin of the request: local CLI (trusted) or Hub provider stream. */
+  source?: InvokeSource;
+}
 
 interface RawDomTextNode {
   type: "TEXT_NODE";
@@ -611,13 +617,28 @@ async function resolveTabByDomain(
 // ---------------------------------------------------------------------------
 
 /**
+ * Navigation guard. Scheme policy is synchronous; remote callers additionally
+ * get their host resolved so a name pointing at loopback or the LAN is refused
+ * before CDP ever sees it.
+ */
+async function guardNavigationUrl(rawUrl: unknown, source: InvokeSource): Promise<void> {
+  assertNavigableUrl(rawUrl, source);
+  if (source !== "hub" || typeof rawUrl !== "string") return;
+  await assertRemoteUrlPublic(rawUrl);
+}
+
+/**
  * Dispatch a command request. This is the core function that handles all
  * browser automation commands via CDP.
  */
 export async function dispatchRequest(
   cdp: CdpConnection,
   request: Request,
+  options: DispatchOptions = {},
 ): Promise<Response> {
+  // Where the request came from. Remote (Hub) invokes are untrusted and get a
+  // narrower URL policy; local CLI traffic keeps full capability.
+  const source: InvokeSource = options.source ?? "cli";
   // Resolve target from request.tabId (supports short IDs)
   const tabRef = request.tabId;
   const useCurrentTab = tabRef === "current";
@@ -626,6 +647,11 @@ export async function dispatchRequest(
   // so handle it before ensurePageTarget().
   if (request.method === "tab_new") {
     const url = request.url ?? "about:blank";
+    try {
+      await guardNavigationUrl(url, source);
+    } catch (error) {
+      return fail(error);
+    }
     const created = await cdp.browserCommand<{ targetId: string }>(
       "Target.createTarget",
       { url, background: true },
@@ -675,6 +701,11 @@ export async function dispatchRequest(
     // -----------------------------------------------------------------------
     case "open": {
       if (!request.url) return fail("Missing url parameter");
+      try {
+        await guardNavigationUrl(request.url, source);
+      } catch (error) {
+        return fail(error);
+      }
       const seq = tab.recordAction({ action: 'open', url: request.url });
       if (tabRef === undefined) {
         // No specific tab requested — open in new tab
@@ -707,6 +738,11 @@ export async function dispatchRequest(
       let url = request.url;
       if (!url.startsWith("http://") && !url.startsWith("https://")) {
         url = "https://" + url;
+      }
+      try {
+        await guardNavigationUrl(url, source);
+      } catch (error) {
+        return fail(error);
       }
       const seq = tab.recordAction({ action: "goto", url });
       await cdp.pageCommand(target.id, "Page.navigate", { url });

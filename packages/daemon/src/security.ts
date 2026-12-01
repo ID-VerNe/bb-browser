@@ -1,0 +1,494 @@
+/**
+ * Security helpers shared by the daemon's two invoke paths.
+ *
+ * Threat model: the Hub does not authenticate callers on behalf of a provider
+ * (Pinix protocol §3.2 — the clip token is forwarded verbatim, "纯透传"), so the
+ * daemon must decide for itself what a remote caller is allowed to do. Local CLI
+ * traffic is trusted; anything arriving through the Hub provider stream is not.
+ */
+
+import { createHash, timingSafeEqual } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { realpathSync } from "node:fs";
+import { resolve as resolvePath, sep } from "node:path";
+
+/** Where a command came from. `cli` = trusted local HTTP, `hub` = remote provider stream. */
+export type InvokeSource = "cli" | "hub";
+
+/**
+ * Commands a remote (Hub) caller may run. **Deny by default**: anything not on
+ * this list is refused, so a command added later cannot silently become
+ * reachable from the network — `security.test.ts` asserts every command in
+ * COMMANDS is classified one way or the other.
+ *
+ * Excluded on purpose (see REMOTE_SENSITIVE_COMMANDS):
+ *   eval, cookies, source, network, trace, console, upload, and anything else
+ *   that reads local state or local files.
+ */
+export const REMOTE_ALLOWED_COMMANDS = [
+  // navigation — the URL policy still applies
+  "open",
+  "goto",
+  "back",
+  "forward",
+  "reload",
+  "close",
+  // observation that does not evaluate attacker-supplied code
+  "snap",
+  "screenshot",
+  "get",
+  // interaction
+  "click",
+  "hover",
+  "fill",
+  "type",
+  "press",
+  "scroll",
+  "check",
+  "uncheck",
+  "select",
+  // tabs / frames / dialogs
+  "tab_list",
+  "tab_new",
+  "frame",
+  "frame_main",
+  "dialog",
+  // site adapters — fixed URLs, no local file access
+  "site_list",
+  "site_info",
+  "site_search",
+  "site_run",
+  // remote viewing
+  "stream.start",
+  "stream.answer",
+  "stream.close",
+  "stream.switch",
+] as const;
+
+/**
+ * Commands refused for remote callers unless `BB_ALLOW_SENSITIVE_REMOTE=1`.
+ * Kept as an explicit list so the refusal is documented and testable.
+ *
+ * - `eval`      arbitrary JS in the page = read any origin the browser holds
+ * - `cookies`   HttpOnly cookies, unreachable from page JS on purpose
+ * - `source`    raw page source, incl. inline secrets
+ * - `network`   request/response bodies and headers (Set-Cookie, Authorization)
+ * - `trace`     recorded network + console stream
+ * - `console`   page console output, often carries tokens
+ * - `errors`    page JS errors, including stack traces and captured values
+ * - `upload`    reads an arbitrary local file and hands it to the page
+ */
+export const REMOTE_SENSITIVE_COMMANDS = [
+  "eval",
+  "cookies",
+  "source",
+  "network",
+  "trace",
+  "console",
+  "errors",
+  "upload",
+] as const;
+
+const REMOTE_ALLOWED = new Set<string>(REMOTE_ALLOWED_COMMANDS);
+const REMOTE_SENSITIVE = new Set<string>(REMOTE_SENSITIVE_COMMANDS);
+
+/** `BB_ALLOW_SENSITIVE_REMOTE=1` restores the full command surface for remote callers. */
+export function remoteSensitiveAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.BB_ALLOW_SENSITIVE_REMOTE === "1";
+}
+
+export function assertHubCommandAllowed(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (remoteSensitiveAllowed(env)) return;
+  if (REMOTE_ALLOWED.has(command)) return;
+  const reason = REMOTE_SENSITIVE.has(command) ? "is not available to remote callers" : "is not classified as remote-safe";
+  throw new Error(
+    `Command "${command}" ${reason}. Local CLI keeps full access; ` +
+      `start the daemon with BB_ALLOW_SENSITIVE_REMOTE=1 to opt in.`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Clip token (opt-in). Hub forwards whatever the caller sent; we compare.
+// ---------------------------------------------------------------------------
+
+/** Expected clip token, if the operator configured one. */
+export function expectedClipToken(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = env.BB_CLIP_TOKEN?.trim() || env.PINIX_CLIP_TOKEN?.trim() || "";
+  return raw || null;
+}
+
+function digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
+
+/**
+ * Verify the token accompanying a Hub invoke. Returns silently when no token is
+ * configured (policy-only mode) or when the token matches.
+ */
+export function verifyClipToken(
+  provided: string | undefined | null,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const expected = expectedClipToken(env);
+  if (!expected) return;
+  const candidate = (provided ?? "").trim();
+  if (!candidate || !timingSafeEqual(digest(candidate), digest(expected))) {
+    throw new Error("Invalid clip token");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Path containment
+// ---------------------------------------------------------------------------
+
+const CLIP_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Windows device names alias a device instead of a file, even with an extension. */
+const WINDOWS_DEVICE_PATTERN = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+/**
+ * Validate a clip alias before it is used as a directory name.
+ * Rejects separators, drive letters, dot segments, control characters, trailing
+ * dots (Windows strips them, so `clip` and `clip.` would be the same directory)
+ * and reserved device names (`nul.txt` opens the null device, not a file).
+ */
+export function sanitizeClipName(name: unknown): string {
+  const raw = typeof name === "string" ? name.trim() : "";
+  if (!raw) throw new Error("clip_name is required");
+  if (
+    !CLIP_NAME_PATTERN.test(raw) ||
+    raw === "." ||
+    raw === ".." ||
+    raw.endsWith(".") ||
+    WINDOWS_DEVICE_PATTERN.test(raw)
+  ) {
+    throw new Error(`Invalid clip name: "${raw}"`);
+  }
+  return raw;
+}
+
+function normalizeForCompare(value: string): string {
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
+function isInside(root: string, candidate: string): boolean {
+  const rootCmp = normalizeForCompare(root);
+  const cand = normalizeForCompare(candidate);
+  if (cand === rootCmp) return true;
+  const prefix = rootCmp.endsWith(sep) ? rootCmp : rootCmp + sep;
+  return cand.startsWith(prefix);
+}
+
+/**
+ * Join `segments` onto `root` and guarantee the result stays inside it.
+ *
+ * Two checks: lexical (`resolve` + prefix compare) and filesystem-level
+ * (`realpath` of the deepest existing ancestor) to catch symlink escapes.
+ *
+ * Check-then-use, so a local attacker who can write inside `root` could swap a
+ * symlink between the two steps. That already requires local write access,
+ * which is outside the remote-caller threat model this protects against.
+ */
+export function resolveWithinRoot(root: string, ...segments: string[]): string {
+  const rootResolved = resolvePath(root);
+  const target = resolvePath(rootResolved, ...segments);
+
+  if (!isInside(rootResolved, target)) {
+    throw new Error(`Path escapes root: "${segments.join("/")}"`);
+  }
+
+  // Symlink check — walk up to the nearest existing ancestor.
+  let existing = target;
+  for (;;) {
+    try {
+      const realTarget = realpathSync(existing);
+      let realRoot: string | null = null;
+      try {
+        realRoot = realpathSync(rootResolved);
+      } catch {
+        realRoot = null;
+      }
+      if (realRoot && !isInside(realRoot, realTarget)) {
+        throw new Error(`Path escapes root via symlink: "${segments.join("/")}"`);
+      }
+      break;
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Path escapes")) throw err;
+      const parent = resolvePath(existing, "..");
+      if (parent === existing) break;
+      existing = parent;
+    }
+  }
+
+  return target;
+}
+
+// ---------------------------------------------------------------------------
+// URL policy
+// ---------------------------------------------------------------------------
+
+const ALLOWED_SCHEMES_ANY_SOURCE = new Set(["http:", "https:"]);
+const ALLOWED_SCHEMES_LOCAL_ONLY = new Set(["file:"]);
+const DENIED_SCHEMES = new Set([
+  "javascript:",
+  "vbscript:",
+  "data:",
+  "view-source:",
+  "blob:",
+  "filesystem:",
+  "chrome:",
+  "chrome-extension:",
+  "chrome-devtools:",
+  "chrome-error:",
+  "devtools:",
+  "chrome-search:",
+  "chrome-untrusted:",
+  "chrome-native:",
+  "jar:",
+  "mhtml:",
+  "feed:",
+  "intent:",
+  "android-app:",
+  "isolated-app:",
+  "pwa:",
+  "tangram:",
+  "webcal:",
+  "skype:",
+  "geo:",
+  "bitcoin:",
+]);
+/**
+ * Schemes that are *never* host:port, even though `foo:123` also looks like a
+ * port. Without this `javascript:0/…` reads as host `javascript` port 0 and
+ * sails past the scheme check — `data:80/…` and `vbscript:1` are the same
+ * shape. Anything here is classified as a scheme first; only tokens outside
+ * this set may fall through to the host:port branch.
+ */
+const KNOWN_SCHEMES = new Set<string>([
+  ...DENIED_SCHEMES,
+  ...ALLOWED_SCHEMES_ANY_SOURCE,
+  ...ALLOWED_SCHEMES_LOCAL_ONLY,
+  "about:",
+  "mailto:",
+  "tel:",
+  "sms:",
+  "ftp:",
+  "ftps:",
+  "ws:",
+  "wss:",
+  "magnet:",
+  "itms-apps:",
+  "market:",
+]);
+const SCHEME_PATTERN = /^([A-Za-z][A-Za-z0-9+.-]*):/;
+/** `host:port` — a colon that is not a scheme separator. */
+const HOST_PORT_PATTERN = /^[A-Za-z0-9._-]+:\d+(?:[/?#]|$)/;
+
+/**
+ * Strip the characters Chrome removes anywhere in a URL before parsing (TAB, LF,
+ * CR and NUL). Without this `java\tscript:alert(1)` looks scheme-less to us but
+ * Chrome happily runs it.
+ */
+function stripUrlIgnoredChars(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    if (code === 0x09 || code === 0x0a || code === 0x0d || code === 0x00) continue;
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Validate a URL before it reaches CDP (`Target.createTarget` / `Page.navigate`).
+ *
+ * Scheme-less input is passed through — `goto` prefixes it with https, and a
+ * bare host is not an escape vector. `host:port` is recognised as such instead
+ * of being mistaken for a scheme, but only for tokens that are not a known
+ * scheme: `javascript:0/x` also matches `host:port`, and treating it as a host
+ * would hand raw script to the browser. `about:blank` is allowed, every other
+ * `about:` URL is not.
+ *
+ * Literal host checks only — a hostname that resolves to a private address is
+ * caught by the asynchronous `assertRemoteHostPublic()` the dispatch layer runs
+ * before navigating.
+ */
+export function assertNavigableUrl(rawUrl: unknown, source: InvokeSource = "cli"): void {
+  if (typeof rawUrl !== "string") throw new Error("Missing url parameter");
+  const url = rawUrl.trim();
+  if (!url) throw new Error("Missing url parameter");
+
+  // Chrome drops TAB/LF/CR/NUL anywhere in the URL and trims leading C0 controls
+  // and spaces, so analyse the same normalised form.
+  let probe = stripUrlIgnoredChars(url);
+  let start = 0;
+  while (start < probe.length && probe.charCodeAt(start) <= 0x20) start++;
+  probe = probe.slice(start);
+
+  const match = SCHEME_PATTERN.exec(probe);
+  if (!match) return;
+
+  const scheme = `${match[1].toLowerCase()}:`;
+
+  // `localhost:3000` is a host and a port, not a scheme — but only once we know
+  // the token is not a scheme name at all.
+  if (!KNOWN_SCHEMES.has(scheme) && HOST_PORT_PATTERN.test(probe)) return;
+
+  if (scheme === "about:") {
+    if (/^blank([?#].*)?$/i.test(probe.slice(match[0].length))) return;
+    throw new Error(`Scheme not allowed: ${scheme}`);
+  }
+  if (DENIED_SCHEMES.has(scheme)) {
+    throw new Error(`Scheme not allowed: ${scheme}`);
+  }
+  if (ALLOWED_SCHEMES_LOCAL_ONLY.has(scheme)) {
+    if (source === "cli") return;
+    throw new Error(`Scheme not allowed for remote callers: ${scheme}`);
+  }
+  if (!ALLOWED_SCHEMES_ANY_SOURCE.has(scheme)) {
+    throw new Error(`Scheme not allowed: ${scheme}`);
+  }
+  if (source === "hub") assertRemoteHostAllowed(probe);
+}
+
+/**
+ * Refuse host-local and private-network destinations for remote callers.
+ *
+ * `file://` is not the only way to read the host: `open http://127.0.0.1:8080`
+ * followed by `snap` reads any loopback service, and RFC1918 addresses reach the
+ * rest of the LAN. Neither is something a Hub caller should be able to do by
+ * default; `BB_ALLOW_PRIVATE_NETWORK_REMOTE=1` opts back in.
+ *
+ * Best effort: literal IPs are checked exhaustively, hostnames are resolved and
+ * re-checked. A DNS name that answers differently between our lookup and Chrome's
+ * (rebinding) is not detectable here — point the daemon at a filtering resolver
+ * if that matters.
+ */
+export function parseHostname(url: string): string | null {
+  try {
+    const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    // `localhost.` is the FQDN spelling of `localhost`; drop the trailing root
+    // dot so the private-range check sees the same name the resolver does.
+    return host.replace(/\.+$/, "") || null;
+  } catch {
+    return null; // Unparsable — Chrome will reject it anyway
+  }
+}
+
+function assertRemoteHostAllowed(url: string, env: NodeJS.ProcessEnv = process.env): void {
+  if (env.BB_ALLOW_PRIVATE_NETWORK_REMOTE === "1") return;
+  const hostname = parseHostname(url);
+  if (!hostname) return;
+  if (isPrivateHost(hostname)) throw privateHostError(hostname);
+}
+
+/** Resolves a hostname to every address it maps to. Injectable for tests. */
+export type AddressResolver = (hostname: string) => Promise<string[]>;
+
+const defaultResolver: AddressResolver = async (hostname) => {
+  const records = await lookup(hostname, { all: true });
+  return records.map((record) => record.address);
+};
+
+/** Resolve a remote navigation target and reject host-local / private results. */
+export async function assertRemoteHostPublic(
+  url: string,
+  env: NodeJS.ProcessEnv = process.env,
+  resolveAddresses: AddressResolver = defaultResolver,
+): Promise<void> {
+  if (env.BB_ALLOW_PRIVATE_NETWORK_REMOTE === "1") return;
+  const hostname = parseHostname(url);
+  if (!hostname) return;
+  if (isPrivateHost(hostname)) throw privateHostError(hostname);
+  if (isIpLiteral(hostname)) return; // already fully checked
+
+  // A resolver failure is not fatal: it usually means no DNS at all, and Chrome
+  // would fail the navigation anyway. Rebinding stays out of scope (see the
+  // doc comment above) — a filtering resolver is the operator's lever.
+  const addresses = await resolveAddresses(hostname).catch(() => []);
+  for (const address of addresses) {
+    if (isPrivateHost(address)) throw privateHostError(`${hostname} (${address})`);
+  }
+}
+
+/**
+ * Async half of the URL policy. `assertNavigableUrl` is synchronous (it runs on
+ * every dispatch and only needs the scheme); resolving a hostname needs I/O, so
+ * remote navigation goes through this as well. Scheme-less input is treated as
+ * `https`, matching what `goto` does before navigating.
+ */
+export async function assertRemoteUrlPublic(
+  rawUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+  resolveAddresses: AddressResolver = defaultResolver,
+): Promise<void> {
+  if (env.BB_ALLOW_PRIVATE_NETWORK_REMOTE === "1") return;
+  const trimmed = stripUrlIgnoredChars(rawUrl).trim();
+  if (!trimmed) return;
+  const schemeMatch = SCHEME_PATTERN.exec(trimmed);
+  const scheme = schemeMatch ? `${schemeMatch[1].toLowerCase()}:` : null;
+  // Same rule as the sync check: only tokens that are not a known scheme can be
+  // `host:port`, everything else is parsed as-is (`javascript:0/x` must not
+  // become the host `javascript`).
+  const probe = scheme && KNOWN_SCHEMES.has(scheme) ? trimmed : `https://${trimmed}`;
+  await assertRemoteHostPublic(probe, env, resolveAddresses);
+}
+
+function privateHostError(host: string): Error {
+  return new Error(
+    `Host not allowed for remote callers: ${host}. ` +
+      `Start the daemon with BB_ALLOW_PRIVATE_NETWORK_REMOTE=1 to opt in.`,
+  );
+}
+
+function isIpLiteral(hostname: string): boolean {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return true;
+  return hostname.includes(":");
+}
+
+function ipv4IsPrivate(hostname: string): boolean | null {
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (!ipv4) return null;
+  const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+  if (a === 127 || a === 10 || a === 0) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  return false;
+}
+
+/** IPv4-mapped IPv6 (`::ffff:127.0.0.1`) carries an IPv4 address in its tail. */
+function unwrapMappedIpv4(hostname: string): string | null {
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(hostname);
+  if (mapped) return mapped[1];
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(hostname);
+  if (hex) {
+    const high = parseInt(hex[1], 16);
+    const low = parseInt(hex[2], 16);
+    return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+  }
+  return null;
+}
+
+export function isPrivateHost(hostname: string): boolean {
+  // `localhost.` and `127.0.0.1.` are the FQDN spellings of the same names.
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "0.0.0.0" || host === "::" || host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+
+  const mapped = unwrapMappedIpv4(host);
+  if (mapped) return ipv4IsPrivate(mapped) ?? false;
+
+  const ipv4 = ipv4IsPrivate(host);
+  if (ipv4 !== null) return ipv4;
+
+  // IPv6 unique-local fc00::/7, link-local fe80::/10 — written either in full or
+  // in compressed form (`fd::1`, `fe80::1`).
+  if (/^f[cd][0-9a-f]{0,3}:/.test(host)) return true;
+  if (/^fe[89ab][0-9a-f]{0,3}:/.test(host)) return true;
+  return false;
+}
+

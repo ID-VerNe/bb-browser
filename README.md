@@ -173,6 +173,24 @@ bb-browser daemon --host 127.0.0.1    # IPv4 only (fix macOS IPv6 issues)
 bb-browser daemon --host 0.0.0.0      # listen on all interfaces (for Tailscale / ZeroTier remote access)
 ```
 
+### Hub mode security
+
+When the daemon runs with `--hub`, anyone who can reach the Hub can invoke the
+`browser` clip. Remote callers get an allowlist of commands (navigation,
+observation, interaction, tabs, site adapters, stream) — `eval`, `cookies`,
+`source`, `network`, `trace`, `console`, `errors` and `upload` are refused.
+Three environment variables adjust that policy (see [SECURITY.md](SECURITY.md)):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `BB_ALLOW_SENSITIVE_REMOTE` | unset (deny) | `1` re-enables `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors` and `upload` for remote callers. They stay available to the local CLI regardless. |
+| `BB_ALLOW_PRIVATE_NETWORK_REMOTE` | unset (deny) | `1` lets remote callers navigate to loopback / RFC1918 hosts. |
+| `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) | unset | When set, the clip registers as `tokenProtected` and every remote invoke must carry this token. The Hub only forwards it — verification happens here. |
+
+Remote callers are also limited to `http:`, `https:` and `about:blank` URLs and
+kept off loopback / private networks; `file://` stays available to the local CLI
+only.
+
 ## Architecture
 
 ```
