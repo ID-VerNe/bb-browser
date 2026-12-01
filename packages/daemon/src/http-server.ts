@@ -17,6 +17,23 @@ import { COMMAND_TIMEOUT, DAEMON_PORT } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import { dispatchRequest } from "./command-dispatch.js";
 
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+/** True when the Origin header points at the local machine. */
+/**
+ * Only a page served from the daemon's own host may talk to it from a browser.
+ * A wildcard ACAO would let any visited page drive the local daemon.
+ */
+export function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const { hostname, protocol } = new URL(origin);
+    if (protocol !== "http:" && protocol !== "https:") return false;
+    return LOOPBACK_HOSTNAMES.has(hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export interface HttpServerOptions {
   host?: string;
   port?: number;
@@ -97,10 +114,19 @@ export class HttpServer {
   // ---------------------------------------------------------------------------
 
   private handleRequest(req: IncomingMessage, res: ServerResponse): void {
-    // CORS
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    // CORS: only loopback origins may talk to the daemon from a browser. A
+    // wildcard ACAO would let any visited page drive the local daemon.
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+    if (origin && !isLoopbackOrigin(origin)) {
+      this.sendJson(res, 403, { error: "Cross-origin requests are not allowed" });
+      return;
+    }
+    if (origin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    }
 
     if (req.method === "OPTIONS") {
       res.writeHead(204);
@@ -158,7 +184,7 @@ export class HttpServer {
         setTimeout(() => reject(new Error("Command timeout")), COMMAND_TIMEOUT),
       );
       const response = await Promise.race([
-        dispatchRequest(this.cdp, request),
+        dispatchRequest(this.cdp, request, { source: "cli" }),
         timeout,
       ]);
       this.sendJson(res, 200, response);

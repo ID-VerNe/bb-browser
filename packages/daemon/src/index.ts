@@ -22,6 +22,7 @@ import { HttpServer } from "./http-server.js";
 import { CdpConnection } from "./cdp-connection.js";
 import { TabStateManager } from "./tab-state.js";
 import { HubBridge } from "./hub-bridge.js";
+import { expectedClipToken } from "./security.js";
 import { createChromeManager } from "./chrome.js";
 
 // ---------------------------------------------------------------------------
@@ -464,6 +465,17 @@ async function main(): Promise<void> {
       cdpPort: cdpEndpoint.port,
     });
     console.error(`[Daemon] Starting Hub bridge to ${options.hubUrl}`);
+    // The Hub does not authenticate callers (Pinix protocol §3.2), so without a
+    // clip token anyone who can reach the Hub drives this browser. Say so once,
+    // loudly, instead of leaving it to the docs.
+    if (expectedClipToken() === null) {
+      console.error(
+        "[Daemon] WARNING: no BB_CLIP_TOKEN configured — any caller that can reach the Hub " +
+          "can drive this browser. Set BB_CLIP_TOKEN (and pass the same value from the client) " +
+          "unless the Hub is private. Remote commands are still limited to the allowlist in " +
+          "packages/daemon/src/security.ts.",
+      );
+    }
     hubBridge.start();
   }
 }

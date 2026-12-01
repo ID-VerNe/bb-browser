@@ -45,6 +45,13 @@ import { DAEMON_DIR as SHARED_DAEMON_DIR } from "@bb-browser/shared";
 
 import { CdpConnection } from "./cdp-connection.js";
 import { dispatchRequest } from "./command-dispatch.js";
+import {
+  assertHubCommandAllowed,
+  expectedClipToken,
+  resolveWithinRoot,
+  sanitizeClipName,
+  verifyClipToken,
+} from "./security.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -350,7 +357,9 @@ function buildClipRegistrations() {
     commands: browserCommands,
     hasWeb: true,
     dependencies: [],
-    tokenProtected: false,
+    // Only claim token protection when the operator actually configured one —
+    // the Hub forwards whatever the caller sent and never verifies it itself.
+    tokenProtected: expectedClipToken() !== null,
   });
 
   return { browserClip };
@@ -383,14 +392,13 @@ function encodeOutput(value: unknown): Uint8Array {
 // ---------------------------------------------------------------------------
 
 function clipDataDir(clipName: string): string {
-  return join(PINIX_DATA_ROOT, clipName);
-}
-
-function validateDataPath(p: string): void {
-  if (!p && p !== "") return;
-  if (p.startsWith("/") || p.startsWith("\\")) throw new Error("Absolute paths not allowed");
-  const cleaned = p.replace(/\\/g, "/").split("/").filter(s => s !== ".");
-  if (cleaned.some(s => s === "..")) throw new Error(`Path "${p}" escapes data directory`);
+  // This daemon only registers the browser clip, so any other alias is a
+  // caller-supplied attempt to reach a sibling clip's data directory.
+  const alias = sanitizeClipName(clipName);
+  if (alias !== BROWSER_CLIP_ALIAS) {
+    throw new Error(`Unknown clip: ${alias}`);
+  }
+  return resolveWithinRoot(PINIX_DATA_ROOT, alias);
 }
 
 function guessMime(name: string): string {
@@ -412,10 +420,11 @@ async function handleDataCommand(cmd: DataCommand): Promise<Uint8Array> {
   if (!clipName) throw new Error("clip_name is required");
   if (!operation) throw new Error("operation is required");
   if (operation !== "list" && !dataPath) throw new Error("path is required");
-  validateDataPath(dataPath);
 
+  // `resolveWithinRoot` is the single source of truth for containment
+  // (lexical + symlink); no second, weaker path check.
   const dataDir = clipDataDir(clipName);
-  const fullPath = dataPath ? join(dataDir, dataPath) : dataDir;
+  const fullPath = dataPath ? resolveWithinRoot(dataDir, dataPath) : dataDir;
 
   switch (operation) {
     case "read": {
@@ -647,6 +656,11 @@ export class HubBridge {
       const input = decodeInput(inv.input);
       let result: unknown;
 
+      // Authorization: the Hub forwards the clip token verbatim and never
+      // checks it (Pinix protocol §3.2), so this is our only gate.
+      verifyClipToken(inv.clipToken);
+      assertHubCommandAllowed(command);
+
       // stream.* commands → streamer sidecar (Protocol 2: /command)
       // Streamer returns {result: {...}} — unwrap to pass the inner result to Hub.
       if (clipName === BROWSER_CLIP_ALIAS && command === "stream.start") {
@@ -764,7 +778,7 @@ export class HubBridge {
       ...(tab !== undefined ? { tabId: tab } : {}),
     } as Request;
 
-    const response = await dispatchRequest(this.cdp, request);
+    const response = await dispatchRequest(this.cdp, request, { source: "hub" });
     if (response.error) throw new Error(response.error.message || "Command failed");
     return response.result ?? {};
   }
@@ -780,6 +794,9 @@ export class HubBridge {
     if (!requestId) return;
 
     try {
+      // Clip data I/O is a file primitive on the host — same token gate as
+      // commands, otherwise the token would protect invoke but not read/write.
+      verifyClipToken(cmd.clipToken);
       const output = await handleDataCommand(cmd);
       this.sendDataResult(queue, requestId, output, undefined);
     } catch (err) {
@@ -823,12 +840,7 @@ export class HubBridge {
       }
       if (!webDir) throw new Error("web directory not found");
 
-      const fullPath = join(webDir, filePath);
-      const resolvedFull = resolve(fullPath);
-      const resolvedWeb = resolve(webDir);
-      if (!resolvedFull.startsWith(resolvedWeb)) {
-        throw new Error("Invalid path");
-      }
+      const fullPath = resolveWithinRoot(webDir, filePath);
 
       const content = await readFileAsync(fullPath);
 
