@@ -9,7 +9,8 @@
 
 import { request as httpRequest } from "node:http";
 import WebSocket from "ws";
-import { TabStateManager } from "./tab-state.js";
+import { TabStateManager, type TabState } from "./tab-state.js";
+import { respondToPausedRequest } from "./network-routes.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -558,6 +559,26 @@ export class CdpConnection {
   // Session event routing (network, console, errors, dialog)
   // ---------------------------------------------------------------------------
 
+  /**
+   * Answer a request paused by the Fetch domain (`network route`).
+   *
+   * Delegates the decision to network-routes so the behaviour is unit-testable;
+   * an unanswered pause would hang the page.
+   */
+  private async handleFetchPaused(
+    targetId: string,
+    tab: TabState,
+    requestId: string,
+    url: string,
+  ): Promise<void> {
+    await respondToPausedRequest(
+      (method, params) => this.sessionCommand(targetId, method, params),
+      tab.networkRoutes,
+      requestId,
+      url,
+    );
+  }
+
   private async handleSessionEvent(targetId: string, event: JsonObject): Promise<void> {
     const method = event.method;
     const params = (event.params ?? {}) as JsonObject;
@@ -565,6 +586,16 @@ export class CdpConnection {
 
     const tab = this.tabManager.getTab(targetId);
     if (!tab) return;
+
+    // Network interception (Fetch domain) — `network route`
+    if (method === "Fetch.requestPaused") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      const request = params.request as JsonObject | undefined;
+      const url = typeof request?.url === "string" ? request.url : "";
+      if (!requestId) return;
+      await this.handleFetchPaused(targetId, tab, requestId, url);
+      return;
+    }
 
     // Dialog handling
     if (method === "Page.javascriptDialogOpening") {

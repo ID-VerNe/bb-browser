@@ -22,6 +22,38 @@ import { CdpConnection, type CdpTargetInfo } from "./cdp-connection.js";
 import type { TabState } from "./tab-state.js";
 import type { ActionDetail } from "./tab-state.js";
 import { getAllSites, executeSiteAdapter } from "./site-adapter.js";
+import { createRoute, removeRoute, toFetchPatterns, upsertRoute } from "./network-routes.js";
+
+// ---------------------------------------------------------------------------
+// Network interception plumbing
+// ---------------------------------------------------------------------------
+
+/**
+ * Push the current rule set to Chrome`s Fetch domain for one tab.
+ *
+ * Lazy on purpose: `Fetch.enable` only receives the patterns that can match, so
+ * a tab without rules is never paused and pays no interception cost. The last
+ * rule removal disables the domain again.
+ */
+async function applyFetchInterception(
+  cdp: CdpConnection,
+  tab: TabState,
+): Promise<{ error?: string }> {
+  const patterns = toFetchPatterns(tab.networkRoutes);
+  try {
+    if (patterns.length === 0) {
+      if (!tab.fetchEnabled) return {};
+      await cdp.sessionCommand(tab.targetId, "Fetch.disable");
+      tab.fetchEnabled = false;
+      return {};
+    }
+    await cdp.sessionCommand(tab.targetId, "Fetch.enable", { patterns });
+    tab.fetchEnabled = true;
+    return {};
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1223,10 +1255,25 @@ export async function dispatchRequest(
             cursor: queryResult.cursor,
           });
         }
-        case "route":
-          return ok({ routeCount: 0, tab: shortId });
-        case "unroute":
-          return ok({ routeCount: 0, tab: shortId });
+        case "route": {
+          const pattern = request.url?.trim();
+          if (!pattern) return fail("route requires a URL pattern (e.g. \"*/api/user\")");
+          const route = createRoute(pattern, request.routeOptions ?? {});
+          tab.networkRoutes = upsertRoute(tab.networkRoutes, route);
+          const applied = await applyFetchInterception(cdp, tab);
+          if (applied.error) {
+            // Roll back so the reported state matches what is actually installed.
+            tab.networkRoutes = removeRoute(tab.networkRoutes, pattern);
+            return fail(`Failed to install route: ${applied.error}`);
+          }
+          return ok({ routeCount: tab.networkRoutes.length, tab: shortId });
+        }
+        case "unroute": {
+          tab.networkRoutes = removeRoute(tab.networkRoutes, request.url);
+          const applied = await applyFetchInterception(cdp, tab);
+          if (applied.error) return fail(`Failed to remove route: ${applied.error}`);
+          return ok({ routeCount: tab.networkRoutes.length, tab: shortId });
+        }
         case "clear":
           tab.clearNetwork();
           return ok({ tab: shortId });

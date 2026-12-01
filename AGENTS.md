@@ -109,6 +109,7 @@ pinix invoke browser network --action requests --excludeStatic true --tab <id>
 6. **Per-tab 事件隔离**。tab 关闭时释放短 ID 和事件缓冲。
 7. **`seq` 全局单调递增**，不可回退。
 8. **Daemon 启动时清理旧进程**。`cleanupStaleDaemon()` 确保不残留。
+9. **`network route` 走 Fetch domain，懒启用**。规则存在 `TabState.networkRoutes`，只有 `abort`/`fulfill` 规则会被映射成 `Fetch.enable` 的 pattern，最后一条移除时 `Fetch.disable`。禁止用 `patterns: ["*"]` 全量暂停再 continue —— 那会给每个请求加一次往返。新增拦截类型时改 `network-routes.ts`，不要散落在 dispatch 分支里。
 
 ## Hub Clip 注册
 
