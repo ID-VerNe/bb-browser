@@ -53,16 +53,34 @@ export async function networkCommand(
 
   const response = await sendCommand(request as Request);
 
-  if (options.json) {
-    console.log(JSON.stringify(response));
-    return;
-  }
-
+  // Failures first — `--json` must not turn a failed command into exit code 0.
   if (response.error) {
+    if (options.json) {
+      console.log(JSON.stringify(response));
+      process.exitCode = 1;
+      return;
+    }
     throw new Error(response.error.message || "Network command failed");
   }
 
   const data = response.result;
+
+  if (subCommand === "route" && Number(data?.routeCount ?? 0) < 1) {
+    const message =
+      `规则未生效：daemon 返回规则数 0（pattern: ${urlOrFilter}）。`;
+    if (options.json) {
+      console.error(message);
+      console.log(JSON.stringify(response));
+      process.exitCode = 1;
+      return;
+    }
+    throw new Error(`${message}请确认 tab 仍然存活，或查看 daemon 日志。`);
+  }
+
+  if (options.json) {
+    console.log(JSON.stringify(response));
+    return;
+  }
 
   switch (subCommand) {
     case "requests": {
@@ -102,14 +120,6 @@ export async function networkCommand(
 
     case "route": {
       const routeCount = Number(data?.routeCount ?? 0);
-      // Report only what the daemon actually installed — a rule that did not
-      // land must not print as success (see issue #5).
-      if (routeCount < 1) {
-        throw new Error(
-          `规则未生效：daemon 返回规则数 0（pattern: ${urlOrFilter}）。` +
-            "请确认 tab 仍然存活，或查看 daemon 日志。",
-        );
-      }
       console.log(`已添加拦截规则: ${urlOrFilter}`);
       if (options.abort) {
         console.log("  行为: 阻止请求");

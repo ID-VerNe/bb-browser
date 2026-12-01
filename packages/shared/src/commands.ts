@@ -10,7 +10,8 @@
 // ---------------------------------------------------------------------------
 
 export interface ParamDef {
-  type: "string" | "number" | "boolean";
+  /** JSON Schema primitive; "object" is pass-through (no sub-schema). */
+  type: "string" | "number" | "boolean" | "object";
   required?: boolean;
   /** CLI positional arg index (0-based). Omit for flag-only params. */
   position?: number;
@@ -330,6 +331,7 @@ export const COMMANDS: CommandDef[] = [
     params: {
       action: { type: "string", required: false, position: 0, description: "Sub-command: requests (default), route, unroute, clear", default: "requests" },
       url: { type: "string", required: false, description: "URL pattern for route/unroute (e.g. \"*/api/user\"). \"*\" matches everything." },
+      routeOptions: { type: "object", required: false, description: "route behaviour: {abort: boolean, body: string, status: number, headers: object}. abort blocks the request; body returns it as a mock; neither just registers the rule." },
       filter: { type: "string", required: false, description: "URL substring filter for requests" },
       since: { type: "string", required: false, description: "Incremental query: 'last_action' for events since last operation, or a seq number" },
       method: { type: "string", required: false, description: "Filter by HTTP method (GET, POST, etc.)" },

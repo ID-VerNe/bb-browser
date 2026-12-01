@@ -108,8 +108,22 @@ describe("toFetchPatterns", () => {
       createRoute("*/observe", {}),
     ];
     assert.deepEqual(toFetchPatterns(routes), [
-      { urlPattern: "*/mock", requestStage: "Request" },
-      { urlPattern: "*/block", requestStage: "Request" },
+      { urlPattern: "**/mock*", requestStage: "Request" },
+      { urlPattern: "**/block*", requestStage: "Request" },
+    ]);
+  });
+
+  it("widens substring patterns so Chrome can actually pause them", () => {
+    // A bare `api/user` as a CDP urlPattern would never match a full URL —
+    // that regression is exactly issue #5.
+    assert.deepEqual(toFetchPatterns([createRoute("api/user", { abort: true })]), [
+      { urlPattern: "*api/user*", requestStage: "Request" },
+    ]);
+  });
+
+  it("escapes glob metacharacters that are literal in our syntax", () => {
+    assert.deepEqual(toFetchPatterns([createRoute("*a?b\\c*", { abort: true })]), [
+      { urlPattern: "**a\\?b\\\\c**", requestStage: "Request" },
     ]);
   });
 
@@ -138,22 +152,50 @@ describe("planPausedRequest", () => {
   it("matchRoute returns undefined for an empty rule set", () => {
     assert.equal(matchRoute([], "http://localhost/x"), undefined);
   });
+
+  it("lets an enforcing rule win over an earlier pass-through rule", () => {
+    // `route "*/api/*"` (no options) must not shadow `route "*/api/user" --body`.
+    const routes = [
+      createRoute("*/api/*", {}),
+      createRoute("*/api/user", { body: "{}" }),
+    ];
+    assert.equal(planPausedRequest(routes, "http://localhost/api/user").action, "fulfill");
+  });
 });
 
 describe("Fetch params", () => {
-  it("base64-encodes the mock body and adds a JSON content type", () => {
+  it("base64-encodes the mock body and adds permissive CORS", () => {
     const route = createRoute("*/api/x", { body: '{"ok":true}', status: 201 });
     const params = buildFulfillParams(route, "req-1");
     assert.equal(params.requestId, "req-1");
     assert.equal(params.responseCode, 201);
     assert.equal(params.body, Buffer.from('{"ok":true}', "utf8").toString("base64"));
-    assert.deepEqual(params.responseHeaders, [{ name: "Content-Type", value: "application/json" }]);
+
+    const headers = params.responseHeaders as Array<{ name: string; value: string }>;
+    const byName = Object.fromEntries(headers.map((h) => [h.name.toLowerCase(), h.value]));
+    assert.equal(byName["content-type"], "application/json");
+    assert.equal(byName["access-control-allow-origin"], "*");
+    assert.ok(byName["access-control-allow-methods"]);
   });
 
-  it("does not duplicate an explicit content type", () => {
-    const route = createRoute("*/api/x", { body: "hello", headers: { "Content-Type": "text/plain" } });
+  it("does not duplicate headers the rule set explicitly", () => {
+    const route = createRoute("*/api/x", {
+      body: "hello",
+      headers: { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "https://app.test" },
+    });
     const params = buildFulfillParams(route, "req-1");
-    assert.deepEqual(params.responseHeaders, [{ name: "Content-Type", value: "text/plain" }]);
+    const headers = params.responseHeaders as Array<{ name: string; value: string }>;
+    const types = headers.filter((h) => h.name.toLowerCase() === "content-type");
+    const cors = headers.filter((h) => h.name.toLowerCase() === "access-control-allow-origin");
+    assert.deepEqual(types, [{ name: "Content-Type", value: "text/plain" }]);
+    assert.deepEqual(cors, [{ name: "Access-Control-Allow-Origin", value: "https://app.test" }]);
+  });
+
+  it("answers a preflight with 204 and no body", () => {
+    const route = createRoute("*/api/x", { body: "{}" });
+    const params = buildFulfillParams(route, "req-1", "OPTIONS");
+    assert.equal(params.responseCode, 204);
+    assert.equal(params.body, "");
   });
 
   it("aborts with BlockedByClient", () => {
@@ -252,6 +294,8 @@ class FakeCdp {
   sessionCommands: Array<{ method: string; params: Record<string, unknown> }> = [];
   /** When set, the matching CDP method rejects — used to prove rollback. */
   failOn: string | null = null;
+  /** Artificial latency on Fetch.enable — used to proof serialization. */
+  enableDelayMs = 0;
 
   constructor() {
     this.tabManager.addTab(this.target.id);
@@ -274,6 +318,9 @@ class FakeCdp {
   }
 
   async sessionCommand<T = unknown>(_targetId: string, method: string, params: Record<string, unknown> = {}): Promise<T> {
+    if (this.enableDelayMs > 0 && method === "Fetch.enable") {
+      await new Promise((resolve) => setTimeout(resolve, this.enableDelayMs));
+    }
     if (this.failOn === method) throw new Error(`${method} failed`);
     this.sessionCommands.push({ method, params });
     return {} as T;
@@ -309,7 +356,7 @@ describe("dispatchRequest network route", () => {
     const [enable] = fake.fetchCalls();
     assert.equal(enable.method, "Fetch.enable");
     assert.deepEqual(enable.params.patterns, [
-      { urlPattern: "*/api/preview", requestStage: "Request" },
+      { urlPattern: "**/api/preview*", requestStage: "Request" },
     ]);
   });
 
@@ -324,8 +371,8 @@ describe("dispatchRequest network route", () => {
     assert.equal(second.result?.routeCount, 2);
     const enables = fake.fetchCalls().filter((c) => c.method === "Fetch.enable");
     assert.deepEqual(enables.at(-1)?.params.patterns, [
-      { urlPattern: "*/api/a", requestStage: "Request" },
-      { urlPattern: "*/api/b", requestStage: "Request" },
+      { urlPattern: "**/api/a*", requestStage: "Request" },
+      { urlPattern: "**/api/b*", requestStage: "Request" },
     ]);
   });
 
@@ -339,7 +386,7 @@ describe("dispatchRequest network route", () => {
     assert.equal(response.result?.routeCount, 1);
     const last = fake.fetchCalls().at(-1)!;
     assert.equal(last.method, "Fetch.enable");
-    assert.deepEqual(last.params.patterns, [{ urlPattern: "*/b", requestStage: "Request" }]);
+    assert.deepEqual(last.params.patterns, [{ urlPattern: "**/b*", requestStage: "Request" }]);
   });
 
   it("disables the Fetch domain when the last rule is removed", async () => {
@@ -360,15 +407,34 @@ describe("dispatchRequest network route", () => {
     assert.deepEqual(fake.fetchCalls(), []);
   });
 
-  it("rolls the rule back when Fetch.enable fails", async () => {
+  it("rolls back to the previous rule set when Fetch.enable fails", async () => {
     const { cdp, fake } = fakeConnection();
+    // Install a working rule first, then replace it with one that fails.
+    await dispatchRequest(cdp, { method: "network", action: "route", url: "*/a", routeOptions: { body: '{"v":1}' }, tabId: TAB } as Request);
     fake.failOn = "Fetch.enable";
 
-    const response = await dispatchRequest(cdp, { method: "network", action: "route", url: "*/a", routeOptions: { body: "{}" }, tabId: TAB } as Request);
+    const response = await dispatchRequest(cdp, { method: "network", action: "route", url: "*/a", routeOptions: { body: '{"v":2}' }, tabId: TAB } as Request);
 
     assert.match(response.error?.message ?? "", /Failed to install route/);
     const tab = fake.tabManager.getTab(fake.targetId)!;
-    assert.deepEqual(tab.networkRoutes, []);
+    // The original rule survives with its original body — not deleted.
+    assert.equal(tab.networkRoutes.length, 1);
+    assert.equal(tab.networkRoutes[0].body, '{"v":1}');
+  });
+
+  it("serializes concurrent route and unroute on the same tab", async () => {
+    const { cdp, fake } = fakeConnection();
+    fake.enableDelayMs = 20;
+
+    await Promise.all([
+      dispatchRequest(cdp, { method: "network", action: "route", url: "*/a", routeOptions: { abort: true }, tabId: TAB } as Request),
+      dispatchRequest(cdp, { method: "network", action: "unroute", tabId: TAB } as Request),
+    ]);
+
+    const tab = fake.tabManager.getTab(fake.targetId)!;
+    // Whatever the order, the in-memory state must match what Chrome got:
+    // either rules exist and Fetch is on, or no rules and Fetch is off.
+    assert.equal(tab.fetchEnabled, tab.networkRoutes.length > 0);
   });
 
   it("does not call Fetch.disable when interception was never enabled", async () => {

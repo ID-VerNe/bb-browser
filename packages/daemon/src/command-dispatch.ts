@@ -55,6 +55,22 @@ async function applyFetchInterception(
   }
 }
 
+/**
+ * Serialize rule mutation per tab.
+ *
+ * Without this, a concurrent `route` and `unroute` can interleave: unroute sees
+ * `fetchEnabled === false`, returns without disabling, then route enables the
+ * domain — leaving Fetch on with zero rules, i.e. every request paused forever.
+ */
+const routeLocks = new WeakMap<TabState, Promise<unknown>>();
+
+function withRouteLock<T>(tab: TabState, fn: () => Promise<T>): Promise<T> {
+  const previous = routeLocks.get(tab) ?? Promise.resolve();
+  const next = previous.then(fn, fn);
+  routeLocks.set(tab, next.catch(() => {}));
+  return next;
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -1258,21 +1274,36 @@ export async function dispatchRequest(
         case "route": {
           const pattern = request.url?.trim();
           if (!pattern) return fail("route requires a URL pattern (e.g. \"*/api/user\")");
-          const route = createRoute(pattern, request.routeOptions ?? {});
-          tab.networkRoutes = upsertRoute(tab.networkRoutes, route);
-          const applied = await applyFetchInterception(cdp, tab);
-          if (applied.error) {
-            // Roll back so the reported state matches what is actually installed.
-            tab.networkRoutes = removeRoute(tab.networkRoutes, pattern);
-            return fail(`Failed to install route: ${applied.error}`);
+          let route;
+          try {
+            route = createRoute(pattern, request.routeOptions ?? {});
+          } catch (error) {
+            return fail(error);
           }
-          return ok({ routeCount: tab.networkRoutes.length, tab: shortId });
+          return withRouteLock(tab, async () => {
+            const previous = tab.networkRoutes;
+            tab.networkRoutes = upsertRoute(previous, route);
+            const applied = await applyFetchInterception(cdp, tab);
+            if (applied.error) {
+              // Restore the exact previous set (not just drop the pattern — the
+              // new rule may have replaced an older one).
+              tab.networkRoutes = previous;
+              return fail(`Failed to install route: ${applied.error}`);
+            }
+            return ok({ routeCount: tab.networkRoutes.length, tab: shortId });
+          });
         }
         case "unroute": {
-          tab.networkRoutes = removeRoute(tab.networkRoutes, request.url);
-          const applied = await applyFetchInterception(cdp, tab);
-          if (applied.error) return fail(`Failed to remove route: ${applied.error}`);
-          return ok({ routeCount: tab.networkRoutes.length, tab: shortId });
+          return withRouteLock(tab, async () => {
+            const previous = tab.networkRoutes;
+            tab.networkRoutes = removeRoute(previous, request.url);
+            const applied = await applyFetchInterception(cdp, tab);
+            if (applied.error) {
+              tab.networkRoutes = previous;
+              return fail(`Failed to remove route: ${applied.error}`);
+            }
+            return ok({ routeCount: tab.networkRoutes.length, tab: shortId });
+          });
         }
         case "clear":
           tab.clearNetwork();

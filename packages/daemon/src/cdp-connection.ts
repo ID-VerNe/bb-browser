@@ -9,8 +9,8 @@
 
 import { request as httpRequest } from "node:http";
 import WebSocket from "ws";
-import { TabStateManager, type TabState } from "./tab-state.js";
-import { respondToPausedRequest } from "./network-routes.js";
+import { TabStateManager } from "./tab-state.js";
+import { respondToPausedRequest, toFetchPatterns } from "./network-routes.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -458,6 +458,9 @@ export class CdpConnection {
             this.sessionCommand(targetId, "DOM.enable").catch(() => {});
             this.sessionCommand(targetId, "Accessibility.enable").catch(() => {});
 
+            // Fetch rules do not survive the session, so re-install them
+            this.reapplyNetworkRoutes(targetId);
+
             // Re-inject human capture if this tab is being traced
             if (this.tabManager.isTraced(targetId)) {
               this.enableHumanCapture(targetId).catch(() => {});
@@ -563,20 +566,47 @@ export class CdpConnection {
    * Answer a request paused by the Fetch domain (`network route`).
    *
    * Delegates the decision to network-routes so the behaviour is unit-testable;
-   * an unanswered pause would hang the page.
+   * an unanswered pause would hang the page, so a tab without state still gets a
+   * `Fetch.continueRequest`.
    */
   private async handleFetchPaused(
     targetId: string,
-    tab: TabState,
     requestId: string,
     url: string,
+    method?: string,
   ): Promise<void> {
+    const tab = this.tabManager.getTab(targetId);
     await respondToPausedRequest(
-      (method, params) => this.sessionCommand(targetId, method, params),
-      tab.networkRoutes,
+      (cdpMethod, params) => this.sessionCommand(targetId, cdpMethod, params),
+      tab?.networkRoutes ?? [],
       requestId,
       url,
+      method,
     );
+  }
+
+  /**
+   * Re-install `network route` rules on a freshly created session.
+   *
+   * Chrome detaches the session on cross-origin navigation and drops every
+   * enabled domain with it — including Fetch — while `TabState.networkRoutes`
+   * survives. Without this, interception silently stops working after an OAuth
+   * redirect or any cross-site jump.
+   */
+  private reapplyNetworkRoutes(targetId: string): void {
+    const tab = this.tabManager.getTab(targetId);
+    if (!tab) return;
+    // A brand-new session never has Fetch enabled.
+    tab.fetchEnabled = false;
+    const patterns = toFetchPatterns(tab.networkRoutes);
+    if (patterns.length === 0) return;
+    this.sessionCommand(targetId, "Fetch.enable", { patterns })
+      .then(() => {
+        tab.fetchEnabled = true;
+      })
+      .catch(() => {
+        tab.fetchEnabled = false;
+      });
   }
 
   private async handleSessionEvent(targetId: string, event: JsonObject): Promise<void> {
@@ -584,18 +614,21 @@ export class CdpConnection {
     const params = (event.params ?? {}) as JsonObject;
     if (typeof method !== "string") return;
 
-    const tab = this.tabManager.getTab(targetId);
-    if (!tab) return;
-
-    // Network interception (Fetch domain) — `network route`
+    // Network interception (Fetch domain) — `network route`.
+    // Handled before the tab guard: a paused request that is never answered
+    // hangs the page, so a missing tab state must still continue it.
     if (method === "Fetch.requestPaused") {
       const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      if (!requestId) return;
       const request = params.request as JsonObject | undefined;
       const url = typeof request?.url === "string" ? request.url : "";
-      if (!requestId) return;
-      await this.handleFetchPaused(targetId, tab, requestId, url);
+      const requestMethod = typeof request?.method === "string" ? request.method : undefined;
+      await this.handleFetchPaused(targetId, requestId, url, requestMethod);
       return;
     }
+
+    const tab = this.tabManager.getTab(targetId);
+    if (!tab) return;
 
     // Dialog handling
     if (method === "Page.javascriptDialogOpening") {
@@ -812,6 +845,9 @@ export class CdpConnection {
     await this.sessionCommand(targetId, "Network.enable").catch(() => {});
     await this.sessionCommand(targetId, "DOM.enable").catch(() => {});
     await this.sessionCommand(targetId, "Accessibility.enable").catch(() => {});
+
+    // Re-attaching creates a new session — restore any `network route` rules
+    this.reapplyNetworkRoutes(targetId);
 
     // Stealth: only apply to headless Chrome.
     // Full Chrome (headed or --headless=new with system Chrome) should NOT have

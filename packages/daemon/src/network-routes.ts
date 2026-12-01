@@ -74,8 +74,37 @@ export function removeRoute(routes: NetworkRoute[], pattern?: string): NetworkRo
   return routes.filter((r) => r.pattern !== trimmed);
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Drop a `?query` / `#hash` suffix so `.../api/user?id=1` still matches `.../api/user`. */
+function stripQueryAndHash(url: string): string {
+  const index = url.search(/[?#]/);
+  return index < 0 ? url : url.slice(0, index);
+}
+
+/**
+ * Linear glob match — no regex, so a pathological pattern cannot trigger
+ * exponential backtracking on the daemon's main thread (which would block
+ * answering `Fetch.requestPaused`).
+ *
+ * Unanchored at the start, anchored at the end: `a.c*` matches anywhere,
+ * `.../api/user` does not match `.../api/users`.
+ */
+function globMatch(pattern: string, text: string): boolean {
+  const parts = pattern.split("*");
+  let pos = 0;
+  const tailIndex = parts.length - 1;
+
+  for (let i = 0; i < tailIndex; i++) {
+    const segment = parts[i];
+    if (!segment) continue;
+    const found = text.indexOf(segment, pos);
+    if (found < 0) return false;
+    pos = found + segment.length;
+  }
+
+  const tail = parts[tailIndex];
+  if (!tail) return true;
+  const found = text.lastIndexOf(tail);
+  return found >= pos && found + tail.length === text.length;
 }
 
 /**
@@ -83,24 +112,28 @@ function escapeRegExp(value: string): string {
  *
  * Glob patterns (`*`) are matched from anywhere in the URL but must reach its
  * end — `.../api/user` matches, `.../api/users` does not — while a query string
- * or hash is tolerated so `.../api/user?id=1` still hits. Literal regex
- * metacharacters are escaped: the extension compiles user input straight into
- * `new RegExp`, which lets a dot behave as a wildcard. That is a bug, not a
- * feature.
+ * or hash is tolerated so `.../api/user?id=1` still hits. Everything except `*`
+ * is literal: the extension compiles user input straight into `new RegExp`,
+ * which lets a dot behave as a wildcard. That is a bug, not a feature.
  */
 export function compilePattern(pattern: string): (url: string) => boolean {
   if (pattern === "*") return () => true;
   if (pattern.includes("*")) {
-    const source = pattern.split("*").map(escapeRegExp).join(".*");
-    const regex = new RegExp(`${source}(?:[?#].*)?$`);
-    return (url: string) => regex.test(url);
+    return (url: string) => globMatch(pattern, url) || globMatch(pattern, stripQueryAndHash(url));
   }
   return (url: string) => url.includes(pattern);
 }
 
-/** First matching rule wins, mirroring `Array.prototype.find` in the extension. */
+/**
+ * First matching rule wins, mirroring `Array.prototype.find` in the extension.
+ *
+ * `continue` rules are skipped: they exist only to be listed, are never
+ * registered with Chrome, and would otherwise shadow a later enforcing rule for
+ * the same URL.
+ */
 export function matchRoute(routes: NetworkRoute[], url: string): NetworkRoute | undefined {
   for (const route of routes) {
+    if (route.action === "continue") continue;
     if (compilePattern(route.pattern)(url)) return route;
   }
   return undefined;
@@ -109,14 +142,24 @@ export function matchRoute(routes: NetworkRoute[], url: string): NetworkRoute | 
 /**
  * Rules → CDP `Fetch.enable` patterns.
  *
- * Only rules that actually intercept need to be registered. A `continue` rule
- * (route added without `--abort`/`--body`) installs no pattern: pausing every
- * request just to continue it would slow the page down for no benefit.
+ * CDP `urlPattern` is a whole-URL glob (`*` = any chars, `?` = exactly one,
+ * backslash escapes), so the user's pattern is registered as a **superset**
+ * (`*` + pattern + `*`) — a bare `api/user` would otherwise never pause
+ * anything, silently reproducing the bug this PR fixes. Precision is the
+ * matcher's job: anything the superset catches that does not really match is
+ * continued untouched.
+ *
+ * `continue` rules are not registered at all: pausing every request just to
+ * continue it would slow the page down for no benefit.
  */
 export function toFetchPatterns(routes: NetworkRoute[]): FetchPattern[] {
   return routes
     .filter((route) => route.action !== "continue")
-    .map((route) => ({ urlPattern: route.pattern, requestStage: "Request" as const }));
+    .map((route) => ({
+      // `?` and `\` must be escaped for the CDP glob, `*` stays a wildcard.
+      urlPattern: `*${route.pattern.replace(/[\\?]/g, (m) => `\\${m}`)}*`,
+      requestStage: "Request" as const,
+    }));
 }
 
 export interface PausedRequest {
@@ -137,17 +180,42 @@ export function planPausedRequest(
   return { action: route.action, route };
 }
 
-/** Params for `Fetch.fulfillRequest`. CDP wants the body base64-encoded. */
-export function buildFulfillParams(route: NetworkRoute, requestId: string): Record<string, unknown> {
-  const body = Buffer.from(route.body ?? "", "utf8").toString("base64");
+const CORS_HEADERS: Array<{ name: string; value: string }> = [
+  { name: "Access-Control-Allow-Origin", value: "*" },
+  { name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, PATCH, DELETE, OPTIONS" },
+  { name: "Access-Control-Allow-Headers", value: "*" },
+];
+
+/**
+ * Params for `Fetch.fulfillRequest`. CDP wants the body base64-encoded.
+ *
+ * Mocks are routinely consumed by cross-origin `fetch` from the page, so the
+ * response carries permissive CORS headers unless the rule overrides them —
+ * without them the browser rejects the mocked response and the mock looks
+ * broken. Preflight (`OPTIONS`) is answered with 204 and no body.
+ */
+export function buildFulfillParams(
+  route: NetworkRoute,
+  requestId: string,
+  method?: string,
+): Record<string, unknown> {
   const responseHeaders = Object.entries(route.headers).map(([name, value]) => ({ name, value }));
-  const hasContentType = responseHeaders.some((h) => h.name.toLowerCase() === "content-type");
-  if (!hasContentType && body) {
+  const hasHeader = (name: string) =>
+    responseHeaders.some((h) => h.name.toLowerCase() === name.toLowerCase());
+
+  for (const header of CORS_HEADERS) {
+    if (!hasHeader(header.name)) responseHeaders.push({ ...header });
+  }
+
+  const isPreflight = (method ?? "").toUpperCase() === "OPTIONS";
+  const body = isPreflight ? "" : Buffer.from(route.body ?? "", "utf8").toString("base64");
+  if (!isPreflight && body && !hasHeader("content-type")) {
     responseHeaders.push({ name: "Content-Type", value: "application/json" });
   }
+
   return {
     requestId,
-    responseCode: route.status,
+    responseCode: isPreflight ? 204 : route.status,
     responseHeaders,
     body,
   };
@@ -172,13 +240,16 @@ export async function respondToPausedRequest(
   routes: NetworkRoute[],
   requestId: string,
   url: string,
+  method?: string,
 ): Promise<RouteAction> {
-  const plan = planPausedRequest(routes, url);
+  let action: RouteAction = "continue";
   try {
+    const plan = planPausedRequest(routes, url);
+    action = plan.action;
     if (plan.action === "abort") {
       await send("Fetch.failRequest", buildAbortParams(requestId));
     } else if (plan.action === "fulfill" && plan.route) {
-      await send("Fetch.fulfillRequest", buildFulfillParams(plan.route, requestId));
+      await send("Fetch.fulfillRequest", buildFulfillParams(plan.route, requestId, method));
     } else {
       await send("Fetch.continueRequest", { requestId });
     }
@@ -188,6 +259,6 @@ export async function respondToPausedRequest(
     try {
       await send("Fetch.continueRequest", { requestId });
     } catch {}
-    return "continue";
+    return action === "abort" || action === "fulfill" ? "continue" : action;
   }
 }
