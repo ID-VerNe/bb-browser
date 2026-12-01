@@ -10,7 +10,7 @@
 import { request as httpRequest } from "node:http";
 import WebSocket from "ws";
 import { TabStateManager } from "./tab-state.js";
-import { respondToPausedRequest, toFetchPatterns } from "./network-routes.js";
+import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -592,21 +592,22 @@ export class CdpConnection {
    * enabled domain with it — including Fetch — while `TabState.networkRoutes`
    * survives. Without this, interception silently stops working after an OAuth
    * redirect or any cross-site jump.
+   *
+   * Runs under the same per-tab lock as `route`/`unroute` so it cannot race with
+   * a concurrent `unroute` into "Fetch on, zero rules".
    */
   private reapplyNetworkRoutes(targetId: string): void {
     const tab = this.tabManager.getTab(targetId);
     if (!tab) return;
-    // A brand-new session never has Fetch enabled.
-    tab.fetchEnabled = false;
-    const patterns = toFetchPatterns(tab.networkRoutes);
-    if (patterns.length === 0) return;
-    this.sessionCommand(targetId, "Fetch.enable", { patterns })
-      .then(() => {
-        tab.fetchEnabled = true;
-      })
-      .catch(() => {
-        tab.fetchEnabled = false;
-      });
+    void withRouteLock(tab, async () => {
+      // A brand-new session never has Fetch enabled.
+      tab.fetchEnabled = false;
+      const applied = await syncFetchInterception(
+        (method, params) => this.sessionCommand(targetId, method, params),
+        tab,
+      );
+      if (applied.error) tab.fetchEnabled = false;
+    });
   }
 
   private async handleSessionEvent(targetId: string, event: JsonObject): Promise<void> {

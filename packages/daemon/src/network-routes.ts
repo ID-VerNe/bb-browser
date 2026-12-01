@@ -229,6 +229,56 @@ export function buildAbortParams(requestId: string): Record<string, unknown> {
 /** Sends one CDP session command (bound to a target). */
 export type CdpSender = (method: string, params: Record<string, unknown>) => Promise<unknown>;
 
+/** The slice of `TabState` interception cares about. */
+export interface InterceptionState {
+  networkRoutes: NetworkRoute[];
+  fetchEnabled: boolean;
+}
+
+/**
+ * Serialize rule mutation per tab.
+ *
+ * Without this, a concurrent `route` and `unroute` can interleave: unroute sees
+ * `fetchEnabled === false`, returns without disabling, then route enables the
+ * domain — leaving Fetch on with zero rules, i.e. every request paused forever.
+ * Session re-attach uses the same lock for the same reason.
+ */
+const routeLocks = new WeakMap<object, Promise<unknown>>();
+
+export function withRouteLock<T>(owner: object, fn: () => Promise<T>): Promise<T> {
+  const previous = routeLocks.get(owner) ?? Promise.resolve();
+  const next = previous.then(fn, fn);
+  routeLocks.set(owner, next.catch(() => {}));
+  return next;
+}
+
+/**
+ * Push the current rule set to Chrome`s Fetch domain.
+ *
+ * Lazy on purpose: `Fetch.enable` only receives the patterns that can match, so
+ * a tab without rules is never paused and pays no interception cost. The last
+ * rule removal disables the domain again. Must be called under `withRouteLock`.
+ */
+export async function syncFetchInterception(
+  send: CdpSender,
+  tab: InterceptionState,
+): Promise<{ error?: string }> {
+  const patterns = toFetchPatterns(tab.networkRoutes);
+  try {
+    if (patterns.length === 0) {
+      if (!tab.fetchEnabled) return {};
+      await send("Fetch.disable", {});
+      tab.fetchEnabled = false;
+      return {};
+    }
+    await send("Fetch.enable", { patterns });
+    tab.fetchEnabled = true;
+    return {};
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /**
  * Answer a request paused by the Fetch domain.
  *

@@ -22,53 +22,26 @@ import { CdpConnection, type CdpTargetInfo } from "./cdp-connection.js";
 import type { TabState } from "./tab-state.js";
 import type { ActionDetail } from "./tab-state.js";
 import { getAllSites, executeSiteAdapter } from "./site-adapter.js";
-import { createRoute, removeRoute, toFetchPatterns, upsertRoute } from "./network-routes.js";
+import {
+  createRoute,
+  removeRoute,
+  syncFetchInterception,
+  upsertRoute,
+  withRouteLock,
+} from "./network-routes.js";
 
 // ---------------------------------------------------------------------------
 // Network interception plumbing
 // ---------------------------------------------------------------------------
 
 /**
- * Push the current rule set to Chrome`s Fetch domain for one tab.
- *
- * Lazy on purpose: `Fetch.enable` only receives the patterns that can match, so
- * a tab without rules is never paused and pays no interception cost. The last
- * rule removal disables the domain again.
+ * CDP sender bound to one tab. Rule mutation and the Fetch sync always happen
+ * under the same per-tab lock (see `withRouteLock`), otherwise a concurrent
+ * `route` / `unroute` could leave the domain enabled with no rules.
  */
-async function applyFetchInterception(
-  cdp: CdpConnection,
-  tab: TabState,
-): Promise<{ error?: string }> {
-  const patterns = toFetchPatterns(tab.networkRoutes);
-  try {
-    if (patterns.length === 0) {
-      if (!tab.fetchEnabled) return {};
-      await cdp.sessionCommand(tab.targetId, "Fetch.disable");
-      tab.fetchEnabled = false;
-      return {};
-    }
-    await cdp.sessionCommand(tab.targetId, "Fetch.enable", { patterns });
-    tab.fetchEnabled = true;
-    return {};
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) };
-  }
-}
-
-/**
- * Serialize rule mutation per tab.
- *
- * Without this, a concurrent `route` and `unroute` can interleave: unroute sees
- * `fetchEnabled === false`, returns without disabling, then route enables the
- * domain — leaving Fetch on with zero rules, i.e. every request paused forever.
- */
-const routeLocks = new WeakMap<TabState, Promise<unknown>>();
-
-function withRouteLock<T>(tab: TabState, fn: () => Promise<T>): Promise<T> {
-  const previous = routeLocks.get(tab) ?? Promise.resolve();
-  const next = previous.then(fn, fn);
-  routeLocks.set(tab, next.catch(() => {}));
-  return next;
+function tabSender(cdp: CdpConnection, tab: TabState) {
+  return (method: string, params: Record<string, unknown>) =>
+    cdp.sessionCommand(tab.targetId, method, params);
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,7 +1256,7 @@ export async function dispatchRequest(
           return withRouteLock(tab, async () => {
             const previous = tab.networkRoutes;
             tab.networkRoutes = upsertRoute(previous, route);
-            const applied = await applyFetchInterception(cdp, tab);
+            const applied = await syncFetchInterception(tabSender(cdp, tab), tab);
             if (applied.error) {
               // Restore the exact previous set (not just drop the pattern — the
               // new rule may have replaced an older one).
@@ -1297,7 +1270,7 @@ export async function dispatchRequest(
           return withRouteLock(tab, async () => {
             const previous = tab.networkRoutes;
             tab.networkRoutes = removeRoute(previous, request.url);
-            const applied = await applyFetchInterception(cdp, tab);
+            const applied = await syncFetchInterception(tabSender(cdp, tab), tab);
             if (applied.error) {
               tab.networkRoutes = previous;
               return fail(`Failed to remove route: ${applied.error}`);

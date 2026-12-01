@@ -18,12 +18,14 @@ import {
   planPausedRequest,
   removeRoute,
   respondToPausedRequest,
+  syncFetchInterception,
   toFetchPatterns,
   upsertRoute,
+  withRouteLock,
   type NetworkRoute,
 } from "../network-routes.js";
 import { dispatchRequest } from "../command-dispatch.js";
-import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
+import { CdpConnection, type CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 
 // ---------------------------------------------------------------------------
@@ -443,5 +445,100 @@ describe("dispatchRequest network route", () => {
 
     assert.equal(response.result?.routeCount, 0);
     assert.deepEqual(fake.fetchCalls(), []);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fetch sync + session re-attach
+// ---------------------------------------------------------------------------
+
+describe("syncFetchInterception", () => {
+  const state = () => ({ networkRoutes: [] as NetworkRoute[], fetchEnabled: false });
+
+  it("enables with the widened patterns", async () => {
+    const { calls, send } = recorder();
+    const tab = { networkRoutes: [createRoute("api/user", { abort: true })], fetchEnabled: false };
+
+    const result = await syncFetchInterception(send, tab);
+
+    assert.equal(result.error, undefined);
+    assert.equal(tab.fetchEnabled, true);
+    assert.deepEqual(calls, [
+      { method: "Fetch.enable", params: { patterns: [{ urlPattern: "*api/user*", requestStage: "Request" }] } },
+    ]);
+  });
+
+  it("disables once the last rule is gone, and only then", async () => {
+    const { calls, send } = recorder();
+    const tab = { networkRoutes: [] as NetworkRoute[], fetchEnabled: true };
+
+    await syncFetchInterception(send, tab);
+    assert.deepEqual(calls, [{ method: "Fetch.disable", params: {} }]);
+    assert.equal(tab.fetchEnabled, false);
+
+    const idle = state();
+    await syncFetchInterception(send, idle);
+    assert.equal(calls.length, 1, "second sync must not disable twice");
+  });
+
+  it("reports an error without flipping the flag", async () => {
+    const { send } = recorder("Fetch.enable");
+    const tab = { networkRoutes: [createRoute("*/a", { abort: true })], fetchEnabled: false };
+
+    const result = await syncFetchInterception(send, tab);
+
+    assert.match(result.error ?? "", /Fetch.enable failed/);
+    assert.equal(tab.fetchEnabled, false);
+  });
+});
+
+describe("CdpConnection.reapplyNetworkRoutes", () => {
+  function makeConnection() {
+    const tabManager = new TabStateManager();
+    const conn = new CdpConnection("127.0.0.1", 9333, tabManager);
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    // Replace the real CDP transport — we only care about the commands issued.
+    (conn as unknown as { sessionCommand: unknown }).sessionCommand = async (
+      _targetId: string,
+      method: string,
+      params: Record<string, unknown> = {},
+    ) => {
+      calls.push({ method, params });
+      return {};
+    };
+    return { conn, tabManager, calls };
+  }
+
+  it("re-enables interception after Chrome creates a new session", async () => {
+    const { conn, tabManager, calls } = makeConnection();
+    const tab = tabManager.addTab("target-1");
+    tab.networkRoutes = [createRoute("*/api/preview", { body: "{}" })];
+    tab.fetchEnabled = true; // stale: the old session is gone
+
+    (conn as unknown as { reapplyNetworkRoutes: (id: string) => void }).reapplyNetworkRoutes("target-1");
+    // Queue behind the per-tab lock so the async reapply has finished.
+    await withRouteLock(tab, async () => {});
+
+    assert.deepEqual(calls, [
+      { method: "Fetch.enable", params: { patterns: [{ urlPattern: "**/api/preview*", requestStage: "Request" }] } },
+    ]);
+    assert.equal(tab.fetchEnabled, true);
+  });
+
+  it("does nothing for a tab without rules", async () => {
+    const { conn, tabManager, calls } = makeConnection();
+    const tab = tabManager.addTab("target-2");
+
+    (conn as unknown as { reapplyNetworkRoutes: (id: string) => void }).reapplyNetworkRoutes("target-2");
+    await withRouteLock(tab, async () => {});
+
+    assert.deepEqual(calls, []);
+    assert.equal(tab.fetchEnabled, false);
+  });
+
+  it("ignores an unknown target", async () => {
+    const { conn, calls } = makeConnection();
+    (conn as unknown as { reapplyNetworkRoutes: (id: string) => void }).reapplyNetworkRoutes("nope");
+    assert.deepEqual(calls, []);
   });
 });
