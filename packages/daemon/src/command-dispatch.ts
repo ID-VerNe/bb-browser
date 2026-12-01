@@ -22,6 +22,27 @@ import { CdpConnection, type CdpTargetInfo } from "./cdp-connection.js";
 import type { TabState } from "./tab-state.js";
 import type { ActionDetail } from "./tab-state.js";
 import { getAllSites, executeSiteAdapter } from "./site-adapter.js";
+import {
+  createRoute,
+  removeRoute,
+  syncFetchInterception,
+  upsertRoute,
+  withRouteLock,
+} from "./network-routes.js";
+
+// ---------------------------------------------------------------------------
+// Network interception plumbing
+// ---------------------------------------------------------------------------
+
+/**
+ * CDP sender bound to one tab. Rule mutation and the Fetch sync always happen
+ * under the same per-tab lock (see `withRouteLock`), otherwise a concurrent
+ * `route` / `unroute` could leave the domain enabled with no rules.
+ */
+function tabSender(cdp: CdpConnection, tab: TabState) {
+  return (method: string, params: Record<string, unknown>) =>
+    cdp.sessionCommand(tab.targetId, method, params);
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1223,10 +1244,40 @@ export async function dispatchRequest(
             cursor: queryResult.cursor,
           });
         }
-        case "route":
-          return ok({ routeCount: 0, tab: shortId });
-        case "unroute":
-          return ok({ routeCount: 0, tab: shortId });
+        case "route": {
+          const pattern = request.url?.trim();
+          if (!pattern) return fail("route requires a URL pattern (e.g. \"*/api/user\")");
+          let route;
+          try {
+            route = createRoute(pattern, request.routeOptions ?? {});
+          } catch (error) {
+            return fail(error);
+          }
+          return withRouteLock(tab, async () => {
+            const previous = tab.networkRoutes;
+            tab.networkRoutes = upsertRoute(previous, route);
+            const applied = await syncFetchInterception(tabSender(cdp, tab), tab);
+            if (applied.error) {
+              // Restore the exact previous set (not just drop the pattern — the
+              // new rule may have replaced an older one).
+              tab.networkRoutes = previous;
+              return fail(`Failed to install route: ${applied.error}`);
+            }
+            return ok({ routeCount: tab.networkRoutes.length, tab: shortId });
+          });
+        }
+        case "unroute": {
+          return withRouteLock(tab, async () => {
+            const previous = tab.networkRoutes;
+            tab.networkRoutes = removeRoute(previous, request.url);
+            const applied = await syncFetchInterception(tabSender(cdp, tab), tab);
+            if (applied.error) {
+              tab.networkRoutes = previous;
+              return fail(`Failed to remove route: ${applied.error}`);
+            }
+            return ok({ routeCount: tab.networkRoutes.length, tab: shortId });
+          });
+        }
         case "clear":
           tab.clearNetwork();
           return ok({ tab: shortId });

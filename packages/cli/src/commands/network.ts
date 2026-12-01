@@ -28,6 +28,11 @@ export async function networkCommand(
     since = (!isNaN(num) && String(num) === options.since) ? num : options.since;
   }
 
+  // For `route`, --status sets the mock status code instead of filtering.
+  const routeStatus = subCommand === "route" && options.status
+    ? parseInt(options.status, 10)
+    : NaN;
+
   const request: Request = {
     method: "network",
     action: subCommand as "requests" | "route" | "unroute" | "clear",
@@ -36,6 +41,7 @@ export async function networkCommand(
     routeOptions: subCommand === "route" ? {
       abort: options.abort,
       body: options.body,
+      ...(Number.isFinite(routeStatus) ? { status: routeStatus } : {}),
     } : undefined,
     withBody: subCommand === "requests" ? options.withBody : undefined,
     excludeStatic: subCommand === "requests" ? options.excludeStatic : undefined,
@@ -47,16 +53,34 @@ export async function networkCommand(
 
   const response = await sendCommand(request as Request);
 
-  if (options.json) {
-    console.log(JSON.stringify(response));
-    return;
-  }
-
+  // Failures first — `--json` must not turn a failed command into exit code 0.
   if (response.error) {
+    if (options.json) {
+      console.log(JSON.stringify(response));
+      process.exitCode = 1;
+      return;
+    }
     throw new Error(response.error.message || "Network command failed");
   }
 
   const data = response.result;
+
+  if (subCommand === "route" && Number(data?.routeCount ?? 0) < 1) {
+    const message =
+      `规则未生效：daemon 返回规则数 0（pattern: ${urlOrFilter}）。`;
+    if (options.json) {
+      console.error(message);
+      console.log(JSON.stringify(response));
+      process.exitCode = 1;
+      return;
+    }
+    throw new Error(`${message}请确认 tab 仍然存活，或查看 daemon 日志。`);
+  }
+
+  if (options.json) {
+    console.log(JSON.stringify(response));
+    return;
+  }
 
   switch (subCommand) {
     case "requests": {
@@ -95,25 +119,27 @@ export async function networkCommand(
     }
 
     case "route": {
+      const routeCount = Number(data?.routeCount ?? 0);
       console.log(`已添加拦截规则: ${urlOrFilter}`);
       if (options.abort) {
         console.log("  行为: 阻止请求");
       } else if (options.body) {
         console.log("  行为: 返回 mock 数据");
       } else {
-        console.log("  行为: 继续请求");
+        console.log("  行为: 继续请求（不拦截，仅登记）");
       }
-      console.log(`当前规则数: ${data?.routeCount || 0}`);
+      console.log(`当前规则数: ${routeCount}`);
       break;
     }
 
     case "unroute": {
+      const routeCount = Number(data?.routeCount ?? 0);
       if (urlOrFilter) {
         console.log(`已移除拦截规则: ${urlOrFilter}`);
       } else {
         console.log("已移除所有拦截规则");
       }
-      console.log(`剩余规则数: ${data?.routeCount || 0}`);
+      console.log(`剩余规则数: ${routeCount}`);
       break;
     }
 

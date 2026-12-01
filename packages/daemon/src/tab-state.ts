@@ -20,6 +20,7 @@ import type {
   TraceAction,
 } from "@bb-browser/shared";
 import { RingBuffer } from "./ring-buffer.js";
+import type { NetworkRoute } from "./network-routes.js";
 
 // ---------------------------------------------------------------------------
 // Trace session — lives on TabStateManager, spans multiple tabs
@@ -88,6 +89,15 @@ export class TabState {
 
   /** Dialog auto-handler config. */
   dialogHandler: { accept: boolean; promptText?: string } | null = null;
+
+  /**
+   * Active network interception rules (Fetch domain). Installed by
+   * `network route` and dropped together with the tab.
+   */
+  networkRoutes: NetworkRoute[] = [];
+
+  /** Whether the Fetch domain is currently enabled for this tab. */
+  fetchEnabled = false;
 
   /** Reference to the manager (set after construction) */
   manager!: TabStateManager;
