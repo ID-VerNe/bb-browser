@@ -52,6 +52,10 @@ Consequences, by design:
   must carry a matching token (constant-time comparison). Without it, the command
   policy above is the only gate — set a token if your Hub is reachable by anyone
   you do not trust.
+- `GetClipWeb` (the static Clip Web UI served from `web/`) is **not** behind the
+  token: `pinix.v2.GetClipWebCommand` has no `clip_token` field, so there is
+  nothing to compare. It only serves the bundled viewer assets, never clip data,
+  and every path is confined to `web/`.
 - URL checks run on the same normalised form Chrome uses, so schemes hidden
   behind ignored characters (`java\tscript:…`) are caught. A `host:port` pair is
   only read as a host when the token before the colon is not a known scheme —

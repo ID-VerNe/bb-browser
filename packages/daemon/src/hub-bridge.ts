@@ -812,6 +812,11 @@ export class HubBridge {
     const requestId = cmd.requestId?.trim();
     if (!requestId) return;
 
+    // No token gate here on purpose: pinix.v2.GetClipWebCommand carries no
+    // clip_token field, so there is nothing to compare against (unlike invoke
+    // and data commands). What this can serve is only the static UI bundled in
+    // web/ — no clip data, no per-user state — and the path is confined by
+    // resolveWithinRoot below.
     try {
       let filePath = cmd.path?.trim() || "";
       if (!filePath || filePath === "/" || filePath === "index.html") filePath = "view.html";
