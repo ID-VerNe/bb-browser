@@ -738,11 +738,18 @@ describe("HubBridge data gate", () => {
 
   it("keeps clip data paths inside the per-clip directory", async () => {
     await withClipToken(undefined, async () => {
-      for (const [field, value] of [
+      // Forward slashes traverse on every platform; backslashes only do on
+      // Windows, where `path.resolve` treats them as separators.
+      const payloads: Array<[string, string]> = [
         ["clipName", "../../evil"],
         ["path", "../../../etc/passwd"],
-        ["path", "..\\..\\windows"],
-      ] as const) {
+        ["path", "../../windows"],
+        ["path", "/etc/passwd"],
+      ];
+      if (process.platform === "win32") {
+        payloads.push(["path", "..\\..\\windows"], ["path", "C:\\Windows\\win.ini"]);
+      }
+      for (const [field, value] of payloads) {
         const { bridge } = makeBridge();
         const queue = await sendData(bridge, { [field]: value });
         assert.notEqual(queue.errorMessage(), "", `${field}=${value} was accepted`);
