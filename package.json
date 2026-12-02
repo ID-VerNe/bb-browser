@@ -1,6 +1,6 @@
 {
-  "name": "bb-browser",
-  "version": "20261129-102454",
+  "name": "@id-verne/bb-browser",
+  "version": "2026.1202.102454",
   "description": "Your browser is the API. CLI for AI agents to control Chrome with your login state.",
   "type": "module",
   "bin": {
@@ -41,12 +41,16 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/epiral/bb-browser.git"
+    "url": "git+https://github.com/ID-VerNe/bb-browser.git"
   },
   "bugs": {
-    "url": "https://github.com/epiral/bb-browser/issues"
+    "url": "https://github.com/ID-VerNe/bb-browser/issues"
   },
-  "homepage": "https://github.com/epiral/bb-browser#readme",
+  "homepage": "https://github.com/ID-VerNe/bb-browser#readme",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "engines": {
     "node": ">=18.0.0"
   },

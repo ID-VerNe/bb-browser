@@ -1,17 +1,23 @@
 name: Publish
 
+# Timestamp versions, not semver-by-intent: the version is `YYYY.MMDD.HHmmss`
+# (e.g. 2026.1202.102454). It satisfies semver syntax so npm accepts it, and it
+# sorts chronologically because major/minor/patch line up with year/month-day.
+# release-please is gone: its node strategy only bumps semver, which would fight
+# this scheme, and it needs a manifest version we no longer track.
+
 on:
-  workflow_call:
-    inputs:
-      tag_name:
-        required: true
-        type: string
   workflow_dispatch:
     inputs:
-      tag_name:
-        description: "Release tag (e.g. bb-browser-v0.10.0)"
-        required: true
+      version:
+        description: "Version to publish (YYYY.MMDD.HHmmss). Defaults to the current UTC time."
+        required: false
         type: string
+      dry_run:
+        description: "Pack and inspect only, do not publish"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,10 +44,58 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Resolve version
+        id: version
+        env:
+          # Passed through env, not interpolated into the script: the value is
+          # caller-supplied and must not reach the shell before validation.
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          # semver forbids leading zeros in any component, so every part is
+          # built as a decimal number: `%m%d` is `0105` in January and `%H%M%S`
+          # is `073015` before 10:00 UTC — both would be rejected by npm
+          # (EBADSEMVER). `10#` forces base-10 so bash does not read `08`/`09`
+          # as invalid octal. Numeric MMDD still sorts chronologically within a
+          # year (105 < 228 < 1202).
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="$(date -u +%Y).$((10#$(date -u +%m%d))).$((10#$(date -u +%H%M%S)))"
+          fi
+          # No leading zeros anywhere, and the component widths match what the
+          # generator produces (minor = 3-4 digits for MMDD, patch = 1-6 for HHmmss).
+          if ! echo "$VERSION" | grep -Eq '^(19|20)[0-9]{2}\.[1-9][0-9]{2,3}\.(0|[1-9][0-9]{0,5})$'; then
+            echo "::error::Version '$VERSION' is not YYYY.MMDD.HHmmss without leading zeros"
+            exit 1
+          fi
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing $VERSION"
+
+      - name: Set version
+        # Only the root package is published; this rewrites package.json in the
+        # runner and is not committed back, so the repo keeps the last released
+        # version as its placeholder.
+        run: npm pkg set version="${{ steps.version.outputs.value }}"
+
       - name: Build
         run: pnpm build
 
+      - name: Verify tarball
+        run: npm pack --dry-run
+
       - name: Publish to npm
-        run: pnpm publish --no-git-checks
+        if: ${{ !inputs.dry_run }}
+        run: pnpm publish --no-git-checks --access public --tag latest
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Tag the commit
+        if: ${{ !inputs.dry_run }}
+        run: |
+          TAG="v${{ steps.version.outputs.value }}"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists, nothing to do"
+            exit 0
+          fi
+          git tag "$TAG"
+          git push origin "$TAG"

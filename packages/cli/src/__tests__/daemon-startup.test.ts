@@ -62,8 +62,15 @@ function cleanupManagedPortFile(): void {
   try { unlinkSync(MANAGED_PORT_FILE); } catch {}
 }
 
-/** Wait for daemon.json to appear (or timeout) */
-async function waitForDaemonJson(timeoutMs = 8000): Promise<{ pid: number; host: string; port: number; token: string }> {
+/**
+ * Wait for daemon.json to appear (or timeout).
+ *
+ * 20s, not 8s: the child is `node tsx <entry>`, and on a cold CI runner the
+ * first transform of the daemon entry costs several seconds before the process
+ * even starts listening. The assertion is "it eventually shows up", not "it is
+ * fast", so the budget should absorb that.
+ */
+async function waitForDaemonJson(timeoutMs = 20000): Promise<{ pid: number; host: string; port: number; token: string }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const info = readDaemonJson();
@@ -286,14 +293,29 @@ describe("ensureDaemon passes CDP info to daemon", () => {
   });
 
   it("daemon discovers CDP via managed port file", async () => {
-    // Daemon should read ~/.bb-browser/browser/cdp-port and find our fake CDP
-    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--port", "39993"], {
+    // Daemon should read ~/.bb-browser/browser/cdp-port and find our fake CDP.
+    // `--no-chrome` matters: GitHub runners ship a real google-chrome, so
+    // without it the daemon spends 15s trying to launch one (and dies on a
+    // display-less runner) before it ever looks at the port file.
+    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--port", "39993", "--no-chrome"], {
       detached: true,
-      stdio: "ignore",
+      // Keep the child's output so a startup failure is diagnosable instead of
+      // surfacing as a bare "daemon.json not created in time".
+      stdio: ["ignore", "pipe", "pipe"],
     });
     child.unref();
+    let childOutput = "";
+    child.stdout?.on("data", (chunk) => { childOutput += chunk.toString(); });
+    child.stderr?.on("data", (chunk) => { childOutput += chunk.toString(); });
 
-    const info = await waitForDaemonJson();
+    let info;
+    try {
+      info = await waitForDaemonJson();
+    } catch (err) {
+      throw new Error(
+        `${(err as Error).message}\n--- daemon output ---\n${childOutput.trim() || "(none)"}`,
+      );
+    }
     assert.ok(isProcessAlive(info.pid), "daemon should be running");
 
     // Cleanup

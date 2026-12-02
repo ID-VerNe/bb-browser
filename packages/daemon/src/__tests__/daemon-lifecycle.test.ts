@@ -42,19 +42,6 @@ function nextPorts(): { daemonPort: number; cdpPort: number } {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function findTsx(): string {
-  const isWin = process.platform === "win32";
-  const ext = isWin ? ".cmd" : "";
-  const candidates = [
-    path.resolve(__dirname, `../../../../node_modules/.bin/tsx${ext}`),
-    path.resolve(__dirname, `../../../node_modules/.bin/tsx${ext}`),
-  ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  return isWin ? "tsx.cmd" : "tsx";
-}
-
 function startFakeCdp(port: number): Promise<Server> {
   return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
