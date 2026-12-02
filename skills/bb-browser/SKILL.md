@@ -358,7 +358,7 @@ bb-browser --mcp
   "mcpServers": {
     "bb-browser": {
       "command": "npx",
-      "args": ["-y", "bb-browser", "--mcp"]
+      "args": ["-y", "@id-verne/bb-browser", "--mcp"]
     }
   }
 }

@@ -83,7 +83,7 @@ ClawHub Skill: [bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
   "mcpServers": {
     "bb-browser": {
       "command": "npx",
-      "args": ["-y", "bb-browser", "--mcp"]
+      "args": ["-y", "@id-verne/bb-browser", "--mcp"]
     }
   }
 }

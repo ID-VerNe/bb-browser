@@ -6,6 +6,10 @@ Versions from this fork are date-stamped (`YYYY.MMDD.HHmmss`, e.g.
 `2026.1202.102454`) instead of semver-by-intent. Entries below `0.11.6` are
 inherited from upstream; everything above is this fork.
 
+Maintained by hand now — release-please was dropped because it can only bump
+semver. Add an entry here as part of the release commit, before running the
+`Publish` workflow.
+
 ### 2026.1202.102454
 
 * **security:** authorize Hub callers, confine clip data paths, and restrict

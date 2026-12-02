@@ -46,19 +46,35 @@ jobs:
 
       - name: Resolve version
         id: version
+        env:
+          # Passed through env, not interpolated into the script: the value is
+          # caller-supplied and must not reach the shell before validation.
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
-          if [ -z "$VERSION" ]; then
-            VERSION="$(date -u +%Y.%m%d.%H%M%S)"
+          # semver forbids leading zeros in any component, so every part is
+          # built as a decimal number: `%m%d` is `0105` in January and `%H%M%S`
+          # is `073015` before 10:00 UTC — both would be rejected by npm
+          # (EBADSEMVER). `10#` forces base-10 so bash does not read `08`/`09`
+          # as invalid octal. Numeric MMDD still sorts chronologically within a
+          # year (105 < 228 < 1202).
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="$(date -u +%Y).$((10#$(date -u +%m%d))).$((10#$(date -u +%H%M%S)))"
           fi
-          if ! echo "$VERSION" | grep -Eq '^[0-9]{4}\.[0-9]{4}\.[0-9]{6}$'; then
-            echo "::error::Version '$VERSION' is not YYYY.MMDD.HHmmss"
+          # No leading zeros anywhere, and the component widths match what the
+          # generator produces (minor = 3-4 digits for MMDD, patch = 1-6 for HHmmss).
+          if ! echo "$VERSION" | grep -Eq '^[0-9]{4}\.[1-9][0-9]{2,3}\.(0|[1-9][0-9]{0,5})$'; then
+            echo "::error::Version '$VERSION' is not YYYY.MMDD.HHmmss without leading zeros"
             exit 1
           fi
           echo "value=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Publishing $VERSION"
 
       - name: Set version
+        # Only the root package is published; this rewrites package.json in the
+        # runner and is not committed back, so the repo keeps the last released
+        # version as its placeholder.
         run: npm pkg set version="${{ steps.version.outputs.value }}"
 
       - name: Build
@@ -76,5 +92,10 @@ jobs:
       - name: Tag the commit
         if: ${{ !inputs.dry_run }}
         run: |
-          git tag "v${{ steps.version.outputs.value }}"
-          git push origin "v${{ steps.version.outputs.value }}"
+          TAG="v${{ steps.version.outputs.value }}"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists, nothing to do"
+            exit 0
+          fi
+          git tag "$TAG"
+          git push origin "$TAG"
