@@ -1,5 +1,20 @@
 # Changelog
 
+## Fork releases
+
+Versions from this fork are date-stamped (`YYYY.MMDD.HHmmss`, e.g.
+`2026.1202.102454`) instead of semver-by-intent. Entries below `0.11.6` are
+inherited from upstream; everything above is this fork.
+
+### 2026.1202.102454
+
+* **security:** authorize Hub callers, confine clip data paths, and restrict
+  navigable URLs — the three findings in upstream issue
+  [#246](https://github.com/epiral/bb-browser/issues/246). See
+  [SECURITY.md](SECURITY.md) for the threat model and the opt-out env vars.
+* **chore:** publish as `@id-verne/bb-browser`; release-please replaced by a
+  `workflow_dispatch` publish job that stamps the version from the clock.
+
 ## [0.11.6](https://github.com/epiral/bb-browser/compare/bb-browser-v0.11.5...bb-browser-v0.11.6) (2026-05-11)
 
 

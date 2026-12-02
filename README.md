@@ -6,7 +6,7 @@
 
 **Your browser is the API. No keys. No bots. No scrapers.**
 
-[![npm](https://img.shields.io/npm/v/bb-browser?color=CB3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/bb-browser)
+[![npm](https://img.shields.io/npm/v/@id-verne/bb-browser?color=CB3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/@id-verne/bb-browser)
 [![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -15,6 +15,12 @@
 </div>
 
 ---
+
+> **This is a maintained fork of [epiral/bb-browser](https://github.com/epiral/bb-browser).**
+> Upstream stopped receiving fixes; this fork carries the security hardening
+> (see [SECURITY.md](SECURITY.md)) and date-stamped releases. Install it as
+> `npm install -g @id-verne/bb-browser` — the unscoped `bb-browser` on npm is the
+> unmaintained 0.14.2.
 
 You're already logged into Twitter, Reddit, YouTube, Zhihu, Bilibili, LinkedIn, GitHub — bb-browser lets AI agents **use that directly**.
 
@@ -49,7 +55,7 @@ bb-browser flips this: **instead of forcing websites to provide machine interfac
 ### Install
 
 ```bash
-npm install -g bb-browser
+npm install -g @id-verne/bb-browser
 ```
 
 ### Use

@@ -33,9 +33,9 @@ const COMMUNITY_REPO = "https://github.com/epiral/bb-sites.git";
 function checkCliUpdate(): void {
   try {
     const current = execSync("bb-browser --version", { timeout: 3000, stdio: ["pipe", "pipe", "pipe"] }).toString().trim();
-    const latest = execSync("npm view bb-browser version", { timeout: 5000, stdio: ["pipe", "pipe", "pipe"] }).toString().trim();
+    const latest = execSync("npm view @id-verne/bb-browser version", { timeout: 5000, stdio: ["pipe", "pipe", "pipe"] }).toString().trim();
     if (latest && current && latest !== current && latest.localeCompare(current, undefined, { numeric: true }) > 0) {
-      console.log(`\n📦 bb-browser ${latest} available (current: ${current}). Run: npm install -g bb-browser`);
+      console.log(`\n📦 bb-browser ${latest} available (current: ${current}). Run: npm install -g @id-verne/bb-browser`);
     }
   } catch {}
 }

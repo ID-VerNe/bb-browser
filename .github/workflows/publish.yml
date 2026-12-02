@@ -1,17 +1,23 @@
 name: Publish
 
+# Timestamp versions, not semver-by-intent: the version is `YYYY.MMDD.HHmmss`
+# (e.g. 2026.1202.102454). It satisfies semver syntax so npm accepts it, and it
+# sorts chronologically because major/minor/patch line up with year/month-day.
+# release-please is gone: its node strategy only bumps semver, which would fight
+# this scheme, and it needs a manifest version we no longer track.
+
 on:
-  workflow_call:
-    inputs:
-      tag_name:
-        required: true
-        type: string
   workflow_dispatch:
     inputs:
-      tag_name:
-        description: "Release tag (e.g. bb-browser-v0.10.0)"
-        required: true
+      version:
+        description: "Version to publish (YYYY.MMDD.HHmmss). Defaults to the current UTC time."
+        required: false
         type: string
+      dry_run:
+        description: "Pack and inspect only, do not publish"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,10 +44,37 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Resolve version
+        id: version
+        run: |
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ]; then
+            VERSION="$(date -u +%Y.%m%d.%H%M%S)"
+          fi
+          if ! echo "$VERSION" | grep -Eq '^[0-9]{4}\.[0-9]{4}\.[0-9]{6}$'; then
+            echo "::error::Version '$VERSION' is not YYYY.MMDD.HHmmss"
+            exit 1
+          fi
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing $VERSION"
+
+      - name: Set version
+        run: npm pkg set version="${{ steps.version.outputs.value }}"
+
       - name: Build
         run: pnpm build
 
+      - name: Verify tarball
+        run: npm pack --dry-run
+
       - name: Publish to npm
-        run: pnpm publish --no-git-checks
+        if: ${{ !inputs.dry_run }}
+        run: pnpm publish --no-git-checks --access public --tag latest
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Tag the commit
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git tag "v${{ steps.version.outputs.value }}"
+          git push origin "v${{ steps.version.outputs.value }}"

@@ -53,7 +53,7 @@ const HELP_TEXT = `
 bb-browser - AI Agent 浏览器自动化工具
 
 安装：
-  npm install -g bb-browser
+  npm install -g @id-verne/bb-browser
 
 提示：大多数数据获取任务请直接使用 site 命令，无需手动操作浏览器：
   bb-browser site list                    查看所有可用命令

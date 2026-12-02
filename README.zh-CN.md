@@ -6,7 +6,7 @@
 
 **你的浏览器就是 API。不需要密钥，不需要爬虫，不需要模拟。**
 
-[![npm](https://img.shields.io/npm/v/bb-browser?color=CB3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/bb-browser)
+[![npm](https://img.shields.io/npm/v/@id-verne/bb-browser?color=CB3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/@id-verne/bb-browser)
 [![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -15,6 +15,11 @@
 </div>
 
 ---
+
+> **这是 [epiral/bb-browser](https://github.com/epiral/bb-browser) 的维护分支。**
+> 上游已停止接收修复；本分支包含安全加固（见 [SECURITY.md](SECURITY.md)）与日期版本号发布。
+> 安装命令：`npm install -g @id-verne/bb-browser` —— npm 上不带 scope 的 `bb-browser`
+> 是无人维护的 0.14.2。
 
 你已经登录了微博、知乎、B站、小红书、Twitter、GitHub、LinkedIn — bb-browser 让 AI Agent **直接用你的登录态**。
 
@@ -49,7 +54,7 @@ bb-browser 翻转了这个逻辑：**不是让网站适配机器，而是让机�
 ### 安装
 
 ```bash
-npm install -g bb-browser
+npm install -g @id-verne/bb-browser
 ```
 
 ### 使用
