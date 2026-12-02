@@ -296,11 +296,23 @@ describe("ensureDaemon passes CDP info to daemon", () => {
     // Daemon should read ~/.bb-browser/browser/cdp-port and find our fake CDP
     const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--port", "39993"], {
       detached: true,
-      stdio: "ignore",
+      // Keep the child's output so a startup failure is diagnosable instead of
+      // surfacing as a bare "daemon.json not created in time".
+      stdio: ["ignore", "pipe", "pipe"],
     });
     child.unref();
+    let childOutput = "";
+    child.stdout?.on("data", (chunk) => { childOutput += chunk.toString(); });
+    child.stderr?.on("data", (chunk) => { childOutput += chunk.toString(); });
 
-    const info = await waitForDaemonJson();
+    let info;
+    try {
+      info = await waitForDaemonJson();
+    } catch (err) {
+      throw new Error(
+        `${(err as Error).message}\n--- daemon output ---\n${childOutput.trim() || "(none)"}`,
+      );
+    }
     assert.ok(isProcessAlive(info.pid), "daemon should be running");
 
     // Cleanup
