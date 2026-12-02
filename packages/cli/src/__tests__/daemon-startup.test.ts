@@ -62,8 +62,15 @@ function cleanupManagedPortFile(): void {
   try { unlinkSync(MANAGED_PORT_FILE); } catch {}
 }
 
-/** Wait for daemon.json to appear (or timeout) */
-async function waitForDaemonJson(timeoutMs = 8000): Promise<{ pid: number; host: string; port: number; token: string }> {
+/**
+ * Wait for daemon.json to appear (or timeout).
+ *
+ * 20s, not 8s: the child is `node tsx <entry>`, and on a cold CI runner the
+ * first transform of the daemon entry costs several seconds before the process
+ * even starts listening. The assertion is "it eventually shows up", not "it is
+ * fast", so the budget should absorb that.
+ */
+async function waitForDaemonJson(timeoutMs = 20000): Promise<{ pid: number; host: string; port: number; token: string }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const info = readDaemonJson();
