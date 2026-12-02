@@ -8,10 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  COMMANDS,
   getCommand,
   commandToJsonSchema,
-  type Request,
   type RefInfo,
 } from "@bb-browser/shared";
 import { TabStateManager, type TabState } from "../tab-state.js";
@@ -93,7 +91,7 @@ describe("dispatchRequest upload handler", () => {
   function createMockCdp(recordedCalls: Array<{ method: string; params: any }>): CdpConnection {
     return {
       tabManager,
-      ensurePageTarget: async (tabId?: string) => {
+      ensurePageTarget: async () => {
         return { id: "target-1234", type: "page", title: "Test", url: "http://example.com" };
       },
       sessionCommand: async <T = unknown>(targetId: string, method: string, params: any = {}): Promise<T> => {
