@@ -293,8 +293,11 @@ describe("ensureDaemon passes CDP info to daemon", () => {
   });
 
   it("daemon discovers CDP via managed port file", async () => {
-    // Daemon should read ~/.bb-browser/browser/cdp-port and find our fake CDP
-    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--port", "39993"], {
+    // Daemon should read ~/.bb-browser/browser/cdp-port and find our fake CDP.
+    // `--no-chrome` matters: GitHub runners ship a real google-chrome, so
+    // without it the daemon spends 15s trying to launch one (and dies on a
+    // display-less runner) before it ever looks at the port file.
+    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--port", "39993", "--no-chrome"], {
       detached: true,
       // Keep the child's output so a startup failure is diagnosable instead of
       // surfacing as a bare "daemon.json not created in time".
