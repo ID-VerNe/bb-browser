@@ -203,7 +203,16 @@ export function buildShadowPath(
   const steps = hosts.reverse().map(pathOf); // outermost host first
   const self = map[nodeId];
   if (!self || "type" in self) return undefined;
-  steps.push(pathOf(self as RawDomElementNode));
+  // `rootXPath` is only written for nodes that actually sit inside a shadow
+  // root. A light-DOM element projected through a <slot> has a host ancestor
+  // with a shadow root, so `hosts` is non-empty, but the element itself lives
+  // in the document tree — its path relative to document is the plain `xpath`,
+  // and prepending the host chain to it would resolve to the wrong node (or
+  // fail) where the xpath worked before. Only build a chain when the node is
+  // genuinely shadow-scoped.
+  const selfElement = self as RawDomElementNode;
+  if (!selfElement.rootXPath) return undefined;
+  steps.push(pathOf(selfElement));
 
   // An empty segment cannot be resolved; fall back to the xpath error instead of
   // silently pointing at the wrong element.
@@ -475,11 +484,22 @@ export async function resolveBackendNodeIdByShadowPath(
     return null;
   })()`;
 
-  const evaluated = await cdp.sessionCommand<{ result?: { objectId?: string } }>(
-    targetId,
-    "Runtime.evaluate",
-    { expression: script, returnByValue: false },
-  );
+  const evaluated = await cdp.sessionCommand<{
+    result?: { objectId?: string };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  }>(targetId, "Runtime.evaluate", { expression: script, returnByValue: false });
+  // A throwing expression still yields a `result` — the thrown value, with an
+  // objectId of its own. Feeding that to DOM.describeNode fails with the opaque
+  // "Object id doesn't reference a Node", so surface the page-side error (e.g. a
+  // selector that `querySelector` refuses to parse) against the ref instead.
+  const exceptionText = evaluated.exceptionDetails
+    ? evaluated.exceptionDetails.exception?.description || evaluated.exceptionDetails.text
+    : undefined;
+  if (exceptionText) {
+    throw new Error(
+      `Unknown ref ${ref}: shadow path ${steps.join(" > ")} could not be evaluated: ${exceptionText}. Run snapshot again.`,
+    );
+  }
   const objectId = evaluated.result?.objectId;
   if (!objectId) {
     throw new Error(

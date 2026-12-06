@@ -94,6 +94,24 @@ describe("buildShadowPath", () => {
     ]);
   });
 
+  it("refuses a light-DOM element projected through a slot", () => {
+    const map: Record<string, unknown> = {
+      root: element({ tagName: "body", xpath: "html/body", children: ["host"] }),
+      host: element({ tagName: "div", xpath: "html/body/div[1]", shadowRoot: true, children: ["slotted", "inner"] }),
+      // Projected content: the host above it owns a shadow root, but this
+      // element itself is still in the document tree, so buildDomTree never
+      // wrote a rootXPath for it. Prepending the host chain to its document
+      // xpath produces a chain the resolver cannot follow — the plain xpath
+      // (which worked before shadow support) must stay in charge.
+      slotted: element({ tagName: "span", xpath: "html/body/div[1]/span[1]" }),
+      inner: element({ tagName: "slot", xpath: "slot", rootXPath: "slot[1]" }),
+    };
+
+    assert.equal(buildShadowPath("slotted", map as never, indexOf(map)), undefined);
+    // The shadow-scoped sibling still gets a chain.
+    assert.deepEqual(buildShadowPath("inner", map as never, indexOf(map)), ["html/body/div[1]", "slot[1]"]);
+  });
+
   it("refuses a chain with an empty segment instead of guessing", () => {
     const map: Record<string, unknown> = {
       root: element({ tagName: "body", xpath: "html/body", children: ["host"] }),
@@ -156,10 +174,20 @@ class RefCdp {
   /** What the shadow expression evaluates to. */
   shadowObjectId: string | null = "shadow-object-1";
   backendNodeId = 4242;
+  /** Set to make the in-page expression throw (e.g. an unparsable selector). */
+  exceptionDescription: string | null = null;
 
   async sessionCommand<T = unknown>(targetId: string, method: string, params: Record<string, unknown> = {}): Promise<T> {
     this.calls.push({ method, params });
     if (method === "Runtime.evaluate") {
+      if (this.exceptionDescription) {
+        // Mirrors CDP: a throwing expression still returns a `result` — the
+        // thrown value, with an objectId of its own.
+        return {
+          result: { objectId: "error-object" },
+          exceptionDetails: { text: "Uncaught", exception: { description: this.exceptionDescription } },
+        } as T;
+      }
       return { result: { objectId: this.shadowObjectId } } as T;
     }
     if (method === "DOM.describeNode") {
@@ -271,5 +299,43 @@ describe("resolveBackendNodeIdByShadowPath", () => {
       ]),
       /no backend node id/,
     );
+  });
+
+  it("surfaces the page-side error instead of an opaque describeNode failure", async () => {
+    const cdp = new RefCdp();
+    cdp.exceptionDescription = "SyntaxError: Failed to execute 'querySelector' on 'Document': 'div[' is not a valid selector";
+
+    await assert.rejects(
+      resolveBackendNodeIdByShadowPath(cdp as unknown as CdpConnection, "target-shadow", "13", [
+        "html/body/div[1]",
+        "div[",
+      ]),
+      /could not be evaluated.*SyntaxError.*Run snapshot again/,
+    );
+  });
+
+  it("sends the sibling index through as nth-of-type so same-tag siblings stay distinct", async () => {
+    const cdp = new RefCdp();
+    // Two same-tag children directly under a shadow root: without an index both
+    // segments collapse onto the first one and the click lands on the wrong
+    // element with no error (that was the producer-side bug).
+    await resolveBackendNodeIdByShadowPath(cdp as unknown as CdpConnection, "target-shadow", "13", [
+      "html/body/div[1]",
+      "div[2]",
+      "span[1]",
+    ]);
+
+    const script = String(cdp.calls[0].params.expression);
+    const seen: string[] = [];
+    const target = { shadowRoot: null };
+    const middle = { shadowRoot: { querySelector: (selector: string) => (seen.push(selector), target) } };
+    const first = { shadowRoot: { querySelector: (selector: string) => (seen.push(selector), middle) } };
+    const fakeDocument = { querySelector: (selector: string) => (seen.push(selector), first) };
+
+    // The expression is a self-invoking arrow function; run it against a stub
+    // document to observe the selectors it actually asks for.
+    const run = new Function("document", `return ${script}`) as (doc: unknown) => unknown;
+    assert.equal(run(fakeDocument), target);
+    assert.deepEqual(seen, ["html > body > div:nth-of-type(1)", "div:nth-of-type(2)", "span:nth-of-type(1)"]);
   });
 });

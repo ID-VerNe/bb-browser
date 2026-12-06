@@ -368,13 +368,20 @@ window.buildDomTree = (
    * @returns {number} The position of the element in its parent.
    */
   function getElementPosition(currentElement) {
-    if (!currentElement.parentElement) {
+    // parentNode, not parentElement: a top-level child of a ShadowRoot has a
+    // DocumentFragment as its parent, so parentElement is null there. That used
+    // to make every first segment inside a shadow root index-less, which is
+    // ambiguous when the root has two same-tag children — the resolver then
+    // picked the first one and clicked the wrong element without any error.
+    // parentNode.children exists for Element, ShadowRoot and Document alike.
+    const parentNode = currentElement.parentNode;
+    if (!parentNode || !parentNode.children) {
       return 0; // No parent means no siblings
     }
 
     const tagName = currentElement.nodeName.toLowerCase();
 
-    const siblings = Array.from(currentElement.parentElement.children).filter(
+    const siblings = Array.from(parentNode.children).filter(
       sib => sib.nodeName.toLowerCase() === tagName,
     );
 
