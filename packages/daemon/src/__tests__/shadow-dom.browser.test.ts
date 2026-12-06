@@ -143,6 +143,26 @@ async function waitForPort(profileDir: string, child: ChildProcess, timeoutMs = 
   return null;
 }
 
+/**
+ * Remove a temp directory, tolerating a Chrome that is still dying.
+ *
+ * `rmSync` loses the race with a process that keeps writing into its profile
+ * (ENOTEMPTY, EBUSY), and the retries `maxRetries` offers are bounded. The
+ * directory is ours and disposable: after a handful of attempts, leave it to
+ * the OS. Cleanup is not a test result, and failing the suite over it hides the
+ * real ones.
+ */
+async function removeDir(dir: string): Promise<void> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
 const chromePath = findChrome();
 
 describe("buildDomTree shadow chains in a real browser", { skip: chromePath ? false : "no Chrome on this machine" }, () => {
@@ -166,7 +186,10 @@ describe("buildDomTree shadow chains in a real browser", { skip: chromePath ? fa
         "--no-sandbox",
         "about:blank",
       ],
-      { stdio: "ignore" },
+      // Own process group on POSIX: SIGKILL to the launcher leaves Chrome's
+      // renderer and zygote processes running, and they keep writing into the
+      // profile directory after the suite is done.
+      { stdio: "ignore", detached: process.platform !== "win32" },
     );
 
     const port = await waitForPort(profileDir, child);
@@ -179,17 +202,19 @@ describe("buildDomTree shadow chains in a real browser", { skip: chromePath ? fa
   after(async () => {
     cdp?.disconnect();
     if (child && child.exitCode === null) {
-      // /T so Chrome's renderer children go too.
+      // Kill the whole tree either way: /T on Windows, the process group
+      // (`detached` above) on POSIX, so no renderer survives to keep writing.
       if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
-      else child.kill("SIGKILL");
+      else {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL"); // no group: fall back to the launcher
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    // SIGKILL kills the launcher, not necessarily every renderer, and a dying
-    // Chrome keeps writing into its profile: an immediate `rmSync` loses the race
-    // with ENOTEMPTY. Retries are what `maxRetries` is for; a leftover temp dir
-    // must never fail the suite.
-    for (const dir of tempDirs) {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    }
+    for (const dir of tempDirs) await removeDir(dir);
   });
 
   /** Open the fixture in a fresh tab and snapshot it. */
