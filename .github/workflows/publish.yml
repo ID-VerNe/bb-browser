@@ -5,8 +5,22 @@ name: Publish
 # sorts chronologically because major/minor/patch line up with year/month-day.
 # release-please is gone: its node strategy only bumps semver, which would fight
 # this scheme, and it needs a manifest version we no longer track.
+#
+# Triggers:
+#   - automatically after the CI workflow finishes successfully on main
+#     (`workflow_run`, not `push`): publishing must never race ahead of the
+#     build/lint/test gate, and a failed CI must not produce a release.
+#   - manually (`workflow_dispatch`) with an explicit version or `dry_run`.
+#
+# A main commit that touches nothing publishable (docs, workflows, agent
+# workspace) still runs CI, but the "Decide whether to publish" step then skips
+# the release so README typo fixes do not burn npm versions and git tags.
 
 on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -22,12 +36,28 @@ on:
 permissions:
   contents: write
 
+# Serialised, never cancelled: two near-simultaneous runs would otherwise both
+# stamp a version from the wall clock and race on the same dist-tag. Queued runs
+# are still useful (unlike a cancelled one), so cancel-in-progress stays false.
+concurrency:
+  group: publish-main
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # `workflow_run` fires for failures too; only a green CI may ship.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          # workflow_run runs on the default branch's tip; the commit we actually
+          # want to publish is the one CI verified.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          # Tags are the baseline for the "what changed" check below.
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
@@ -44,8 +74,40 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Decide whether to publish
+        id: decide
+        run: |
+          # Manual runs always publish unless asked for a dry run.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Diff against the last release tag. Anything that can change the
+          # tarball counts: package sources, the web UI asset, the bundler
+          # config, the manifest, the lockfile (dependency bumps land there).
+          BASE="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          if [ -z "$BASE" ]; then
+            echo "No release tag yet; first automated publish."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Comparing against $BASE"
+          git log --oneline "$BASE..HEAD" -- . | sed 's/^/  /' || true
+          CHANGED="$(git diff --name-only "$BASE" HEAD)"
+          echo "$CHANGED" | sed 's/^/  changed: /'
+
+          if echo "$CHANGED" | grep -Eq '^(packages/|web/|package\.json|pnpm-lock\.yaml|tsup\.config\.ts|tsconfig\.base\.json)'; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nothing publishable changed since $BASE; skipping release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Resolve version
         id: version
+        if: steps.decide.outputs.skip != 'true'
         env:
           # Passed through env, not interpolated into the script: the value is
           # caller-supplied and must not reach the shell before validation.
@@ -75,22 +137,25 @@ jobs:
         # Only the root package is published; this rewrites package.json in the
         # runner and is not committed back, so the repo keeps the last released
         # version as its placeholder.
+        if: steps.decide.outputs.skip != 'true'
         run: npm pkg set version="${{ steps.version.outputs.value }}"
 
       - name: Build
+        if: steps.decide.outputs.skip != 'true'
         run: pnpm build
 
       - name: Verify tarball
+        if: steps.decide.outputs.skip != 'true'
         run: npm pack --dry-run
 
       - name: Publish to npm
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
         run: pnpm publish --no-git-checks --access public --tag latest
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Tag the commit
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
         run: |
           TAG="v${{ steps.version.outputs.value }}"
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
