@@ -37,6 +37,8 @@ declare const __BB_BROWSER_VERSION__: string;
 
 const VERSION = __BB_BROWSER_VERSION__;
 
+import { normalizeCommand } from "./command-alias.js";
+
 // Commands that require --tab
 const TAB_REQUIRED_COMMANDS = new Set([
   "snap", "screenshot", "get",
@@ -74,7 +76,7 @@ bb-browser - AI Agent 浏览器自动化工具
 浏览器操作：
   open <url> [--tab]           打开 URL（新 tab 或指定 tab）
   goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文）
-  snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required)
+  snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot)
   click <ref>                  点击元素 (--tab required)
   hover <ref>                  悬停元素 (--tab required)
   fill <ref> <text>            填充输入框 (--tab required)
@@ -128,6 +130,8 @@ bb-browser - AI Agent 浏览器自动化工具
   --exclude-static     排除静态资源（trace events/network requests）
   --limit <n>          限制返回条数
   --request-id <id>    请求 ID（trace body）
+  --wait-for <js>      press 前轮询布尔表达式（异步下拉选项就绪等）
+  --timeout <ms>       --wait-for 的超时，默认 5000
   --help, -h           显示帮助信息
   --version, -v        显示版本号
 `.trim();
@@ -150,6 +154,10 @@ interface ParsedArgs {
     port?: number;
     since?: string;
     domain?: string;
+    /** Boolean JS expression polled by `press` before sending the key. */
+    waitFor?: string;
+    /** Milliseconds allowed for --wait-for (default 5000). */
+    timeout?: number;
     args?: string;
   };
 }
@@ -228,6 +236,18 @@ function parseArgs(argv: string[]): ParsedArgs {
       if (nextIdx < args.length) {
         result.flags.domain = args[nextIdx];
       }
+    } else if (arg === "--wait-for") {
+      skipNext = true;
+      const nextIdx = args.indexOf(arg) + 1;
+      if (nextIdx < args.length) {
+        result.flags.waitFor = args[nextIdx];
+      }
+    } else if (arg === "--timeout") {
+      skipNext = true;
+      const nextIdx = args.indexOf(arg) + 1;
+      if (nextIdx < args.length) {
+        result.flags.timeout = parseInt(args[nextIdx], 10);
+      }
     } else if (arg === "--args") {
       skipNext = true;
       const nextIdx = args.indexOf(arg) + 1;
@@ -273,7 +293,7 @@ function parseArgs(argv: string[]): ParsedArgs {
         result.args.push(arg);
       }
     } else if (result.command === null) {
-      result.command = arg;
+      result.command = normalizeCommand(arg);
     } else {
       result.args.push(arg);
     }
@@ -569,7 +589,12 @@ async function main(): Promise<void> {
           console.error("用法：bb-browser press <key> --tab <tabId>");
           process.exit(1);
         }
-        await pressCommand(key, { json: parsed.flags.json, tabId: globalTabId });
+        await pressCommand(key, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          waitFor: parsed.flags.waitFor,
+          timeoutMs: parsed.flags.timeout,
+        });
         break;
       }
 

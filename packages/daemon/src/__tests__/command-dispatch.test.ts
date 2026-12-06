@@ -31,6 +31,8 @@ class FakeCdp {
   probe: { seen: boolean; visibility: string } | null = { seen: true, visibility: "visible" };
   /** Result returned by the scroll script. */
   scrollResult: { scrolled: boolean; x: number; y: number } = { scrolled: true, x: 0, y: 200 };
+  /** Result returned by the insertTextIntoNode focus script. */
+  focusResult: { focused: boolean; tag?: string } = { focused: true };
   /** Simulates Browser.getWindowForTarget failing when set to `null`. */
   windowInfo: Record<string, unknown> | null = {
     windowId: 7,
@@ -161,6 +163,9 @@ class FakeCdp {
       return { object: { objectId: "object-1" } } as T;
     }
     if (method === "Runtime.callFunctionOn") {
+      if (String(params.functionDeclaration ?? "").includes("focused:")) {
+        return { result: { value: this.focusResult } } as T;
+      }
       return { result: { value: { x: 100, y: 200, topFrame: this.topFrame } } } as T;
     }
     return {} as T;
@@ -509,6 +514,118 @@ describe("dispatchRequest input focus", () => {
     assert.ok(expression.includes("elementFromPoint"));
     assert.ok(expression.includes("left: 120"));
     assert.ok(expression.includes("top: 0"));
+  });
+});
+
+describe("dispatchRequest fill/type focus", () => {
+  function withInputRefs(): FakeCdp & CdpConnection {
+    const cdp = fakeConnection();
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.refs["2"] = {
+      backendDOMNodeId: 43, role: "combobox", name: "Fruit", tagName: "div",
+    };
+    tab.refs["3"] = {
+      backendDOMNodeId: 44, role: "textbox", name: "Fruit", tagName: "input",
+    };
+    return cdp;
+  }
+
+  function focusScript(cdp: FakeCdp): string {
+    const cmd = cdp.commands.find(
+      (entry) => entry.method === "Runtime.callFunctionOn"
+        && String(entry.params.functionDeclaration ?? "").includes("focused:"),
+    );
+    assert.ok(cmd, "insertTextIntoNode must run the focus script");
+    return String(cmd?.params.functionDeclaration);
+  }
+
+  it("drills from a non-focusable combobox wrapper to its inner input", async () => {
+    const cdp = withInputRefs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "type", ref: "2", text: "apple",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(cdp.commands.filter((cmd) => cmd.method === "DOM.focus").length, 0);
+
+    const script = focusScript(cdp);
+    assert.match(script, /isFocusable/);
+    assert.match(script, /role=combobox/);
+    assert.match(script, /input:not\(\[type=hidden\]\), textarea/);
+    assert.match(script, /shadowRoot/);
+    assert.match(script, /focused: true/);
+
+    const inserted = cdp.commands.filter((cmd) => cmd.method === "Input.insertText");
+    assert.equal(inserted.length, 1);
+    assert.deepEqual(inserted[0].params, { text: "apple" });
+  });
+
+  it("does not rely on constructors from the element's realm", async () => {
+    // A node inside an iframe has different HTML*Element constructors, so
+    // `instanceof` would misclassify a perfectly good frame input as
+    // unfocusable — the exact trap #172 had to fix in buildDomTree.
+    const cdp = withInputRefs();
+    await dispatchRequest(cdp, {
+      method: "type", ref: "3", text: "realm",
+    } satisfies Request);
+    const script = focusScript(cdp);
+    assert.doesNotMatch(script, /instanceof HTML/);
+    assert.match(script, /tagName\(el\) === 'input'/);
+  });
+
+  it("throws a readable error when the page reports no focused target", async () => {
+    const cdp = withInputRefs();
+    cdp.focusResult = { focused: false, tag: "DIV[role=combobox]" };
+
+    await assert.rejects(
+      () => dispatchRequest(cdp, { method: "type", ref: "2", text: "apple" } satisfies Request),
+      /Element is not focusable; target=DIV\[role=combobox\].*Use the inner input ref or a click first/,
+    );
+    assert.equal(cdp.commands.filter((cmd) => cmd.method === "DOM.focus").length, 0);
+    assert.equal(cdp.commands.filter((cmd) => cmd.method === "Input.insertText").length, 0);
+  });
+
+  it("still inserts text for a normal input ref", async () => {
+    const cdp = withInputRefs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "fill", ref: "3", text: "pear",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(cdp.commands.filter((cmd) => cmd.method === "DOM.focus").length, 0);
+    const inserted = cdp.commands.filter((cmd) => cmd.method === "Input.insertText");
+    assert.equal(inserted.length, 1);
+    assert.deepEqual(inserted[0].params, { text: "pear" });
+  });
+
+  it("does not focus or insert text when text is empty", async () => {
+    const cdp = withInputRefs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "fill", ref: "3", text: "",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(cdp.commands.filter((cmd) => cmd.method === "DOM.focus").length, 0);
+    assert.equal(cdp.commands.filter((cmd) => cmd.method === "Input.insertText").length, 0);
+  });
+
+  it("dispatches Enter with a code and virtual key codes", async () => {
+    const cdp = withInputRefs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "press", key: "Enter",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const keyDown = cdp.commands.find(
+      (cmd) => cmd.method === "Input.dispatchKeyEvent" && cmd.params.type === "keyDown",
+    );
+    assert.equal(keyDown?.params.code, "Enter");
+    assert.equal(keyDown?.params.windowsVirtualKeyCode, 13);
+    assert.equal(keyDown?.params.nativeVirtualKeyCode, 13);
   });
 });
 
