@@ -29,6 +29,16 @@ import {
   withRouteLock,
 } from "./network-routes.js";
 import { assertNavigableUrl, assertRemoteUrlPublic, type InvokeSource } from "./security.js";
+import {
+  armInputProbe,
+  captureWindowBounds,
+  ensureSoftFocus,
+  hitTestsTopDocument,
+  needsHardActivation,
+  readInputProbe,
+  restoreWindowBounds,
+  scrollByOffset,
+} from "./input-focus.js";
 
 // ---------------------------------------------------------------------------
 // Network interception plumbing
@@ -369,14 +379,14 @@ async function getInteractablePoint(
   cdp: CdpConnection,
   targetId: string,
   backendNodeId: number,
-): Promise<{ x: number; y: number }> {
+): Promise<{ x: number; y: number; topFrame: boolean }> {
   const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
     targetId,
     "DOM.resolveNode",
     { backendNodeId },
   );
   const call = await cdp.sessionCommand<{
-    result: { value?: { x?: number; y?: number } };
+    result: { value?: { x?: number; y?: number; topFrame?: boolean } };
     exceptionDetails?: { text?: string };
   }>(targetId, "Runtime.callFunctionOn", {
     objectId: resolved.object.objectId,
@@ -392,6 +402,9 @@ async function getInteractablePoint(
       return {
         x: rect.left + rect.width / 2,
         y: rect.top + rect.height / 2,
+        // Same-origin or cross-origin, a child frame's window is not top.
+        // Only the top document can be watched by the input probe.
+        topFrame: window === window.top,
       };
     }`,
     returnByValue: true,
@@ -411,7 +424,7 @@ async function getInteractablePoint(
   ) {
     throw new Error("Failed to resolve element point");
   }
-  return point as { x: number; y: number };
+  return { x: point.x, y: point.y, topFrame: point.topFrame === true };
 }
 
 async function mouseClick(cdp: CdpConnection, targetId: string, x: number, y: number): Promise<void> {
@@ -824,16 +837,59 @@ export async function dispatchRequest(
         role: refInfo?.role,
         tag: refInfo?.tagName,
       });
-      if (request.method === "click") {
-        await activateTarget(cdp, target.id);
-      }
+      // Soft focus first: a hidden renderer drops input, but activating the
+      // target would raise the browser window (issue #9). Only a probe that
+      // confirms the press never arrived on a hidden page falls back to a hard
+      // activation, and that path restores the window bounds afterwards.
+      // The probe is armed after the point is resolved so a failure in
+      // parseRef/getInteractablePoint cannot leave a listener behind.
+      await ensureSoftFocus(cdp, target.id);
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
       const point = await getInteractablePoint(cdp, target.id, backendNodeId);
+      // The probe lives in the top-level document only, so a ref inside an iframe
+      // can only ever miss it. Skip the probe there: that path can lose a click,
+      // but it can never trigger a replay (and therefore never a double click).
+      // `point.topFrame` only says the ref's element belongs to the top document;
+      // the press itself can still be routed into a child frame when the point
+      // is covered by one. Hit-test before arming so a guaranteed miss cannot
+      // turn into an activation plus a replay.
+      const canProbe =
+        request.method === "click" &&
+        !tab.activeFrameId &&
+        point.topFrame &&
+        (await hitTestsTopDocument(cdp, target.id, point.x, point.y));
+      let probeToken: string | null = null;
+      if (canProbe) {
+        probeToken = await armInputProbe(cdp, target.id, "mousedown");
+      }
       await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
         type: "mouseMoved", x: point.x, y: point.y, button: "none",
       });
       if (request.method === "click") {
-        await mouseClick(cdp, target.id, point.x, point.y);
+        try {
+          await mouseClick(cdp, target.id, point.x, point.y);
+        } catch (err) {
+          // Clear the probe even when the press failed, otherwise the guard and
+          // its capture listener stay in the page until the next click.
+          if (probeToken) await readInputProbe(cdp, target.id, probeToken);
+          throw err;
+        }
+        const probe = probeToken ? await readInputProbe(cdp, target.id, probeToken) : null;
+        if (needsHardActivation(probe)) {
+          // Fail closed: without a snapshot the window could not be put back,
+          // so prefer a possibly-lost click over a window stuck in front.
+          const snapshot = await captureWindowBounds(cdp, target.id);
+          if (snapshot) {
+            try {
+              await activateTarget(cdp, target.id);
+              // Probe said nothing arrived in the top document, so replaying
+              // cannot click twice there.
+              await mouseClick(cdp, target.id, point.x, point.y);
+            } finally {
+              await restoreWindowBounds(cdp, snapshot);
+            }
+          }
+        }
       }
       return ok({ tab: shortId, seq });
     }
@@ -841,6 +897,7 @@ export async function dispatchRequest(
     case "fill":
     case "type": {
       if (!request.ref) return fail("Missing ref parameter");
+      await ensureSoftFocus(cdp, target.id);
       if (request.text == null) return fail("Missing text parameter");
       const fillRefInfo = tab.refs[request.ref];
       const seq = tab.recordAction({
@@ -1082,6 +1139,9 @@ export async function dispatchRequest(
 
     case "press": {
       if (!request.key) return fail("Missing key parameter");
+      // Key events are dropped by a frozen/hidden renderer just like mouse
+      // events; keep the renderer active without raising the window.
+      await ensureSoftFocus(cdp, target.id);
       const seq = tab.recordAction({ action: 'press', key: request.key });
       await cdp.sessionCommand(target.id, "Input.dispatchKeyEvent", {
         type: "keyDown", key: request.key,
@@ -1098,8 +1158,14 @@ export async function dispatchRequest(
     }
 
     case "scroll": {
+      // `pixels` is interpolated into the scroll script below, and Hub invoke is
+      // an untrusted source, so coerce before it ever reaches an expression.
+      const rawPixels = Number(request.pixels ?? 300);
+      if (!Number.isFinite(rawPixels) || Math.abs(rawPixels) > 100_000) {
+        return fail("Invalid pixels parameter");
+      }
+      const pixels = Math.trunc(rawPixels);
       const seq = tab.recordAction({ action: 'scroll', direction: request.direction });
-      const pixels = request.pixels ?? 300;
       let deltaX = 0;
       let deltaY = 0;
       switch (request.direction) {
@@ -1108,11 +1174,15 @@ export async function dispatchRequest(
         case "left": deltaX = -pixels; break;
         case "right": deltaX = pixels; break;
       }
-      await activateTarget(cdp, target.id);
-      await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
-        type: "mouseWheel", x: 0, y: 0, deltaX, deltaY,
-      });
-      return ok({ tab: shortId, seq });
+      // Pure JS scroll: no CDP input event is dispatched, so no activation is
+      // needed and the window stays off-screen. Note: the script runs in the
+      // main frame, so `frame` + `scroll` scrolls the page, not the iframe. Synthetic `mouseWheel` on a
+      // hidden renderer is dropped, which is what forced the old
+      // `Target.activateTarget` call. Lifecycle is still pinned to "active" so a
+      // frozen/discarded renderer wakes up for the script.
+      await ensureSoftFocus(cdp, target.id);
+      const scrollOffset = await scrollByOffset(cdp, target.id, deltaX, deltaY);
+      return ok({ tab: shortId, seq, scrollOffset });
     }
 
     case "eval": {
