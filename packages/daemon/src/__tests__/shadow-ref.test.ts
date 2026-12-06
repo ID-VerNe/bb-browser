@@ -7,12 +7,16 @@
  * under the root is dropped before the loop breaks. So a ref inside a shadow
  * tree carries a chain of per-root paths instead, resolved by descending
  * `document -> host.shadowRoot -> ... -> element`.
+ *
+ * The chain is built in the page (buildDomTree), where `getRootNode().host` is
+ * available; these tests cover the daemon side of it (pass-through and
+ * resolution) and the shape the resolver expects. The producer side is covered
+ * by shadow-dom.browser.test.ts, which runs a real page.
  */
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildShadowPath,
   convertBuildDomTreeResult,
   parseRef,
   resolveBackendNodeIdByShadowPath,
@@ -23,7 +27,7 @@ import { TabStateManager } from "../tab-state.js";
 type El = {
   tagName: string;
   xpath: string | null;
-  rootXPath?: string;
+  shadowPath?: string[];
   attributes?: Record<string, string>;
   children: string[];
   shadowRoot?: boolean;
@@ -39,102 +43,17 @@ function element(node: Partial<El> & { tagName: string; children?: string[] }): 
   } as El;
 }
 
-/** Map + parent index for the pure helpers. */
-function indexOf(map: Record<string, unknown>): Map<string, string> {
-  const parents = new Map<string, string>();
-  for (const [id, node] of Object.entries(map)) {
-    if ((node as { type?: string }).type) continue;
-    for (const childId of (node as El).children || []) parents.set(childId, id);
-  }
-  return parents;
-}
-
-describe("buildShadowPath", () => {
-  it("returns undefined for light-DOM nodes", () => {
-    const map: Record<string, unknown> = {
-      root: element({ tagName: "body", xpath: "html/body", children: ["a"] }),
-      a: element({ tagName: "input", xpath: "html/body/input[1]" }),
-    };
-
-    assert.equal(buildShadowPath("a", map as never, indexOf(map)), undefined);
-  });
-
-  it("uses the host xpath and the element's own complete path for one boundary", () => {
-    const map: Record<string, unknown> = {
-      root: element({ tagName: "body", xpath: "html/body", children: ["host"] }),
-      host: element({ tagName: "div", xpath: "html/body/div[2]", shadowRoot: true, children: ["inner"] }),
-      // `xpath` lost the top-level shadow child; the loop broke before pushing it.
-      inner: element({ tagName: "input", xpath: "form/input[1]", rootXPath: "form[1]/input[1]" }),
-    };
-
-    assert.deepEqual(buildShadowPath("inner", map as never, indexOf(map)), [
-      "html/body/div[2]",
-      "form[1]/input[1]",
-    ]);
-  });
-
-  it("orders nested boundaries outermost first", () => {
-    const map: Record<string, unknown> = {
-      root: element({ tagName: "body", xpath: "html/body", children: ["outer"] }),
-      outer: element({ tagName: "app-root", xpath: "html/body/app-root", shadowRoot: true, children: ["inner"] }),
-      inner: element({
-        tagName: "x-form",
-        xpath: "section[1]/x-form",
-        rootXPath: "section[1]/x-form[1]",
-        shadowRoot: true,
-        children: ["button"],
-      }),
-      button: element({ tagName: "button", xpath: "div[1]/button[2]", rootXPath: "div[1]/button[2]" }),
-    };
-
-    assert.deepEqual(buildShadowPath("button", map as never, indexOf(map)), [
-      "html/body/app-root",
-      "section[1]/x-form[1]",
-      "div[1]/button[2]",
-    ]);
-  });
-
-  it("refuses a light-DOM element projected through a slot", () => {
-    const map: Record<string, unknown> = {
-      root: element({ tagName: "body", xpath: "html/body", children: ["host"] }),
-      host: element({ tagName: "div", xpath: "html/body/div[1]", shadowRoot: true, children: ["slotted", "inner"] }),
-      // Projected content: the host above it owns a shadow root, but this
-      // element itself is still in the document tree, so buildDomTree never
-      // wrote a rootXPath for it. Prepending the host chain to its document
-      // xpath produces a chain the resolver cannot follow — the plain xpath
-      // (which worked before shadow support) must stay in charge.
-      slotted: element({ tagName: "span", xpath: "html/body/div[1]/span[1]" }),
-      inner: element({ tagName: "slot", xpath: "slot", rootXPath: "slot[1]" }),
-    };
-
-    assert.equal(buildShadowPath("slotted", map as never, indexOf(map)), undefined);
-    // The shadow-scoped sibling still gets a chain.
-    assert.deepEqual(buildShadowPath("inner", map as never, indexOf(map)), ["html/body/div[1]", "slot[1]"]);
-  });
-
-  it("refuses a chain with an empty segment instead of guessing", () => {
-    const map: Record<string, unknown> = {
-      root: element({ tagName: "body", xpath: "html/body", children: ["host"] }),
-      host: element({ tagName: "div", xpath: "html/body/div[1]", shadowRoot: true, children: ["inner"] }),
-      // No rootXPath: the element's own path is unusable, so there is nothing to
-      // resolve. Falling back to the xpath error is better than a wrong click.
-      inner: element({ tagName: "input", xpath: "" }),
-    };
-
-    assert.equal(buildShadowPath("inner", map as never, indexOf(map)), undefined);
-  });
-});
-
 describe("convertBuildDomTreeResult shadow refs", () => {
   const result = {
     rootId: "root",
     map: {
       root: element({ tagName: "body", xpath: "html/body", children: ["host", "plain"] }),
       host: element({ tagName: "div", xpath: "html/body/div[1]", shadowRoot: true, children: ["inner"] }),
+      // `xpath` lost the top-level shadow child; the chain carries the full path.
       inner: element({
         tagName: "input",
         xpath: "form/input[1]",
-        rootXPath: "form[1]/input[1]",
+        shadowPath: ["html/body/div[1]", "form[1]/input[1]"],
         highlightIndex: 13,
         attributes: { type: "text" },
       }),
@@ -147,7 +66,7 @@ describe("convertBuildDomTreeResult shadow refs", () => {
     },
   };
 
-  it("attaches the shadow chain in the interactive-only path", () => {
+  it("passes the chain through in the interactive-only path", () => {
     const snapshot = convertBuildDomTreeResult(result as never, {
       interactiveOnly: true,
       compact: false,
@@ -157,7 +76,7 @@ describe("convertBuildDomTreeResult shadow refs", () => {
     assert.equal(snapshot.refs["8"].shadowPath, undefined);
   });
 
-  it("attaches the shadow chain in the tree path", () => {
+  it("passes the chain through in the tree path", () => {
     const snapshot = convertBuildDomTreeResult(result as never, {
       interactiveOnly: false,
       compact: false,
@@ -165,6 +84,40 @@ describe("convertBuildDomTreeResult shadow refs", () => {
 
     assert.deepEqual(snapshot.refs["13"].shadowPath, ["html/body/div[1]", "form[1]/input[1]"]);
     assert.equal(snapshot.refs["8"].shadowPath, undefined);
+  });
+
+  it("does not invent a chain for a light-DOM ref under a shadow host", () => {
+    // A node projected through a <slot> belongs to the document tree, so the
+    // page never gives it a chain. Rebuilding one from ancestry used to produce
+    // a chain the resolver could not follow, breaking a ref that the plain
+    // xpath resolved.
+    const projected = {
+      rootId: "root",
+      map: {
+        root: element({ tagName: "body", xpath: "html/body", children: ["host"] }),
+        host: element({
+          tagName: "div",
+          xpath: "html/body/div[1]",
+          shadowRoot: true,
+          children: ["slotted", "inner"],
+        }),
+        slotted: element({ tagName: "span", xpath: "html/body/div[1]/span[1]", highlightIndex: 3 }),
+        inner: element({
+          tagName: "slot",
+          xpath: "slot",
+          shadowPath: ["html/body/div[1]", "slot[1]"],
+          highlightIndex: 4,
+        }),
+      },
+    };
+
+    const snapshot = convertBuildDomTreeResult(projected as never, {
+      interactiveOnly: true,
+      compact: false,
+    });
+
+    assert.equal(snapshot.refs["3"].shadowPath, undefined);
+    assert.deepEqual(snapshot.refs["4"].shadowPath, ["html/body/div[1]", "slot[1]"]);
   });
 });
 
@@ -285,6 +238,9 @@ describe("resolveBackendNodeIdByShadowPath", () => {
     );
 
     assert.equal(id, 4242);
+    // `DOM.describeNode` takes the remote object directly. `DOM.requestNode`
+    // would first have to turn an objectId into a frontend node id, which is a
+    // second round-trip and an extra failure mode for no gain.
     const described = cdp.calls.find((call) => call.method === "DOM.describeNode");
     assert.deepEqual(described?.params, { objectId: "shadow-object-1" });
   });
@@ -316,9 +272,9 @@ describe("resolveBackendNodeIdByShadowPath", () => {
 
   it("sends the sibling index through as nth-of-type so same-tag siblings stay distinct", async () => {
     const cdp = new RefCdp();
-    // Two same-tag children directly under a shadow root: without an index both
-    // segments collapse onto the first one and the click lands on the wrong
-    // element with no error (that was the producer-side bug).
+    // Two same-tag children directly under a shadow root must stay distinct:
+    // without an index both segments collapse onto the first one and the click
+    // lands on the wrong element with no error.
     await resolveBackendNodeIdByShadowPath(cdp as unknown as CdpConnection, "target-shadow", "13", [
       "html/body/div[1]",
       "div[2]",

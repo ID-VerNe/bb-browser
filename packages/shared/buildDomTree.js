@@ -114,6 +114,9 @@ window.buildDomTree = (
   // Separate cache for the boundary-free variant: same element, different
   // result (see getXPathWithinRoot), so it must not share the map above.
   const xpathWithinRootCache = new WeakMap();
+  // Element -> shadow chain (or null). Chains repeat for every node in the same
+  // subtree, and host elements are revisited from each of their shadow children.
+  const shadowChainCache = new WeakMap();
 
   // // Initialize once and reuse
   // const viewportObserver = new IntersectionObserver(
@@ -453,6 +456,40 @@ window.buildDomTree = (
     const result = segments.join('/');
     xpathWithinRootCache.set(element, result);
     return result;
+  }
+
+  /**
+   * Shadow chain for `element`: one path per shadow boundary, outermost first,
+   * each resolved from its own root. Returns null when the element is not
+   * inside a shadow root (its plain xpath already resolves).
+   *
+   * Built from `getRootNode().host`, not from the parentNode chain: those two
+   * disagree for projected content. A light-DOM child of a host that has a
+   * shadow root lives in the host's *own* tree (the slot only renders it), so
+   * walking parents would count a boundary that was never crossed and every
+   * later segment would be looked up in the wrong root — resolving to a
+   * same-shaped element there, silently, or failing for no visible reason.
+   * `getRootNode()` is the only reliable answer to "which tree is this in".
+   */
+  function getShadowChain(element) {
+    if (shadowChainCache.has(element)) return shadowChainCache.get(element);
+
+    const root = element.getRootNode();
+    if (!(root instanceof ShadowRoot)) {
+      shadowChainCache.set(element, null);
+      return null;
+    }
+
+    // A host is itself either shadow-scoped (nested roots → recurse) or lives
+    // in the document, where it contributes its own document-relative path as
+    // the first segment. Without that first segment the chain is unresolvable:
+    // every later segment is relative to a root you cannot reach from document.
+    const host = root.host;
+    const steps =
+      host.getRootNode() instanceof ShadowRoot ? (getShadowChain(host) || []) : [getXPathWithinRoot(host)];
+    steps.push(getXPathWithinRoot(element));
+    shadowChainCache.set(element, steps);
+    return steps;
   }
 
   /**
@@ -1406,13 +1443,12 @@ window.buildDomTree = (
       children: [],
     };
 
-    // Shadow-hosted elements get a second, complete path so the daemon can
-    // walk document -> host.shadowRoot -> ... -> element. Their `xpath` above
-    // is unusable on its own: it lost the segment that sits directly under the
-    // shadow root.
-    if (node.getRootNode() instanceof ShadowRoot) {
-      nodeData.rootXPath = getXPathWithinRoot(node);
-    }
+    // Shadow-hosted elements carry the whole chain, not a path: `xpath` above
+    // stops at the boundary and lost the segment that sits directly under the
+    // shadow root, and the daemon cannot rebuild the chain from the flat node
+    // map (a projected child's host is not on its parentNode chain).
+    const shadowChain = getShadowChain(node);
+    if (shadowChain) nodeData.shadowPath = shadowChain;
 
     // Get attributes for interactive elements or potential text containers
     if (

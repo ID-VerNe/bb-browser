@@ -73,11 +73,12 @@ interface RawDomElementNode {
   tagName: string;
   xpath: string | null;
   /**
-   * Complete path within the element's own root (document or shadow root).
-   * Only emitted by buildDomTree for nodes inside a shadow root, where `xpath`
-   * is a path missing its head segment(s).
+   * Shadow chain, outermost boundary first, each segment complete within its own
+   * root. Only emitted by buildDomTree for nodes inside a shadow root, where
+   * `xpath` is a path missing its head segment(s). Built in the page from
+   * `getRootNode().host` — the daemon cannot reconstruct it from this map.
    */
-  rootXPath?: string;
+  shadowPath?: string[];
   attributes: Record<string, string>;
   children: string[];
   isVisible?: boolean;
@@ -157,68 +158,6 @@ function loadBuildDomTreeScript(): string {
 // Snapshot building
 // ---------------------------------------------------------------------------
 
-/**
- * child id -> parent id, built once per snapshot.
- *
- * The interactive-only path iterates the node map flat, so it has no ancestry
- * while walking; refs inside a shadow root need it to assemble the shadow
- * chain. One pass over the map is cheaper than rebuilding ancestry per ref.
- */
-function buildParentIndex(map: Record<string, RawDomTreeNode>): Map<string, string> {
-  const parents = new Map<string, string>();
-  for (const [id, node] of Object.entries(map)) {
-    if ("type" in node) continue;
-    for (const childId of node.children || []) parents.set(childId, id);
-  }
-  return parents;
-}
-
-/**
- * Paths to descend from the document to `nodeId`, one per shadow boundary.
- *
- * Each entry is a path relative to its own root: the first resolves from the
- * document, every following one from the previous entry's `shadowRoot`. Returns
- * `undefined` for nodes that are not inside a shadow root (the plain `xpath`
- * already resolves those) and for chains that would be unusable.
- */
-export function buildShadowPath(
-  nodeId: string,
-  map: Record<string, RawDomTreeNode>,
-  parents: Map<string, string>,
-): string[] | undefined {
-  const hosts: RawDomElementNode[] = [];
-  const seen = new Set<string>([nodeId]);
-  let cursor = parents.get(nodeId);
-  while (cursor !== undefined && !seen.has(cursor)) {
-    seen.add(cursor);
-    const node = map[cursor];
-    if (!node || "type" in node) break;
-    const element = node as RawDomElementNode;
-    if (element.shadowRoot) hosts.push(element);
-    cursor = parents.get(cursor);
-  }
-  if (hosts.length === 0) return undefined;
-
-  const pathOf = (node: RawDomElementNode): string => node.rootXPath || node.xpath || "";
-  const steps = hosts.reverse().map(pathOf); // outermost host first
-  const self = map[nodeId];
-  if (!self || "type" in self) return undefined;
-  // `rootXPath` is only written for nodes that actually sit inside a shadow
-  // root. A light-DOM element projected through a <slot> has a host ancestor
-  // with a shadow root, so `hosts` is non-empty, but the element itself lives
-  // in the document tree — its path relative to document is the plain `xpath`,
-  // and prepending the host chain to it would resolve to the wrong node (or
-  // fail) where the xpath worked before. Only build a chain when the node is
-  // genuinely shadow-scoped.
-  const selfElement = self as RawDomElementNode;
-  if (!selfElement.rootXPath) return undefined;
-  steps.push(pathOf(selfElement));
-
-  // An empty segment cannot be resolved; fall back to the xpath error instead of
-  // silently pointing at the wrong element.
-  return steps.some((step) => step.length === 0) ? undefined : steps;
-}
-
 export function convertBuildDomTreeResult(
   result: BuildDomTreeResult,
   options: { interactiveOnly: boolean; compact: boolean; maxDepth?: number; selector?: string },
@@ -227,7 +166,6 @@ export function convertBuildDomTreeResult(
   const { rootId, map } = result;
   const refs: Record<string, RefInfo> = {};
   const lines: string[] = [];
-  const parents = buildParentIndex(map);
 
   const getRole = (node: RawDomElementNode): string => {
     const tagName = node.tagName.toLowerCase();
@@ -285,10 +223,10 @@ export function convertBuildDomTreeResult(
   if (interactiveOnly) {
     const interactiveNodes = Object.entries(map)
       .filter(([, node]) => !("type" in node) && node.highlightIndex !== undefined && node.highlightIndex !== null)
-      .map(([id, node]) => ({ id, node: node as RawDomElementNode }))
-      .sort((a, b) => (a.node.highlightIndex ?? 0) - (b.node.highlightIndex ?? 0));
+      .map(([, node]) => node as RawDomElementNode)
+      .sort((a, b) => (a.highlightIndex ?? 0) - (b.highlightIndex ?? 0));
 
-    for (const { id, node } of interactiveNodes) {
+    for (const node of interactiveNodes) {
       const refId = String(node.highlightIndex);
       const role = getRole(node);
       const name = getName(node);
@@ -298,7 +236,7 @@ export function convertBuildDomTreeResult(
       lines.push(line);
       refs[refId] = {
         xpath: node.xpath || "",
-        shadowPath: buildShadowPath(id, map, parents),
+        shadowPath: node.shadowPath,
         role,
         name,
         tagName: node.tagName.toLowerCase(),
@@ -338,7 +276,7 @@ export function convertBuildDomTreeResult(
     if (refId) {
       refs[refId] = {
         xpath: el.xpath || "",
-        shadowPath: buildShadowPath(nodeId, map, parents),
+        shadowPath: el.shadowPath,
         role,
         name,
         tagName: el.tagName.toLowerCase(),
