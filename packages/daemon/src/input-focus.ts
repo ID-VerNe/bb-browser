@@ -21,8 +21,11 @@
  *   2. Probe the page for the dispatched event. Only a probe that reports
  *      "nothing arrived" **and** `visibilityState === "hidden"` (the condition
  *      that actually drops input) justifies a hard activation.
- *   3. Hard activation requires a captured window snapshot so it can be undone;
- *      if the snapshot is unavailable we fail closed and skip activation.
+ *   3. The hard activation itself is a scoped
+ *      `Emulation.setFocusEmulationEnabled` toggle around the replay — not a
+ *      window operation. It touches neither position nor focus, so there is no
+ *      snapshot to take and nothing to undo; if the toggle fails the replay is
+ *      skipped (see `setFocusEmulation`).
  */
 
 import type { CdpConnection } from "./cdp-connection.js";
@@ -56,9 +59,10 @@ const PROBE_KEY = "__bbInputProbeGuard";
  * transition. It touches neither window stacking nor `document.visibilityState`.
  *
  * `Emulation.setFocusEmulationEnabled` is intentionally NOT used here. It flips
- * a real background tab's `visibilityState` to "visible", which permanently
- * resumes rAF/timers in that tab and would make the "was this tab hidden?"
- * decision in `needsHardActivation` impossible to observe.
+ * a real background tab's `visibilityState` to "visible", which resumes
+ * rAF/timers in that tab and would make the "was this tab hidden?" decision in
+ * `needsHardActivation` impossible to observe. It is only ever toggled in
+ * `setFocusEmulation`, i.e. after that decision has been made.
  *
  * Failures are swallowed — this is an optimization, not a precondition.
  */
@@ -176,7 +180,7 @@ export function needsHardActivation(probe: InputProbeResult | null): boolean {
   return !probe.seen && probe.visibility === "hidden";
 }
 
-/** Capture the window geometry so it can be restored after a hard activation. */
+/** Capture the window geometry so `tab_select` can restore it after activating. */
 export async function captureWindowBounds(
   cdp: CdpConnection,
   targetId: string,
@@ -199,6 +203,74 @@ export async function captureWindowBounds(
     };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Toggle `Emulation.setFocusEmulationEnabled` for one tab.
+ *
+ * This is the only lever that makes a hidden renderer accept input without
+ * touching the window. Measured on Chrome 158 with the daemon's own launch flags
+ * (`--window-position=-3200,-3200`, screen 2048x1281) and another application's
+ * window in front (#17):
+ *
+ *   | steps                                        | visibilityState | events |
+ *   |----------------------------------------------|-----------------|--------|
+ *   | nothing, click dispatched                    | hidden          | 0      |
+ *   | `Page.setWebLifecycleState("active")`         | hidden          | 0      |
+ *   | `Target.activateTarget`                       | hidden          | 0      |
+ *   | `Browser.setWindowBounds {0,0}` (no activate) | hidden          | 0      |
+ *   | `setFocusEmulationEnabled(true)`              | visible         | 4 trusted |
+ *
+ * Two results are inconsistent and the cause is **not** isolated: earlier runs
+ * of `setWindowBounds {0,0}` + `activateTarget` did flip the tab to `visible`
+ * with 4 trusted events (three times), while three later rounds with a 3s poll
+ * each never did. What is solid is that, in an off-screen window,
+ * `activateTarget` alone never worked (4/4 cells), that it does not move the
+ * window, and that focus emulation flipped
+ * `visibilityState` on the next read in every run (4/4). Plausible explanation
+ * for the split: whether the window ends up raised above other applications
+ * (Chrome's occlusion tracking) — untested, so treat "activate is unreliable"
+ * as the finding, not "occlusion is the mechanism".
+ *
+ * The cost is bounded by the enable/disable pair: while it is on, the hidden tab
+ * runs rAF again (measured 0 → 1 → 20 frames), and switching it off stops that
+ * immediately. That is why the caller only turns it on after
+ * `needsHardActivation` has already read its probe — the "was the input dropped"
+ * question has been answered by then — and always turns it back off.
+ *
+ * Two side effects worth knowing:
+ *   - the page sees two `visibilitychange` events per toggle (visible, then
+ *     hidden again), so a page that pauses on `hidden` would do so right after
+ *     the replay;
+ *   - after a toggle the document keeps accepting input while hidden (measured
+ *     2s later, still delivered) until it navigates. Later clicks therefore
+ *     report `seen: true` and never take this path again — the toggle is a
+ *     one-off warm-up per document, not a per-click cost.
+ *
+ * Returns whether the call succeeded; failures are logged, not thrown.
+ *
+ * Residual risk: if the CDP socket dies between the enable and the disable, the
+ * disable cannot be sent and that tab keeps emulation on — `visible`, rAF
+ * running — until it navigates or the browser goes away. There is no client-side
+ * remedy (CDP is the only channel), so the failure is logged loudly instead of
+ * being swallowed.
+ */
+export async function setFocusEmulation(
+  cdp: CdpConnection,
+  targetId: string,
+  enabled: boolean,
+): Promise<boolean> {
+  try {
+    await cdp.sessionCommand(targetId, "Emulation.setFocusEmulationEnabled", { enabled });
+    return true;
+  } catch (err) {
+    console.error(
+      `[bb-browser] failed to ${enabled ? "enable" : "disable"} focus emulation: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    return false;
   }
 }
 
