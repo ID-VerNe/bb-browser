@@ -192,7 +192,9 @@ describe("CdpConnection auto-reconnect", () => {
     await until(() => cdp.connected, "reconnect to succeed");
     await pending;
     assert.equal(settled, true);
-    assert.equal(cdp.reconnectAttempts, 0, "a successful connect resets the counter");
+    // Poll: `connected` flips inside doConnect, a moment before connect() resets
+    // the counter.
+    await until(() => cdp.reconnectAttempts === 0, "a successful connect to reset the counter");
 
     // Stale tab state must not survive: the old target is gone from Chrome.
     const targetIds = tabManager.allTabs().map((tab) => tab.targetId);
@@ -247,6 +249,60 @@ describe("CdpConnection auto-reconnect", () => {
     // Without a prior success the boot-time contract stays: a clear error, so
     // the HTTP layer can answer 503 immediately instead of hanging.
     await assert.rejects(cdp.waitUntilReady(), /ECONNREFUSED/);
+  });
+
+  it("does not hand a boot-time failure the reconnect grace window", async () => {
+    // Default options: auto-reconnect is on, so `reconnecting` is true while the
+    // very first attempt is still in flight. Only a reconnect *after* a live
+    // connection may use the short window — otherwise the 503 for a daemon that
+    // never reached Chrome claims a restart that never happened, and the caller
+    // is told to "retry in a moment" for a state that will not resolve.
+    const port = PORT + 6;
+    const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager());
+    connections.push(cdp);
+
+    // Boot: the daemon starts HTTP before awaiting connect(), so a request can
+    // land while the first attempt is still running.
+    const connecting = cdp.connect().catch((error: Error) => error);
+    assert.equal(cdp.reconnecting, true, "the first attempt counts as a pending connection");
+    assert.equal(cdp.everConnected, false);
+
+    const started = Date.now();
+    await assert.rejects(cdp.waitForCommandWindow(60_000), /ECONNREFUSED/);
+    const elapsed = Date.now() - started;
+    await connecting;
+
+    // It must reject because the attempt failed, not sit until the 60s budget it
+    // was given: a boot failure is not something a grace window can absorb.
+    assert.ok(elapsed < 5000, `boot failure should not wait for the budget, waited ${elapsed}ms`);
+    assert.equal(cdp.everConnected, false);
+
+    // The wording must not send the caller looking for a restart that never
+    // happened: only a reconnect after a live connection may claim one.
+    const boot = cdp.describeUnavailable();
+    assert.match(boot.hint, /has not answered yet/);
+    assert.doesNotMatch(boot.hint, /restart/i);
+    assert.match(boot.context, /ECONNREFUSED/);
+  });
+
+  it("describes a lost connection as a restart, and boot as something else", async () => {
+    const port = PORT + 7;
+    const localFake = track(await startFakeCdp(port, [page("target-f")]));
+    const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      reconnectDelaysMs: [20],
+    });
+    connections.push(cdp);
+
+    // Before any attempt succeeded there is nothing to call a restart.
+    assert.doesNotMatch(cdp.describeUnavailable().hint, /restart/i);
+
+    await cdp.connect();
+    await localFake.close();
+    await until(() => cdp.reconnectAttempts >= 1, "a failed reconnect attempt");
+
+    const lost = cdp.describeUnavailable();
+    assert.match(lost.hint, /restart was detected/);
+    assert.match(lost.hint, /attempt \d+/);
   });
 
   it("gives a reconnect a short grace window, then lets the request fail", async () => {

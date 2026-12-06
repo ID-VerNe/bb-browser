@@ -63,9 +63,16 @@ export async function statusCommand(
   }
 
   if (status.cdpConnected === false) {
-    console.log("\n⚠️ Chrome 未连接。运行 bb-browser daemon stop && bb-browser tab list 重新启动");
+    const reconnecting = Boolean(status.cdpReconnecting);
+    // Never advise killing the daemon while it is healing itself: it retries on
+    // its own, and a restart just throws away the retry loop.
+    console.log(
+      reconnecting
+        ? "\n⚠️ Chrome 未连接。daemon 正在自动重连，稍等几秒再试，无需重启 daemon"
+        : "\n⚠️ Chrome 未连接。请确认 Chrome 正在运行，daemon 会自动重连",
+    );
   } else {
-    console.log("\n\u{1F4A1} 停止: bb-browser daemon stop");
+    console.log("\n\u{1F4A1} 停止: bb-browser daemon shutdown");
   }
 }
 

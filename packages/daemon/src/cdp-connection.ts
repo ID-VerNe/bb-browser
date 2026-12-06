@@ -220,6 +220,17 @@ const STEALTH_SCRIPT = `
 // CDP helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Upper bound on one connection attempt (HTTP discovery + WebSocket handshake).
+ *
+ * Without it a Chrome that is listening but not yet answering — the usual state
+ * right after a restart, while the DevTools handler is still coming up — leaves
+ * `doConnect()` pending forever. `connectionPromise` then never settles, so no
+ * retry is ever scheduled and the daemon reports "reconnecting" while nothing
+ * is retrying: the same dead end this whole change is meant to remove.
+ */
+const CONNECT_ATTEMPT_TIMEOUT_MS = 5000;
+
 function fetchJson(url: string): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const req = httpRequest(url, { method: "GET" }, (res) => {
@@ -238,6 +249,10 @@ function fetchJson(url: string): Promise<unknown> {
         }
       });
     });
+    // Server accepted the connection but never finished responding.
+    req.setTimeout(CONNECT_ATTEMPT_TIMEOUT_MS, () => {
+      req.destroy(new Error(`Timed out after ${CONNECT_ATTEMPT_TIMEOUT_MS}ms talking to ${url}`));
+    });
     req.on("error", reject);
     req.end();
   });
@@ -245,7 +260,7 @@ function fetchJson(url: string): Promise<unknown> {
 
 function connectWebSocket(url: string): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(url, { handshakeTimeout: CONNECT_ATTEMPT_TIMEOUT_MS });
     ws.once("open", () => resolve(ws));
     ws.once("error", reject);
   });
@@ -367,6 +382,41 @@ export class CdpConnection {
     return this.reconnectTimer !== null || this.connectionPromise !== null;
   }
 
+  /**
+   * True once a connection has been established at least once.
+   *
+   * Separates the two situations that both look like "not connected and
+   * something is in flight": boot (the first `connect()` is still running, the
+   * caller may legitimately wait the whole command budget) and a reconnect
+   * after a live connection (give it a short grace window, then answer 503).
+   * Without this distinction a request during boot gets the reconnect grace and
+   * a 503 that claims a Chrome restart was detected — when none ever happened.
+   */
+  get everConnected(): boolean {
+    return this.hasEverConnected;
+  }
+
+  /**
+   * Why a command cannot run right now, in words the caller can act on.
+   *
+   * Lives here because only the connection knows whether this is a restart
+   * (a live connection was lost and retries are running) or a Chrome that never
+   * answered. Telling someone "a Chrome restart was detected" when the daemon
+   * has not reached a browser even once sends them looking for the wrong thing.
+   */
+  describeUnavailable(): { context: string; hint: string } {
+    const context = `${this.host}:${this.port}${this.lastError ? `, reason: ${this.lastError}` : ""}`;
+    const attempt = this.attemptsSinceConnect;
+    const hint =
+      this.hasEverConnected && this.reconnecting
+        ? `A Chrome restart was detected; the daemon keeps reconnecting (attempt ${attempt}). ` +
+          "Retry in a moment, or check 'bb-browser daemon status'."
+        : this.reconnecting
+          ? `Chrome has not answered yet; still trying (attempt ${attempt}). Retry in a moment.`
+          : "Make sure Chrome is running. Try: bb-browser daemon shutdown && bb-browser tab list";
+    return { context, hint };
+  }
+
   /** Failed reconnect attempts since the last good connection. */
   get reconnectAttempts(): number {
     return this.attemptsSinceConnect;
@@ -386,7 +436,7 @@ export class CdpConnection {
 
     this.stopped = false;
     this.clearReconnect();
-    this.connectionPromise = this.doConnect();
+    this.connectionPromise = this.attemptConnect();
     try {
       await this.connectionPromise;
       this.lastError = null;
@@ -394,13 +444,16 @@ export class CdpConnection {
       this.attemptsSinceConnect = 0;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
-      if (this.shouldReconnect()) {
-        // Keep the waiters: the next successful attempt resolves them, so a
-        // command issued during a Chrome restart is not thrown away.
-        this.scheduleReconnect();
+      // Waiters survive a reconnect so a command issued during a Chrome restart
+      // is not thrown away. At boot there is nothing to survive: nobody has ever
+      // seen a working connection, so the request is answered with the real
+      // error now while the retries keep going in the background.
+      if (this.hasEverConnected) {
+        if (!this.shouldReconnect()) this.rejectWaiters(this.lastError);
       } else {
         this.rejectWaiters(this.lastError);
       }
+      if (this.shouldReconnect()) this.scheduleReconnect();
       throw err;
     } finally {
       this.connectionPromise = null;
@@ -409,6 +462,42 @@ export class CdpConnection {
 
   private shouldReconnect(): boolean {
     return this.autoReconnect && !this.stopped;
+  }
+
+  /**
+   * One connect attempt, bounded end to end.
+   *
+   * The individual transport steps have their own timeouts, but the discovery
+   * commands that follow the handshake do not — a Chrome that accepts the
+   * WebSocket and then stops answering would leave the attempt pending forever.
+   * `connectionPromise` would never settle, no retry would ever be scheduled,
+   * and the daemon would keep reporting "reconnecting" while nothing retries.
+   * On timeout the half-initialised socket is dropped (see the identity guard in
+   * the close handler) so the next attempt starts clean.
+   */
+  private async attemptConnect(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.doConnect(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`CDP connect attempt timed out after ${CONNECT_ATTEMPT_TIMEOUT_MS * 3}ms`)),
+            CONNECT_ATTEMPT_TIMEOUT_MS * 3,
+          );
+        }),
+      ]);
+    } catch (error) {
+      const halfOpen = this.socket;
+      this.socket = null;
+      this._connected = false;
+      try {
+        halfOpen?.close();
+      } catch {}
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private clearReconnect(): void {
@@ -512,9 +601,32 @@ export class CdpConnection {
     if (this.lastError && !waitingForReconnect) {
       return Promise.reject(new Error(this.lastError));
     }
-    return new Promise<void>((resolve, reject) => {
-      this.readyWaiters.push({ resolve, reject });
+    return this.enqueueWaiter().promise;
+  }
+
+  /**
+   * Register a ready waiter.
+   *
+   * `cancel` removes the entry again, so a request that gave up on its budget
+   * does not leave one behind for the next successful connect to resolve.
+   */
+  private enqueueWaiter(): { promise: Promise<void>; cancel: () => void } {
+    const entry: { resolve: () => void; reject: (err: Error) => void } = {
+      resolve: () => {},
+      reject: () => {},
+    };
+    const promise = new Promise<void>((resolve, reject) => {
+      entry.resolve = resolve;
+      entry.reject = reject;
+      this.readyWaiters.push(entry);
     });
+    return {
+      promise,
+      cancel: () => {
+        const at = this.readyWaiters.indexOf(entry);
+        if (at >= 0) this.readyWaiters.splice(at, 1);
+      },
+    };
   }
 
   /**
@@ -533,13 +645,33 @@ export class CdpConnection {
    */
   async waitForCommandWindow(graceSecondsMs: number = RECONNECT_REQUEST_GRACE_MS): Promise<void> {
     if (this._connected) return;
-    const budget = this.reconnecting ? graceSecondsMs : COMMAND_TIMEOUT;
-    await Promise.race([
-      this.waitUntilReady(),
-      new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error("CDP connection timeout")), budget);
-      }),
-    ]);
+
+    // `reconnecting` is also true while the very first connect() is still in
+    // flight, because that is a pending connectionPromise too. Only a
+    // reconnect after a live connection gets the short grace window.
+    const reconnectAfterLive = this.hasEverConnected && this.reconnecting;
+    if (this.lastError && !reconnectAfterLive) {
+      // Nothing is coming: the boot attempt already failed. Fail now instead of
+      // parking the request for the budget.
+      throw new Error(this.lastError);
+    }
+
+    const waiter = this.enqueueWaiter();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        waiter.promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("CDP connection timeout")),
+            reconnectAfterLive ? graceSecondsMs : COMMAND_TIMEOUT,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      waiter.cancel();
+    }
   }
 
   /** Gracefully close the CDP connection. Stops auto-reconnect. */
@@ -694,6 +826,10 @@ export class CdpConnection {
     });
 
     ws.on("close", () => {
+      // A socket that has already been replaced (reconnect raced the close) must
+      // not tear down the newer connection's state or schedule another retry.
+      if (ws !== this.socket) return;
+
       this._connected = false;
       this.socket = null;
       this.lastError = "CDP WebSocket closed unexpectedly";

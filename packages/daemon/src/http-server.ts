@@ -222,16 +222,10 @@ export class HttpServer {
         try {
           await this.cdp.waitForCommandWindow();
         } catch {
-          const cdpTarget = `${this.cdp.host}:${this.cdp.port}`;
-          const reason = this.cdp.lastError ? `, reason: ${this.cdp.lastError}` : "";
-          const attempts = this.cdp.reconnectAttempts;
-          const hint = this.cdp.reconnecting
-            ? `Chrome restart detected; the daemon keeps reconnecting (attempt ${attempts}). ` +
-              "Retry in a moment, or check 'bb-browser daemon status'."
-            : "Make sure Chrome is running. Try: bb-browser daemon shutdown && bb-browser tab list";
+          const { context, hint } = this.cdp.describeUnavailable();
           this.sendJson(res, 503, {
             error: {
-              message: `Chrome not connected (CDP at ${cdpTarget}${reason})`,
+              message: `Chrome not connected (CDP at ${context})`,
               hint,
             },
           });
