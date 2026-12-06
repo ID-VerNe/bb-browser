@@ -38,6 +38,8 @@ class FakeCdp {
   };
   /** Simulates Browser.setWindowBounds being rejected. */
   failRestore = false;
+  /** Simulates Target.activateTarget failing (target died mid-command). */
+  failActivate = false;
 
   /** Token of the most recently armed probe (echoed back on read). */
   lastProbeToken: string | null = null;
@@ -102,6 +104,9 @@ class FakeCdp {
     if (method === "Browser.setWindowBounds") {
       this.restoredBounds.push(params as Record<string, unknown>);
       if (this.failRestore) throw new Error("Browser.setWindowBounds rejected");
+    }
+    if (method === "Target.activateTarget" && this.failActivate) {
+      throw new Error("Target.activateTarget failed");
     }
     return {} as T;
   }
@@ -622,6 +627,20 @@ describe("dispatchRequest tab_select", () => {
     // The switch happened; only the position fix did not.
     assert.equal(response.result?.windowRestored, false);
     assert.equal(cdp.restoredBounds.length, 1);
+  });
+
+  it("puts the position back even when activation fails, and surfaces the error", async () => {
+    const { cdp, shortId } = twoTabs();
+    cdp.failActivate = true;
+
+    // Activation is not wrapped in a swallow: the caller must learn the switch
+    // did not happen. The finally block still restores the window.
+    await assert.rejects(
+      dispatchRequest(cdp, { method: "tab_select", tabId: shortId } satisfies Request),
+      /Target\.activateTarget failed/,
+    );
+    assert.equal(cdp.restoredBounds.length, 1);
+    assert.equal(activateCalls(cdp).length, 1);
   });
 
   it("fails without activating when no tab is named", async () => {    const { cdp } = twoTabs();

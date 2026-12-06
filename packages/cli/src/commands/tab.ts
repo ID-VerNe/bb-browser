@@ -44,7 +44,9 @@ export function parseTabSubcommand(
     return { action: "tab_select", tab };
   }
 
-  throw new Error(`未知的 tab 子命令: ${args[0]}。支持: list, new, select`);
+  throw new Error(
+    `未知的 tab 子命令: ${args[0]}。支持: list, new, select（想切换标签页？用 bb-browser tab select <ref>）`
+  );
 }
 
 function formatTabList(tabs: TabInfo[], activeIndex: number): string {
@@ -99,7 +101,9 @@ export async function tabCommand(
           const title = response.result?.title || "(无标题)";
           console.log(`已切换到 [${shortId}] ${url} - ${title}`);
           if (response.result?.windowRestored === false) {
-            console.error("提示：窗口位置未能还原（Browser.getWindowForTarget 不可用），窗口可能停在主屏。");
+            console.error(
+              "提示：窗口位置未能还原（读不到窗口信息或 Browser.setWindowBounds 被拒），窗口可能停在主屏。"
+            );
           }
           break;
         }

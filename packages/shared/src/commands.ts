@@ -417,6 +417,12 @@ export const COMMANDS: CommandDef[] = [
 /**
  * Convert ParamDef record to JSON Schema string for Hub registration.
  * The `tab` param is excluded — Hub handles tab routing separately.
+ *
+ * This applies to every command, including the ones whose only parameter is
+ * `tab` (`back`, `reload`, `tab_select`, ...): those register an empty schema
+ * today and callers still pass `tab`, which `additionalProperties: true` allows
+ * and `hub-bridge` maps to `Request.tabId`. Changing it for one command would
+ * make the registry inconsistent, so the gap is tracked separately.
  */
 export function commandToJsonSchema(cmd: CommandDef): string {
   const properties: Record<string, Record<string, unknown>> = {};

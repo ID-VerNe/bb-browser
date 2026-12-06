@@ -54,4 +54,10 @@ describe("parseTabSubcommand", () => {
   it("rejects unknown subcommands and lists the supported ones", () => {
     assert.throws(() => parseTabSubcommand(["nope"]), /list, new, select/);
   });
+
+  it("points the pre-refactor `tab <n>` form at select", () => {
+    // Users (and upstream #71) still type `bb-browser tab 3`, which used to
+    // mean "switch to tab index 3".
+    assert.throws(() => parseTabSubcommand(["3"]), /tab select <ref>/);
+  });
 });
