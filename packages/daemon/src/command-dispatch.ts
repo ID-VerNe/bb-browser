@@ -692,49 +692,145 @@ async function insertTextIntoNode(
     { backendNodeId },
   );
 
-  await cdp.sessionCommand(targetId, "Runtime.callFunctionOn", {
+  const focusCall = await cdp.sessionCommand<{
+    result: { value?: { focused?: boolean; tag?: string } };
+  }>(targetId, "Runtime.callFunctionOn", {
     objectId: resolved.object.objectId,
     functionDeclaration: `function(clearFirst) {
-      if (typeof this.scrollIntoView === 'function') {
-        this.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
-      }
-      if (typeof this.focus === 'function') this.focus();
-      if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
-        if (clearFirst) {
-          this.value = '';
-          this.dispatchEvent(new Event('input', { bubbles: true }));
+      const describe = (el) => {
+        if (!el) return 'unknown';
+        const tag = String(el.tagName || el.nodeName || 'unknown').toUpperCase();
+        const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
+        return tag + (role ? '[role=' + role + ']' : '');
+      };
+      // Tag-name checks, not instanceof: nodes inside an iframe have a
+      // different realm's constructors, so the instanceof check is false
+      // there (confirmed in the #172 browser tests). Treating a frame input as
+      // unfocusable would regress fill/type across frames.
+      const tagName = (el) => String(el?.tagName || el?.nodeName || '').toLowerCase();
+      const hasAttribute = (el, name) =>
+        typeof el?.hasAttribute === 'function' && el.hasAttribute(name);
+      const isTextInput = (el) =>
+        tagName(el) === 'input' && String(el.type || '').toLowerCase() !== 'hidden';
+      const isEditable = (el) =>
+        isTextInput(el) ||
+        tagName(el) === 'textarea' ||
+        tagName(el) === 'select' ||
+        el?.isContentEditable === true;
+      const isFocusable = (el) =>
+        isEditable(el) ||
+        (tagName(el) === 'a' && hasAttribute(el, 'href')) ||
+        tagName(el) === 'button' ||
+        hasAttribute(el, 'tabindex');
+      // React-Select exposes role=combobox on a non-focusable wrapper; its real
+      // <input> lives inside, sometimes behind a shadow root.
+      const findEditable = (root, depth) => {
+        if (!root || depth > 3) return null;
+        const selector = 'input:not([type=hidden]), textarea, [contenteditable="true"]';
+        if (typeof root.querySelector === 'function') {
+          const direct = root.querySelector(selector);
+          if (direct) return direct;
         }
-        if (typeof this.setSelectionRange === 'function') {
-          const end = this.value.length;
-          this.setSelectionRange(end, end);
+        if (root.shadowRoot) {
+          const shadowMatch = findEditable(root.shadowRoot, depth + 1);
+          if (shadowMatch) return shadowMatch;
         }
-        return true;
+        if (typeof root.querySelectorAll === 'function') {
+          for (const host of root.querySelectorAll('*')) {
+            if (!host.shadowRoot) continue;
+            const nested = findEditable(host.shadowRoot, depth + 1);
+            if (nested) return nested;
+          }
+        }
+        return null;
+      };
+
+      let target = this;
+      if (!isFocusable(target)) {
+        const inner = findEditable(target, 0);
+        if (!inner) return { focused: false, tag: describe(this) };
+        target = inner;
       }
-      if (this instanceof HTMLElement && this.isContentEditable) {
+
+      if (typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+      }
+      if (typeof target.focus === 'function') target.focus();
+      const rootNode = typeof target.getRootNode === 'function' ? target.getRootNode() : document;
+      const active = (rootNode && rootNode.activeElement) || document.activeElement;
+      if (active !== target) return { focused: false, tag: describe(this) };
+
+      if (isTextInput(target) || tagName(target) === 'textarea') {
         if (clearFirst) {
-          this.textContent = '';
-          this.dispatchEvent(new Event('input', { bubbles: true }));
+          target.value = '';
+          target.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (typeof target.setSelectionRange === 'function') {
+          const end = target.value.length;
+          target.setSelectionRange(end, end);
+        }
+      } else if (target.isContentEditable === true) {
+        if (clearFirst) {
+          target.textContent = '';
+          target.dispatchEvent(new Event('input', { bubbles: true }));
         }
         const selection = window.getSelection();
         if (selection) {
           const range = document.createRange();
-          range.selectNodeContents(this);
+          range.selectNodeContents(target);
           range.collapse(false);
           selection.removeAllRanges();
           selection.addRange(range);
         }
-        return true;
       }
-      return false;
+      return { focused: true };
     }`,
     arguments: [{ value: clearFirst }],
     returnByValue: true,
   });
 
+  const focusResult = focusCall.result?.value;
+  if (!focusResult?.focused) {
+    const tag = focusResult?.tag ?? "element";
+    throw new Error(
+      `Element is not focusable; target=${tag}. Use the inner input ref or a click first.`,
+    );
+  }
+
   if (text) {
-    await cdp.sessionCommand(targetId, "DOM.focus", { backendNodeId });
     await cdp.sessionCommand(targetId, "Input.insertText", { text });
   }
+}
+
+function keyEventDetails(key: string): { code: string; windowsVirtualKeyCode: number } {
+  const named: Record<string, [string, number]> = {
+    Enter: ["Enter", 13],
+    Tab: ["Tab", 9],
+    Escape: ["Escape", 27],
+    Esc: ["Escape", 27],
+    Backspace: ["Backspace", 8],
+    Delete: ["Delete", 46],
+    ArrowUp: ["ArrowUp", 38],
+    ArrowDown: ["ArrowDown", 40],
+    ArrowLeft: ["ArrowLeft", 37],
+    ArrowRight: ["ArrowRight", 39],
+    Home: ["Home", 36],
+    End: ["End", 35],
+    PageUp: ["PageUp", 33],
+    PageDown: ["PageDown", 34],
+    " ": ["Space", 32],
+    Space: ["Space", 32],
+  };
+  const special = named[key];
+  if (special) return { code: special[0], windowsVirtualKeyCode: special[1] };
+  if (/^[0-9]$/.test(key)) {
+    return { code: `Digit${key}`, windowsVirtualKeyCode: key.charCodeAt(0) };
+  }
+  if (/^[a-zA-Z]$/.test(key)) {
+    const upper = key.toUpperCase();
+    return { code: `Key${upper}`, windowsVirtualKeyCode: upper.charCodeAt(0) };
+  }
+  return { code: key, windowsVirtualKeyCode: 0 };
 }
 
 async function getAttributeValue(
@@ -1383,16 +1479,20 @@ export async function dispatchRequest(
       // events; keep the renderer active without raising the window.
       await ensureSoftFocus(cdp, target.id);
       const seq = tab.recordAction({ action: 'press', key: request.key });
+      const { code, windowsVirtualKeyCode } = keyEventDetails(request.key);
       await cdp.sessionCommand(target.id, "Input.dispatchKeyEvent", {
-        type: "keyDown", key: request.key,
+        type: "keyDown", key: request.key, code,
+        windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode,
       });
       if (request.key.length === 1) {
         await cdp.sessionCommand(target.id, "Input.dispatchKeyEvent", {
-          type: "char", text: request.key, key: request.key,
+          type: "char", text: request.key, key: request.key, code,
+          windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode,
         });
       }
       await cdp.sessionCommand(target.id, "Input.dispatchKeyEvent", {
-        type: "keyUp", key: request.key,
+        type: "keyUp", key: request.key, code,
+        windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode,
       });
       return ok({ tab: shortId, seq });
     }

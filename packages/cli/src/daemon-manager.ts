@@ -130,6 +130,28 @@ export async function isDaemonAnswered(host: string, port: number): Promise<bool
   }
 }
 
+/** Minimal `/status` shape needed to decide whether a daemon is reusable. */
+export interface ReusableDaemonStatus {
+  running?: boolean;
+  cdpConnected?: boolean;
+  /** Chrome briefly went away and the daemon is actively retrying (#180). */
+  cdpReconnecting?: boolean;
+  /** Informational: a daemon that never connected needs different advice. */
+  cdpEverConnected?: boolean;
+}
+
+/**
+ * A daemon that is temporarily disconnected but still reconnecting must not be
+ * killed: its in-memory TabState.refs would be lost, and the next `fill @n`
+ * would fail with "Unknown ref" until a new snapshot is taken.
+ */
+export function isReusableDaemonStatus(status: ReusableDaemonStatus): boolean {
+  return Boolean(
+    status.running &&
+    (status.cdpConnected !== false || status.cdpReconnecting === true),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -156,8 +178,8 @@ export async function ensureDaemon(): Promise<void> {
   if (daemonReady && cachedInfo) {
     // Quick re-check: is it still alive and CDP connected?
     try {
-      const status = await httpJson<{ running?: boolean; cdpConnected?: boolean }>("GET", "/status", cachedInfo, undefined, 2000);
-      if (status.running && status.cdpConnected !== false) {
+      const status = await httpJson<ReusableDaemonStatus>("GET", "/status", cachedInfo, undefined, 2000);
+      if (isReusableDaemonStatus(status)) {
         return;
       }
     } catch {}
@@ -197,13 +219,13 @@ export async function ensureDaemon(): Promise<void> {
   // If existing daemon is alive and healthy, reuse it
   if (info) {
     try {
-      const status = await httpJson<{ running?: boolean; cdpConnected?: boolean }>("GET", "/status", info, undefined, 2000);
-      if (status.running && status.cdpConnected !== false) {
+      const status = await httpJson<ReusableDaemonStatus>("GET", "/status", info, undefined, 2000);
+      if (isReusableDaemonStatus(status)) {
         cachedInfo = info;
         daemonReady = true;
         return;
       }
-      if (status.running && status.cdpConnected === false) {
+      if (status.running && status.cdpConnected === false && !status.cdpReconnecting) {
         await stopDaemon();
         info = null;
       }

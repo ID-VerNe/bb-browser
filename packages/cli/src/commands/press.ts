@@ -10,6 +10,45 @@ import { ensureDaemonRunning } from "../daemon-manager.js";
 export interface PressOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Boolean JS expression awaited before the key is sent. */
+  waitFor?: string;
+  timeoutMs?: number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
+}
+
+const POLL_INTERVAL_MS = 100;
+const DEFAULT_WAIT_TIMEOUT_MS = 5000;
+
+/**
+ * Poll a page predicate through the existing `eval` command.
+ *
+ * React-Select's Enter handler bails out when `focusedOption` is still unset,
+ * which is the normal state immediately after filling a query into an async
+ * combobox. No protocol change is needed: `eval` already runs with
+ * awaitPromise enabled on the daemon side, so the expression may be async.
+ */
+async function waitForPredicate(
+  expression: string,
+  timeoutMs: number,
+  tabId: PressOptions["tabId"],
+  send: (request: Request) => Promise<Response>,
+): Promise<void> {
+  // Wrap in an async IIFE so a promise expression is awaited rather than
+  // coerced to a truthy Promise object.
+  const script = `(async () => !!(await (${expression})))()`;
+  const deadline = Date.now() + timeoutMs;
+
+  for (;;) {
+    const response = await send({ method: "eval", script, tabId });
+    if (response.error) throw new Error(`--wait-for failed: ${response.error.message}`);
+    if (response.result?.result === true) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${expression}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+  }
 }
 
 function parseKey(keyString: string): { key: string; modifiers: string[] } {
@@ -33,10 +72,20 @@ export async function pressCommand(
 ): Promise<void> {
   if (!keyString) throw new Error("缺少 key 参数");
 
-  await ensureDaemonRunning();
+  const send = options.send ?? sendCommand;
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const { key, modifiers } = parseKey(keyString);
   if (!key) throw new Error("无效的按键格式");
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`--timeout must be a positive number of milliseconds, got ${options.timeoutMs}`);
+  }
+  if (options.waitFor) {
+    await waitForPredicate(options.waitFor, timeoutMs, options.tabId, send);
+  }
 
   const request: Request = {
     method: "press",
@@ -45,7 +94,7 @@ export async function pressCommand(
     tabId: options.tabId,
   };
 
-  const response: Response = await sendCommand(request);
+  const response: Response = await send(request);
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
