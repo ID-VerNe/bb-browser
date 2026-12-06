@@ -21,7 +21,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
-import { findPortOccupant, isPortInUse } from "../daemon-manager.js";
+import { findPortOccupant, isDaemonAnswered, isPortInUse } from "../daemon-manager.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -483,6 +483,64 @@ describe("port conflict pre-check (#217 variant)", () => {
       assert.equal(await isPortInUse("127.0.0.1", port), true, "held port should report in use");
     } finally {
       holder.close();
+    }
+  });
+
+  it("isDaemonAnswered tells our own daemon apart from a foreign port holder", async () => {
+    // A foreign holder (plain HTTP, 404) must not be mistaken for a daemon —
+    // that is the Windows iphlpsvc case that should fall back, not fail.
+    const foreign = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+    const port: number = await new Promise((resolve, reject) => {
+      foreign.once("error", reject);
+      foreign.listen(0, "127.0.0.1", () => resolve((foreign.address() as net.AddressInfo).port));
+    });
+    try {
+      assert.equal(await isDaemonAnswered("127.0.0.1", port), false, "404 holder is not a daemon");
+    } finally {
+      foreign.close();
+    }
+
+    // A 401 is only ours when the body matches — an unrelated 401 is not.
+    const fake401 = http.createServer((_req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "nope" }));
+    });
+    const port3: number = await new Promise((resolve, reject) => {
+      fake401.once("error", reject);
+      fake401.listen(0, "127.0.0.1", () => resolve((fake401.address() as net.AddressInfo).port));
+    });
+    try {
+      assert.equal(await isDaemonAnswered("127.0.0.1", port3), false, "unrelated 401 is not a daemon");
+    } finally {
+      fake401.close();
+    }
+
+    const daemonish = http.createServer((_req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Unauthorized" }));
+    });
+    const port2: number = await new Promise((resolve, reject) => {
+      daemonish.once("error", reject);
+      daemonish.listen(0, "127.0.0.1", () => resolve((daemonish.address() as net.AddressInfo).port));
+    });
+    try {
+      assert.equal(await isDaemonAnswered("127.0.0.1", port2), true, "401 with the daemon body owns the port");
+    } finally {
+      daemonish.close();
+    }
+
+    const tokenless = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ running: true, tabs: [] }));
+    });
+    const port4: number = await new Promise((resolve, reject) => {
+      tokenless.once("error", reject);
+      tokenless.listen(0, "127.0.0.1", () => resolve((tokenless.address() as net.AddressInfo).port));
+    });
+    try {
+      assert.equal(await isDaemonAnswered("127.0.0.1", port4), true, "200 running:true is a tokenless daemon");
+    } finally {
+      tokenless.close();
     }
   });
 
