@@ -26,14 +26,21 @@ export interface CommandDef {
   group: "navigate" | "observe" | "interact" | "tab" | "frame" | "site" | "debug";
   /** One-line description */
   description: string;
-  /** Whether --tab is required (CLI enforcement) */
+  /**
+   * Declared tab requirement. Metadata only: the CLI enforces --tab through
+   * its own TAB_REQUIRED_COMMANDS set (packages/cli/src/index.ts) and through
+   * positional parsing (packages/cli/src/commands/tab.ts), not through this
+   * field. `requiresTab` is currently asserted only in upload.test.ts.
+   */
   requiresTab: boolean;
   /**
    * The command's operand *is* the tab (`tab_select`), rather than "where to
-   * run this". Published as `required` so a caller that omits it gets a schema
-   * error instead of a silent no-op — without a tab, `tab_select` resolves to
-   * the current tab and re-selects it. Every other command treats `tab` as a
-   * routing parameter (see commandToJsonSchema).
+   * run this". The daemon already rejects a missing tab explicitly
+   * ("Missing tab parameter", command-dispatch.ts), and the CLI requires a
+   * positional tab — publishing it as `required` makes that real contract
+   * discoverable to schema-driven callers. No runtime behaviour changes:
+   * hub-bridge does not validate schemas today. Every other command treats
+   * `tab` as a routing parameter (see commandToJsonSchema).
    */
   tabOperand?: boolean;
   /** Parameter definitions (tab is included where applicable) */
@@ -434,10 +441,13 @@ export const COMMANDS: CommandDef[] = [
  * tab) but never as `required`, because that would reject remote calls that
  * work today and are supposed to work tomorrow.
  *
- * `ParamDef.required` therefore remains the CLI's contract, enforced through
- * `CommandDef.requiresTab`; it does not reach the wire schema for `tab`. The
- * one command that opts out is `tab_select` (`tabOperand`), where the tab is
- * the operand rather than the routing target.
+ * `ParamDef.required` has exactly one consumer — this builder — so keeping it
+ * off `required` for routing tabs is purely a schema decision. Do not infer
+ * from it how the CLI behaves: the CLI has its own TAB_REQUIRED_COMMANDS set
+ * in packages/cli/src/index.ts, and `CommandDef.requiresTab` is currently
+ * only asserted in upload.test.ts. The one command that opts out is
+ * `tab_select` (`tabOperand`), where the tab is the operand rather than the
+ * routing target and the daemon refuses to run without one.
  *
  * Note that `filter`-style helpers that drop parameters are exactly how this
  * went wrong before: every declared parameter must show up in `properties`.

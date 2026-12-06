@@ -11,7 +11,8 @@
  * The fix publishes `tab` as a property while keeping it out of `required` for
  * routing commands, because absence is legal on the wire: `ensurePageTarget()`
  * falls back to the current target, then to the first page. `ParamDef.required`
- * is the CLI's contract (via `requiresTab`), not the wire contract.
+ * is consumed by this schema builder alone — it says nothing about how the
+ * CLI behaves (that has its own hard-coded command set in index.ts).
  *
  * Runs against the built package on purpose: the schema the Hub registers is
  * the built artifact, so a stale `dist` should fail here rather than ship.
@@ -50,9 +51,10 @@ describe("published command schemas", () => {
 
   it("does not require tab on commands that act on the current tab", () => {
     // `bb-browser reload` (no --tab) is a normal local call and a legal remote
-    // invoke; publishing required:["tab"] would reject it at the Hub while the
-    // daemon happily serves it. tab.required stays true in the declaration —
-    // that is the CLI's contract, enforced through requiresTab.
+    // invoke: the daemon falls back to the current tab and serves it. Publishing
+    // required:["tab"] would advertise a requirement that does not exist and
+    // would start rejecting such calls if the Hub ever validates schemas. The
+    // declaration keeps tab.required: true; that flag only feeds this builder.
     for (const method of ["back", "forward", "reload", "close", "screenshot", "frame_main"]) {
       const schema = schemaOf(method);
       assert.ok(schema.properties.tab, `${method} should publish tab`);
@@ -61,8 +63,9 @@ describe("published command schemas", () => {
   });
 
   it("requires tab on tab_select, where the tab is the operand", () => {
-    // Without a tab it resolves to the current tab and re-selects it: a
-    // successful no-op. A schema error is the honest answer.
+    // The daemon already fails without a tab ("Missing tab parameter",
+    // command-dispatch.ts), and the CLI requires a positional one. The schema
+    // should say so too, even though hub-bridge does not validate it today.
     const schema = schemaOf("tab_select");
     assert.deepEqual(schema.required, ["tab"]);
     assert.match(schema.properties.tab.description, /tab/i);
