@@ -22,6 +22,13 @@ const POLL_INTERVAL_MS = 100;
 const DEFAULT_WAIT_TIMEOUT_MS = 5000;
 
 /**
+ * `setTimeout` takes a signed 32-bit delay; anything larger overflows and fires
+ * almost immediately (~1ms). A `--timeout` beyond this ceiling cannot be
+ * honoured, so it is rejected instead of silently degrading (#31).
+ */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
  * Poll a page predicate through the existing `eval` command.
  *
  * React-Select's Enter handler bails out when `focusedOption` is still unset,
@@ -103,6 +110,12 @@ export async function pressCommand(
   const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error(`--timeout must be a positive number of milliseconds, got ${options.timeoutMs}`);
+  }
+  if (timeoutMs > MAX_TIMER_MS) {
+    throw new Error(
+      `--timeout must be at most ${MAX_TIMER_MS}ms (~24.8 days), got ${timeoutMs}; ` +
+      "larger delays overflow setTimeout and fire immediately",
+    );
   }
   if (options.waitFor) {
     await waitForPredicate(options.waitFor, timeoutMs, options.tabId, send);

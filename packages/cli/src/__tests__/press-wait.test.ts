@@ -63,6 +63,7 @@ describe("press --wait-for", () => {
 
   it("fails with a readable error when the predicate never becomes true", async () => {
     const requests: Request[] = [];
+    const started = Date.now();
     await assert.rejects(
       pressCommand("Enter", {
         waitFor: "false",
@@ -73,6 +74,13 @@ describe("press --wait-for", () => {
       }),
       /Timed out after 120ms waiting for: false/,
     );
+    const elapsed = Date.now() - started;
+    // Timing, not just text: polling in a tight loop would also produce the
+    // right message, so the budget has to be observably spent. The upper bound
+    // is what keeps the poll sleep derived from the remaining budget: a fixed
+    // 100ms sleep overshoots a 120ms budget by a full extra interval (~200ms).
+    assert.ok(elapsed >= 110, `timed out after ${elapsed}ms; the 120ms budget was not spent`);
+    assert.ok(elapsed < 180, `timed out after ${elapsed}ms; overshoot of the 120ms budget is too large`);
     assert.equal(requests.some(r => r.method === "press"), false, "no key may be sent on timeout");
   });
 
@@ -96,8 +104,28 @@ describe("press --wait-for", () => {
       /Timed out after 50ms/,
     );
     const elapsed = Date.now() - started;
-    assert.ok(elapsed < 150, `--timeout 50 took ${elapsed}ms; the eval request must be raced, not awaited`);
+    // Two implementations are distinguishable here: racing the request finishes
+    // at the 50ms budget, awaiting it finishes at the fake's 200ms. 90ms sits
+    // between them with ~40ms of scheduler slack on either side.
+    assert.ok(elapsed < 90, `--timeout 50 took ${elapsed}ms; the eval request must be raced, not awaited`);
     assert.equal(requests.some(r => r.method === "press"), false);
+  });
+
+  it("rejects a timeout past the setTimeout ceiling instead of overflowing", async () => {
+    // 3e9 exceeds 2^31-1; passing it through made setTimeout fire in ~1ms while
+    // the error claimed the full budget had elapsed (#31).
+    const requests: Request[] = [];
+    await assert.rejects(
+      pressCommand("Enter", {
+        waitFor: "true",
+        timeoutMs: 3_000_000_000,
+        json: true,
+        ensure: noEnsure,
+        send: recordingSender([{ result: true }], requests),
+      }),
+      /--timeout must be at most 2147483647ms/,
+    );
+    assert.deepEqual(requests, [], "an invalid timeout must not reach the daemon");
   });
 
   it("surfaces an eval failure instead of pressing blindly", async () => {
