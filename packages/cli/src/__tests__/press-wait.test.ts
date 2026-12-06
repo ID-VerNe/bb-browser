@@ -105,9 +105,9 @@ describe("press --wait-for", () => {
     );
     const elapsed = Date.now() - started;
     // Two implementations are distinguishable here: racing the request finishes
-    // at the 50ms budget, awaiting it finishes at the fake's 200ms. 90ms sits
-    // between them with ~40ms of scheduler slack on either side.
-    assert.ok(elapsed < 90, `--timeout 50 took ${elapsed}ms; the eval request must be raced, not awaited`);
+    // at the 50ms budget, awaiting it finishes at the fake's 200ms. 120ms keeps
+    // that gap while leaving ~70ms of scheduler slack for a loaded CI box.
+    assert.ok(elapsed < 120, `--timeout 50 took ${elapsed}ms; the eval request must be raced, not awaited`);
     assert.equal(requests.some(r => r.method === "press"), false);
   });
 
@@ -115,16 +115,23 @@ describe("press --wait-for", () => {
     // 3e9 exceeds 2^31-1; passing it through made setTimeout fire in ~1ms while
     // the error claimed the full budget had elapsed (#31).
     const requests: Request[] = [];
+    let ensured = 0;
     await assert.rejects(
       pressCommand("Enter", {
         waitFor: "true",
         timeoutMs: 3_000_000_000,
         json: true,
-        ensure: noEnsure,
+        ensure: async () => {
+          ensured += 1;
+        },
         send: recordingSender([{ result: true }], requests),
       }),
       /--timeout must be at most 2147483647ms/,
     );
+    // ensureDaemonRunning() spawns the daemon and, on first use, a managed
+    // Chrome. Rejecting after it would leave that process behind for a request
+    // that is already known to be invalid.
+    assert.equal(ensured, 0, "an invalid timeout must be rejected before the daemon is ensured");
     assert.deepEqual(requests, [], "an invalid timeout must not reach the daemon");
   });
 

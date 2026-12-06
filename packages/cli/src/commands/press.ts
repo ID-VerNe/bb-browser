@@ -100,10 +100,6 @@ export async function pressCommand(
 ): Promise<void> {
   if (!keyString) throw new Error("缺少 key 参数");
 
-  const send = options.send ?? sendCommand;
-  const ensure = options.ensure ?? ensureDaemonRunning;
-  await ensure();
-
   const { key, modifiers } = parseKey(keyString);
   if (!key) throw new Error("无效的按键格式");
 
@@ -117,6 +113,13 @@ export async function pressCommand(
       "larger delays overflow setTimeout and fire immediately",
     );
   }
+
+  // Every argument is validated before this point: a request that can never
+  // run must not spawn a daemon (and, on first use, a managed Chrome).
+  const send = options.send ?? sendCommand;
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
+
   if (options.waitFor) {
     await waitForPredicate(options.waitFor, timeoutMs, options.tabId, send);
   }
