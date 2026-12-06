@@ -39,15 +39,36 @@ async function waitForPredicate(
   // coerced to a truthy Promise object.
   const script = `(async () => !!(await (${expression})))()`;
   const deadline = Date.now() + timeoutMs;
+  const timeoutError = () => new Error(`Timed out after ${timeoutMs}ms waiting for: ${expression}`);
 
   for (;;) {
-    const response = await send({ method: "eval", script, tabId });
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw timeoutError();
+
+    // The eval request has the daemon's own 30s budget, so awaiting it
+    // directly would let a hung page overrun --timeout. Race it against what
+    // is left of the wall-clock budget instead.
+    const request = send({ method: "eval", script, tabId });
+    // The losing promise must not surface as an unhandled rejection when the
+    // timeout wins; its result is irrelevant by then.
+    request.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const response = await Promise.race([
+      request,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timeoutError()), remaining);
+      }),
+    ]).finally(() => clearTimeout(timer));
+
     if (response.error) throw new Error(`--wait-for failed: ${response.error.message}`);
-    if (response.result?.result === true) return;
-    if (Date.now() >= deadline) {
-      throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${expression}`);
+    if (response.result?.result === true) {
+      // The predicate may have resolved at the very edge of the budget; do not
+      // send the key after the caller's wall-clock allowance has expired.
+      if (Date.now() >= deadline) throw timeoutError();
+      return;
     }
-    await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+    if (Date.now() >= deadline) throw timeoutError();
+    await new Promise(resolve => setTimeout(resolve, Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - Date.now()))));
   }
 }
 

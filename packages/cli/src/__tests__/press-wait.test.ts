@@ -76,6 +76,30 @@ describe("press --wait-for", () => {
     assert.equal(requests.some(r => r.method === "press"), false, "no key may be sent on timeout");
   });
 
+  it("bounds a slow eval request by the wall-clock budget", async () => {
+    // The daemon gives an eval up to 30s. Awaiting it unchecked means
+    // --timeout 50 can block for seconds and still press afterwards.
+    const requests: Request[] = [];
+    const started = Date.now();
+    await assert.rejects(
+      pressCommand("Enter", {
+        waitFor: "true",
+        timeoutMs: 50,
+        json: true,
+        ensure: noEnsure,
+        send: async (request: Request) => {
+          requests.push(request);
+          await new Promise(resolve => setTimeout(resolve, 200));
+          return { result: { result: true } };
+        },
+      }),
+      /Timed out after 50ms/,
+    );
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 150, `--timeout 50 took ${elapsed}ms; the eval request must be raced, not awaited`);
+    assert.equal(requests.some(r => r.method === "press"), false);
+  });
+
   it("surfaces an eval failure instead of pressing blindly", async () => {
     const requests: Request[] = [];
     await assert.rejects(
