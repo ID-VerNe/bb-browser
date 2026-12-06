@@ -231,7 +231,7 @@ const STEALTH_SCRIPT = `
  */
 const CONNECT_ATTEMPT_TIMEOUT_MS = 5000;
 
-function fetchJson(url: string): Promise<unknown> {
+function fetchJson(url: string, timeoutMs: number = CONNECT_ATTEMPT_TIMEOUT_MS): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const req = httpRequest(url, { method: "GET" }, (res) => {
       const chunks: Buffer[] = [];
@@ -250,17 +250,17 @@ function fetchJson(url: string): Promise<unknown> {
       });
     });
     // Server accepted the connection but never finished responding.
-    req.setTimeout(CONNECT_ATTEMPT_TIMEOUT_MS, () => {
-      req.destroy(new Error(`Timed out after ${CONNECT_ATTEMPT_TIMEOUT_MS}ms talking to ${url}`));
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`Timed out after ${timeoutMs}ms talking to ${url}`));
     });
     req.on("error", reject);
     req.end();
   });
 }
 
-function connectWebSocket(url: string): Promise<WebSocket> {
+function connectWebSocket(url: string, timeoutMs: number = CONNECT_ATTEMPT_TIMEOUT_MS): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, { handshakeTimeout: CONNECT_ATTEMPT_TIMEOUT_MS });
+    const ws = new WebSocket(url, { handshakeTimeout: timeoutMs });
     ws.once("open", () => resolve(ws));
     ws.once("error", reject);
   });
@@ -311,6 +311,12 @@ export interface CdpConnectionOptions {
   autoReconnect?: boolean;
   /** Backoff schedule; injectable so tests do not sleep for 5s. */
   reconnectDelaysMs?: readonly number[];
+  /**
+   * Bound on one transport step (HTTP discovery, WebSocket handshake) in ms.
+   * The whole attempt gets 3x this. Injectable so a test can watch a hung
+   * handshake fail without waiting five real seconds.
+   */
+  connectAttemptTimeoutMs?: number;
 }
 
 export class CdpConnection {
@@ -358,6 +364,12 @@ export class CdpConnection {
   /** Resolvers for commands queued before CDP is ready. */
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
+  /** Bumped per attempt; a stale attempt must not touch connection state. */
+  private attemptSeq = 0;
+
+  /** Bound on one transport step; see CONNECT_ATTEMPT_TIMEOUT_MS. */
+  private readonly connectAttemptTimeoutMs: number;
+
   constructor(
     host: string,
     port: number,
@@ -371,6 +383,7 @@ export class CdpConnection {
     this.tabManager = tabManager;
     this.autoReconnect = options.autoReconnect ?? true;
     this.reconnectDelays = options.reconnectDelaysMs ?? CDP_RECONNECT_DELAYS_MS;
+    this.connectAttemptTimeoutMs = options.connectAttemptTimeoutMs ?? CONNECT_ATTEMPT_TIMEOUT_MS;
   }
 
   get connected(): boolean {
@@ -422,6 +435,23 @@ export class CdpConnection {
     return this.attemptsSinceConnect;
   }
 
+  /**
+   * Requests waiting for CDP. Exposed for diagnostics and tests: a request that
+   * gives up on its budget must not leave an entry here for the next connect to
+   * resolve.
+   */
+  get waitingRequests(): number {
+    return this.readyWaiters.length;
+  }
+
+  /**
+   * CDP commands sent but not yet answered. Diagnostics only: an abandoned
+   * connect attempt must leave none of them behind.
+   */
+  get inFlightCommands(): number {
+    return this.pending.size;
+  }
+
   // ---------------------------------------------------------------------------
   // Connection lifecycle
   // ---------------------------------------------------------------------------
@@ -465,6 +495,36 @@ export class CdpConnection {
   }
 
   /**
+   * Drop the current socket and everything scoped to it.
+   *
+   * Shared by the close handler and a failed/timed-out attempt: both have to
+   * leave the same state behind. Nulling `this.socket` first is deliberate — the
+   * close handler's identity guard then ignores the close event this produces,
+   * so the work happens exactly once.
+   */
+  private teardownSocket(): void {
+    const socket = this.socket;
+    this.socket = null;
+    this._connected = false;
+
+    for (const p of this.pending.values()) {
+      p.reject(new Error("CDP connection closed"));
+    }
+    this.pending.clear();
+
+    // Sessions died with the socket, and target ids change when Chrome comes
+    // back; drop the maps instead of letting them leak into the next
+    // connection's bookkeeping.
+    this.sessions.clear();
+    this.attachedTargets.clear();
+    this.currentTargetId = undefined;
+
+    try {
+      socket?.close();
+    } catch {}
+  }
+
+  /**
    * One connect attempt, bounded end to end.
    *
    * The individual transport steps have their own timeouts, but the discovery
@@ -472,31 +532,38 @@ export class CdpConnection {
    * WebSocket and then stops answering would leave the attempt pending forever.
    * `connectionPromise` would never settle, no retry would ever be scheduled,
    * and the daemon would keep reporting "reconnecting" while nothing retries.
-   * On timeout the half-initialised socket is dropped (see the identity guard in
-   * the close handler) so the next attempt starts clean.
+   *
+   * A timed-out attempt is *abandoned*, not cancelled: `Promise.race` cannot stop
+   * doConnect(). Bumping the attempt id makes every later step of that attempt
+   * notice it is stale and bail out, instead of resurrecting a connection nobody
+   * is waiting for and leaking its pending commands.
    */
   private async attemptConnect(): Promise<void> {
+    const attemptId = ++this.attemptSeq;
+    const budget = this.connectAttemptTimeoutMs * 3;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        this.doConnect(),
+        this.doConnect(attemptId),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(`CDP connect attempt timed out after ${CONNECT_ATTEMPT_TIMEOUT_MS * 3}ms`)),
-            CONNECT_ATTEMPT_TIMEOUT_MS * 3,
-          );
+          timer = setTimeout(() => {
+            this.attemptSeq += 1; // abandon the in-flight attempt
+            reject(new Error(`CDP connect attempt timed out after ${budget}ms`));
+          }, budget);
         }),
       ]);
     } catch (error) {
-      const halfOpen = this.socket;
-      this.socket = null;
-      this._connected = false;
-      try {
-        halfOpen?.close();
-      } catch {}
+      this.teardownSocket();
       throw error;
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Guard for an in-flight attempt that may have been abandoned. */
+  private assertAttemptActive(attemptId: number): void {
+    if (attemptId !== this.attemptSeq) {
+      throw new Error("CDP connect attempt was abandoned");
     }
   }
 
@@ -542,11 +609,12 @@ export class CdpConnection {
     this.reconnectTimer.unref?.();
   }
 
-  private async doConnect(): Promise<void> {
+  private async doConnect(attemptId: number): Promise<void> {
     let wsUrl = this.browserWebSocketUrl;
     if (!wsUrl) {
       const versionData = (await fetchJson(
         `http://${this.host}:${this.port}/json/version`,
+        this.connectAttemptTimeoutMs,
       )) as JsonObject;
       wsUrl = versionData.webSocketDebuggerUrl as string | undefined;
     }
@@ -554,16 +622,19 @@ export class CdpConnection {
       throw new Error("CDP endpoint missing webSocketDebuggerUrl");
     }
 
-    const ws = await connectWebSocket(wsUrl);
+    const ws = await connectWebSocket(wsUrl, this.connectAttemptTimeoutMs);
+    this.assertAttemptActive(attemptId);
     this.socket = ws;
     this._connected = true;
     this.setupListeners(ws);
 
     // Discover + auto-attach existing page targets
     await this.browserCommand("Target.setDiscoverTargets", { discover: true });
+    this.assertAttemptActive(attemptId);
     const result = await this.browserCommand<{
       targetInfos: Array<{ targetId: string; type: string; title: string; url: string }>;
     }>("Target.getTargets");
+    this.assertAttemptActive(attemptId);
 
     const pages = (result.targetInfos || []).filter((t) => t.type === "page");
     for (const page of pages) {
@@ -828,22 +899,12 @@ export class CdpConnection {
     ws.on("close", () => {
       // A socket that has already been replaced (reconnect raced the close) must
       // not tear down the newer connection's state or schedule another retry.
+      // teardownSocket() nulls this.socket before closing, so the close it causes
+      // also lands here and is ignored.
       if (ws !== this.socket) return;
 
-      this._connected = false;
-      this.socket = null;
       this.lastError = "CDP WebSocket closed unexpectedly";
-      for (const p of this.pending.values()) {
-        p.reject(new Error("CDP connection closed"));
-      }
-      this.pending.clear();
-
-      // Sessions died with the socket, and target ids change when Chrome comes
-      // back; drop the maps instead of letting them leak into the next
-      // connection's bookkeeping.
-      this.sessions.clear();
-      this.attachedTargets.clear();
-      this.currentTargetId = undefined;
+      this.teardownSocket();
 
       if (this.stopped) {
         this.rejectWaiters(this.lastError);

@@ -273,6 +273,10 @@ export class HttpServer {
       cdpReconnecting: this.cdp.reconnecting,
       cdpReconnectAttempts: this.cdp.reconnectAttempts,
       lastCdpError: this.cdp.lastError,
+      // Distinguishes "Chrome restarted under us" from "never got in": the
+      // daemon's own 503 hint already makes that call, and the CLI would
+      // otherwise contradict it.
+      cdpEverConnected: this.cdp.everConnected,
       cdpHost: this.cdpHost,
       cdpPort: this.cdpPort,
       uptime: this.uptime,

@@ -34,7 +34,11 @@ interface FakeCdp {
   close(): Promise<void>;
 }
 
-async function startFakeCdp(port: number, targets: TargetInfo[]): Promise<FakeCdp> {
+async function startFakeCdp(
+  port: number,
+  targets: TargetInfo[],
+  options: { ignoreCommands?: boolean } = {},
+): Promise<FakeCdp> {
   let targetInfos = targets;
   const sockets = new Set<any>();
 
@@ -57,6 +61,8 @@ async function startFakeCdp(port: number, targets: TargetInfo[]): Promise<FakeCd
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
     socket.on("message", (raw: any) => {
+      // Wedged Chrome: the handshake completed, nothing is ever answered.
+      if (options.ignoreCommands) return;
       const message = JSON.parse(String(raw));
       // Echo sessionId: replies to session-scoped commands carry it, and the
       // connection routes flat-protocol messages by it.
@@ -99,6 +105,74 @@ async function startFakeCdp(port: number, targets: TargetInfo[]): Promise<FakeCd
       for (const socket of sockets) socket.terminate();
       sockets.clear();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    },
+  };
+}
+
+/** A server that accepts connections and never writes a byte. */
+async function startSilentServer(port: number): Promise<FakeCdp> {
+  const sockets = new Set<any>();
+  const httpServer: Server = createServer((_req, res) => {
+    // Accepted, and deliberately never answered.
+    res.shouldKeepAlive = true;
+  });
+  httpServer.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve, reject) => {
+    httpServer.on("error", reject);
+    httpServer.listen(port, "127.0.0.1", () => resolve());
+  });
+  return {
+    port,
+    setTargets() {},
+    killSockets() {
+      for (const socket of sockets) socket.destroy();
+    },
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    },
+  };
+}
+
+/** Answers /json/version, then accepts the upgrade and stays silent. */
+async function startHandshakeStall(port: number): Promise<FakeCdp> {
+  const sockets = new Set<any>();
+  const httpServer: Server = createServer((req, res) => {
+    if (req.url === "/json/version") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          Browser: "FakeChrome/0.0",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  // Accept the TCP connection behind an upgrade request and never answer the
+  // handshake: `ws` waits for the 101 until handshakeTimeout fires.
+  httpServer.on("upgrade", (req, socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve, reject) => {
+    httpServer.on("error", reject);
+    httpServer.listen(port, "127.0.0.1", () => resolve());
+  });
+  return {
+    port,
+    setTargets() {},
+    killSockets() {
+      for (const raw of sockets) raw.destroy();
+    },
+    async close() {
+      for (const raw of sockets) raw.destroy();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     },
   };
@@ -220,6 +294,93 @@ describe("CdpConnection auto-reconnect", () => {
     assert.match(cdp.lastError ?? "", /ECONNREFUSED|closed/);
 
     cdp.disconnect();
+  });
+
+  it("gives up on a discovery request that is accepted but never answered", async () => {
+    // Chrome right after a restart: the port is bound, the DevTools handler is
+    // not ready yet, so the socket is accepted and nothing comes back. Without a
+    // timeout the attempt would stay pending forever and no retry would ever be
+    // scheduled.
+    const port = PORT + 8;
+    const silent = track(await startSilentServer(port));
+    const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      reconnectDelaysMs: [20],
+      connectAttemptTimeoutMs: 80,
+    });
+    connections.push(cdp);
+
+    const started = Date.now();
+    // The transport-level timeout has to be the one that fires: if only the
+    // overall attempt budget caught this, the message would be the budget's.
+    await assert.rejects(cdp.connect(), /Timed out after 80ms talking to/);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 1500, `must not hang, waited ${elapsed}ms`);
+    assert.equal(cdp.connected, false);
+    await until(() => cdp.reconnectAttempts >= 1, "a retry to be scheduled after the timeout");
+    cdp.disconnect();
+    await silent.close();
+  });
+
+  it("gives up on a WebSocket handshake that never completes", async () => {
+    // The endpoint answers /json/version but accepts the upgrade and then says
+    // nothing: `ws` would wait forever without a handshake timeout.
+    const port = PORT + 9;
+    const halfOpen = track(await startHandshakeStall(port));
+    const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      reconnectDelaysMs: [20],
+      connectAttemptTimeoutMs: 80,
+    });
+    connections.push(cdp);
+
+    const started = Date.now();
+    // Same reasoning as above: the handshake timeout, not the attempt budget.
+    await assert.rejects(cdp.connect(), /Opening handshake has timed out|handshake/i);
+    assert.ok(Date.now() - started < 2000, "handshake must be bounded");
+    assert.equal(cdp.connected, false);
+
+    // The abandoned attempt must not have leaked a queued command: the retry
+    // reuses this connection, and only the state of the newest attempt counts.
+    await until(() => cdp.reconnectAttempts >= 1, "a retry to be scheduled after the timeout");
+    cdp.disconnect();
+    await halfOpen.close();
+  });
+
+  it("clears in-flight commands when a connect attempt is abandoned", async () => {
+    // Chrome that completes the WebSocket handshake and then ignores every CDP
+    // command. The attempt budget fires; the abandoned attempt must not leave the
+    // discovery commands queued forever — that used to leak one pending entry per
+    // attempt, unbounded, on a wedged daemon.
+    const port = PORT + 11;
+    const deaf = track(await startFakeCdp(port, [page("target-h")], { ignoreCommands: true }));
+    const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      reconnectDelaysMs: [20],
+      connectAttemptTimeoutMs: 80,
+    });
+    connections.push(cdp);
+
+    await assert.rejects(cdp.connect(), /timed out after 240ms/);
+    assert.equal(cdp.inFlightCommands, 0, "an abandoned attempt must not leave commands behind");
+    assert.equal(cdp.connected, false);
+    cdp.disconnect();
+    await deaf.close();
+  });
+
+  it("leaves no request waiting after a budget expires", async () => {
+    const port = PORT + 10;
+    const first = track(await startFakeCdp(port, [page("target-g")]));
+    const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      reconnectDelaysMs: [20],
+      connectAttemptTimeoutMs: 80,
+    });
+    connections.push(cdp);
+    await cdp.connect();
+    await first.close();
+    await until(() => cdp.reconnectAttempts >= 1, "a failed reconnect attempt");
+
+    await assert.rejects(cdp.waitForCommandWindow(80), /CDP connection timeout/);
+    // A timed-out request used to stay in readyWaiters forever, to be resolved by
+    // some later connect.
+    assert.equal(cdp.waitingRequests, 0);
   });
 
   it("does not reconnect after an explicit disconnect", async () => {
