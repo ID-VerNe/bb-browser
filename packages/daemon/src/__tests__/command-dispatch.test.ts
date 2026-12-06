@@ -296,6 +296,13 @@ describe("dispatchRequest input focus", () => {
     const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
 
     assert.equal(response.error, undefined);
+    // The probe has to be armed for the reading to mean anything: both
+    // assertions below also hold when no probe is installed at all.
+    assert.equal(
+      cdp.commands.filter((cmd) => String(cmd.params.expression ?? "").includes("__bbInputProbeGuard")).length,
+      2,
+      "the probe must be armed and read",
+    );
     assert.equal(presses(cdp).length, 1, "a landed press must not be replayed");
     assert.equal(emulationToggles(cdp).length, 0, "and must not toggle emulation");
   });

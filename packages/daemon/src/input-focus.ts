@@ -180,7 +180,7 @@ export function needsHardActivation(probe: InputProbeResult | null): boolean {
   return !probe.seen && probe.visibility === "hidden";
 }
 
-/** Capture the window geometry so it can be restored after a hard activation. */
+/** Capture the window geometry so `tab_select` can restore it after activating. */
 export async function captureWindowBounds(
   cdp: CdpConnection,
   targetId: string,
@@ -225,8 +225,9 @@ export async function captureWindowBounds(
  * Two results are inconsistent and the cause is **not** isolated: earlier runs
  * of `setWindowBounds {0,0}` + `activateTarget` did flip the tab to `visible`
  * with 4 trusted events (three times), while three later rounds with a 3s poll
- * each never did. What is solid is that `activateTarget` alone never worked
- * (5/5), that it does not move the window, and that focus emulation flipped
+ * each never did. What is solid is that, in an off-screen window,
+ * `activateTarget` alone never worked (4/4 cells), that it does not move the
+ * window, and that focus emulation flipped
  * `visibilityState` on the next read in every run (4/4). Plausible explanation
  * for the split: whether the window ends up raised above other applications
  * (Chrome's occlusion tracking) — untested, so treat "activate is unreliable"
