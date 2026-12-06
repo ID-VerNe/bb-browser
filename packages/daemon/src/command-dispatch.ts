@@ -1173,7 +1173,8 @@ export async function dispatchRequest(
       // Soft focus first: a hidden renderer drops input, but activating the
       // target would raise the browser window (issue #9). Only a probe that
       // confirms the press never arrived on a hidden page falls back to a hard
-      // activation, and that path restores the window bounds afterwards.
+      // activation, which toggles focus emulation around one replay and leaves
+      // the window where it is.
       // The probe is armed after the point is resolved so a failure in
       // parseRef/getInteractablePoint cannot leave a listener behind.
       await ensureSoftFocus(cdp, target.id);

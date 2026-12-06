@@ -287,6 +287,19 @@ describe("dispatchRequest input focus", () => {
     assert.equal(presses(cdp).length, 2);
   });
 
+  it("does not hard-activate on a hidden page that did receive the press", async () => {
+    const cdp = fakeConnection();
+    // Exactly the state a warmed-up document is in (#17): still `hidden`, but
+    // input lands. Activating here would fire a second click.
+    cdp.probe = { seen: true, visibility: "hidden" };
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(presses(cdp).length, 1, "a landed press must not be replayed");
+    assert.equal(emulationToggles(cdp).length, 0, "and must not toggle emulation");
+  });
+
   it("skips the replay when focus emulation cannot be enabled", async () => {
     const cdp = fakeConnection();
     cdp.probe = { seen: false, visibility: "hidden" };
