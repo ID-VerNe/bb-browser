@@ -452,6 +452,19 @@ export class CdpConnection {
     return this.pending.size;
   }
 
+  /**
+   * Target sessions and attached targets held by this connection. Diagnostics
+   * only: they belong to the socket that created them and must not survive it,
+   * or the next connection inherits stale bookkeeping.
+   */
+  get sessionCount(): number {
+    return this.sessions.size;
+  }
+
+  get attachedTargetCount(): number {
+    return this.attachedTargets.size;
+  }
+
   // ---------------------------------------------------------------------------
   // Connection lifecycle
   // ---------------------------------------------------------------------------
@@ -639,6 +652,10 @@ export class CdpConnection {
     const pages = (result.targetInfos || []).filter((t) => t.type === "page");
     for (const page of pages) {
       await this.attachAndEnable(page.targetId).catch(() => {});
+      // Every iteration yields, so the budget can fire here. Without this the
+      // abandoned attempt would keep attaching, reconcile tab state and resolve
+      // ready-waiters on a socket it no longer owns.
+      this.assertAttemptActive(attemptId);
     }
 
     // Reconcile tab state with what Chrome actually has. After a restart every

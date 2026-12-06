@@ -360,9 +360,46 @@ describe("CdpConnection auto-reconnect", () => {
 
     await assert.rejects(cdp.connect(), /timed out after 240ms/);
     assert.equal(cdp.inFlightCommands, 0, "an abandoned attempt must not leave commands behind");
+    // Sessions and attached targets belong to the socket that created them.
+    // Nothing else asserts on them, and dropping just one of the clears leaves
+    // the suite green — so pin them here, where an abandoned attempt is the
+    // only thing that could have left them behind.
+    assert.equal(cdp.sessionCount, 0, "an abandoned attempt must not leave sessions behind");
+    assert.equal(cdp.attachedTargetCount, 0, "an abandoned attempt must not leave attachments behind");
     assert.equal(cdp.connected, false);
     cdp.disconnect();
     await deaf.close();
+  });
+
+  it("drops target sessions and attachments when the socket dies", async () => {
+    // Sessions and attached targets belong to the socket that created them.
+    // Nothing else asserts on them, and dropping just one of the clears from
+    // teardownSocket leaves the suite green — so pin them on the path where they
+    // are actually non-zero: a live connection that then dies.
+    const port = PORT + 12;
+    const fake = track(await startFakeCdp(port, [page("target-i")]));
+    const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      // Long enough that no retry runs inside the assertion window: a reconnect
+      // would rebuild a session and the counts would be 1 for a legitimate
+      // reason, hiding a teardown that never happened.
+      reconnectDelaysMs: [10000],
+    });
+    connections.push(cdp);
+
+    await cdp.connect();
+    assert.ok(cdp.sessionCount >= 1, "a connected tab must have a session to lose");
+    assert.ok(cdp.attachedTargetCount >= 1, "a connected tab must be attached");
+
+    fake.killSockets();
+    // Wait on the retry, not on `connected`: that getter also inspects the
+    // socket's readyState, which flips before the close handler runs, so it can
+    // report "disconnected" while the teardown has not happened yet.
+    await until(() => cdp.reconnecting, "the close handler to run and schedule a retry");
+    assert.equal(cdp.sessionCount, 0, "sessions died with the socket");
+    assert.equal(cdp.attachedTargetCount, 0, "attachments died with the socket");
+
+    cdp.disconnect();
+    await fake.close();
   });
 
   it("leaves no request waiting after a budget expires", async () => {
