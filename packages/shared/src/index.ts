@@ -14,6 +14,7 @@ export {
   type Response,
   type ResponseData,
   type ResponseError,
+  type RootChainStep,
   type SnapshotData,
   type TabInfo,
   type TraceEntry,

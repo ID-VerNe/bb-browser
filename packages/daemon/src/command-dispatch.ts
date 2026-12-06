@@ -14,6 +14,7 @@ import type {
   Response,
   ResponseData,
   RefInfo,
+  RootChainStep,
   SnapshotData,
   TraceEntry,
   TraceStatus,
@@ -73,12 +74,12 @@ interface RawDomElementNode {
   tagName: string;
   xpath: string | null;
   /**
-   * Shadow chain, outermost boundary first, each segment complete within its own
-   * root. Only emitted by buildDomTree for nodes inside a shadow root, where
-   * `xpath` is a path missing its head segment(s). Built in the page from
-   * `getRootNode().host` — the daemon cannot reconstruct it from this map.
+   * Root chain, outermost boundary first, each segment complete within its own
+   * root. Only emitted by buildDomTree for nodes behind a shadow or frame
+   * boundary, where `xpath` is a path missing its head segment(s). Built in the
+   * page from `getRootNode()` — the daemon cannot reconstruct it from this map.
    */
-  shadowPath?: string[];
+  rootChain?: RootChainStep[];
   attributes: Record<string, string>;
   children: string[];
   isVisible?: boolean;
@@ -236,7 +237,7 @@ export function convertBuildDomTreeResult(
       lines.push(line);
       refs[refId] = {
         xpath: node.xpath || "",
-        shadowPath: node.shadowPath,
+        rootChain: node.rootChain,
         role,
         name,
         tagName: node.tagName.toLowerCase(),
@@ -276,7 +277,7 @@ export function convertBuildDomTreeResult(
     if (refId) {
       refs[refId] = {
         xpath: el.xpath || "",
-        shadowPath: el.shadowPath,
+        rootChain: el.rootChain,
         role,
         name,
         tagName: el.tagName.toLowerCase(),
@@ -375,29 +376,26 @@ async function resolveBackendNodeIdByXPath(
 }
 
 /**
- * Resolve a ref that lives inside one or more shadow roots.
+ * Resolve a ref that lives behind one or more shadow / frame boundaries.
  *
- * XPath cannot cross a shadow boundary, so the snapshot stores a chain of paths
- * instead: the first resolves from the document, every following one from the
- * previous element's `shadowRoot`. The chain runs as a single expression, and
- * the element it returns is converted to a backend node id — the currency every
- * downstream call (`DOM.resolveNode`, `DOM.getBoxModel`, input dispatch) uses.
+ * Neither XPath nor one `document` can cross these boundaries: a shadow root and
+ * an iframe document are both separate roots. So the snapshot stores a chain
+ * (`RootChainStep[]`) instead: the first segment resolves from the top document,
+ * every following one from the root the previous segment's `kind` opens —
+ * `shadowRoot` or `contentDocument`. The chain runs as a single expression in
+ * the top frame (same-origin frames can be walked from there), and the element
+ * it returns is converted to a backend node id — the currency every downstream
+ * call (`DOM.resolveNode`, `DOM.getBoxModel`, input dispatch) uses.
  *
- * Resolved by indexed descent rather than by turning each segment into a CSS
- * selector: `root.querySelector('section > div > button')` means "a button with
- * some ancestor section", which matches at any depth inside the root. Against a
- * root holding a same-shaped decoy above the target it returns the decoy — a
- * silent wrong click. XPath's `child::section` is anchored at the root's own
- * children, and that anchoring is the whole point of the chain, so the resolver
- * reproduces it: filter the container's direct children by tag name, take the
- * recorded index. (`document.evaluate` against a ShadowRoot throws
- * NotSupportedError, so the original XPath cannot be replayed as-is.)
+ * CSS via `querySelector` rather than `document.evaluate(xpath, root)`:
+ * `ShadowRoot.querySelector` and `Document.querySelector` are well defined, while
+ * XPath against a DocumentFragment context is not specified behaviour.
  */
-export async function resolveBackendNodeIdByShadowPath(
+export async function resolveBackendNodeIdByRootChain(
   cdp: CdpConnection,
   targetId: string,
   ref: string,
-  steps: string[],
+  steps: RootChainStep[],
 ): Promise<number> {
   const script = `(() => {
     const steps = ${JSON.stringify(steps)};
@@ -406,6 +404,12 @@ export async function resolveBackendNodeIdByShadowPath(
     // means "the only element of its type". Parsed by hand instead of a regex
     // because this code is generated inside a template literal, where every
     // backslash would have to be doubled.
+    //
+    // Descent, not CSS: 'section > div > button' means "a button with some
+    // ancestor section" and matches at any depth, so a look-alike nested inside
+    // the root wins on document order and the wrong element gets clicked with no
+    // error. XPath's child::section is anchored at the root's own children, and
+    // that anchoring is exactly what a chain means.
     const descend = (container, segment) => {
       const open = segment.indexOf('[');
       const tag = (open < 0 ? segment : segment.slice(0, open)).toLowerCase();
@@ -413,8 +417,8 @@ export async function resolveBackendNodeIdByShadowPath(
       const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
       const matches = [];
       // nodeName, matching the producer: getElementPosition filters siblings by
-      // nodeName.toLowerCase(), and both sides lowercase here too, so HTML and
-      // SVG tags agree. (tagName would work identically once lowercased; the
+      // nodeName.toLowerCase(), and both sides lowercase here too, so HTML and SVG
+      // tags agree. (tagName would work identically once lowercased -- the
       // choice is symmetry with the producer, not a casing requirement.)
       const children = container.children;
       for (let i = 0; i < children.length; i += 1) {
@@ -422,25 +426,30 @@ export async function resolveBackendNodeIdByShadowPath(
       }
       return matches[index > 0 ? index - 1 : 0] || null;
     };
-    let container = document;
+    let root = document;
+    let element = null;
     for (let i = 0; i < steps.length; i += 1) {
       // Each step is a whole path relative to its root ('html/body/div[2]'), not
       // a single segment, so every slash starts a fresh descent from the nearest
       // ancestor reached so far.
-      const path = steps[i].split('/').filter(Boolean);
-      let element = null;
+      const path = steps[i].path.split('/').filter(Boolean);
       for (let j = 0; j < path.length; j += 1) {
-        element = descend(container, path[j]);
+        element = descend(root, path[j]);
         if (!element) return null;
-        container = element;
+        root = element;
       }
-      if (i === steps.length - 1) return element;
-      container = element.shadowRoot;
-      if (!container) return null;
+      // A closed shadow root has no shadowRoot, and a cross-origin frame has no
+      // contentDocument. Either way there is no way in; fail instead of falling
+      // back to something that might resolve elsewhere.
+      if (steps[i].kind === 'shadow') root = element.shadowRoot;
+      else if (steps[i].kind === 'frame') root = element.contentDocument;
+      else root = null;
+      if (i < steps.length - 1 && !root) return null;
     }
-    return null;
+    return element;
   })()`;
 
+  const described = steps.map((step) => (step.kind ? step.kind + ":" : "") + step.path).join(" > ");
   const evaluated = await cdp.sessionCommand<{
     result?: { objectId?: string };
     exceptionDetails?: { text?: string; exception?: { description?: string } };
@@ -454,26 +463,23 @@ export async function resolveBackendNodeIdByShadowPath(
     : undefined;
   if (exceptionText) {
     throw new Error(
-      `Unknown ref ${ref}: shadow path ${steps.join(" > ")} could not be evaluated: ${exceptionText}. Run snapshot again.`,
+      `Unknown ref ${ref}: root chain ${described} could not be evaluated: ${exceptionText}. Run snapshot again.`,
     );
   }
   const objectId = evaluated.result?.objectId;
   if (!objectId) {
-    throw new Error(
-      `Unknown ref ${ref}: shadow path no longer resolves (${steps.join(" > ")}). Run snapshot again.`,
-    );
+    throw new Error(`Unknown ref ${ref}: root chain no longer resolves (${described}). Run snapshot again.`);
   }
 
-  // `DOM.describeNode` takes the remote object directly; going through
-  // `DOM.requestNode` first yields a frontend node id for a node the agent has
-  // not materialized (shadow trees are only in its map after a pierce), which
-  // fails with "Could not find node with given id".
-  const described = await cdp.sessionCommand<{ node?: { backendNodeId?: number } }>(
+  // `DOM.describeNode` takes the remote object directly. `DOM.requestNode` would
+  // first turn the objectId into a frontend node id — an extra round-trip and an
+  // extra failure mode for no gain.
+  const node = await cdp.sessionCommand<{ node?: { backendNodeId?: number } }>(
     targetId,
     "DOM.describeNode",
     { objectId },
   );
-  const backendDOMNodeId = described.node?.backendNodeId;
+  const backendDOMNodeId = node.node?.backendNodeId;
   if (typeof backendDOMNodeId !== "number") {
     throw new Error(`Unknown ref ${ref}: resolved element has no backend node id.`);
   }
@@ -488,12 +494,12 @@ export async function parseRef(cdp: CdpConnection, targetId: string, tab: TabSta
   if (found.backendDOMNodeId) {
     return found.backendDOMNodeId;
   }
-  if (found.shadowPath && found.shadowPath.length > 0) {
-    const backendDOMNodeId = await resolveBackendNodeIdByShadowPath(
+  if (found.rootChain && found.rootChain.length > 0) {
+    const backendDOMNodeId = await resolveBackendNodeIdByRootChain(
       cdp,
       targetId,
       ref,
-      found.shadowPath,
+      found.rootChain,
     );
     found.backendDOMNodeId = backendDOMNodeId;
     return backendDOMNodeId;
@@ -510,10 +516,89 @@ export async function parseRef(cdp: CdpConnection, targetId: string, tab: TabSta
 // Input helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Cumulative offset of an element's own viewport from the top one.
+ *
+ * `getBoundingClientRect()` inside a frame is relative to that frame's viewport,
+ * but `Input.dispatchMouseEvent` always speaks in top-viewport coordinates —
+ * without this the press lands wherever those local coordinates happen to fall
+ * in the parent document, i.e. on a neighbour of the frame.
+ *
+ * Walks the ref's whole root chain rather than the frame segments alone: a frame
+ * can sit inside a shadow root (`[shadow:html/body/x-shell, frame:iframe, ...]`),
+ * and then its path is relative to that root, not to `document`. Pulling just the
+ * frame paths out and re-resolving them from the top with `querySelector` picks
+ * the first same-tag element in the document — a decoy iframe — and clicks in the
+ * wrong frame with no error at all. Every hop is walked the same way the resolver
+ * walks it, so the offset belongs to the frame the ref is actually in.
+ */
+async function frameViewportOffset(
+  cdp: CdpConnection,
+  targetId: string,
+  steps: RootChainStep[],
+): Promise<{ x: number; y: number } | null> {
+  if (!steps.some((step) => step.kind === "frame")) return { x: 0, y: 0 };
+  const script = `(() => {
+    const steps = ${JSON.stringify(steps)};
+    // Same indexed descent as the resolver, for the same reason: a CSS
+    // descendant combinator matches at any depth and would find a look-alike.
+    const descend = (container, segment) => {
+      const open = segment.indexOf('[');
+      const tag = (open < 0 ? segment : segment.slice(0, open)).toLowerCase();
+      const close = open < 0 ? -1 : segment.indexOf(']', open);
+      const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
+      const matches = [];
+      const children = container.children;
+      for (let i = 0; i < children.length; i += 1) {
+        if (children[i].nodeName.toLowerCase() === tag) matches.push(children[i]);
+      }
+      return matches[index > 0 ? index - 1 : 0] || null;
+    };
+    let root = document;
+    let x = 0;
+    let y = 0;
+    for (let i = 0; i < steps.length; i += 1) {
+      const path = steps[i].path.split('/').filter(Boolean);
+      let element = null;
+      for (let j = 0; j < path.length; j += 1) {
+        element = descend(root, path[j]);
+        if (!element) return null;
+        root = element;
+      }
+      if (steps[i].kind === 'shadow') {
+        root = element.shadowRoot;
+        if (!root) return null;
+      } else if (steps[i].kind === 'frame') {
+        // Border-box origin plus the frame's own border: the content viewport of
+        // the frame starts inside its border, and a click is dispatched in the
+        // parent's coordinate space.
+        const rect = element.getBoundingClientRect();
+        x += rect.left + (element.clientLeft || 0);
+        y += rect.top + (element.clientTop || 0);
+        root = element.contentDocument;
+        if (!root) return null;
+      } else {
+        break; // last step: the target element itself
+      }
+    }
+    return { x, y };
+  })()`;
+
+  const evaluated = await cdp.sessionCommand<{
+    result?: { value?: { x?: number; y?: number } | null };
+    exceptionDetails?: { text?: string };
+  }>(targetId, "Runtime.evaluate", { expression: script, returnByValue: true });
+  if (evaluated.exceptionDetails) return null;
+  const value = evaluated.result?.value;
+  if (!value || typeof value.x !== "number" || typeof value.y !== "number") return null;
+  return { x: value.x, y: value.y };
+}
+
 async function getInteractablePoint(
   cdp: CdpConnection,
   targetId: string,
   backendNodeId: number,
+  steps: RootChainStep[] = [],
 ): Promise<{ x: number; y: number; topFrame: boolean }> {
   const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
     targetId,
@@ -559,7 +644,23 @@ async function getInteractablePoint(
   ) {
     throw new Error("Failed to resolve element point");
   }
-  return { x: point.x, y: point.y, topFrame: point.topFrame === true };
+
+  const topFrame = point.topFrame === true;
+  // `topFrame` is authoritative: the element's own window says whether it is in
+  // the top document, and a chain can say "frame" while the element ended up
+  // reachable from here. Both shortcuts must be consistent with the chain walk
+  // below, which is why the chain is passed whole and not pre-filtered.
+  if (topFrame || !steps.some((step) => step.kind === "frame")) {
+    return { x: point.x, y: point.y, topFrame };
+  }
+  const offset = await frameViewportOffset(cdp, targetId, steps);
+  if (!offset) {
+    throw new Error(
+      "Element is inside a frame that cannot be reached from the top document " +
+        "(cross-origin or detached). Run snapshot again, or drive that frame directly.",
+    );
+  }
+  return { x: point.x + offset.x, y: point.y + offset.y, topFrame };
 }
 
 async function mouseClick(cdp: CdpConnection, targetId: string, x: number, y: number): Promise<void> {
@@ -980,7 +1081,11 @@ export async function dispatchRequest(
       // parseRef/getInteractablePoint cannot leave a listener behind.
       await ensureSoftFocus(cdp, target.id);
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
-      const point = await getInteractablePoint(cdp, target.id, backendNodeId);
+      // The whole chain, not just its frame segments: a frame can sit inside a
+      // shadow root, and its path means nothing outside that root. Passing the
+      // tail alone made `frameViewportOffset` look the frame up in the top
+      // document and click inside a decoy frame with no error.
+      const point = await getInteractablePoint(cdp, target.id, backendNodeId, refInfo?.rootChain ?? []);
       // The probe lives in the top-level document only, so a ref inside an iframe
       // can only ever miss it. Skip the probe there: that path can lose a click,
       // but it can never trigger a replay (and therefore never a double click).

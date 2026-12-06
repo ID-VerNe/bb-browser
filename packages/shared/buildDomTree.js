@@ -114,9 +114,10 @@ window.buildDomTree = (
   // Separate cache for the boundary-free variant: same element, different
   // result (see getXPathWithinRoot), so it must not share the map above.
   const xpathWithinRootCache = new WeakMap();
-  // Element -> shadow chain (or null). Chains repeat for every node in the same
-  // subtree, and host elements are revisited from each of their shadow children.
-  const shadowChainCache = new WeakMap();
+  // Element -> root chain (or null). Chains repeat for every node in the same
+  // subtree, and hop elements (shadow hosts, iframe owners) are revisited from
+  // each of their descendants.
+  const rootChainCache = new WeakMap();
 
   // // Initialize once and reuse
   // const viewportObserver = new IntersectionObserver(
@@ -459,11 +460,16 @@ window.buildDomTree = (
   }
 
   /**
-   * Shadow chain for `element`: one path per shadow boundary, outermost first,
-   * each resolved from its own root. Returns null when the element is not
-   * inside a shadow root (its plain xpath already resolves).
+   * Chain of `{kind, path}` describing how to walk from the top document down to
+   * `element`, or null when the plain `xpath` already resolves it.
    *
-   * Built from `getRootNode().host`, not from the parentNode chain: those two
+   * Two kinds of boundary break a path: a shadow root (XPath does not cross it)
+   * and an iframe document (XPath stops at the boundary too, and the frame is a
+   * separate document). `kind` on a segment says how to get *out of* the element
+   * that segment resolves to: `shadow` → `shadowRoot`, `frame` → `contentDocument`.
+   * The last segment names `element` itself and has no kind.
+   *
+   * Built from `getRootNode()`, not from the parentNode chain: those two
    * disagree for projected content. A light-DOM child of a host that has a
    * shadow root lives in the host's *own* tree (the slot only renders it), so
    * walking parents would count a boundary that was never crossed and every
@@ -471,28 +477,58 @@ window.buildDomTree = (
    * same-shaped element there, silently, or failing for no visible reason.
    * `getRootNode()` is the only reliable answer to "which tree is this in".
    */
-  function getShadowChain(element) {
-    if (shadowChainCache.has(element)) return shadowChainCache.get(element);
+  function getRootChain(element) {
+    if (rootChainCache.has(element)) return rootChainCache.get(element);
 
+    // Numeric nodeType, not `instanceof`: a node inside an iframe belongs to
+    // that frame's realm, whose ShadowRoot/Document constructors are different
+    // objects, so `instanceof` is false exactly in the case this function exists
+    // for. Node.DOCUMENT_FRAGMENT_NODE is 11, DOCUMENT_NODE is 9.
     const root = element.getRootNode();
-    if (!(root instanceof ShadowRoot)) {
-      shadowChainCache.set(element, null);
+    let hop = null;
+    let kind = null;
+
+    if (root.nodeType === 11 && root.host) {
+      hop = root.host;
+      kind = 'shadow';
+    } else if (root.nodeType === 9 && root !== document) {
+      // An iframe's document. Its owner element is the only way back, and only
+      // for same-origin frames: cross-origin contentDocument is null, so
+      // buildDomTree never descends into it in the first place. `frameElement`
+      // reads as null from inside a cross-origin frame (measured, not thrown);
+      // the try/catch stays because the access crosses realms and an engine that
+      // throws would otherwise abort the whole snapshot.
+      try {
+        hop = root.defaultView ? root.defaultView.frameElement : null;
+      } catch {
+        hop = null;
+      }
+      kind = 'frame';
+      if (!hop) {
+        rootChainCache.set(element, null);
+        return null;
+      }
+    } else {
+      rootChainCache.set(element, null);
       return null;
     }
 
-    // A host is itself either shadow-scoped (nested roots → recurse) or lives
-    // in the document, where it contributes its own document-relative path as
-    // the first segment. Without that first segment the chain is unresolvable:
-    // every later segment is relative to a root you cannot reach from document.
-    const host = root.host;
-    // `concat`, never `push`: the host's chain is the cached array itself, and
-    // so is every sibling's. Pushing into it would both corrupt the host's entry
-    // and hand every child of this root the same mutated array — two refs in one
-    // root would then share one chain and both resolve to garbage.
-    const prefix =
-      host.getRootNode() instanceof ShadowRoot ? getShadowChain(host) || [] : [getXPathWithinRoot(host)];
-    const steps = prefix.concat([getXPathWithinRoot(element)]);
-    shadowChainCache.set(element, steps);
+    // The hop is either shadow-scoped / in another frame (recurse) or in the top
+    // document, where it contributes its own document-relative path as the first
+    // segment. Without that first segment nothing later could be reached.
+    const hopRoot = hop.getRootNode();
+    const prefix = hopRoot === document ? [{ path: getXPathWithinRoot(hop) }] : getRootChain(hop);
+    if (!prefix || prefix.length === 0) {
+      rootChainCache.set(element, null);
+      return null;
+    }
+
+    // Copy: `kind` is written into the last prefix segment, and cache entries are
+    // shared between every element in the same subtree.
+    const steps = prefix.map((step) => ({ ...step }));
+    steps[steps.length - 1].kind = kind;
+    steps.push({ path: getXPathWithinRoot(element) });
+    rootChainCache.set(element, steps);
     return steps;
   }
 
@@ -1451,8 +1487,8 @@ window.buildDomTree = (
     // stops at the boundary and lost the segment that sits directly under the
     // shadow root, and the daemon cannot rebuild the chain from the flat node
     // map (a projected child's host is not on its parentNode chain).
-    const shadowChain = getShadowChain(node);
-    if (shadowChain) nodeData.shadowPath = shadowChain;
+    const rootChain = getRootChain(node);
+    if (rootChain) nodeData.rootChain = rootChain;
 
     // Get attributes for interactive elements or potential text containers
     if (
