@@ -23,6 +23,12 @@
  *      that actually drops input) justifies a hard activation.
  *   3. Hard activation requires a captured window snapshot so it can be undone;
  *      if the snapshot is unavailable we fail closed and skip activation.
+ *
+ * The hard activation is a scoped `Emulation.setFocusEmulationEnabled` toggle
+ * around the replay, not a window operation: moving the window on-screen and
+ * activating the tab both fail to make a covered window's tab renderable, while
+ * the toggle works and never shows the window (measured on Chrome 158, see
+ * `setFocusEmulation` and #17).
  */
 
 import type { CdpConnection } from "./cdp-connection.js";
@@ -56,9 +62,10 @@ const PROBE_KEY = "__bbInputProbeGuard";
  * transition. It touches neither window stacking nor `document.visibilityState`.
  *
  * `Emulation.setFocusEmulationEnabled` is intentionally NOT used here. It flips
- * a real background tab's `visibilityState` to "visible", which permanently
- * resumes rAF/timers in that tab and would make the "was this tab hidden?"
- * decision in `needsHardActivation` impossible to observe.
+ * a real background tab's `visibilityState` to "visible", which resumes
+ * rAF/timers in that tab and would make the "was this tab hidden?" decision in
+ * `needsHardActivation` impossible to observe. It is only ever toggled in
+ * `setFocusEmulation`, i.e. after that decision has been made.
  *
  * Failures are swallowed — this is an optimization, not a precondition.
  */
@@ -199,6 +206,63 @@ export async function captureWindowBounds(
     };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Toggle `Emulation.setFocusEmulationEnabled` for one tab.
+ *
+ * This is the only lever that makes a hidden renderer accept input without
+ * touching the window. Measured on Chrome 158 with the daemon's own launch flags
+ * (`--window-position=-3200,-3200`, screen 2048x1281) and another application's
+ * window in front (#17):
+ *
+ *   | steps                                        | visibilityState | events |
+ *   |----------------------------------------------|-----------------|--------|
+ *   | nothing                                      | hidden          | 0      |
+ *   | `Page.setWebLifecycleState("active")`         | hidden          | 0      |
+ *   | `Browser.setWindowBounds {0,0}`               | hidden          | 0      |
+ *   | `Browser.setWindowBounds {0,0}` + activate    | hidden          | 0      |
+ *   | `setFocusEmulationEnabled(true)`              | visible         | 4 trusted |
+ *
+ * The relocate+activate row is the important one: moving the window onto a
+ * display is not enough, because Chrome's occlusion tracking keeps a covered
+ * window's tabs hidden, and `Target.activateTarget` does not raise the window
+ * above other applications. Three rounds of that sequence with a 3s poll each
+ * never flipped `visibilityState`; focus emulation flipped it on the next read.
+ *
+ * The cost is bounded by the enable/disable pair: while it is on, the hidden tab
+ * runs rAF again (measured 0 → 1 → 20 frames), and switching it off stops that
+ * immediately. That is why the caller only turns it on after
+ * `needsHardActivation` has already read its probe — the "was the input dropped"
+ * question has been answered by then — and always turns it back off.
+ *
+ * Two side effects worth knowing:
+ *   - the page sees two `visibilitychange` events per toggle (visible, then
+ *     hidden again), so a page that pauses on `hidden` would do so right after
+ *     the replay;
+ *   - after a toggle the document keeps accepting input while hidden (measured
+ *     2s later, still delivered) until it navigates. Later clicks therefore
+ *     report `seen: true` and never take this path again — the toggle is a
+ *     one-off warm-up per document, not a per-click cost.
+ *
+ * Returns whether the call succeeded; failures are logged, not thrown.
+ */
+export async function setFocusEmulation(
+  cdp: CdpConnection,
+  targetId: string,
+  enabled: boolean,
+): Promise<boolean> {
+  try {
+    await cdp.sessionCommand(targetId, "Emulation.setFocusEmulationEnabled", { enabled });
+    return true;
+  } catch (err) {
+    console.error(
+      `[bb-browser] failed to ${enabled ? "enable" : "disable"} focus emulation: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    return false;
   }
 }
 

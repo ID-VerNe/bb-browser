@@ -47,6 +47,8 @@ class FakeCdp {
   lastProbeToken: string | null = null;
   /** Every Browser.setWindowBounds call, in order. */
   readonly restoredBounds: Array<Record<string, unknown>> = [];
+  /** Simulates `Emulation.setFocusEmulationEnabled` being rejected. */
+  failEmulation = false;
   /** Whether the ref's node lives in the top document (see getInteractablePoint). */
   topFrame = true;
   /** Whether elementFromPoint at the click point resolves to ordinary content. */
@@ -153,6 +155,9 @@ class FakeCdp {
   ): Promise<T> {
     this.commands.push({ scope: "session", targetId, method, params });
 
+    if (method === "Emulation.setFocusEmulationEnabled" && this.failEmulation) {
+      throw new Error("Emulation.setFocusEmulationEnabled failed");
+    }
     if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
       this.pressCount += 1;
       if (this.failAtPress !== null && this.pressCount === this.failAtPress) {
@@ -174,6 +179,19 @@ class FakeCdp {
 
 function fakeConnection(): FakeCdp & CdpConnection {
   return new FakeCdp() as unknown as FakeCdp & CdpConnection;
+}
+
+function lastIndexOf(list: RecordedCommand[], predicate: (cmd: RecordedCommand) => boolean): number {
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (predicate(list[i])) return i;
+  }
+  return -1;
+}
+
+function emulationToggles(cdp: FakeCdp): RecordedCommand[] {
+  return cdp.commands.filter(
+    (cmd) => cmd.method === "Emulation.setFocusEmulationEnabled",
+  );
 }
 
 function activateCalls(cdp: FakeCdp): RecordedCommand[] {
@@ -233,7 +251,7 @@ describe("dispatchRequest input focus", () => {
     assert.equal(presses(cdp).length, 1);
   });
 
-  it("replays the click after a hard activation when the press is dropped on a hidden page", async () => {
+  it("replays the click under focus emulation when the press is dropped on a hidden page", async () => {
     const cdp = fakeConnection();
     cdp.probe = { seen: false, visibility: "hidden" };
 
@@ -243,26 +261,44 @@ describe("dispatchRequest input focus", () => {
     } satisfies Request);
     assert.equal(response.error, undefined);
 
-    // Exactly one activation, and the click is replayed once.
-    assert.equal(activateCalls(cdp).length, 1);
-    assert.equal(presses(cdp).length, 2);
-
-    const activateIndex = cdp.commands.findIndex((cmd) => cmd.method === "Target.activateTarget");
-    const snapshotIndex = cdp.commands.findIndex(
-      (cmd) => cmd.method === "Browser.getWindowForTarget",
+    // The window is never touched: moving it on-screen does not make a covered
+    // window's tab renderable, and it would show the window (#17).
+    assert.equal(activateCalls(cdp).length, 0);
+    assert.equal(
+      cdp.commands.filter((cmd) => cmd.method.startsWith("Browser.")).length,
+      0,
+      "hard activation must not move, activate or restore the window",
     );
-    const restoreIndex = cdp.commands.findIndex((cmd) => cmd.method === "Browser.setWindowBounds");
 
-    // Snapshot before activation, restore after the replay so the window does
-    // not stay on-screen.
-    assert.ok(snapshotIndex < activateIndex);
-    assert.ok(activateIndex < restoreIndex);
+    // Exactly one enable/disable pair, with the replay strictly between them.
+    const toggles = emulationToggles(cdp);
+    assert.deepEqual(
+      toggles.map((cmd) => cmd.params.enabled),
+      [true, false],
+    );
+    const enableIndex = cdp.commands.indexOf(toggles[0]);
+    const disableIndex = cdp.commands.indexOf(toggles[1]);
+    const lastPressIndex = lastIndexOf(
+      cdp.commands,
+      (cmd) => cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mousePressed",
+    );
+    assert.ok(enableIndex < lastPressIndex, "emulation must be on before the replay");
+    assert.ok(lastPressIndex < disableIndex, "emulation must be switched off after the replay");
+    assert.equal(presses(cdp).length, 2);
+  });
 
-    const restore = cdp.commands[restoreIndex];
-    assert.deepEqual(restore.params, {
-      windowId: 7,
-      bounds: { left: -3200, top: -3200, windowState: "normal" },
-    });
+  it("skips the replay when focus emulation cannot be enabled", async () => {
+    const cdp = fakeConnection();
+    cdp.probe = { seen: false, visibility: "hidden" };
+    // Replaying without the emulation would be dropped exactly like the original
+    // press, so the fallback fails closed.
+    cdp.failEmulation = true;
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(presses(cdp).length, 1);
+    assert.equal(emulationToggles(cdp).length, 1, "no disable call after a failed enable");
   });
 
   it("does not activate when the probe misses but the page is visible", async () => {
@@ -342,41 +378,38 @@ describe("dispatchRequest input focus", () => {
     assert.equal(presses(cdp).length, 1);
   });
 
-  it("fails closed when the window snapshot is unavailable", async () => {
+  it("does not read or move the window when hard activating", async () => {
     const cdp = fakeConnection();
     cdp.probe = { seen: false, visibility: "hidden" };
-    cdp.windowInfo = null; // Browser.getWindowForTarget throws
+    // A window that cannot be inspected is no longer a reason to give up: the
+    // fallback never needed the window in the first place.
+    cdp.windowInfo = null;
 
-    const response = await dispatchRequest(cdp, {
-      method: "click",
-      ref: "1",
-    } satisfies Request);
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
 
-    // Without a snapshot the window could not be restored, so the click is not
-    // replayed and nothing is raised.
     assert.equal(response.error, undefined);
-    assert.equal(activateCalls(cdp).length, 0);
-    assert.equal(presses(cdp).length, 1);
+    assert.equal(presses(cdp).length, 2);
+    assert.deepEqual(
+      emulationToggles(cdp).map((cmd) => cmd.params.enabled),
+      [true, false],
+    );
   });
 
-  it("restores window bounds even when the replayed click throws", async () => {
+  it("disables focus emulation even when the replayed click throws", async () => {
     const cdp = fakeConnection();
     cdp.probe = { seen: false, visibility: "hidden" };
     cdp.failAtPress = 2;
 
     // dispatchRequest rejects (the HTTP layer turns this into an error
-    // response); what matters is that the window was put back.
+    // response); what matters is that the emulation was switched back off.
     await assert.rejects(
       () => dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request),
       /Target closed/,
     );
-    assert.equal(activateCalls(cdp).length, 1);
-    const restore = cdp.commands.filter((cmd) => cmd.method === "Browser.setWindowBounds");
-    assert.equal(restore.length, 1);
-    assert.deepEqual(restore[0].params, {
-      windowId: 7,
-      bounds: { left: -3200, top: -3200, windowState: "normal" },
-    });
+    assert.deepEqual(
+      emulationToggles(cdp).map((cmd) => cmd.params.enabled),
+      [true, false],
+    );
   });
 
   it("soft-focuses hover without arming a probe or pressing", async () => {
@@ -475,25 +508,6 @@ describe("dispatchRequest input focus", () => {
       0,
     );
     assert.equal(presses(cdp).length, 0);
-  });
-
-  it("restores a maximized window by state only", async () => {
-    const cdp = fakeConnection();
-    cdp.probe = { seen: false, visibility: "hidden" };
-    cdp.windowInfo = {
-      windowId: 7,
-      bounds: { left: -8, top: -8, width: 1936, height: 1056, windowState: "maximized" },
-    };
-
-    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
-
-    assert.equal(response.error, undefined);
-    assert.equal(cdp.restoredBounds.length, 1);
-    // CDP rejects left/top combined with maximized/minimized/fullscreen.
-    assert.deepEqual(cdp.restoredBounds[0], {
-      windowId: 7,
-      bounds: { windowState: "maximized" },
-    });
   });
 
   it("scroll script resolves the root scroller before walking up from the viewport centre", async () => {

@@ -35,6 +35,7 @@ import {
   captureWindowBounds,
   ensureSoftFocus,
   hitTestsTopDocument,
+  setFocusEmulation,
   needsHardActivation,
   readInputProbe,
   restoreWindowBounds,
@@ -1212,17 +1213,18 @@ export async function dispatchRequest(
         }
         const probe = probeToken ? await readInputProbe(cdp, target.id, probeToken) : null;
         if (needsHardActivation(probe)) {
-          // Fail closed: without a snapshot the window could not be put back,
-          // so prefer a possibly-lost click over a window stuck in front.
-          const snapshot = await captureWindowBounds(cdp, target.id);
-          if (snapshot) {
+          // The window is not moved and no focus is taken: the only step that
+          // actually makes a hidden renderer accept input is the scoped
+          // `Emulation.setFocusEmulationEnabled` toggle (see setFocusEmulation).
+          // It is turned on after the probe has already answered "was this press
+          // dropped", and always turned back off.
+          if (await setFocusEmulation(cdp, target.id, true)) {
             try {
-              await activateTarget(cdp, target.id);
               // Probe said nothing arrived in the top document, so replaying
               // cannot click twice there.
               await mouseClick(cdp, target.id, point.x, point.y);
             } finally {
-              await restoreWindowBounds(cdp, snapshot);
+              await setFocusEmulation(cdp, target.id, false);
             }
           }
         }
