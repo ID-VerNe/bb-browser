@@ -4,6 +4,7 @@
  *   bb-browser tab                    列出所有标签页
  *   bb-browser tab list               列出所有标签页
  *   bb-browser tab new [url]          新建标签页
+ *   bb-browser tab select <ref>       切换到指定标签页（短 ID / targetId / 索引）
  */
 
 import type { Request, Response, TabInfo } from "@bb-browser/shared";
@@ -15,9 +16,13 @@ export interface TabOptions {
   globalTabId?: string;
 }
 
-function parseTabSubcommand(args: string[]): {
-  action: "tab_list" | "tab_new";
+export function parseTabSubcommand(
+  args: string[],
+  fallbackTab?: string,
+): {
+  action: "tab_list" | "tab_new" | "tab_select";
   url?: string;
+  tab?: string;
 } {
   if (args.length === 0 || args[0] === "list") {
     return { action: "tab_list" };
@@ -27,7 +32,19 @@ function parseTabSubcommand(args: string[]): {
     return { action: "tab_new", url: args[1] };
   }
 
-  throw new Error(`未知的 tab 子命令: ${args[0]}。支持: list, new`);
+  if (args[0] === "select") {
+    // Positional wins; `--tab` is accepted as a fallback so both
+    // `tab select 3ef9` and `tab select --tab 3ef9` work.
+    const tab = args[1] ?? fallbackTab;
+    if (!tab) {
+      throw new Error(
+        "tab select 需要标签页参数，用法：bb-browser tab select <ref>（先运行 'bb-browser tab list' 查看）"
+      );
+    }
+    return { action: "tab_select", tab };
+  }
+
+  throw new Error(`未知的 tab 子命令: ${args[0]}。支持: list, new, select`);
 }
 
 function formatTabList(tabs: TabInfo[], activeIndex: number): string {
@@ -50,11 +67,12 @@ export async function tabCommand(
 ): Promise<void> {
   await ensureDaemonRunning();
 
-  const parsed = parseTabSubcommand(args);
+  const parsed = parseTabSubcommand(args, options.globalTabId);
 
   const request: Request = {
     method: parsed.action,
     url: parsed.url,
+    tabId: parsed.tab,
   };
 
   const response: Response = await sendCommand(request);
@@ -73,6 +91,16 @@ export async function tabCommand(
         case "tab_new": {
           const url = response.result?.url ?? "about:blank";
           console.log(`已创建新标签页: ${url}`);
+          break;
+        }
+        case "tab_select": {
+          const shortId = response.result?.tab ?? "";
+          const url = response.result?.url ?? "";
+          const title = response.result?.title || "(无标题)";
+          console.log(`已切换到 [${shortId}] ${url} - ${title}`);
+          if (response.result?.windowRestored === false) {
+            console.error("提示：窗口位置未能还原（Browser.getWindowForTarget 不可用），窗口可能停在主屏。");
+          }
           break;
         }
       }

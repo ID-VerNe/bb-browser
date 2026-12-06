@@ -24,6 +24,7 @@ export type ActionType =
   | "eval"
   | "tab_list"
   | "tab_new"
+  | "tab_select"
   | "frame"
   | "frame_main"
   | "dialog"
@@ -328,6 +329,10 @@ export interface ResponseData {
   tabs?: TabInfo[];
   /** 当前活动标签页索引（tab_list 命令返回） */
   activeIndex?: number;
+  /** 目标已成为 Chrome 的活动标签页（tab_select 命令返回） */
+  activated?: boolean;
+  /** 激活后窗口位置已还原（tab_select 命令返回） */
+  windowRestored?: boolean;
   /** Frame 信息（frame 命令返回） */
   frameInfo?: {
     /** iframe 的 CSS 选择器 */

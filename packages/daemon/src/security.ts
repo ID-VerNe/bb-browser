@@ -50,6 +50,7 @@ export const REMOTE_ALLOWED_COMMANDS = [
   // tabs / frames / dialogs
   "tab_list",
   "tab_new",
+  "tab_select",
   "frame",
   "frame_main",
   "dialog",

@@ -70,14 +70,14 @@ bb-browser daemon start --hub https://hub.pinixai.com --hub-token xxx
 
 ## CLI 命令
 
-`--tab` 必填（除 `open`、`site` 组、`tab list/new`、`daemon`）。
+`--tab` 必填（除 `open`、`site` 组、`tab list/new/select`、`daemon`）。
 
 | 组 | 命令 |
 |----|------|
 | 导航 | `open <url> [--tab]`, `back --tab`, `forward --tab`, `reload --tab`, `close --tab` |
 | 观察 | `snap --tab`, `screenshot --tab`, `get <attr> --tab`, `eval <js> --tab` |
 | 交互 | `click/hover/fill/type/press/scroll/check/uncheck/select --tab` |
-| Tab | `tab list`, `tab new [url]` |
+| Tab | `tab list`, `tab new [url]`, `tab select <ref>` |
 | Site | `site list`, `site info <name>`, `site run <name>` |
 | 调试 | `network/console/errors/trace/cookies/source --tab` |
 | 进程 | `daemon start [--hub]`, `daemon stop`, `daemon status` |

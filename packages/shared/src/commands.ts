@@ -254,6 +254,14 @@ export const COMMANDS: CommandDef[] = [
       url: { type: "string", required: false, position: 0, description: "URL to open in the new tab (defaults to about:blank)" },
     },
   },
+  {
+    method: "tab_select", group: "tab",
+    description: "Make a tab the browser's active tab (raises it to the foreground)",
+    requiresTab: false,
+    params: {
+      tab: { type: "string", required: true, position: 0, description: "Tab short ID, full target ID, or numeric index" },
+    },
+  },
 
   // ---------------------------------------------------------------------------
   // Frame

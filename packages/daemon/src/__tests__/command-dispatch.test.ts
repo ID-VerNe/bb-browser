@@ -36,6 +36,8 @@ class FakeCdp {
     windowId: 7,
     bounds: { left: -3200, top: -3200, width: 1920, height: 1080, windowState: "normal" },
   };
+  /** Simulates Browser.setWindowBounds being rejected. */
+  failRestore = false;
 
   /** Token of the most recently armed probe (echoed back on read). */
   lastProbeToken: string | null = null;
@@ -63,7 +65,30 @@ class FakeCdp {
     };
   }
 
-  async ensurePageTarget(): Promise<CdpTargetInfo> {
+  /**
+   * Additional page targets, in tab order. `this.target` is always index 0, so
+   * these start at index 1 — matching what `tab list` would report.
+   */
+  readonly extraTargets: CdpTargetInfo[] = [];
+
+  /** Register another page target and return its short ID. */
+  addTarget(id: string, url: string, title = url): string {
+    const info: CdpTargetInfo = { id, type: "page", title, url };
+    this.extraTargets.push(info);
+    return this.tabManager.addTab(id).shortId;
+  }
+
+  async ensurePageTarget(tabRef?: string | number): Promise<CdpTargetInfo> {
+    const targets = [this.target, ...this.extraTargets];
+    if (tabRef !== undefined) {
+      // Mirrors CdpConnection: short ID, then full target ID, then numeric index.
+      const needle = String(tabRef);
+      const resolved = this.tabManager.resolveShortId(needle) ?? needle;
+      const hit = targets.find((t) => t.id === resolved) ?? targets[Number(needle)];
+      if (!hit) throw new Error(`Tab not found: ${needle}`);
+      this.currentTargetId = hit.id;
+      return hit;
+    }
     this.currentTargetId = this.target.id;
     return this.target;
   }
@@ -76,6 +101,7 @@ class FakeCdp {
     }
     if (method === "Browser.setWindowBounds") {
       this.restoredBounds.push(params as Record<string, unknown>);
+      if (this.failRestore) throw new Error("Browser.setWindowBounds rejected");
     }
     return {} as T;
   }
@@ -478,5 +504,144 @@ describe("dispatchRequest input focus", () => {
     assert.ok(expression.includes("elementFromPoint"));
     assert.ok(expression.includes("left: 120"));
     assert.ok(expression.includes("top: 0"));
+  });
+});
+
+describe("dispatchRequest tab_select", () => {
+  /** A fake with two page tabs; returns the second tab's short ID. */
+  function twoTabs(): { cdp: FakeCdp & CdpConnection; shortId: string; targetId: string } {
+    const cdp = fakeConnection();
+    const targetId = "target-selected-9876";
+    const shortId = cdp.addTarget(targetId, "https://example.com/selected", "Selected");
+    return { cdp, shortId, targetId };
+  }
+
+  it("activates the requested tab instead of the current one", async () => {
+    const { cdp, shortId, targetId } = twoTabs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "tab_select",
+      tabId: shortId,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.tab, shortId);
+    assert.equal(response.result?.tabId, targetId);
+    assert.equal(response.result?.url, "https://example.com/selected");
+    assert.equal(response.result?.title, "Selected");
+    assert.equal(response.result?.activated, true);
+    assert.equal(response.result?.windowRestored, true);
+    assert.equal(typeof response.result?.seq, "number");
+
+    const activations = activateCalls(cdp);
+    assert.equal(activations.length, 1);
+    assert.equal(activations[0].params.targetId, targetId);
+
+    // Follow-up calls without --tab must land on the selected target.
+    assert.equal(cdp.currentTargetId, targetId);
+  });
+
+  it("resolves the tab by numeric index", async () => {
+    const { cdp, targetId } = twoTabs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "tab_select",
+      tabId: 1,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(activateCalls(cdp)[0]?.params.targetId, targetId);
+  });
+
+  it("snapshots the window, activates, then puts the position back", async () => {
+    const { cdp, shortId } = twoTabs();
+
+    await dispatchRequest(cdp, { method: "tab_select", tabId: shortId } satisfies Request);
+
+    const snapshotIndex = cdp.commands.findIndex(
+      (cmd) => cmd.method === "Browser.getWindowForTarget",
+    );
+    const activateIndex = cdp.commands.findIndex((cmd) => cmd.method === "Target.activateTarget");
+    const restoreIndex = cdp.commands.findIndex((cmd) => cmd.method === "Browser.setWindowBounds");
+
+    assert.ok(snapshotIndex !== -1 && activateIndex !== -1 && restoreIndex !== -1);
+    assert.ok(snapshotIndex < activateIndex, "snapshot must come before activation");
+    assert.ok(activateIndex < restoreIndex, "restore must come after activation");
+
+    // The daemon parks Chrome off-screen; activation drags it to the primary
+    // monitor, so the position has to go back.
+    assert.deepEqual(cdp.restoredBounds[0], {
+      windowId: 7,
+      bounds: { left: -3200, top: -3200, windowState: "normal" },
+    });
+  });
+
+  it("still activates when the window bounds cannot be read", async () => {
+    const { cdp, shortId, targetId } = twoTabs();
+    cdp.windowInfo = null;
+
+    const response = await dispatchRequest(cdp, {
+      method: "tab_select",
+      tabId: shortId,
+    } satisfies Request);
+
+    // Explicit request: a missing snapshot must not silently skip the switch.
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.windowRestored, false);
+    assert.equal(activateCalls(cdp).length, 1);
+    assert.equal(activateCalls(cdp)[0].params.targetId, targetId);
+    assert.equal(cdp.restoredBounds.length, 0);
+  });
+
+  it("restores a maximized window by state only", async () => {
+    const { cdp, shortId } = twoTabs();
+    cdp.windowInfo = {
+      windowId: 7,
+      bounds: { left: -8, top: -8, width: 1936, height: 1056, windowState: "maximized" },
+    };
+
+    await dispatchRequest(cdp, { method: "tab_select", tabId: shortId } satisfies Request);
+
+    assert.deepEqual(cdp.restoredBounds[0], {
+      windowId: 7,
+      bounds: { windowState: "maximized" },
+    });
+  });
+
+  it("reports a rejected restore instead of claiming the window went back", async () => {
+    const { cdp, shortId } = twoTabs();
+    cdp.failRestore = true;
+
+    const response = await dispatchRequest(cdp, {
+      method: "tab_select",
+      tabId: shortId,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.activated, true);
+    // The switch happened; only the position fix did not.
+    assert.equal(response.result?.windowRestored, false);
+    assert.equal(cdp.restoredBounds.length, 1);
+  });
+
+  it("fails without activating when no tab is named", async () => {    const { cdp } = twoTabs();
+
+    const response = await dispatchRequest(cdp, { method: "tab_select" } satisfies Request);
+
+    assert.match(response.error?.message ?? "", /Missing tab/);
+    assert.equal(activateCalls(cdp).length, 0);
+  });
+
+  it("reports an unknown tab without activating", async () => {
+    const { cdp } = twoTabs();
+
+    // Same convention as every other command with a bad --tab: the resolution
+    // error surfaces (HTTP 400 / Hub error), it is not swallowed into a result.
+    await assert.rejects(
+      dispatchRequest(cdp, { method: "tab_select", tabId: "zzzz" } satisfies Request),
+      /Tab not found/,
+    );
+
+    assert.equal(activateCalls(cdp).length, 0);
   });
 });

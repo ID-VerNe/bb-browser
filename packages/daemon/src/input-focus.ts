@@ -208,12 +208,16 @@ export async function captureWindowBounds(
  * Best effort, position only: `Target.activateTarget` steals focus and z-order,
  * and this call does not give either back — it just keeps the window from being
  * parked on the user's screen afterwards.
+ *
+ * Returns whether the window really ended up back where it started: `false`
+ * for a missing snapshot and for a rejected `Browser.setWindowBounds`. Callers
+ * that only care about the side effect ignore it.
  */
 export async function restoreWindowBounds(
   cdp: CdpConnection,
   snapshot: WindowBoundsSnapshot | null,
-): Promise<void> {
-  if (!snapshot) return;
+): Promise<boolean> {
+  if (!snapshot) return false;
   // CDP forbids combining maximized/minimized/fullscreen with left/top, so a
   // maximized window is restored by state alone.
   const bounds =
@@ -225,12 +229,14 @@ export async function restoreWindowBounds(
       windowId: snapshot.windowId,
       bounds,
     });
+    return true;
   } catch (err) {
     console.error(
       `[bb-browser] failed to restore window bounds after activation: ${
         err instanceof Error ? err.message : String(err)
       }`,
     );
+    return false;
   }
 }
 

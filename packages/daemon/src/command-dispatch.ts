@@ -1227,6 +1227,36 @@ export async function dispatchRequest(
 
     // tab_new is handled before ensurePageTarget() above
 
+    case "tab_select": {
+      // The one place where raising the window is the point of the command.
+      // click/scroll dropped `Target.activateTarget` on purpose (#9 / PR #12):
+      // there it was an implicit side effect that dragged the off-screen window
+      // onto the primary monitor. Here the caller asked for the switch, so
+      // activation is allowed — but the position is snapshotted first so the
+      // window does not stay parked on the user's desktop afterwards. Z-order
+      // and focus are NOT restored; CDP offers no way back from them.
+      if (tabRef === undefined) {
+        return fail("Missing tab parameter. Run 'tab list' to see open tabs.");
+      }
+      const seq = tab.recordAction({ action: 'tab_select', url: target.url });
+      const snapshot = await captureWindowBounds(cdp, target.id);
+      let windowRestored = false;
+      try {
+        await activateTarget(cdp, target.id);
+      } finally {
+        windowRestored = await restoreWindowBounds(cdp, snapshot);
+      }
+      return ok({
+        tab: shortId,
+        tabId: target.id,
+        title: target.title,
+        url: target.url,
+        activated: true,
+        windowRestored,
+        seq,
+      });
+    }
+
     // -----------------------------------------------------------------------
     // Frame navigation
     // -----------------------------------------------------------------------
