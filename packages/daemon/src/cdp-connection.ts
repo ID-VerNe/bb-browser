@@ -575,9 +575,10 @@ export class CdpConnection {
         }),
       ]);
     } catch (error) {
-      // doConnect() already cleaned up whatever it created; a failure before it
-      // got a socket has nothing to clean. Only defends against a throw that
-      // slipped past it, and only for the attempt that still owns the socket.
+      // DoConnect() cleans up what it created and the budget timer cleans up its
+      // own attempt, so this is a backstop for a throw that slipped past both.
+      // `teardownSocket()` is idempotent, so a second call costs nothing; the
+      // attempt-identity check is what keeps it away from a newer connection.
       if (attemptId === this.attemptSeq) this.teardownSocket();
       throw error;
     } finally {
