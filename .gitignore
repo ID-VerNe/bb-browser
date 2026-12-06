@@ -11,6 +11,9 @@ dist/
 # Turborepo
 .turbo/
 
+# Local agent workspace (contains credentials during release work)
+.workbuddy/
+
 # IDE
 .idea/
 .vscode/
