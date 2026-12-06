@@ -413,8 +413,8 @@ export async function resolveBackendNodeIdByShadowPath(
       const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
       const matches = [];
       // nodeName, matching the producer: getElementPosition filters siblings by
-      // `nodeName.toLowerCase()`, and both sides lowercase here too, so HTML and
-      // SVG tags agree. (`tagName` would work identically once lowercased — the
+      // nodeName.toLowerCase(), and both sides lowercase here too, so HTML and
+      // SVG tags agree. (tagName would work identically once lowercased; the
       // choice is symmetry with the producer, not a casing requirement.)
       const children = container.children;
       for (let i = 0; i < children.length; i += 1) {
