@@ -6,6 +6,7 @@
 
 **Your browser is the API. No keys. No bots. No scrapers.**
 
+[![npm](https://img.shields.io/npm/v/@id-verne/bb-browser?color=CB3837&logo=npm)](https://www.npmjs.com/package/@id-verne/bb-browser)
 [![release](https://img.shields.io/github/v/release/ID-VerNe/bb-browser?color=CB3837)](https://github.com/ID-VerNe/bb-browser/releases)
 [![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -54,13 +55,13 @@ bb-browser flips this: **instead of forcing websites to provide machine interfac
 
 ### Install
 
-Registry publishing is blocked for this maintainer right now, so releases ship as
-an attached npm tarball. Grab the latest tag from
-[Releases](https://github.com/ID-VerNe/bb-browser/releases) and install it:
-
 ```bash
-npm install -g https://github.com/ID-VerNe/bb-browser/releases/download/v2026.1202.102454/id-verne-bb-browser-2026.1202.102454.tgz
+npm install -g @id-verne/bb-browser
 ```
+
+Each release is also attached as a tarball to
+[Releases](https://github.com/ID-VerNe/bb-browser/releases) if you prefer an
+offline install.
 
 From source:
 

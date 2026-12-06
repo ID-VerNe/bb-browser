@@ -53,12 +53,12 @@ bb-browser 翻转了这个逻辑：**不是让网站适配机器，而是让机�
 
 ### 安装
 
-维护者当前无法向 npm registry 发布，因此版本以 npm tarball 形式挂在 Release 上。到
-[Releases](https://github.com/ID-VerNe/bb-browser/releases) 取最新 tag 安装：
-
 ```bash
-npm install -g https://github.com/ID-VerNe/bb-browser/releases/download/v2026.1202.102454/id-verne-bb-browser-2026.1202.102454.tgz
+npm install -g @id-verne/bb-browser
 ```
+
+每个版本也会以 tarball 形式挂在
+[Releases](https://github.com/ID-VerNe/bb-browser/releases) 上，适合离线安装。
 
 从源码构建：
 
