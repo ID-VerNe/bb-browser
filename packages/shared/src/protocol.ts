@@ -141,6 +141,12 @@ export interface RefInfo {
   backendDOMNodeId?: number;
   /** 元素的 XPath（向后兼容） */
   xpath?: string;
+  /**
+   * 影子链：元素位于 Shadow DOM 内部时使用，从最外层 host 到元素自身，
+   * 每段都是「在自己 root 内完整」的路径。第一段从 document 解析，
+   * 之后每段从上一段元素的 shadowRoot 解析（XPath 跨不过 shadow 边界）。
+   */
+  shadowPath?: string[];
   /** 可访问性角色 */
   role: string;
   /** 可访问名称 */

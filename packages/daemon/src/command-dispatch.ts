@@ -72,6 +72,13 @@ interface RawDomTextNode {
 interface RawDomElementNode {
   tagName: string;
   xpath: string | null;
+  /**
+   * Shadow chain, outermost boundary first, each segment complete within its own
+   * root. Only emitted by buildDomTree for nodes inside a shadow root, where
+   * `xpath` is a path missing its head segment(s). Built in the page from
+   * `getRootNode().host` — the daemon cannot reconstruct it from this map.
+   */
+  shadowPath?: string[];
   attributes: Record<string, string>;
   children: string[];
   isVisible?: boolean;
@@ -151,7 +158,7 @@ function loadBuildDomTreeScript(): string {
 // Snapshot building
 // ---------------------------------------------------------------------------
 
-function convertBuildDomTreeResult(
+export function convertBuildDomTreeResult(
   result: BuildDomTreeResult,
   options: { interactiveOnly: boolean; compact: boolean; maxDepth?: number; selector?: string },
 ): SnapshotData {
@@ -216,10 +223,10 @@ function convertBuildDomTreeResult(
   if (interactiveOnly) {
     const interactiveNodes = Object.entries(map)
       .filter(([, node]) => !("type" in node) && node.highlightIndex !== undefined && node.highlightIndex !== null)
-      .map(([id, node]) => ({ id, node: node as RawDomElementNode }))
-      .sort((a, b) => (a.node.highlightIndex ?? 0) - (b.node.highlightIndex ?? 0));
+      .map(([, node]) => node as RawDomElementNode)
+      .sort((a, b) => (a.highlightIndex ?? 0) - (b.highlightIndex ?? 0));
 
-    for (const { node } of interactiveNodes) {
+    for (const node of interactiveNodes) {
       const refId = String(node.highlightIndex);
       const role = getRole(node);
       const name = getName(node);
@@ -227,7 +234,13 @@ function convertBuildDomTreeResult(
       let line = `${role} [ref=${refId}]`;
       if (name) line += ` ${JSON.stringify(truncateText(name))}`;
       lines.push(line);
-      refs[refId] = { xpath: node.xpath || "", role, name, tagName: node.tagName.toLowerCase() } as RefInfo;
+      refs[refId] = {
+        xpath: node.xpath || "",
+        shadowPath: node.shadowPath,
+        role,
+        name,
+        tagName: node.tagName.toLowerCase(),
+      } as RefInfo;
     }
     return { snapshot: lines.join("\n"), refs };
   }
@@ -261,7 +274,13 @@ function convertBuildDomTreeResult(
     lines.push(line);
 
     if (refId) {
-      refs[refId] = { xpath: el.xpath || "", role, name, tagName: el.tagName.toLowerCase() } as RefInfo;
+      refs[refId] = {
+        xpath: el.xpath || "",
+        shadowPath: el.shadowPath,
+        role,
+        name,
+        tagName: el.tagName.toLowerCase(),
+      } as RefInfo;
     }
 
     for (const childId of el.children || []) walk(childId, depth + 1);
@@ -355,13 +374,129 @@ async function resolveBackendNodeIdByXPath(
   }
 }
 
-async function parseRef(cdp: CdpConnection, targetId: string, tab: TabState, ref: string): Promise<number> {
+/**
+ * Resolve a ref that lives inside one or more shadow roots.
+ *
+ * XPath cannot cross a shadow boundary, so the snapshot stores a chain of paths
+ * instead: the first resolves from the document, every following one from the
+ * previous element's `shadowRoot`. The chain runs as a single expression, and
+ * the element it returns is converted to a backend node id — the currency every
+ * downstream call (`DOM.resolveNode`, `DOM.getBoxModel`, input dispatch) uses.
+ *
+ * Resolved by indexed descent rather than by turning each segment into a CSS
+ * selector: `root.querySelector('section > div > button')` means "a button with
+ * some ancestor section", which matches at any depth inside the root. Against a
+ * root holding a same-shaped decoy above the target it returns the decoy — a
+ * silent wrong click. XPath's `child::section` is anchored at the root's own
+ * children, and that anchoring is the whole point of the chain, so the resolver
+ * reproduces it: filter the container's direct children by tag name, take the
+ * recorded index. (`document.evaluate` against a ShadowRoot throws
+ * NotSupportedError, so the original XPath cannot be replayed as-is.)
+ */
+export async function resolveBackendNodeIdByShadowPath(
+  cdp: CdpConnection,
+  targetId: string,
+  ref: string,
+  steps: string[],
+): Promise<number> {
+  const script = `(() => {
+    const steps = ${JSON.stringify(steps)};
+    // 'tag[2]' -> the 2nd direct child named 'tag'. The producer emits the index
+    // only when the tag repeats among its siblings, and it counts 1-based, so 0
+    // means "the only element of its type". Parsed by hand instead of a regex
+    // because this code is generated inside a template literal, where every
+    // backslash would have to be doubled.
+    const descend = (container, segment) => {
+      const open = segment.indexOf('[');
+      const tag = (open < 0 ? segment : segment.slice(0, open)).toLowerCase();
+      const close = open < 0 ? -1 : segment.indexOf(']', open);
+      const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
+      const matches = [];
+      // nodeName, matching the producer: getElementPosition filters siblings by
+      // nodeName.toLowerCase(), and both sides lowercase here too, so HTML and
+      // SVG tags agree. (tagName would work identically once lowercased; the
+      // choice is symmetry with the producer, not a casing requirement.)
+      const children = container.children;
+      for (let i = 0; i < children.length; i += 1) {
+        if (children[i].nodeName.toLowerCase() === tag) matches.push(children[i]);
+      }
+      return matches[index > 0 ? index - 1 : 0] || null;
+    };
+    let container = document;
+    for (let i = 0; i < steps.length; i += 1) {
+      // Each step is a whole path relative to its root ('html/body/div[2]'), not
+      // a single segment, so every slash starts a fresh descent from the nearest
+      // ancestor reached so far.
+      const path = steps[i].split('/').filter(Boolean);
+      let element = null;
+      for (let j = 0; j < path.length; j += 1) {
+        element = descend(container, path[j]);
+        if (!element) return null;
+        container = element;
+      }
+      if (i === steps.length - 1) return element;
+      container = element.shadowRoot;
+      if (!container) return null;
+    }
+    return null;
+  })()`;
+
+  const evaluated = await cdp.sessionCommand<{
+    result?: { objectId?: string };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  }>(targetId, "Runtime.evaluate", { expression: script, returnByValue: false });
+  // A throwing expression still yields a `result` — the thrown value, with an
+  // objectId of its own. Feeding that to DOM.describeNode fails with the opaque
+  // "Object id doesn't reference a Node", so surface the page-side error (e.g. a
+  // selector that `querySelector` refuses to parse) against the ref instead.
+  const exceptionText = evaluated.exceptionDetails
+    ? evaluated.exceptionDetails.exception?.description || evaluated.exceptionDetails.text
+    : undefined;
+  if (exceptionText) {
+    throw new Error(
+      `Unknown ref ${ref}: shadow path ${steps.join(" > ")} could not be evaluated: ${exceptionText}. Run snapshot again.`,
+    );
+  }
+  const objectId = evaluated.result?.objectId;
+  if (!objectId) {
+    throw new Error(
+      `Unknown ref ${ref}: shadow path no longer resolves (${steps.join(" > ")}). Run snapshot again.`,
+    );
+  }
+
+  // `DOM.describeNode` takes the remote object directly; going through
+  // `DOM.requestNode` first yields a frontend node id for a node the agent has
+  // not materialized (shadow trees are only in its map after a pierce), which
+  // fails with "Could not find node with given id".
+  const described = await cdp.sessionCommand<{ node?: { backendNodeId?: number } }>(
+    targetId,
+    "DOM.describeNode",
+    { objectId },
+  );
+  const backendDOMNodeId = described.node?.backendNodeId;
+  if (typeof backendDOMNodeId !== "number") {
+    throw new Error(`Unknown ref ${ref}: resolved element has no backend node id.`);
+  }
+  return backendDOMNodeId;
+}
+
+export async function parseRef(cdp: CdpConnection, targetId: string, tab: TabState, ref: string): Promise<number> {
   const found = tab.refs[ref];
   if (!found) {
     throw new Error(`Unknown ref: ${ref}. Run snapshot first.`);
   }
   if (found.backendDOMNodeId) {
     return found.backendDOMNodeId;
+  }
+  if (found.shadowPath && found.shadowPath.length > 0) {
+    const backendDOMNodeId = await resolveBackendNodeIdByShadowPath(
+      cdp,
+      targetId,
+      ref,
+      found.shadowPath,
+    );
+    found.backendDOMNodeId = backendDOMNodeId;
+    return backendDOMNodeId;
   }
   if (found.xpath) {
     const backendDOMNodeId = await resolveBackendNodeIdByXPath(cdp, targetId, found.xpath);

@@ -111,6 +111,12 @@ window.buildDomTree = (
 
   // Add a WeakMap cache for XPath strings
   const xpathCache = new WeakMap();
+  // Separate cache for the boundary-free variant: same element, different
+  // result (see getXPathWithinRoot), so it must not share the map above.
+  const xpathWithinRootCache = new WeakMap();
+  // Element -> shadow chain (or null). Chains repeat for every node in the same
+  // subtree, and host elements are revisited from each of their shadow children.
+  const shadowChainCache = new WeakMap();
 
   // // Initialize once and reuse
   // const viewportObserver = new IntersectionObserver(
@@ -365,13 +371,20 @@ window.buildDomTree = (
    * @returns {number} The position of the element in its parent.
    */
   function getElementPosition(currentElement) {
-    if (!currentElement.parentElement) {
+    // parentNode, not parentElement: a top-level child of a ShadowRoot has a
+    // DocumentFragment as its parent, so parentElement is null there. That used
+    // to make every first segment inside a shadow root index-less, which is
+    // ambiguous when the root has two same-tag children — the resolver then
+    // picked the first one and clicked the wrong element without any error.
+    // parentNode.children exists for Element, ShadowRoot and Document alike.
+    const parentNode = currentElement.parentNode;
+    if (!parentNode || !parentNode.children) {
       return 0; // No parent means no siblings
     }
 
     const tagName = currentElement.nodeName.toLowerCase();
 
-    const siblings = Array.from(currentElement.parentElement.children).filter(
+    const siblings = Array.from(parentNode.children).filter(
       sib => sib.nodeName.toLowerCase() === tagName,
     );
 
@@ -409,6 +422,78 @@ window.buildDomTree = (
     const result = segments.join('/');
     xpathCache.set(element, result);
     return result;
+  }
+
+  /**
+   * XPath of an element **relative to its own root** (the document, or the
+   * shadow root it lives in), without stopping at the shadow boundary.
+   *
+   * getXPathTree() breaks *before* pushing the element whose parent is a
+   * ShadowRoot, so for anything inside a shadow tree the result is a path
+   * missing its first segment(s): it can be resolved neither from the document
+   * nor from the shadow root. This variant keeps walking until the root is
+   * reached, which is exactly what a "descend through shadowRoot" resolver
+   * needs. It is only emitted for shadow-hosted nodes, so light-DOM payloads
+   * are unchanged.
+   */
+  function getXPathWithinRoot(element) {
+    if (xpathWithinRootCache.has(element)) return xpathWithinRootCache.get(element);
+
+    const segments = [];
+    let currentElement = element;
+
+    while (currentElement && currentElement.nodeType === Node.ELEMENT_NODE) {
+      const position = getElementPosition(currentElement);
+      const tagName = currentElement.nodeName.toLowerCase();
+      const xpathIndex = position > 0 ? `[${position}]` : '';
+      segments.unshift(`${tagName}${xpathIndex}`);
+
+      // A shadow root (DocumentFragment) ends the loop by nodeType, which is
+      // the point: no explicit boundary check here.
+      currentElement = currentElement.parentNode;
+    }
+
+    const result = segments.join('/');
+    xpathWithinRootCache.set(element, result);
+    return result;
+  }
+
+  /**
+   * Shadow chain for `element`: one path per shadow boundary, outermost first,
+   * each resolved from its own root. Returns null when the element is not
+   * inside a shadow root (its plain xpath already resolves).
+   *
+   * Built from `getRootNode().host`, not from the parentNode chain: those two
+   * disagree for projected content. A light-DOM child of a host that has a
+   * shadow root lives in the host's *own* tree (the slot only renders it), so
+   * walking parents would count a boundary that was never crossed and every
+   * later segment would be looked up in the wrong root — resolving to a
+   * same-shaped element there, silently, or failing for no visible reason.
+   * `getRootNode()` is the only reliable answer to "which tree is this in".
+   */
+  function getShadowChain(element) {
+    if (shadowChainCache.has(element)) return shadowChainCache.get(element);
+
+    const root = element.getRootNode();
+    if (!(root instanceof ShadowRoot)) {
+      shadowChainCache.set(element, null);
+      return null;
+    }
+
+    // A host is itself either shadow-scoped (nested roots → recurse) or lives
+    // in the document, where it contributes its own document-relative path as
+    // the first segment. Without that first segment the chain is unresolvable:
+    // every later segment is relative to a root you cannot reach from document.
+    const host = root.host;
+    // `concat`, never `push`: the host's chain is the cached array itself, and
+    // so is every sibling's. Pushing into it would both corrupt the host's entry
+    // and hand every child of this root the same mutated array — two refs in one
+    // root would then share one chain and both resolve to garbage.
+    const prefix =
+      host.getRootNode() instanceof ShadowRoot ? getShadowChain(host) || [] : [getXPathWithinRoot(host)];
+    const steps = prefix.concat([getXPathWithinRoot(element)]);
+    shadowChainCache.set(element, steps);
+    return steps;
   }
 
   /**
@@ -1361,6 +1446,13 @@ window.buildDomTree = (
       xpath: getXPathTree(node, true),
       children: [],
     };
+
+    // Shadow-hosted elements carry the whole chain, not a path: `xpath` above
+    // stops at the boundary and lost the segment that sits directly under the
+    // shadow root, and the daemon cannot rebuild the chain from the flat node
+    // map (a projected child's host is not on its parentNode chain).
+    const shadowChain = getShadowChain(node);
+    if (shadowChain) nodeData.shadowPath = shadowChain;
 
     // Get attributes for interactive elements or potential text containers
     if (
