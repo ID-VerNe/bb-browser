@@ -96,10 +96,12 @@ const PAGES: Record<string, string> = {
     constructor() {
       super();
       const root = this.attachShadow({ mode: 'open' });
-      // A 12px border, and a button with margin, so dropping the frame's
-      // clientLeft/clientTop shifts the press outside the button instead of
-      // merely landing a few pixels off inside it.
-      root.innerHTML = '<iframe src="/frame-nested" style="width:300px;height:120px;border:12px solid #ddd"></iframe>';
+      // Border wider than half the button's height, so dropping the frame's
+      // clientLeft/clientTop moves the press *past* the button instead of a few
+      // pixels inside it: the guard is border > height/2, and 20 > 20/2 leaves
+      // 10px of slack rather than 2. Any change to these numbers must keep that
+      // inequality, or the clientLeft mutation stops being caught.
+      root.innerHTML = '<iframe src="/frame-nested" style="width:300px;height:140px;border:20px solid #ddd"></iframe>';
     }
   });
 
