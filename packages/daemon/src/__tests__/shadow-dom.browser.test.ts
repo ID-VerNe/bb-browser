@@ -183,7 +183,13 @@ describe("buildDomTree shadow chains in a real browser", { skip: chromePath ? fa
       if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
       else child.kill("SIGKILL");
     }
-    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+    // SIGKILL kills the launcher, not necessarily every renderer, and a dying
+    // Chrome keeps writing into its profile: an immediate `rmSync` loses the race
+    // with ENOTEMPTY. Retries are what `maxRetries` is for; a leftover temp dir
+    // must never fail the suite.
+    for (const dir of tempDirs) {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
   });
 
   /** Open the fixture in a fresh tab and snapshot it. */
