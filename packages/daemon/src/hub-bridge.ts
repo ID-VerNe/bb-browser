@@ -39,7 +39,6 @@ import {
 import { GetClipWebResultSchema, type GetClipWebCommand } from "../../../node_modules/@pinixai/hub-client/src/gen/hub_pb.ts";
 
 import { COMMANDS, commandToJsonSchema } from "@bb-browser/shared";
-import { COMMAND_TIMEOUT } from "@bb-browser/shared";
 import type { Request } from "@bb-browser/shared";
 import { DAEMON_DIR as SHARED_DAEMON_DIR } from "@bb-browser/shared";
 
@@ -714,12 +713,7 @@ export class HubBridge {
    */
   private async getCurrentTabCdpUrl(): Promise<string> {
     if (!this.cdp.connected) {
-      await Promise.race([
-        this.cdp.waitUntilReady(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("CDP connection timeout")), COMMAND_TIMEOUT),
-        ),
-      ]);
+      await this.cdp.waitForCommandWindow();
     }
     const targets = await this.cdp.getTargets();
     const current = this.cdp.currentTargetId
@@ -736,12 +730,7 @@ export class HubBridge {
    */
   private async getTabCdpUrl(tabRef: string): Promise<string> {
     if (!this.cdp.connected) {
-      await Promise.race([
-        this.cdp.waitUntilReady(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("CDP connection timeout")), COMMAND_TIMEOUT),
-        ),
-      ]);
+      await this.cdp.waitForCommandWindow();
     }
     // Resolve short ID to full target ID
     const resolvedId = this.cdp.tabManager.resolveShortId(tabRef);
@@ -763,12 +752,7 @@ export class HubBridge {
 
     // Wait for CDP to be ready
     if (!this.cdp.connected) {
-      await Promise.race([
-        this.cdp.waitUntilReady(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("CDP connection timeout")), COMMAND_TIMEOUT),
-        ),
-      ]);
+      await this.cdp.waitForCommandWindow();
     }
 
     const { tab, ...rest } = input;

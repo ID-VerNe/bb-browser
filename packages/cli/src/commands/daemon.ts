@@ -34,6 +34,10 @@ export async function statusCommand(
   console.log(`Daemon running: ${status.running ? "yes" : "no"}`);
   console.log(`Address:        ${address ?? "unknown"}`);
   console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
+  if (!status.cdpConnected && status.cdpReconnecting) {
+    console.log(`CDP reconnecting: attempt ${status.cdpReconnectAttempts ?? 0}`);
+    if (status.lastCdpError) console.log(`CDP last error:   ${status.lastCdpError}`);
+  }
   console.log(`Uptime:         ${formatUptime(status.uptime as number)}`);
   console.log(`Global seq:     ${status.currentSeq ?? "N/A"}`);
 
@@ -59,9 +63,19 @@ export async function statusCommand(
   }
 
   if (status.cdpConnected === false) {
-    console.log("\n⚠️ Chrome 未连接。运行 bb-browser daemon stop && bb-browser tab list 重新启动");
+    const reconnecting = Boolean(status.cdpReconnecting);
+    const everConnected = status.cdpEverConnected !== false;
+    // Never advise killing the daemon while it is healing itself: it retries on
+    // its own, and a restart just throws away the retry loop.
+    if (reconnecting) {
+      console.log("\n⚠️ Chrome 未连接。daemon 正在自动重连，稍等几秒再试，无需重启 daemon");
+    } else if (everConnected) {
+      console.log("\n⚠️ Chrome 未连接。请确认 Chrome 正在运行，daemon 会自动重连");
+    } else {
+      console.log("\n⚠️ Chrome 从未连上。请确认 Chrome 的调试端口已开启，daemon 会自动重连");
+    }
   } else {
-    console.log("\n\u{1F4A1} 停止: bb-browser daemon stop");
+    console.log("\n\u{1F4A1} 停止: bb-browser daemon shutdown");
   }
 }
 
@@ -93,9 +107,14 @@ export async function shutdownCommand(
   }
 }
 
-function formatUptime(ms: number): string {
-  if (!ms || ms <= 0) return "0s";
-  const s = Math.floor(ms / 1000);
+/**
+ * `status.uptime` is whole seconds on the wire (the daemon computes
+ * `(Date.now() - startTime) / 1000`). Dividing it again by 1000 made every
+ * daemon print "0s" no matter how long it had been up.
+ */
+function formatUptime(seconds: number): string {
+  if (!seconds || seconds <= 0) return "0s";
+  const s = Math.floor(seconds);
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
   if (m < 60) return `${m}m ${s % 60}s`;

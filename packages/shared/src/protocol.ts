@@ -410,7 +410,19 @@ export interface Response {
 export interface DaemonStatus {
   running: boolean;
   cdpConnected: boolean;
+  /** Whole seconds since the daemon started. */
   uptime: number;
+  /** Set while the daemon is retrying a lost CDP connection. */
+  cdpReconnecting?: boolean;
+  /** Attempts made since the connection was lost; informational. */
+  cdpReconnectAttempts?: number;
+  /** Why the last CDP attempt failed, when one did. */
+  lastCdpError?: string;
+  /**
+   * Whether CDP has ever been up in this daemon's lifetime. A daemon that never
+   * connected and one that lost a working connection need different advice.
+   */
+  cdpEverConnected?: boolean;
   currentSeq?: number;
   tabs?: Array<{
     shortId: string;
