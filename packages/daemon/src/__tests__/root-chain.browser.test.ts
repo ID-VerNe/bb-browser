@@ -1,0 +1,443 @@
+/**
+ * Refs behind shadow / frame boundaries, producer side, in a real browser
+ * (upstream #181, #172).
+ *
+ * The chain a ref carries is built by `buildDomTree.js` inside the page:
+ * `getRootNode()` is the only reliable answer to "which tree is this node in",
+ * and it is not available to the daemon, which only sees the flat node map.
+ * Nothing in the unit suite runs that script — it is injected as page source —
+ * so a real page is the only honest place to check it:
+ *
+ *  - indexing: two same-tag children directly under one shadow root must come
+ *    out as `tag[1]` / `tag[2]`. With no index both collapse onto the first and
+ *    the second ref clicks the first element with no error.
+ *  - tree membership: a light-DOM child of a host that owns a shadow root lives
+ *    in the host's own tree. Walking parentNode instead of getRootNode() counts
+ *    a boundary that was never crossed, so the leaf path is looked up in the
+ *    wrong root — the same-shaped decoy there gets clicked, silently.
+ *  - frames: an iframe is a separate document and its content coordinates are
+ *    relative to that document's viewport. Both the chain and the click point
+ *    have to be translated, so both are asserted here.
+ *
+ * Fixtures are served over HTTP rather than `file://` on purpose: same-origin
+ * and cross-origin iframes are the point, and `file://` pages all share one
+ * opaque origin unless Chrome is started with a special flag.
+ *
+ * Chrome is launched from the machine; when no browser is available the suite
+ * skips instead of failing, so `pnpm test` stays green on machines without one.
+ */
+
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { CdpConnection } from "../cdp-connection.js";
+import { TabStateManager } from "../tab-state.js";
+import { dispatchRequest } from "../command-dispatch.js";
+
+/**
+ * `top` holds a shadow tree, a same-origin frame, a frame with a shadow root
+ * inside it, and a cross-origin frame. Every interactive element records its
+ * hit on `top.__hits`, so a click that lands in a frame is observed the same
+ * way as one that lands in the top document.
+ */
+const PAGES: Record<string, string> = {
+  "/top": `<!doctype html>
+<html><body>
+<button id="light" type="button">light-button</button>
+<outer-shell></outer-shell>
+<iframe id="same-origin" src="/frame" width="400" height="120"></iframe>
+<iframe id="with-shadow" src="/frame-shadow" width="400" height="120"></iframe>
+<iframe id="cross-origin" src="http://localhost:__PORT__/frame" width="400" height="120"></iframe>
+<script>
+  window.__hits = [];
+  const mark = (id) => top.__hits.push(id);
+
+  customElements.define('inner-x', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'open' });
+      // The decoy: a same-shaped subtree *inside* the host's own shadow root,
+      // which is where a wrongly built chain ends up looking for projected
+      // content. If the chain is mis-derived, this button is what gets hit.
+      root.innerHTML = '<div class="wrap"><button id="victim" type="button">victim</button></div>'
+        + '<slot></slot>';
+      root.querySelector('#victim').addEventListener('click', () => mark('victim'));
+    }
+  });
+
+  customElements.define('outer-shell', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'open' });
+      // alpha and beta are direct children of the shadow root on purpose: their
+      // parent is the DocumentFragment, which is exactly the case where
+      // parentElement is null and no index used to be emitted.
+      // #target is light DOM of inner-x but projected into its shadow root via
+      // <slot>. Its tree is outer-shell's shadow root, not inner-x's.
+      root.innerHTML = '<section><inner-x><button id="target" type="button">real-target</button></inner-x></section>'
+        + '<button id="alpha" type="button">alpha</button><button id="beta" type="button">beta</button>';
+      root.querySelector('#target').addEventListener('click', () => mark('target'));
+      root.querySelector('#alpha').addEventListener('click', () => mark('alpha'));
+      root.querySelector('#beta').addEventListener('click', () => mark('beta'));
+    }
+  });
+
+  document.getElementById('light').addEventListener('click', () => mark('light'));
+</script>
+</body></html>`,
+
+  "/frame": `<!doctype html>
+<html><body>
+<button id="framed" type="button">framed-button</button>
+<iframe id="nested" src="/frame-deep" width="300" height="80"></iframe>
+<script>
+  window.__hits = [];
+  document.getElementById('framed').addEventListener('click', () => top.__hits.push('framed'));
+</script>
+</body></html>`,
+
+  "/frame-deep": `<!doctype html>
+<html><body>
+<button id="deep" type="button">deep-framed-button</button>
+<script>
+  document.getElementById('deep').addEventListener('click', () => top.__hits.push('deep'));
+</script>
+</body></html>`,
+
+  "/frame-shadow": `<!doctype html>
+<html><body>
+<frame-shell></frame-shell>
+<script>
+  customElements.define('frame-shell', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'open' });
+      root.innerHTML = '<button id="in-frame-shadow" type="button">shadow-in-frame</button>';
+      root.querySelector('#in-frame-shadow').addEventListener('click', () => top.__hits.push('shadow-in-frame'));
+    }
+  });
+</script>
+</body></html>`,
+};
+
+function findChrome(): string | null {
+  const fromEnv = process.env.BB_BROWSER_CHROME;
+  if (fromEnv && existsSync(fromEnv)) return fromEnv;
+
+  const candidates =
+    process.platform === "win32"
+      ? [
+          "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+          "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+          path.join(process.env.LOCALAPPDATA ?? "", "Google", "Chrome", "Application", "chrome.exe"),
+        ]
+      : process.platform === "darwin"
+        ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+        : ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
+
+  return candidates.find((candidate) => candidate && existsSync(candidate)) ?? null;
+}
+
+/** Wait for Chrome to write DevToolsActivePort, then return the port. */
+async function waitForPort(profileDir: string, child: ChildProcess, timeoutMs = 15000): Promise<number | null> {
+  const file = path.join(profileDir, "DevToolsActivePort");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) return null;
+    if (existsSync(file)) {
+      const [first] = readFileSync(file, "utf8").split("\n");
+      const port = Number(first);
+      if (Number.isInteger(port) && port > 0) return port;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return null;
+}
+
+/**
+ * Readiness probe for `snapPage`.
+ *
+ * A frame only contributes refs once its document has parsed, and frames nest:
+ * the fixture's outermost page holds `/frame`, which holds `/frame-deep`. Both
+ * have to be complete before a snap can see everything, otherwise the innermost
+ * button is simply missing from the snapshot and the failure looks like a
+ * traversal bug rather than a race. Cross-origin frames are skipped by the
+ * `contentDocument` access throwing — they never contribute refs anyway.
+ */
+/**
+ * Remove a temp directory, tolerating a Chrome that is still dying.
+ *
+ * `rmSync` loses the race with a process that keeps writing into its profile
+ * (ENOTEMPTY, EBUSY), and the retries `maxRetries` offers are bounded. The
+ * directory is ours and disposable: after a handful of attempts, leave it to
+ * the OS. Cleanup is not a test result, and failing the suite over it hides the
+ * real ones.
+ */
+async function removeDir(dir: string): Promise<void> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
+const READY_PROBE = `(() => {
+  const allFramesComplete = (doc) => {
+    for (const frame of doc.querySelectorAll('iframe')) {
+      let inner = null;
+      try {
+        inner = frame.contentDocument;
+      } catch {
+        continue; // cross-origin: not readable, and not ours to wait for
+      }
+      if (!inner) continue;
+      if (inner.readyState !== 'complete') return false;
+      if (!allFramesComplete(inner)) return false;
+    }
+    return true;
+  };
+  if (!Array.isArray(window.__hits)) return 'pending';
+  if (document.readyState !== 'complete') return 'pending';
+  return allFramesComplete(document) ? 'ready' : 'pending';
+})()`;
+
+const chromePath = findChrome();
+
+describe("root chains in a real browser", { skip: chromePath ? false : "no Chrome on this machine" }, () => {
+  const tempDirs: string[] = [];
+  let child: ChildProcess | null = null;
+  let cdp: CdpConnection | null = null;
+  let server: Server | null = null;
+  let origin = "";
+
+  before(async () => {
+    if (!chromePath) return;
+
+    // Serve the fixtures so iframes can be same-origin (and, via localhost vs
+    // 127.0.0.1, deliberately cross-origin).
+    server = createServer((req, res) => {
+      const url = (req.url ?? "").split("?")[0];
+      const body = PAGES[url];
+      if (!body) {
+        res.writeHead(404).end("not found");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(body);
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "0.0.0.0", () => resolve()));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    origin = `http://127.0.0.1:${port}`;
+    for (const key of Object.keys(PAGES)) PAGES[key] = PAGES[key].replace(/__PORT__/g, String(port));
+
+    const profileDir = mkdtempSync(path.join(os.tmpdir(), "bb-root-chain-"));
+    tempDirs.push(profileDir);
+    child = spawn(
+      chromePath,
+      [
+        "--headless=new",
+        "--remote-debugging-port=0",
+        `--user-data-dir=${profileDir}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--no-sandbox",
+        "about:blank",
+      ],
+      // Own process group on POSIX: SIGKILL to the launcher leaves Chrome's
+      // renderer and zygote processes running, and they keep writing into the
+      // profile directory after the suite is done.
+      { stdio: "ignore", detached: process.platform !== "win32" },
+    );
+
+    const port2 = await waitForPort(profileDir, child);
+    assert.ok(port2, "Chrome did not open a CDP port");
+
+    cdp = new CdpConnection("127.0.0.1", port2, new TabStateManager());
+    await cdp.connect();
+  });
+
+  after(async () => {
+    cdp?.disconnect();
+    if (child && child.exitCode === null) {
+      // Kill the whole tree either way: /T on Windows, the process group
+      // (`detached` above) on POSIX, so no renderer survives to keep writing.
+      if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
+      else {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL"); // no group: fall back to the launcher
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    for (const dir of tempDirs) await removeDir(dir);
+  });
+
+  /** Open a page in a fresh tab and snapshot it. */
+  async function snapPage(route = "/top"): Promise<{
+    tab: string;
+    refs: Record<string, { rootChain?: Array<{ kind?: string; path: string }>; xpath?: string; name?: string }>;
+  }> {
+    assert.ok(cdp, "no CDP connection");
+
+    const opened = await dispatchRequest(cdp, { method: "open", url: `${origin}${route}` } as never, {
+      source: "cli",
+    });
+    assert.equal(opened.error, undefined, `open failed: ${opened.error?.message ?? ""}`);
+    const tab = (opened.result as { tab: string }).tab;
+
+    // Custom elements upgrade after the load event, so wait for the fixture's
+    // script to have run before snapshotting: an early snap sees an empty body.
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      const probe = await dispatchRequest(cdp, {
+        method: "eval",
+        tab,
+        script: READY_PROBE,
+      } as never, { source: "cli" });
+      const value = (probe.result as { result?: unknown } | undefined)?.result;
+      if (value === "ready") break;
+      assert.ok(Date.now() < deadline, "fixture script never ran");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    const snapshot = await dispatchRequest(cdp, { method: "snap", tab, interactive: true } as never, {
+      source: "cli",
+    });
+    assert.equal(snapshot.error, undefined, `snap failed: ${snapshot.error?.message ?? ""}`);
+    return { tab, refs: (snapshot.result as { snapshotData: { refs: never } }).snapshotData.refs };
+  }
+
+  async function hits(tab: string): Promise<string[]> {
+    assert.ok(cdp, "no CDP connection");
+    const evaluated = await dispatchRequest(cdp, { method: "eval", tab, script: "JSON.stringify(top.__hits)" } as never, {
+      source: "cli",
+    });
+    assert.equal(evaluated.error, undefined, `eval failed: ${evaluated.error?.message ?? ""}`);
+    return JSON.parse((evaluated.result as { result: string }).result);
+  }
+
+  function refNamed(refs: Record<string, { name?: string }>, name: string): string {
+    const entry = Object.entries(refs).find(([, info]) => info.name === name);
+    assert.ok(entry, `no ref named ${name} in ${JSON.stringify(Object.entries(refs).map(([id, i]) => [id, i.name]))}`);
+    return entry[0];
+  }
+
+  async function clickNamed(tab: string, refs: Record<string, { name?: string }>, name: string): Promise<void> {
+    const clicked = await dispatchRequest(cdp!, { method: "click", tab, ref: refNamed(refs, name) } as never, {
+      source: "cli",
+    });
+    assert.equal(clicked.error, undefined, `click failed: ${clicked.error?.message ?? ""}`);
+  }
+
+  it("gives same-tag children of one shadow root distinct indices, and clicks the right one", async () => {
+    const { tab, refs } = await snapPage();
+
+    const alpha = refs[refNamed(refs, "alpha")];
+    const beta = refs[refNamed(refs, "beta")];
+
+    // Both are <button> under the same shadow root: without the index the chain
+    // would be identical for both and resolve to whichever came first.
+    assert.ok(alpha.rootChain && beta.rootChain, "both refs must carry a chain");
+    assert.notDeepEqual(alpha.rootChain, beta.rootChain);
+    assert.match(alpha.rootChain.at(-1)!.path, /button(\[1\])?$/);
+    assert.match(beta.rootChain.at(-1)!.path, /button\[2\]$/);
+
+    await clickNamed(tab, refs, "beta");
+    assert.deepEqual(await hits(tab), ["beta"]);
+  });
+
+  it("keeps projected content in its own tree instead of the host's shadow root", async () => {
+    const { tab, refs } = await snapPage();
+
+    const target = refs[refNamed(refs, "real-target")];
+    assert.ok(target.rootChain, "projected content under a shadow host still needs a chain");
+
+    // outer-shell is the only boundary crossed: #target lives in outer-shell's
+    // shadow root, not in inner-x's. Two segments, and the first one is the
+    // host's document path.
+    assert.equal(target.rootChain.length, 2, `chain was ${JSON.stringify(target.rootChain)}`);
+    assert.equal(target.rootChain[0].kind, "shadow");
+    assert.match(target.rootChain[0].path, /outer-shell/);
+    assert.match(target.rootChain[1].path, /button/);
+    assert.equal(target.rootChain[1].kind, undefined);
+
+    await clickNamed(tab, refs, "real-target");
+    assert.deepEqual(await hits(tab), ["target"]);
+  });
+
+  it("crosses a same-origin frame and clicks in that frame's coordinates", async () => {
+    const { tab, refs } = await snapPage();
+
+    const framed = refs[refNamed(refs, "framed-button")];
+    assert.ok(framed.rootChain, "a framed ref must carry a chain");
+    assert.deepEqual(
+      framed.rootChain.map((step) => step.kind),
+      ["frame", undefined],
+      `chain was ${JSON.stringify(framed.rootChain)}`,
+    );
+    assert.match(framed.rootChain[0].path, /iframe/);
+
+    await clickNamed(tab, refs, "framed-button");
+    assert.deepEqual(await hits(tab), ["framed"]);
+  });
+
+  it("crosses nested frames", async () => {
+    const { tab, refs } = await snapPage();
+
+    const deep = refs[refNamed(refs, "deep-framed-button")];
+    assert.deepEqual(
+      deep.rootChain?.map((step) => step.kind),
+      ["frame", "frame", undefined],
+      `chain was ${JSON.stringify(deep.rootChain)}`,
+    );
+
+    await clickNamed(tab, refs, "deep-framed-button");
+    assert.deepEqual(await hits(tab), ["deep"]);
+  });
+
+  it("crosses a frame into a shadow root inside it", async () => {
+    const { tab, refs } = await snapPage();
+
+    const inside = refs[refNamed(refs, "shadow-in-frame")];
+    assert.deepEqual(
+      inside.rootChain?.map((step) => step.kind),
+      ["frame", "shadow", undefined],
+      `chain was ${JSON.stringify(inside.rootChain)}`,
+    );
+
+    await clickNamed(tab, refs, "shadow-in-frame");
+    assert.deepEqual(await hits(tab), ["shadow-in-frame"]);
+  });
+
+  it("leaves out cross-origin frame content instead of mis-resolving it", async () => {
+    const { refs } = await snapPage();
+
+    // The cross-origin frame serves the same document as the same-origin one,
+    // so its button would be indistinguishable by name. buildDomTree cannot
+    // read its contentDocument, which is the point: nothing is emitted for it,
+    // rather than an xpath that would resolve in this document.
+    const framed = Object.entries(refs).filter(([, info]) => info.name === "framed-button");
+    assert.equal(framed.length, 1, "only the same-origin frame's button may appear");
+  });
+
+  it("still resolves a top-level element through the plain xpath", async () => {
+    const { tab, refs } = await snapPage();
+
+    assert.equal(refs[refNamed(refs, "light-button")].rootChain, undefined);
+
+    await clickNamed(tab, refs, "light-button");
+    assert.deepEqual(await hits(tab), ["light"]);
+  });
+});

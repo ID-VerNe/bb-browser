@@ -135,6 +135,21 @@ export interface Request {
   // sourceCommand and sourcePattern are declared above with other deprecated aliases
 }
 
+/**
+ * 跨 root 链的一步。
+ *
+ * XPath 只能在自己那个 root（document 或 shadow root）里解析，跨不过 shadow
+ * 边界，也跨不过 iframe 边界。所以位于这些边界内的元素带的不是一条路径，而是
+ * 一串：第一段从顶层 document 解析，之后每段从上一段元素的 `shadowRoot` 或
+ * `contentDocument` 解析 —— 由上一段的 `kind` 决定走哪个。
+ */
+export interface RootChainStep {
+  /** 从本段解析出的元素往下进入哪个 root；最后一段没有 kind。 */
+  kind?: "shadow" | "frame";
+  /** 本元素在自己 root 内的完整路径（`tag[n]`，n 为同名兄弟序号）。 */
+  path: string;
+}
+
 /** 元素引用信息 */
 export interface RefInfo {
   /** CDP backendDOMNodeId（主定位方式） */
@@ -142,11 +157,10 @@ export interface RefInfo {
   /** 元素的 XPath（向后兼容） */
   xpath?: string;
   /**
-   * 影子链：元素位于 Shadow DOM 内部时使用，从最外层 host 到元素自身，
-   * 每段都是「在自己 root 内完整」的路径。第一段从 document 解析，
-   * 之后每段从上一段元素的 shadowRoot 解析（XPath 跨不过 shadow 边界）。
+   * 跨 root 链：元素位于 Shadow DOM 或 iframe 内部时使用。为 `undefined` 时
+   * `xpath` 本身就是完整的，直接用它。
    */
-  shadowPath?: string[];
+  rootChain?: RootChainStep[];
   /** 可访问性角色 */
   role: string;
   /** 可访问名称 */
