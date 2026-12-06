@@ -555,18 +555,30 @@ export class CdpConnection {
     const attemptId = ++this.attemptSeq;
     const budget = this.connectAttemptTimeoutMs * 3;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // The loser of the race is abandoned, and is *expected* to fail once it
+    // notices: without this handler that rejection has no owner and node reports
+    // it as unhandled.
+    const attempt = this.doConnect(attemptId);
+    attempt.catch(() => {});
     try {
       await Promise.race([
-        this.doConnect(attemptId),
+        attempt,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            this.attemptSeq += 1; // abandon the in-flight attempt
+            // Abandon first, then drop what this attempt was holding. No other
+            // attempt can exist yet — this timer belongs to this one — so the
+            // socket and its pending commands are unambiguously ours.
+            this.attemptSeq += 1;
+            this.teardownSocket();
             reject(new Error(`CDP connect attempt timed out after ${budget}ms`));
           }, budget);
         }),
       ]);
     } catch (error) {
-      this.teardownSocket();
+      // doConnect() already cleaned up whatever it created; a failure before it
+      // got a socket has nothing to clean. Only defends against a throw that
+      // slipped past it, and only for the attempt that still owns the socket.
+      if (attemptId === this.attemptSeq) this.teardownSocket();
       throw error;
     } finally {
       if (timer) clearTimeout(timer);
@@ -640,37 +652,50 @@ export class CdpConnection {
     this.socket = ws;
     this._connected = true;
     this.setupListeners(ws);
-
-    // Discover + auto-attach existing page targets
-    await this.browserCommand("Target.setDiscoverTargets", { discover: true });
-    this.assertAttemptActive(attemptId);
-    const result = await this.browserCommand<{
-      targetInfos: Array<{ targetId: string; type: string; title: string; url: string }>;
-    }>("Target.getTargets");
-    this.assertAttemptActive(attemptId);
-
-    const pages = (result.targetInfos || []).filter((t) => t.type === "page");
-    for (const page of pages) {
-      await this.attachAndEnable(page.targetId).catch(() => {});
-      // Every iteration yields, so the budget can fire here. Without this the
-      // abandoned attempt would keep attaching, reconcile tab state and resolve
-      // ready-waiters on a socket it no longer owns.
+    try {
+      // Discover + auto-attach existing page targets
+      await this.browserCommand("Target.setDiscoverTargets", { discover: true });
       this.assertAttemptActive(attemptId);
-    }
+      const result = await this.browserCommand<{
+        targetInfos: Array<{ targetId: string; type: string; title: string; url: string }>;
+      }>("Target.getTargets");
+      this.assertAttemptActive(attemptId);
 
-    // Reconcile tab state with what Chrome actually has. After a restart every
-    // target id changes, so entries from the previous connection would surface
-    // as ghost tabs in `tab list`.
-    const liveIds = new Set(pages.map((page) => page.targetId));
-    for (const tab of this.tabManager.allTabs()) {
-      if (!liveIds.has(tab.targetId)) this.tabManager.removeTab(tab.targetId);
-    }
+      const pages = (result.targetInfos || []).filter((t) => t.type === "page");
+      for (const page of pages) {
+        await this.attachAndEnable(page.targetId).catch(() => {});
+        // Every iteration yields, so the budget can fire here. Without this the
+        // abandoned attempt would keep attaching, reconcile tab state and resolve
+        // ready-waiters on a socket it no longer owns.
+        this.assertAttemptActive(attemptId);
+      }
 
-    // Notify any waiters that CDP is ready
-    for (const waiter of this.readyWaiters) {
-      waiter.resolve();
+      // Reconcile tab state with what Chrome actually has. After a restart every
+      // target id changes, so entries from the previous connection would surface
+      // as ghost tabs in `tab list`.
+      const liveIds = new Set(pages.map((page) => page.targetId));
+      for (const tab of this.tabManager.allTabs()) {
+        if (!liveIds.has(tab.targetId)) this.tabManager.removeTab(tab.targetId);
+      }
+
+      // Notify any waiters that CDP is ready
+      for (const waiter of this.readyWaiters) {
+        waiter.resolve();
+      }
+      this.readyWaiters = [];
+    } catch (error) {
+      // This attempt created the socket, so this attempt closes it. When it no
+      // longer owns `this.socket`, a newer attempt is connected: closing the
+      // stale socket is still ours to do, tearing down the maps is not.
+      if (this.socket === ws) {
+        this.teardownSocket();
+      } else {
+        try {
+          ws.close();
+        } catch {}
+      }
+      throw error;
     }
-    this.readyWaiters = [];
   }
 
   /**
