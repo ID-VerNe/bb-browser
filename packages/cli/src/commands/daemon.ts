@@ -34,6 +34,10 @@ export async function statusCommand(
   console.log(`Daemon running: ${status.running ? "yes" : "no"}`);
   console.log(`Address:        ${address ?? "unknown"}`);
   console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
+  if (!status.cdpConnected && status.cdpReconnecting) {
+    console.log(`CDP reconnecting: attempt ${status.cdpReconnectAttempts ?? 0}`);
+    if (status.lastCdpError) console.log(`CDP last error:   ${status.lastCdpError}`);
+  }
   console.log(`Uptime:         ${formatUptime(status.uptime as number)}`);
   console.log(`Global seq:     ${status.currentSeq ?? "N/A"}`);
 

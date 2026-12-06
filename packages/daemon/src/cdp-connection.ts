@@ -9,6 +9,7 @@
 
 import { request as httpRequest } from "node:http";
 import WebSocket from "ws";
+import { COMMAND_TIMEOUT } from "@bb-browser/shared";
 import { TabStateManager } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
 
@@ -261,6 +262,42 @@ function normalizeHeaders(headers: unknown): Record<string, string> | undefined 
 // CdpConnection
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Reconnect policy
+// ---------------------------------------------------------------------------
+
+/**
+ * Backoff for re-attaching to a lost CDP socket. Capped at 5s: a Chrome restart
+ * takes a few seconds, and every queued command is bounded by COMMAND_TIMEOUT
+ * anyway, so there is no point in backing off for minutes.
+ */
+export const CDP_RECONNECT_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000, 5000];
+
+/**
+ * How long a command waits for an in-flight reconnect before the daemon answers
+ * 503. Long enough that a normal Chrome restart is invisible to the caller,
+ * short enough that the caller gets an answer it can act on instead of timing
+ * out on the same 30s budget as the daemon.
+ */
+export const RECONNECT_REQUEST_GRACE_MS = 3000;
+
+/** Delay before reconnect attempt `attempt` (1-based). The last entry repeats. */
+export function nextReconnectDelay(
+  attempt: number,
+  delays: readonly number[] = CDP_RECONNECT_DELAYS_MS,
+): number {
+  if (delays.length === 0) return 0;
+  const index = Math.min(Math.max(attempt, 1), delays.length) - 1;
+  return delays[index];
+}
+
+export interface CdpConnectionOptions {
+  /** Reconnect automatically after an unexpected socket close. Default true. */
+  autoReconnect?: boolean;
+  /** Backoff schedule; injectable so tests do not sleep for 5s. */
+  reconnectDelaysMs?: readonly number[];
+}
+
 export class CdpConnection {
   private socket: WebSocket | null = null;
   private pending = new Map<number, PendingCommand>();
@@ -285,18 +322,54 @@ export class CdpConnection {
   /** Last connection error (for diagnostics in 503 responses). */
   lastError: string | null = null;
 
+  private readonly autoReconnect: boolean;
+  private readonly reconnectDelays: readonly number[];
+
+  /** Explicit `disconnect()`: do not reconnect. */
+  private stopped = false;
+  /** Pending reconnect timer, null when no retry is scheduled. */
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Consecutive failed reconnect attempts since the last good connection. */
+  private attemptsSinceConnect = 0;
+  /**
+   * Whether a connection ever succeeded.
+   *
+   * Requests that arrive *before* the first success fail fast (the same 503 as
+   * always: Chrome is simply not there). Requests that arrive after a working
+   * connection was lost **wait** for the reconnect — that is #180.
+   */
+  private hasEverConnected = false;
+
   /** Resolvers for commands queued before CDP is ready. */
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
-  constructor(host: string, port: number, tabManager: TabStateManager, browserWebSocketUrl?: string) {
+  constructor(
+    host: string,
+    port: number,
+    tabManager: TabStateManager,
+    browserWebSocketUrl?: string,
+    options: CdpConnectionOptions = {},
+  ) {
     this.host = host;
     this.port = port;
     this.browserWebSocketUrl = browserWebSocketUrl;
     this.tabManager = tabManager;
+    this.autoReconnect = options.autoReconnect ?? true;
+    this.reconnectDelays = options.reconnectDelaysMs ?? CDP_RECONNECT_DELAYS_MS;
   }
 
   get connected(): boolean {
     return this._connected && this.socket !== null && this.socket.readyState === WebSocket.OPEN;
+  }
+
+  /** A reconnect is scheduled or in flight. */
+  get reconnecting(): boolean {
+    return this.reconnectTimer !== null || this.connectionPromise !== null;
+  }
+
+  /** Failed reconnect attempts since the last good connection. */
+  get reconnectAttempts(): number {
+    return this.attemptsSinceConnect;
   }
 
   // ---------------------------------------------------------------------------
@@ -311,21 +384,73 @@ export class CdpConnection {
     if (this._connected) return;
     if (this.connectionPromise) return this.connectionPromise;
 
+    this.stopped = false;
+    this.clearReconnect();
     this.connectionPromise = this.doConnect();
     try {
       await this.connectionPromise;
       this.lastError = null;
+      this.hasEverConnected = true;
+      this.attemptsSinceConnect = 0;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
-      const connErr = new Error(this.lastError);
-      for (const waiter of this.readyWaiters) {
-        waiter.reject(connErr);
+      if (this.shouldReconnect()) {
+        // Keep the waiters: the next successful attempt resolves them, so a
+        // command issued during a Chrome restart is not thrown away.
+        this.scheduleReconnect();
+      } else {
+        this.rejectWaiters(this.lastError);
       }
-      this.readyWaiters = [];
       throw err;
     } finally {
       this.connectionPromise = null;
     }
+  }
+
+  private shouldReconnect(): boolean {
+    return this.autoReconnect && !this.stopped;
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private rejectWaiters(message: string): void {
+    const error = new Error(message);
+    for (const waiter of this.readyWaiters) {
+      waiter.reject(error);
+    }
+    this.readyWaiters = [];
+  }
+
+  /**
+   * Queue one reconnect attempt. Never more than one timer is pending, and the
+   * timer is unref'd so a daemon that is shutting down is not kept alive by a
+   * pending retry.
+   */
+  private scheduleReconnect(): void {
+    if (!this.shouldReconnect() || this.reconnectTimer !== null || this._connected) return;
+
+    this.attemptsSinceConnect += 1;
+    const delay = nextReconnectDelay(this.attemptsSinceConnect, this.reconnectDelays);
+    // Log the first few attempts individually, then once every six (~30s at the
+    // 5s cap): a daemon waiting for a Chrome that never comes should not fill
+    // the log with one line every five seconds.
+    if (this.attemptsSinceConnect <= 3 || this.attemptsSinceConnect % 6 === 0) {
+      console.error(
+        `[CDP] reconnecting in ${delay}ms (attempt ${this.attemptsSinceConnect})`,
+      );
+    }
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      // connect() schedules the next attempt itself when this one fails.
+      this.connect().catch(() => {});
+    }, delay);
+    this.reconnectTimer.unref?.();
   }
 
   private async doConnect(): Promise<void> {
@@ -356,6 +481,14 @@ export class CdpConnection {
       await this.attachAndEnable(page.targetId).catch(() => {});
     }
 
+    // Reconcile tab state with what Chrome actually has. After a restart every
+    // target id changes, so entries from the previous connection would surface
+    // as ghost tabs in `tab list`.
+    const liveIds = new Set(pages.map((page) => page.targetId));
+    for (const tab of this.tabManager.allTabs()) {
+      if (!liveIds.has(tab.targetId)) this.tabManager.removeTab(tab.targetId);
+    }
+
     // Notify any waiters that CDP is ready
     for (const waiter of this.readyWaiters) {
       waiter.resolve();
@@ -363,17 +496,56 @@ export class CdpConnection {
     this.readyWaiters = [];
   }
 
-  /** Wait until CDP connection is established (for two-phase startup). */
+  /**
+   * Wait until CDP is ready.
+   *
+   * Two distinct situations share this gate:
+   *  - nothing connected yet (boot): reject on a known error, the caller turns
+   *    that into the "Chrome not connected" 503;
+   *  - a working connection was lost and a reconnect is in flight: wait, so a
+   *    command issued during a Chrome restart survives it (bounded by
+   *    COMMAND_TIMEOUT at the HTTP layer).
+   */
   waitUntilReady(): Promise<void> {
     if (this._connected) return Promise.resolve();
-    if (this.lastError) return Promise.reject(new Error(this.lastError));
+    const waitingForReconnect = this.hasEverConnected && this.reconnecting;
+    if (this.lastError && !waitingForReconnect) {
+      return Promise.reject(new Error(this.lastError));
+    }
     return new Promise<void>((resolve, reject) => {
       this.readyWaiters.push({ resolve, reject });
     });
   }
 
-  /** Gracefully close the CDP connection. */
+  /**
+   * Wait until a command may run, without holding the request hostage to a
+   * reconnect loop.
+   *
+   * At boot a caller may legitimately wait the whole command budget: Chrome is
+   * being spawned and usually shows up in a second or two. After a connection
+   * has been established and then lost it is different — Chrome may stay gone
+   * for minutes, and `waitUntilReady()` would park every command for the full
+   * COMMAND_TIMEOUT. The CLI uses the same budget, so it aborts at the same
+   * instant the daemon gives up and the caller never sees the "still
+   * reconnecting" hint. Give an in-flight reconnect a short grace window so a
+   * fast restart still transparently serves the command, then fail so the
+   * daemon can answer 503 with something actionable.
+   */
+  async waitForCommandWindow(graceSecondsMs: number = RECONNECT_REQUEST_GRACE_MS): Promise<void> {
+    if (this._connected) return;
+    const budget = this.reconnecting ? graceSecondsMs : COMMAND_TIMEOUT;
+    await Promise.race([
+      this.waitUntilReady(),
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error("CDP connection timeout")), budget);
+      }),
+    ]);
+  }
+
+  /** Gracefully close the CDP connection. Stops auto-reconnect. */
   disconnect(): void {
+    this.stopped = true;
+    this.clearReconnect();
     if (this.socket) {
       try {
         this.socket.close();
@@ -530,11 +702,23 @@ export class CdpConnection {
       }
       this.pending.clear();
 
-      const closeErr = new Error(this.lastError);
-      for (const waiter of this.readyWaiters) {
-        waiter.reject(closeErr);
+      // Sessions died with the socket, and target ids change when Chrome comes
+      // back; drop the maps instead of letting them leak into the next
+      // connection's bookkeeping.
+      this.sessions.clear();
+      this.attachedTargets.clear();
+      this.currentTargetId = undefined;
+
+      if (this.stopped) {
+        this.rejectWaiters(this.lastError);
+        return;
       }
-      this.readyWaiters = [];
+      if (!this.hasEverConnected) {
+        // Never worked: fail fast so the caller gets a clear error, but keep
+        // retrying in the background in case Chrome starts later.
+        this.rejectWaiters(this.lastError);
+      }
+      this.scheduleReconnect();
     });
 
     ws.on("error", () => {});

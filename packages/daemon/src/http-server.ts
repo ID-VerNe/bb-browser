@@ -216,21 +216,23 @@ export class HttpServer {
       const body = await this.readBody(req);
       const request = JSON.parse(body) as Request;
 
-      // Wait for CDP to be ready (two-phase startup)
+      // Wait for CDP to be ready (two-phase startup). A reconnect only gets a
+      // short grace window — see CdpConnection.waitForCommandWindow.
       if (!this.cdp.connected) {
         try {
-          await Promise.race([
-            this.cdp.waitUntilReady(),
-            new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error("CDP connection timeout")), COMMAND_TIMEOUT),
-            ),
-          ]);
+          await this.cdp.waitForCommandWindow();
         } catch {
           const cdpTarget = `${this.cdp.host}:${this.cdp.port}`;
+          const reason = this.cdp.lastError ? `, reason: ${this.cdp.lastError}` : "";
+          const attempts = this.cdp.reconnectAttempts;
+          const hint = this.cdp.reconnecting
+            ? `Chrome restart detected; the daemon keeps reconnecting (attempt ${attempts}). ` +
+              "Retry in a moment, or check 'bb-browser daemon status'."
+            : "Make sure Chrome is running. Try: bb-browser daemon shutdown && bb-browser tab list";
           this.sendJson(res, 503, {
             error: {
-              message: `Chrome not connected (CDP at ${cdpTarget})`,
-              hint: "Make sure Chrome is running. Try: bb-browser daemon shutdown && bb-browser tab list",
+              message: `Chrome not connected (CDP at ${cdpTarget}${reason})`,
+              hint,
             },
           });
           return;
@@ -272,6 +274,11 @@ export class HttpServer {
     this.sendJson(res, 200, {
       running: true,
       cdpConnected: this.cdp.connected,
+      // A lost connection is not the same as a broken one: the daemon keeps
+      // retrying, and the attempt counter is the only visible sign of it (#180).
+      cdpReconnecting: this.cdp.reconnecting,
+      cdpReconnectAttempts: this.cdp.reconnectAttempts,
+      lastCdpError: this.cdp.lastError,
       cdpHost: this.cdpHost,
       cdpPort: this.cdpPort,
       uptime: this.uptime,
