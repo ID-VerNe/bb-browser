@@ -102,6 +102,34 @@ export async function findPortOccupant(host: string, port: number): Promise<Port
   return { pid, name, killHint };
 }
 
+/**
+ * Is something that speaks the daemon's HTTP protocol already on this port?
+ *
+ * A 200 (`running: true`) or 401 (`error: "Unauthorized"`) from `/status` means
+ * a bb-browser daemon owns it — an orphaned one, since `readDaemonJson()` did
+ * not point at it. That case stays fatal: spawning a second daemon would leave
+ * two of them driving the same Chrome and `daemon stop` would only ever kill
+ * the one recorded in daemon.json.
+ */
+export async function isDaemonAnswered(host: string, port: number): Promise<boolean> {
+  try {
+    const res = await fetch(`http://${host}:${port}/status`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    // Status code alone is not enough — an unrelated service can also answer 401
+    // or 200 on /status, and claiming it is our daemon would send the user after
+    // a phantom orphan. Match the body the daemon actually writes.
+    const body = (await res.json().catch(() => null)) as
+      | { running?: boolean; error?: string }
+      | null;
+    if (res.status === 401) return body?.error === "Unauthorized";
+    if (res.status === 200) return body?.running === true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -186,19 +214,30 @@ export async function ensureDaemon(): Promise<void> {
     }
   }
 
-  // Spawn daemon process with discovered CDP endpoint
-  // Pre-check: if the daemon port is already occupied (e.g. an orphaned
-  // daemon from a previous run whose writeDaemonJson failed silently),
-  // spawn would hit EADDRINUSE and the CLI would poll for 10s before a
-  // generic "did not start in time". Fail fast with the occupant PID. #217.
+  // Spawn daemon process with discovered CDP endpoint.
+  // The port can be taken by three different things, and they need different
+  // answers:
+  //   - another bb-browser daemon (orphan): fatal — see isDaemonAnswered()
+  //   - a foreign process (Windows iphlpsvc, a proxy): let the daemon move over
+  //   - nothing: the common case
+  // Failing on the foreign case is what made #217 unfixable for Windows users.
   const occupant = await findPortOccupant(DAEMON_HOST, DAEMON_PORT);
   if (occupant) {
-    throw new Error(
-      `bb-browser: daemon port ${DAEMON_PORT} is already in use by PID ${occupant.pid}` +
-      (occupant.name ? ` (${occupant.name})` : "") + ".\n\n" +
-      "Likely an orphaned daemon from a previous run that failed to write daemon.json.\n" +
-      "Kill it, then run: bb-browser daemon start\n\n" +
-      occupant.killHint,
+    const who = occupant.pid > 0
+      ? `PID ${occupant.pid}${occupant.name ? ` (${occupant.name})` : ""}`
+      : "an unidentified process";
+    if (await isDaemonAnswered(DAEMON_HOST, DAEMON_PORT)) {
+      throw new Error(
+        `bb-browser: another bb-browser daemon is already listening on port ${DAEMON_PORT} ` +
+        `(${who}) but it is not the one in daemon.json.\n\n` +
+        "This is usually an orphaned daemon from a previous run. Stop it first:\n" +
+        `${occupant.killHint}`,
+      );
+    }
+    console.error(
+      `bb-browser: port ${DAEMON_PORT} is in use by ${who}` +
+      " — the daemon will pick a free port instead.\n" +
+      `To reclaim it: ${occupant.killHint}`,
     );
   }
 

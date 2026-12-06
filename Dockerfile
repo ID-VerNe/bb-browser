@@ -63,7 +63,10 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
   if xdpyinfo -display :99 >/dev/null 2>&1; then break; fi
   sleep 0.5
 done
-exec node dist/daemon.js "$@"
+# Port is pinned explicitly: EXPOSE below and any `-p host:19824` mapping depend
+# on it, and an explicit --port disables the daemon's auto-fallback so a taken
+# port fails loudly instead of silently moving off the mapped one.
+exec node dist/daemon.js --port 19824 "$@"
 ENTRYPOINT
 RUN chmod +x /entrypoint.sh
 

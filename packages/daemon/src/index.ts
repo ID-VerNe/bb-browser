@@ -40,6 +40,8 @@ const DEFAULT_CDP_PORT = 9222;
 interface DaemonOptions {
   host: string;
   port: number;
+  /** True when `--port` was passed explicitly — then fallback is disabled. */
+  portExplicit: boolean;
   cdpHost: string;
   cdpPort: number;
   token: string;
@@ -57,10 +59,11 @@ function parseOptions(): DaemonOptions {
         short: "H",
         default: DAEMON_HOST,
       },
+      // No default: the absence of `--port` means "preferred port, move on if
+      // taken", while an explicit value is honoured strictly (Docker -p maps).
       port: {
         type: "string",
         short: "p",
-        default: String(DAEMON_PORT),
       },
       "cdp-host": {
         type: "string",
@@ -103,7 +106,8 @@ Usage:
 
 Options:
   -H, --host <host>          HTTP server host (default: ${DAEMON_HOST})
-  -p, --port <port>          HTTP server port (default: ${DAEMON_PORT})
+  -p, --port <port>          HTTP server port (default: ${DAEMON_PORT}, moves to a
+                             free port when taken; explicit values never move)
       --cdp-host <host>      Chrome CDP host (default: 127.0.0.1)
       --cdp-port <port>      Chrome CDP port (default: ${DEFAULT_CDP_PORT})
       --token <token>        Bearer auth token (auto-generated if empty)
@@ -146,6 +150,7 @@ Hub mode:
   return {
     host: values.host ?? DAEMON_HOST,
     port: parseInt(values.port ?? String(DAEMON_PORT), 10),
+    portExplicit: values.port !== undefined,
     cdpHost: values["cdp-host"] ?? "127.0.0.1",
     cdpPort: parseInt(values["cdp-port"] ?? String(DEFAULT_CDP_PORT), 10),
     token,
@@ -413,6 +418,7 @@ async function main(): Promise<void> {
   const httpServer = new HttpServer({
     host: options.host,
     port: options.port,
+    portFallback: !options.portExplicit,
     token: options.token,
     cdp,
     cdpHost: cdpEndpoint.host,
@@ -424,17 +430,20 @@ async function main(): Promise<void> {
   process.on("SIGTERM", shutdown);
 
   await httpServer.start();
+  // The bound port, not the requested one: after a fallback these differ, and
+  // the CLI discovers the daemon through this file.
+  const boundPort = httpServer.boundPort;
   writeDaemonJson({
     pid: process.pid,
     host: options.host,
-    port: options.port,
+    port: boundPort,
     token: options.token,
     cdpHost: cdpEndpoint.host,
     cdpPort: cdpEndpoint.port,
   });
 
   console.error(
-    `[Daemon] HTTP server listening on http://${options.host}:${options.port}`,
+    `[Daemon] HTTP server listening on http://${options.host}:${boundPort}`,
   );
   console.error(`[Daemon] Auth token: ${options.token}`);
 

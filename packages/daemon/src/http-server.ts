@@ -16,6 +16,7 @@ import type { Request } from "@bb-browser/shared";
 import { COMMAND_TIMEOUT, DAEMON_PORT } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import { dispatchRequest } from "./command-dispatch.js";
+import { isPortConflict, selectDaemonPort, type PortSelection } from "./port-selection.js";
 
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -42,17 +43,24 @@ export interface HttpServerOptions {
   cdpHost?: string;
   cdpPort?: number;
   onShutdown?: () => void;
+  /**
+   * Move to a free port when the requested one is taken. Off only when the
+   * caller needs the exact port (explicit `--port`, e.g. Docker `-p` mapping),
+   * where a silent switch would break the mapping instead of helping.
+   */
+  portFallback?: boolean;
 }
 
 export class HttpServer {
   private server: Server | null = null;
   private readonly host: string;
-  private readonly port: number;
+  private port: number;
   private readonly token: string | null;
   private readonly cdp: CdpConnection;
   private readonly cdpHost: string | null;
   private readonly cdpPort: number | null;
   private readonly onShutdown?: () => void;
+  private readonly portFallback: boolean;
   private startTime = 0;
 
   constructor(options: HttpServerOptions) {
@@ -63,6 +71,7 @@ export class HttpServer {
     this.cdpHost = options.cdpHost ?? null;
     this.cdpPort = options.cdpPort ?? null;
     this.onShutdown = options.onShutdown;
+    this.portFallback = options.portFallback ?? true;
   }
 
   // ---------------------------------------------------------------------------
@@ -70,18 +79,67 @@ export class HttpServer {
   // ---------------------------------------------------------------------------
 
   async start(): Promise<void> {
+    // Port 0 already means "let the OS pick" — nothing to probe or move to.
+    if (this.portFallback && this.port !== 0) {
+      const selection = await selectDaemonPort(this.host, this.port);
+      this.reportFallback(selection);
+      this.port = selection.port;
+    }
+
+    try {
+      await this.listen(this.port);
+    } catch (error) {
+      // The probe can lose a race to another process between check and bind.
+      // Retry once from the next port instead of dying on EADDRINUSE.
+      if (!this.portFallback || !isPortConflict(error)) throw error;
+      const failedPort = this.port;
+      // Wrap at the top of the range: `65535 + 1` is not a valid port and would
+      // make selectDaemonPort throw instead of retrying.
+      const nextPort = failedPort >= 65535 ? 1 : failedPort + 1;
+      const retry = await selectDaemonPort(this.host, nextPort);
+      // `retry.fallback` is false when `failedPort + 1` happened to be free —
+      // that is still a move, and it must be logged.
+      this.reportFallback({ ...retry, fallback: true, skipped: [failedPort, ...retry.skipped] });
+      this.port = retry.port;
+      await this.listen(this.port);
+    }
+  }
+
+  private reportFallback(selection: PortSelection): void {
+    if (!selection.fallback) return;
+    const where = selection.port === 0
+      ? "an OS-assigned port"
+      : `${selection.port}`;
+    const [first = this.port, ...rest] = selection.skipped;
+    const alsoBlocked = rest.length ? ` (${rest.join(", ")} also unavailable)` : "";
+    console.error(`[Daemon] Port ${first} is unavailable${alsoBlocked}, using ${where}`);
+  }
+
+  private listen(port: number): Promise<void> {
     return new Promise((resolve, reject) => {
+      // A failed listen leaves the previous server unusable, so every attempt
+      // gets a fresh one.
       this.server = createServer((req, res) => {
         this.handleRequest(req, res);
       });
 
-      this.server.on("error", reject);
+      this.server.once("error", reject);
 
-      this.server.listen(this.port, this.host, () => {
+      this.server.listen(port, this.host, () => {
         this.startTime = Date.now();
         resolve();
       });
     });
+  }
+
+  /**
+   * Port actually bound. Differs from the requested one after a fallback, and
+   * carries the real value when the OS assigned an ephemeral port (bind 0).
+   */
+  get boundPort(): number {
+    const address = this.server?.address();
+    if (address && typeof address === "object") return address.port;
+    return this.port;
   }
 
   async stop(): Promise<void> {

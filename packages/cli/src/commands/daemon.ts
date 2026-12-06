@@ -1,3 +1,4 @@
+import { readDaemonJson } from "@bb-browser/shared";
 import { ensureDaemon, getDaemonStatus, stopDaemon } from "../daemon-manager.js";
 
 export interface DaemonOptions {
@@ -19,13 +20,19 @@ export async function statusCommand(
     return;
   }
 
+  // The bound port can differ from the default after a fallback (#217), and
+  // daemon.json is the only place that knows it.
+  const info = await readDaemonJson();
+  const address = info ? `${info.host}:${info.port}` : null;
+
   if (options.json) {
-    console.log(JSON.stringify(status, null, 2));
+    console.log(JSON.stringify({ ...status, address }, null, 2));
     return;
   }
 
   // Human-readable output
   console.log(`Daemon running: ${status.running ? "yes" : "no"}`);
+  console.log(`Address:        ${address ?? "unknown"}`);
   console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
   console.log(`Uptime:         ${formatUptime(status.uptime as number)}`);
   console.log(`Global seq:     ${status.currentSeq ?? "N/A"}`);
