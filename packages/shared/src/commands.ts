@@ -28,6 +28,14 @@ export interface CommandDef {
   description: string;
   /** Whether --tab is required (CLI enforcement) */
   requiresTab: boolean;
+  /**
+   * The command's operand *is* the tab (`tab_select`), rather than "where to
+   * run this". Published as `required` so a caller that omits it gets a schema
+   * error instead of a silent no-op — without a tab, `tab_select` resolves to
+   * the current tab and re-selects it. Every other command treats `tab` as a
+   * routing parameter (see commandToJsonSchema).
+   */
+  tabOperand?: boolean;
   /** Parameter definitions (tab is included where applicable) */
   params: Record<string, ParamDef>;
   // result schema is NOT needed here — it's daemon's concern
@@ -258,6 +266,7 @@ export const COMMANDS: CommandDef[] = [
     method: "tab_select", group: "tab",
     description: "Make a tab the browser's active tab (raises it to the foreground). Requires a tab argument.",
     requiresTab: false,
+    tabOperand: true,
     params: {
       tab: { type: "string", required: true, position: 0, description: "Tab short ID, full target ID, or numeric index" },
     },
@@ -415,23 +424,33 @@ export const COMMANDS: CommandDef[] = [
 // ---------------------------------------------------------------------------
 
 /**
- * Convert ParamDef record to JSON Schema string for Hub registration.
- * The `tab` param is excluded — Hub handles tab routing separately.
+ * Convert a command definition to a JSON Schema string for Hub registration.
  *
- * This applies to every command, including the ones whose only parameter is
- * `tab` (`back`, `reload`, `tab_select`, ...): those register an empty schema
- * today and callers still pass `tab`, which `additionalProperties: true` allows
- * and `hub-bridge` maps to `Request.tabId`. Changing it for one command would
- * make the registry inconsistent, so the gap is tracked separately.
+ * `tab` is a **routing parameter**: Hub maps it to `Request.tabId` instead of
+ * passing it through as a business argument, and its absence is legal on the
+ * wire — `ensurePageTarget()` falls back to the current target, then to the
+ * first page. So it is published as a property (it has to be: a caller reading
+ * the schema otherwise cannot tell that `tab_select` takes nothing *but* a
+ * tab) but never as `required`, because that would reject remote calls that
+ * work today and are supposed to work tomorrow.
+ *
+ * `ParamDef.required` therefore remains the CLI's contract, enforced through
+ * `CommandDef.requiresTab`; it does not reach the wire schema for `tab`. The
+ * one command that opts out is `tab_select` (`tabOperand`), where the tab is
+ * the operand rather than the routing target.
+ *
+ * Note that `filter`-style helpers that drop parameters are exactly how this
+ * went wrong before: every declared parameter must show up in `properties`.
  */
 export function commandToJsonSchema(cmd: CommandDef): string {
   const properties: Record<string, Record<string, unknown>> = {};
   const required: string[] = [];
+  const tabIsOperand = cmd.tabOperand === true;
   for (const [name, def] of Object.entries(cmd.params)) {
-    if (name === "tab") continue; // tab is handled separately by Hub
     const prop: Record<string, unknown> = { type: def.type, description: def.description };
     if (def.default !== undefined) prop.default = def.default;
     properties[name] = prop;
+    if (name === "tab" && !tabIsOperand) continue;
     if (def.required) required.push(name);
   }
   return JSON.stringify({
