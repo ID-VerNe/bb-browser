@@ -368,6 +368,15 @@ export interface ResponseData {
   sourceResults?: Array<{ url: string; matches: string[] }>;
   /** 上传的文件路径列表（upload 命令返回） */
   files?: string[];
+  /** 滚动结果（scroll 命令返回）：是否真的发生位移 + 当前滚动偏移 */
+  scrollOffset?: {
+    /** 本次滚动是否产生了位移（没有可滚容器时为 false） */
+    scrolled: boolean;
+    /** 被滚动容器的横向偏移（页面级滚动时即 window.scrollX） */
+    x: number;
+    /** 被滚动容器的纵向偏移（页面级滚动时即 window.scrollY） */
+    y: number;
+  };
 }
 
 /** 错误信息 */
