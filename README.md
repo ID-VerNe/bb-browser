@@ -6,7 +6,7 @@
 
 **Your browser is the API. No keys. No bots. No scrapers.**
 
-[![npm](https://img.shields.io/npm/v/@id-verne/bb-browser?color=CB3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/@id-verne/bb-browser)
+[![release](https://img.shields.io/github/v/release/ID-VerNe/bb-browser?color=CB3837)](https://github.com/ID-VerNe/bb-browser/releases)
 [![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -17,10 +17,10 @@
 ---
 
 > **This is a maintained fork of [epiral/bb-browser](https://github.com/epiral/bb-browser).**
-> Upstream stopped receiving fixes; this fork carries the security hardening
-> (see [SECURITY.md](SECURITY.md)) and date-stamped releases. Install it as
-> `npm install -g @id-verne/bb-browser` — the unscoped `bb-browser` on npm is the
-> unmaintained 0.14.2.
+> Upstream has had no commits since 2026-05-29; this fork is a superset of it and
+> carries the security hardening (see [SECURITY.md](SECURITY.md)). The unscoped
+> `bb-browser` on npm is the unmaintained 0.14.2 **and is affected by
+> GHSA-mj8h-j29c-jjw9 — do not use it.**
 
 You're already logged into Twitter, Reddit, YouTube, Zhihu, Bilibili, LinkedIn, GitHub — bb-browser lets AI agents **use that directly**.
 
@@ -54,8 +54,19 @@ bb-browser flips this: **instead of forcing websites to provide machine interfac
 
 ### Install
 
+Registry publishing is blocked for this maintainer right now, so releases ship as
+an attached npm tarball. Grab the latest tag from
+[Releases](https://github.com/ID-VerNe/bb-browser/releases) and install it:
+
 ```bash
-npm install -g @id-verne/bb-browser
+npm install -g https://github.com/ID-VerNe/bb-browser/releases/download/v2026.1202.102454/id-verne-bb-browser-2026.1202.102454.tgz
+```
+
+From source:
+
+```bash
+git clone https://github.com/ID-VerNe/bb-browser && cd bb-browser
+pnpm install && pnpm build && npm link
 ```
 
 ### Use
@@ -79,15 +90,16 @@ Skill on ClawHub: [bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
 
 ### MCP (Claude Code / Cursor)
 
-```json
-{
-  "mcpServers": {
-    "bb-browser": {
-      "command": "npx",
-      "args": ["-y", "@id-verne/bb-browser", "--mcp"]
-    }
-  }
-}
+bb-browser does **not** ship an MCP server — it was removed upstream before 0.14, and
+the `--mcp` flag still documented in the upstream README does not exist
+(upstream [#233](https://github.com/epiral/bb-browser/issues/233),
+[#235](https://github.com/epiral/bb-browser/issues/235)). Agents drive it by running
+the CLI, which needs no protocol layer:
+
+```bash
+bb-browser open https://example.com
+bb-browser snap -i          # refs for the interactive elements
+bb-browser click 3
 ```
 
 ## 36 platforms, 103 commands

@@ -6,7 +6,7 @@
 
 **你的浏览器就是 API。不需要密钥，不需要爬虫，不需要模拟。**
 
-[![npm](https://img.shields.io/npm/v/@id-verne/bb-browser?color=CB3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/@id-verne/bb-browser)
+[![release](https://img.shields.io/github/v/release/ID-VerNe/bb-browser?color=CB3837)](https://github.com/ID-VerNe/bb-browser/releases)
 [![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -17,9 +17,9 @@
 ---
 
 > **这是 [epiral/bb-browser](https://github.com/epiral/bb-browser) 的维护分支。**
-> 上游已停止接收修复；本分支包含安全加固（见 [SECURITY.md](SECURITY.md)）与日期版本号发布。
-> 安装命令：`npm install -g @id-verne/bb-browser` —— npm 上不带 scope 的 `bb-browser`
-> 是无人维护的 0.14.2。
+> 上游自 2026-05-29 起零提交；本分支是其严格超集，并包含安全加固（见 [SECURITY.md](SECURITY.md)）。
+> npm 上不带 scope 的 `bb-browser` 是无人维护的 0.14.2，**且受
+> GHSA-mj8h-j29c-jjw9 影响，不要使用。**
 
 你已经登录了微博、知乎、B站、小红书、Twitter、GitHub、LinkedIn — bb-browser 让 AI Agent **直接用你的登录态**。
 
@@ -53,8 +53,18 @@ bb-browser 翻转了这个逻辑：**不是让网站适配机器，而是让机�
 
 ### 安装
 
+维护者当前无法向 npm registry 发布，因此版本以 npm tarball 形式挂在 Release 上。到
+[Releases](https://github.com/ID-VerNe/bb-browser/releases) 取最新 tag 安装：
+
 ```bash
-npm install -g @id-verne/bb-browser
+npm install -g https://github.com/ID-VerNe/bb-browser/releases/download/v2026.1202.102454/id-verne-bb-browser-2026.1202.102454.tgz
+```
+
+从源码构建：
+
+```bash
+git clone https://github.com/ID-VerNe/bb-browser && cd bb-browser
+pnpm install && pnpm build && npm link
 ```
 
 ### 使用
@@ -78,15 +88,15 @@ ClawHub Skill: [bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
 
 ### MCP 接入（Claude Code / Cursor）
 
-```json
-{
-  "mcpServers": {
-    "bb-browser": {
-      "command": "npx",
-      "args": ["-y", "@id-verne/bb-browser", "--mcp"]
-    }
-  }
-}
+bb-browser **不提供** MCP server —— 上游在 0.14 之前就已移除，上游 README 里仍在写的
+`--mcp` 参数并不存在（上游 [#233](https://github.com/epiral/bb-browser/issues/233)、
+[#235](https://github.com/epiral/bb-browser/issues/235)）。Agent 直接调 CLI 即可，不需要
+协议层：
+
+```bash
+bb-browser open https://example.com
+bb-browser snap -i          # 拿到可交互元素的 ref
+bb-browser click 3
 ```
 
 ## 36 个平台，103 个命令
