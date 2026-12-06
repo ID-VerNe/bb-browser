@@ -111,6 +111,9 @@ window.buildDomTree = (
 
   // Add a WeakMap cache for XPath strings
   const xpathCache = new WeakMap();
+  // Separate cache for the boundary-free variant: same element, different
+  // result (see getXPathWithinRoot), so it must not share the map above.
+  const xpathWithinRootCache = new WeakMap();
 
   // // Initialize once and reuse
   // const viewportObserver = new IntersectionObserver(
@@ -408,6 +411,40 @@ window.buildDomTree = (
 
     const result = segments.join('/');
     xpathCache.set(element, result);
+    return result;
+  }
+
+  /**
+   * XPath of an element **relative to its own root** (the document, or the
+   * shadow root it lives in), without stopping at the shadow boundary.
+   *
+   * getXPathTree() breaks *before* pushing the element whose parent is a
+   * ShadowRoot, so for anything inside a shadow tree the result is a path
+   * missing its first segment(s): it can be resolved neither from the document
+   * nor from the shadow root. This variant keeps walking until the root is
+   * reached, which is exactly what a "descend through shadowRoot" resolver
+   * needs. It is only emitted for shadow-hosted nodes, so light-DOM payloads
+   * are unchanged.
+   */
+  function getXPathWithinRoot(element) {
+    if (xpathWithinRootCache.has(element)) return xpathWithinRootCache.get(element);
+
+    const segments = [];
+    let currentElement = element;
+
+    while (currentElement && currentElement.nodeType === Node.ELEMENT_NODE) {
+      const position = getElementPosition(currentElement);
+      const tagName = currentElement.nodeName.toLowerCase();
+      const xpathIndex = position > 0 ? `[${position}]` : '';
+      segments.unshift(`${tagName}${xpathIndex}`);
+
+      // A shadow root (DocumentFragment) ends the loop by nodeType, which is
+      // the point: no explicit boundary check here.
+      currentElement = currentElement.parentNode;
+    }
+
+    const result = segments.join('/');
+    xpathWithinRootCache.set(element, result);
     return result;
   }
 
@@ -1361,6 +1398,14 @@ window.buildDomTree = (
       xpath: getXPathTree(node, true),
       children: [],
     };
+
+    // Shadow-hosted elements get a second, complete path so the daemon can
+    // walk document -> host.shadowRoot -> ... -> element. Their `xpath` above
+    // is unusable on its own: it lost the segment that sits directly under the
+    // shadow root.
+    if (node.getRootNode() instanceof ShadowRoot) {
+      nodeData.rootXPath = getXPathWithinRoot(node);
+    }
 
     // Get attributes for interactive elements or potential text containers
     if (

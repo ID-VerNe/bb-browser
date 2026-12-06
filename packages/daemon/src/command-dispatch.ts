@@ -72,6 +72,12 @@ interface RawDomTextNode {
 interface RawDomElementNode {
   tagName: string;
   xpath: string | null;
+  /**
+   * Complete path within the element's own root (document or shadow root).
+   * Only emitted by buildDomTree for nodes inside a shadow root, where `xpath`
+   * is a path missing its head segment(s).
+   */
+  rootXPath?: string;
   attributes: Record<string, string>;
   children: string[];
   isVisible?: boolean;
@@ -151,7 +157,60 @@ function loadBuildDomTreeScript(): string {
 // Snapshot building
 // ---------------------------------------------------------------------------
 
-function convertBuildDomTreeResult(
+/**
+ * child id -> parent id, built once per snapshot.
+ *
+ * The interactive-only path iterates the node map flat, so it has no ancestry
+ * while walking; refs inside a shadow root need it to assemble the shadow
+ * chain. One pass over the map is cheaper than rebuilding ancestry per ref.
+ */
+function buildParentIndex(map: Record<string, RawDomTreeNode>): Map<string, string> {
+  const parents = new Map<string, string>();
+  for (const [id, node] of Object.entries(map)) {
+    if ("type" in node) continue;
+    for (const childId of node.children || []) parents.set(childId, id);
+  }
+  return parents;
+}
+
+/**
+ * Paths to descend from the document to `nodeId`, one per shadow boundary.
+ *
+ * Each entry is a path relative to its own root: the first resolves from the
+ * document, every following one from the previous entry's `shadowRoot`. Returns
+ * `undefined` for nodes that are not inside a shadow root (the plain `xpath`
+ * already resolves those) and for chains that would be unusable.
+ */
+export function buildShadowPath(
+  nodeId: string,
+  map: Record<string, RawDomTreeNode>,
+  parents: Map<string, string>,
+): string[] | undefined {
+  const hosts: RawDomElementNode[] = [];
+  const seen = new Set<string>([nodeId]);
+  let cursor = parents.get(nodeId);
+  while (cursor !== undefined && !seen.has(cursor)) {
+    seen.add(cursor);
+    const node = map[cursor];
+    if (!node || "type" in node) break;
+    const element = node as RawDomElementNode;
+    if (element.shadowRoot) hosts.push(element);
+    cursor = parents.get(cursor);
+  }
+  if (hosts.length === 0) return undefined;
+
+  const pathOf = (node: RawDomElementNode): string => node.rootXPath || node.xpath || "";
+  const steps = hosts.reverse().map(pathOf); // outermost host first
+  const self = map[nodeId];
+  if (!self || "type" in self) return undefined;
+  steps.push(pathOf(self as RawDomElementNode));
+
+  // An empty segment cannot be resolved; fall back to the xpath error instead of
+  // silently pointing at the wrong element.
+  return steps.some((step) => step.length === 0) ? undefined : steps;
+}
+
+export function convertBuildDomTreeResult(
   result: BuildDomTreeResult,
   options: { interactiveOnly: boolean; compact: boolean; maxDepth?: number; selector?: string },
 ): SnapshotData {
@@ -159,6 +218,7 @@ function convertBuildDomTreeResult(
   const { rootId, map } = result;
   const refs: Record<string, RefInfo> = {};
   const lines: string[] = [];
+  const parents = buildParentIndex(map);
 
   const getRole = (node: RawDomElementNode): string => {
     const tagName = node.tagName.toLowerCase();
@@ -219,7 +279,7 @@ function convertBuildDomTreeResult(
       .map(([id, node]) => ({ id, node: node as RawDomElementNode }))
       .sort((a, b) => (a.node.highlightIndex ?? 0) - (b.node.highlightIndex ?? 0));
 
-    for (const { node } of interactiveNodes) {
+    for (const { id, node } of interactiveNodes) {
       const refId = String(node.highlightIndex);
       const role = getRole(node);
       const name = getName(node);
@@ -227,7 +287,13 @@ function convertBuildDomTreeResult(
       let line = `${role} [ref=${refId}]`;
       if (name) line += ` ${JSON.stringify(truncateText(name))}`;
       lines.push(line);
-      refs[refId] = { xpath: node.xpath || "", role, name, tagName: node.tagName.toLowerCase() } as RefInfo;
+      refs[refId] = {
+        xpath: node.xpath || "",
+        shadowPath: buildShadowPath(id, map, parents),
+        role,
+        name,
+        tagName: node.tagName.toLowerCase(),
+      } as RefInfo;
     }
     return { snapshot: lines.join("\n"), refs };
   }
@@ -261,7 +327,13 @@ function convertBuildDomTreeResult(
     lines.push(line);
 
     if (refId) {
-      refs[refId] = { xpath: el.xpath || "", role, name, tagName: el.tagName.toLowerCase() } as RefInfo;
+      refs[refId] = {
+        xpath: el.xpath || "",
+        shadowPath: buildShadowPath(nodeId, map, parents),
+        role,
+        name,
+        tagName: el.tagName.toLowerCase(),
+      } as RefInfo;
     }
 
     for (const childId of el.children || []) walk(childId, depth + 1);
@@ -355,13 +427,99 @@ async function resolveBackendNodeIdByXPath(
   }
 }
 
-async function parseRef(cdp: CdpConnection, targetId: string, tab: TabState, ref: string): Promise<number> {
+/**
+ * Resolve a ref that lives inside one or more shadow roots.
+ *
+ * XPath cannot cross a shadow boundary, so the snapshot stores a chain of paths
+ * instead: the first resolves from the document, every following one from the
+ * previous element's `shadowRoot`. The chain runs as a single expression, and
+ * the element it returns is converted to a backend node id — the currency every
+ * downstream call (`DOM.resolveNode`, `DOM.getBoxModel`, input dispatch) uses.
+ *
+ * CSS via `querySelector` rather than `document.evaluate(xpath, shadowRoot)`:
+ * `ShadowRoot.querySelector` is well defined, while XPath against a
+ * DocumentFragment context is not specified behaviour.
+ */
+export async function resolveBackendNodeIdByShadowPath(
+  cdp: CdpConnection,
+  targetId: string,
+  ref: string,
+  steps: string[],
+): Promise<number> {
+  const script = `(() => {
+    const steps = ${JSON.stringify(steps)};
+    // 'tag[2]' -> 'tag:nth-of-type(2)': getElementPosition's index is the
+    // position among same-tag siblings, which is exactly nth-of-type. Parsed by
+    // hand instead of a regex: this code is generated inside a template literal,
+    // where every backslash would have to be doubled.
+    const toCss = (xpath) => xpath
+      .split('/')
+      .filter(Boolean)
+      .map((segment) => {
+        const open = segment.indexOf('[');
+        if (open < 0) return segment;
+        const close = segment.indexOf(']', open);
+        const tag = segment.slice(0, open);
+        const index = segment.slice(open + 1, close);
+        return tag && index ? tag + ':nth-of-type(' + index + ')' : segment;
+      })
+      .join(' > ');
+    let root = document;
+    for (let i = 0; i < steps.length; i += 1) {
+      const element = root.querySelector(toCss(steps[i]));
+      if (!element) return null;
+      if (i === steps.length - 1) return element;
+      root = element.shadowRoot;
+      if (!root) return null;
+    }
+    return null;
+  })()`;
+
+  const evaluated = await cdp.sessionCommand<{ result?: { objectId?: string } }>(
+    targetId,
+    "Runtime.evaluate",
+    { expression: script, returnByValue: false },
+  );
+  const objectId = evaluated.result?.objectId;
+  if (!objectId) {
+    throw new Error(
+      `Unknown ref ${ref}: shadow path no longer resolves (${steps.join(" > ")}). Run snapshot again.`,
+    );
+  }
+
+  // `DOM.describeNode` takes the remote object directly; going through
+  // `DOM.requestNode` first yields a frontend node id for a node the agent has
+  // not materialized (shadow trees are only in its map after a pierce), which
+  // fails with "Could not find node with given id".
+  const described = await cdp.sessionCommand<{ node?: { backendNodeId?: number } }>(
+    targetId,
+    "DOM.describeNode",
+    { objectId },
+  );
+  const backendDOMNodeId = described.node?.backendNodeId;
+  if (typeof backendDOMNodeId !== "number") {
+    throw new Error(`Unknown ref ${ref}: resolved element has no backend node id.`);
+  }
+  return backendDOMNodeId;
+}
+
+export async function parseRef(cdp: CdpConnection, targetId: string, tab: TabState, ref: string): Promise<number> {
   const found = tab.refs[ref];
   if (!found) {
     throw new Error(`Unknown ref: ${ref}. Run snapshot first.`);
   }
   if (found.backendDOMNodeId) {
     return found.backendDOMNodeId;
+  }
+  if (found.shadowPath && found.shadowPath.length > 0) {
+    const backendDOMNodeId = await resolveBackendNodeIdByShadowPath(
+      cdp,
+      targetId,
+      ref,
+      found.shadowPath,
+    );
+    found.backendDOMNodeId = backendDOMNodeId;
+    return backendDOMNodeId;
   }
   if (found.xpath) {
     const backendDOMNodeId = await resolveBackendNodeIdByXPath(cdp, targetId, found.xpath);
