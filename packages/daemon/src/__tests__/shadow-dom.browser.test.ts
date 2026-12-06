@@ -15,6 +15,11 @@
  *    in the host's own tree. Walking parentNode instead of getRootNode() counts
  *    a boundary that was never crossed, so the leaf path is looked up in the
  *    wrong root — the same-shaped decoy there gets clicked, silently.
+ *  - nested boundaries: a chain of three segments must resolve, and the resolver
+ *    must stay anchored at each root's direct children. A root holding a
+ *    look-alike one level deeper than the target is where a depth-agnostic
+ *    lookup (`querySelector('section > div > button')`) silently picks the
+ *    look-alike instead.
  *
  * Chrome is launched from the machine; when no browser is available the suite
  * skips instead of failing, so `pnpm test` stays green on machines without one.
@@ -34,6 +39,7 @@ const FIXTURE = `<!doctype html>
 <html><body>
 <button id="light" type="button">light</button>
 <outer-shell></outer-shell>
+<deep-shell></deep-shell>
 <script>
   window.__hits = [];
   const mark = (id) => window.__hits.push(id);
@@ -65,6 +71,37 @@ const FIXTURE = `<!doctype html>
       root.querySelector('#target').addEventListener('click', () => mark('target'));
       root.querySelector('#alpha').addEventListener('click', () => mark('alpha'));
       root.querySelector('#beta').addEventListener('click', () => mark('beta'));
+    }
+  });
+
+  // Two shadow boundaries stacked: refs here need three chain segments, which is
+  // where a per-root path stops being a single hop.
+  customElements.define('inner-item', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'open' });
+      // Same tail shape as the real target, one level deeper: a lookup that is
+      // not anchored at the root's direct children takes this one first.
+      // Only one direct-child SECTION (inside the FIXTURE string, so no
+      // backticks here): the target's path then carries no sibling index, so a
+      // depth-agnostic lookup has nothing but the tag to go on and takes the
+      // decoy. Give the target an index and nth-of-type rescues the lookup —
+      // that is alpha/beta's job, not this one's.
+      root.innerHTML = '<x-wrap><div><section><div>'
+        + '<button id="anch-victim" type="button">anch-victim</button>'
+        + '</div></section></div></x-wrap>'
+        + '<section><div><button id="anch-real" type="button">anch-real</button></div></section>';
+      for (const id of ['anch-victim', 'anch-real']) {
+        root.querySelector('#' + id).addEventListener('click', () => mark(id));
+      }
+    }
+  });
+
+  customElements.define('deep-shell', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'open' });
+      root.innerHTML = '<inner-item></inner-item>';
     }
   });
 
@@ -242,6 +279,33 @@ describe("buildDomTree shadow chains in a real browser", { skip: chromePath ? fa
     assert.equal(clicked.error, undefined, `click failed: ${clicked.error?.message ?? ""}`);
     const hitsSoFar = await hits(tab);
     assert.deepEqual(hitsSoFar, ["target"], `clicked the wrong element: ${JSON.stringify(hitsSoFar)}`);
+  });
+
+  it("resolves a chain across two boundaries and does not take a deeper look-alike", async () => {
+    const { tab, refs } = await snapFixture();
+
+    const real = refs[refNamed(refs, "anch-real")];
+    const victim = refs[refNamed(refs, "anch-victim")];
+    assert.ok(real.shadowPath && victim.shadowPath, "both refs must carry a chain");
+
+    // deep-shell -> inner-item -> the element: three segments, and the last one
+    // is relative to inner-item's shadow root.
+    assert.equal(real.shadowPath.length, 3, `chain was ${JSON.stringify(real.shadowPath)}`);
+    // The candidate that exposed the aliasing bug: two refs in one root, two
+    // siblings of the same tag. Sharing (or mutating) the cached array makes
+    // both chains identical and neither resolves.
+    assert.notDeepEqual(real.shadowPath, victim.shadowPath, "refs in one root must not share a chain");
+    // Anchored at inner-item's shadow root, so it never descends into x-wrap
+    // where the look-alike skeleton sits.
+    assert.equal(real.shadowPath.at(-1), "section/div/button", `chain was ${JSON.stringify(real.shadowPath)}`);
+    assert.equal(victim.shadowPath.at(-1), "x-wrap/div/section/div/button", "the decoy keeps its own path");
+
+    const clicked = await dispatchRequest(cdp!, { method: "click", tab, ref: refNamed(refs, "anch-real") } as never, {
+      source: "cli",
+    });
+    assert.equal(clicked.error, undefined, `click failed: ${clicked.error?.message ?? ""}`);
+    const hitsSoFar = await hits(tab);
+    assert.deepEqual(hitsSoFar, ["anch-real"], `clicked the wrong element: ${JSON.stringify(hitsSoFar)}`);
   });
 
   it("still resolves a top-level element through the plain xpath", async () => {

@@ -485,9 +485,13 @@ window.buildDomTree = (
     // the first segment. Without that first segment the chain is unresolvable:
     // every later segment is relative to a root you cannot reach from document.
     const host = root.host;
-    const steps =
-      host.getRootNode() instanceof ShadowRoot ? (getShadowChain(host) || []) : [getXPathWithinRoot(host)];
-    steps.push(getXPathWithinRoot(element));
+    // `concat`, never `push`: the host's chain is the cached array itself, and
+    // so is every sibling's. Pushing into it would both corrupt the host's entry
+    // and hand every child of this root the same mutated array — two refs in one
+    // root would then share one chain and both resolve to garbage.
+    const prefix =
+      host.getRootNode() instanceof ShadowRoot ? getShadowChain(host) || [] : [getXPathWithinRoot(host)];
+    const steps = prefix.concat([getXPathWithinRoot(element)]);
     shadowChainCache.set(element, steps);
     return steps;
   }

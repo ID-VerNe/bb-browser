@@ -383,9 +383,15 @@ async function resolveBackendNodeIdByXPath(
  * the element it returns is converted to a backend node id — the currency every
  * downstream call (`DOM.resolveNode`, `DOM.getBoxModel`, input dispatch) uses.
  *
- * CSS via `querySelector` rather than `document.evaluate(xpath, shadowRoot)`:
- * `ShadowRoot.querySelector` is well defined, while XPath against a
- * DocumentFragment context is not specified behaviour.
+ * Resolved by indexed descent rather than by turning each segment into a CSS
+ * selector: `root.querySelector('section > div > button')` means "a button with
+ * some ancestor section", which matches at any depth inside the root. Against a
+ * root holding a same-shaped decoy above the target it returns the decoy — a
+ * silent wrong click. XPath's `child::section` is anchored at the root's own
+ * children, and that anchoring is the whole point of the chain, so the resolver
+ * reproduces it: filter the container's direct children by tag name, take the
+ * recorded index. (`document.evaluate` against a ShadowRoot throws
+ * NotSupportedError, so the original XPath cannot be replayed as-is.)
  */
 export async function resolveBackendNodeIdByShadowPath(
   cdp: CdpConnection,
@@ -395,29 +401,41 @@ export async function resolveBackendNodeIdByShadowPath(
 ): Promise<number> {
   const script = `(() => {
     const steps = ${JSON.stringify(steps)};
-    // 'tag[2]' -> 'tag:nth-of-type(2)': getElementPosition's index is the
-    // position among same-tag siblings, which is exactly nth-of-type. Parsed by
-    // hand instead of a regex: this code is generated inside a template literal,
-    // where every backslash would have to be doubled.
-    const toCss = (xpath) => xpath
-      .split('/')
-      .filter(Boolean)
-      .map((segment) => {
-        const open = segment.indexOf('[');
-        if (open < 0) return segment;
-        const close = segment.indexOf(']', open);
-        const tag = segment.slice(0, open);
-        const index = segment.slice(open + 1, close);
-        return tag && index ? tag + ':nth-of-type(' + index + ')' : segment;
-      })
-      .join(' > ');
-    let root = document;
+    // 'tag[2]' -> the 2nd direct child named 'tag'. The producer emits the index
+    // only when the tag repeats among its siblings, and it counts 1-based, so 0
+    // means "the only element of its type". Parsed by hand instead of a regex
+    // because this code is generated inside a template literal, where every
+    // backslash would have to be doubled.
+    const descend = (container, segment) => {
+      const open = segment.indexOf('[');
+      const tag = (open < 0 ? segment : segment.slice(0, open)).toLowerCase();
+      const close = open < 0 ? -1 : segment.indexOf(']', open);
+      const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
+      const matches = [];
+      // nodeName, not tagName: nodeName is what the producer compared
+      // (lowercased on both sides), and it is case-sensitive for SVG elements,
+      // which tagName's HTML-only lowercasing would break.
+      const children = container.children;
+      for (let i = 0; i < children.length; i += 1) {
+        if (children[i].nodeName.toLowerCase() === tag) matches.push(children[i]);
+      }
+      return matches[index > 0 ? index - 1 : 0] || null;
+    };
+    let container = document;
     for (let i = 0; i < steps.length; i += 1) {
-      const element = root.querySelector(toCss(steps[i]));
-      if (!element) return null;
+      // Each step is a whole path relative to its root ('html/body/div[2]'), not
+      // a single segment, so every slash starts a fresh descent from the nearest
+      // ancestor reached so far.
+      const path = steps[i].split('/').filter(Boolean);
+      let element = null;
+      for (let j = 0; j < path.length; j += 1) {
+        element = descend(container, path[j]);
+        if (!element) return null;
+        container = element;
+      }
       if (i === steps.length - 1) return element;
-      root = element.shadowRoot;
-      if (!root) return null;
+      container = element.shadowRoot;
+      if (!container) return null;
     }
     return null;
   })()`;

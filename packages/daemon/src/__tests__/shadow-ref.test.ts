@@ -189,11 +189,13 @@ describe("parseRef", () => {
 
     const expression = String(cdp.calls[0].params.expression);
     assert.equal(cdp.calls[0].params.returnByValue, false);
-    // The chain travels as JSON and is turned into CSS in the page.
+    // The chain travels as JSON and is walked segment by segment in the page.
     assert.ok(expression.includes('["html/body/div[1]","form[1]/input[1]"]'));
-    assert.match(expression, /querySelector/);
     assert.match(expression, /shadowRoot/);
-    assert.match(expression, /nth-of-type/);
+    // Anchored descent, not CSS: `querySelector` would match the same shape at
+    // any depth inside the root and could silently pick a decoy.
+    assert.match(expression, /container\.children/);
+    assert.doesNotMatch(expression, /querySelector/);
     // No regex literal may survive in the generated code: backslashes inside a
     // template literal get eaten (a `\\d` in the source reaches the page as `d`).
     assert.doesNotMatch(expression, /exec\(segment\)/);
@@ -270,10 +272,10 @@ describe("resolveBackendNodeIdByShadowPath", () => {
     );
   });
 
-  it("sends the sibling index through as nth-of-type so same-tag siblings stay distinct", async () => {
+  it("picks the recorded sibling index instead of the first same-tag child", async () => {
     const cdp = new RefCdp();
     // Two same-tag children directly under a shadow root must stay distinct:
-    // without an index both segments collapse onto the first one and the click
+    // without the index both segments collapse onto the first one and the click
     // lands on the wrong element with no error.
     await resolveBackendNodeIdByShadowPath(cdp as unknown as CdpConnection, "target-shadow", "13", [
       "html/body/div[1]",
@@ -281,17 +283,79 @@ describe("resolveBackendNodeIdByShadowPath", () => {
       "span[1]",
     ]);
 
-    const script = String(cdp.calls[0].params.expression);
-    const seen: string[] = [];
-    const target = { shadowRoot: null };
-    const middle = { shadowRoot: { querySelector: (selector: string) => (seen.push(selector), target) } };
-    const first = { shadowRoot: { querySelector: (selector: string) => (seen.push(selector), middle) } };
-    const fakeDocument = { querySelector: (selector: string) => (seen.push(selector), first) };
-
+    const span = stub("SPAN");
+    const decoyDiv = stub("DIV");
+    const secondDiv = stub("DIV", [], [span]);
+    const host = stub("DIV", [], [decoyDiv, secondDiv]);
+    const document = stubWithHtml([host]);
     // The expression is a self-invoking arrow function; run it against a stub
-    // document to observe the selectors it actually asks for.
-    const run = new Function("document", `return ${script}`) as (doc: unknown) => unknown;
-    assert.equal(run(fakeDocument), target);
-    assert.deepEqual(seen, ["html > body > div:nth-of-type(1)", "div:nth-of-type(2)", "span:nth-of-type(1)"]);
+    // document to observe which element it actually descends to.
+    const run = new Function("document", `return ${String(cdp.calls[0].params.expression)}`) as (
+      doc: unknown,
+    ) => unknown;
+    assert.equal(run(document), span, "div[2] must win over decoyDiv");
+  });
+
+  it("stays anchored at the root's direct children, so a deeper look-alike is not picked", async () => {
+    // Reproduces the wrong click that `querySelector('section > div > button')`
+    // produced: it matches at any depth, so a decoy `section` nested one level
+    // down wins on document order. XPath's `child::section` never descends.
+    const cdp = new RefCdp();
+    await resolveBackendNodeIdByShadowPath(cdp as unknown as CdpConnection, "target-shadow", "13", [
+      "html/body/div[1]",
+      "section/div/button",
+    ]);
+
+    const targetButton = stub("BUTTON");
+    const victimButton = stub("BUTTON");
+    const rootSection = stub("SECTION", [stub("DIV", [targetButton])]);
+    // Same shape as `rootSection`, one level deeper — the decoy.
+    const decoy = stub("X-BOX", [stub("DIV", [stub("SECTION", [stub("DIV", [victimButton])])])]);
+    const host = stub("DIV", [], [decoy, rootSection]);
+    const document = stubWithHtml([host]);
+
+    const run = new Function("document", `return ${String(cdp.calls[0].params.expression)}`) as (
+      doc: unknown,
+    ) => unknown;
+    assert.equal(run(document), targetButton);
+  });
+
+  it("treats an index-less segment as the only element of that tag", async () => {
+    const cdp = new RefCdp();
+    await resolveBackendNodeIdByShadowPath(cdp as unknown as CdpConnection, "target-shadow", "13", [
+      "html/body/input",
+    ]);
+
+    const input = stub("INPUT");
+    const document = stubWithHtml([stub("SPAN"), input]);
+
+    const run = new Function("document", `return ${String(cdp.calls[0].params.expression)}`) as (
+      doc: unknown,
+    ) => unknown;
+    assert.equal(run(document), input, "no index means the first match of that tag");
   });
 });
+
+type Stub = {
+  nodeName: string;
+  children: Stub[];
+  shadowRoot?: { children: Stub[] };
+};
+
+/**
+ * Minimal stand-in for an element plus its `shadowRoot`: only `nodeName`,
+ * `children` and `shadowRoot.children` are read by the generated resolver.
+ */
+function stub(nodeName: string, lightChildren: Stub[] = [], shadowChildren?: Stub[]): Stub {
+  const node: Stub = { nodeName, children: lightChildren };
+  if (shadowChildren) node.shadowRoot = { children: shadowChildren };
+  return node;
+}
+
+/** A document stub whose `html/body` holds `children`. */
+function stubWithHtml(children: Stub[]): Stub {
+  return {
+    nodeName: "#document",
+    children: [{ nodeName: "HTML", children: [{ nodeName: "BODY", children }] }],
+  };
+}
