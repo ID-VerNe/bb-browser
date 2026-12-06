@@ -1,6 +1,8 @@
 import { execFile, execSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { parseOpenClawJson } from "./openclaw-json.js";
@@ -127,7 +129,9 @@ export function defaultDevToolsActivePortFiles(): string[] {
   ];
 }
 
-async function tryDevToolsActivePort(host: string, port: number): Promise<CdpEndpoint | null> {
+// Exported for tests: the stale-file regression is only observable here, since
+// `discoverCdpPort()` would fall through to launching a real browser.
+export async function tryDevToolsActivePort(host: string, port: number): Promise<CdpEndpoint | null> {
   if (!isLocalHost(host)) return null;
 
   for (const file of defaultDevToolsActivePortFiles()) {
@@ -139,15 +143,89 @@ async function tryDevToolsActivePort(host: string, port: number): Promise<CdpEnd
         continue;
       }
 
-      return {
+      const endpoint: CdpEndpoint = {
         host,
         port,
         browserWebSocketUrl: `ws://${host}:${port}${browserPath}`,
       };
+
+      // This fallback only runs after `canConnect()` already failed, so the
+      // file is the sole evidence that something is listening — and the file
+      // outlives the process that wrote it (the browser GUID changes on every
+      // launch). Handshake before returning: a stale file must not shadow the
+      // auto-launch fallback further down `discoverCdpPort()`.
+      if (!(await canUpgradeWebSocket(endpoint.browserWebSocketUrl))) {
+        continue;
+      }
+
+      return endpoint;
     } catch {}
   }
 
   return null;
+}
+
+const ACTIVE_PORT_PROBE_TIMEOUT_MS = 1500;
+
+/**
+ * Minimal WebSocket upgrade probe. `net` + a hand-written handshake instead of
+ * a WebSocket client because this package ships no ws dependency and `engines`
+ * still allows Node 18, where `WebSocket` is not global.
+ */
+export async function canUpgradeWebSocket(
+  url: string,
+  timeoutMs = ACTIVE_PORT_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, "");
+  const port = Number(parsed.port || (parsed.protocol === "wss:" ? 443 : 80));
+  if (!host || !Number.isInteger(port) || port <= 0) return false;
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let buffer = "";
+    let timer: NodeJS.Timeout | undefined;
+    const socket = net.connect({ host, port });
+
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      socket.destroy();
+      resolve(ok);
+    };
+
+    timer = setTimeout(() => done(false), timeoutMs);
+
+    socket.setEncoding("utf8");
+    socket.on("connect", () => {
+      socket.write(
+        `GET ${parsed.pathname}${parsed.search} HTTP/1.1\r\n` +
+        `Host: ${host}:${port}\r\n` +
+        `Upgrade: websocket\r\n` +
+        `Connection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}\r\n` +
+        `Sec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      // Anything but `101` means we reached a server that is not a DevTools
+      // endpoint at this path; a plain HTTP 400/404 still costs one round trip
+      // less than waiting for the timeout.
+      if (/^HTTP\/1\.[01] \d{3}/.test(buffer)) {
+        done(/^HTTP\/1\.[01] 101\b/.test(buffer));
+      }
+    });
+    socket.on("error", () => done(false));
+    socket.on("close", () => done(false));
+  });
 }
 
 export function findBrowserExecutable(): string | null {
