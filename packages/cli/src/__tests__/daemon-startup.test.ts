@@ -20,8 +20,13 @@ import { readFileSync, writeFileSync, existsSync, unlinkSync, mkdirSync } from "
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import http from "node:http";
 import { findPortOccupant, isDaemonAnswered, isPortInUse } from "../daemon-manager.js";
+// `ws` ships no types here and is not a dependency of this package; the fake
+// DevTools WebSocket below is test scaffolding, so it is loaded through
+// createRequire (untyped) instead of pulling @types/ws into the CLI build.
+const { WebSocketServer } = createRequire(import.meta.url)("ws") as any;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -33,6 +38,7 @@ mkdirSync(DAEMON_DIR, { recursive: true });
 process.env.BB_BROWSER_HOME = DAEMON_DIR;
 const DAEMON_JSON = path.join(DAEMON_DIR, "daemon.json");
 const MANAGED_PORT_FILE = path.join(DAEMON_DIR, "browser", "cdp-port");
+const DEVTOOLS_ACTIVE_PORT_FILE = path.join(DAEMON_DIR, "DevToolsActivePort");
 const DAEMON_ENTRY = path.resolve(
   import.meta.dirname,
   "../../../daemon/src/index.ts",
@@ -60,6 +66,10 @@ function cleanupDaemonJson(): void {
 
 function cleanupManagedPortFile(): void {
   try { unlinkSync(MANAGED_PORT_FILE); } catch {}
+}
+
+function cleanupDevToolsActivePortFile(): void {
+  try { unlinkSync(DEVTOOLS_ACTIVE_PORT_FILE); } catch {}
 }
 
 /**
@@ -110,6 +120,75 @@ function startFakeCdpServer(port: number): Promise<http.Server> {
   });
 }
 
+function startFakeBrowserWebSocket(port: number): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const wss = new WebSocketServer({
+      host: "127.0.0.1",
+      port,
+      path: "/devtools/browser/fake",
+    });
+    wss.on("connection", (socket: any) => {
+      socket.on("message", (raw: any) => {
+        const message = JSON.parse(String(raw)) as { id?: number; method?: string };
+        if (!message.id) return;
+        const result = message.method === "Target.getTargets" ? { targetInfos: [] } : {};
+        socket.send(JSON.stringify({ id: message.id, result }));
+      });
+    });
+    wss.on("error", reject);
+    wss.on("listening", () => resolve(wss));
+  });
+}
+
+function waitForStatus(
+  host: string,
+  port: number,
+  token: string,
+  predicate: (status: Record<string, unknown>) => boolean,
+  timeoutMs = 8000,
+): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const tick = async () => {
+      try {
+        const status = await new Promise<Record<string, unknown>>((innerResolve, innerReject) => {
+          const req = http.request({
+            hostname: host,
+            port,
+            path: "/status",
+            method: "GET",
+            headers: { Authorization: `Bearer ${token}` },
+            timeout: 1000,
+          }, res => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => {
+              try {
+                innerResolve(JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>);
+              } catch (e) {
+                innerReject(e);
+              }
+            });
+          });
+          req.on("error", innerReject);
+          req.end();
+        });
+        if (predicate(status)) {
+          resolve(status);
+          return;
+        }
+      } catch {}
+
+      if (Date.now() >= deadline) {
+        reject(new Error("status predicate not met in time"));
+        return;
+      }
+      setTimeout(tick, 200);
+    };
+    tick();
+  });
+}
+
 function killProcess(pid: number): void {
   try { process.kill(pid, "SIGTERM"); } catch {}
 }
@@ -126,6 +205,7 @@ describe("daemon startup without Chrome", () => {
   beforeEach(() => {
     cleanupDaemonJson();
     cleanupManagedPortFile();
+    cleanupDevToolsActivePortFile();
   });
 
   it("daemon exits with error when no CDP is available", async () => {
@@ -185,6 +265,7 @@ describe("daemon startup with CDP available", () => {
     }
     daemonPid = null;
     cleanupDaemonJson();
+    cleanupDevToolsActivePortFile();
     if (fakeCdp) {
       await new Promise<void>(resolve => fakeCdp!.close(() => resolve()));
       fakeCdp = null;
@@ -258,6 +339,39 @@ describe("daemon startup with CDP available", () => {
     });
 
     assert.equal(status.running, true, "/status should report running");
+  });
+
+  it("daemon connects via DevToolsActivePort browser WebSocket when /json/version is unavailable", async () => {
+    const wsPort = 39987;
+    const daemonPort = 39986;
+    const browserWs = await startFakeBrowserWebSocket(wsPort);
+    writeFileSync(DEVTOOLS_ACTIVE_PORT_FILE, `${wsPort}\n/devtools/browser/fake\n`);
+
+    try {
+      const child = spawn(process.execPath, [TSX_CLI,
+        DAEMON_ENTRY,
+        "--cdp-port", String(wsPort),
+        "--port", String(daemonPort),
+        "--no-chrome",
+      ], {
+        detached: true,
+        stdio: "ignore",
+        env: {
+          ...process.env,
+          BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE: DEVTOOLS_ACTIVE_PORT_FILE,
+        },
+      });
+      child.unref();
+
+      const info = await waitForDaemonJson();
+      daemonPid = info.pid;
+
+      assert.equal((info as Record<string, unknown>).cdpWsUrl, `ws://127.0.0.1:${wsPort}/devtools/browser/fake`);
+      const status = await waitForStatus(info.host, info.port, info.token, (s) => s.cdpConnected === true);
+      assert.equal(status.cdpConnected, true);
+    } finally {
+      browserWs.close();
+    }
   });
 });
 
@@ -562,6 +676,34 @@ describe("port conflict pre-check (#217 variant)", () => {
       );
     } finally {
       holder.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DevToolsActivePort default paths (no env override)
+// ---------------------------------------------------------------------------
+
+describe("default DevToolsActivePort locations", () => {
+  it("returns absolute paths for the current platform", async () => {
+    const { defaultDevToolsActivePortFiles } = await import("../cdp-discovery.js");
+    const files = defaultDevToolsActivePortFiles();
+    assert.ok(files.length > 0, "must not be empty — the filter used to invert this and return []");
+    for (const file of files) {
+      assert.ok(path.isAbsolute(file), `expected an absolute path, got ${file}`);
+      assert.ok(file.endsWith("DevToolsActivePort"), `unexpected file name: ${file}`);
+    }
+  });
+
+  it("drops relative paths when LOCALAPPDATA is missing on win32", async () => {
+    if (process.platform !== "win32") return;
+    const saved = process.env.LOCALAPPDATA;
+    delete process.env.LOCALAPPDATA;
+    try {
+      const { defaultDevToolsActivePortFiles } = await import("../cdp-discovery.js");
+      assert.deepEqual(defaultDevToolsActivePortFiles(), [], "no absolute paths exist without LOCALAPPDATA");
+    } finally {
+      if (saved !== undefined) process.env.LOCALAPPDATA = saved;
     }
   });
 });
