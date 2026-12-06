@@ -522,42 +522,64 @@ export async function parseRef(cdp: CdpConnection, targetId: string, tab: TabSta
  * `getBoundingClientRect()` inside a frame is relative to that frame's viewport,
  * but `Input.dispatchMouseEvent` always speaks in top-viewport coordinates —
  * without this the press lands wherever those local coordinates happen to fall
- * in the parent document, i.e. on a neighbour of the frame. Walks the frame
- * segments of the ref's root chain in the top frame (same-origin only) and sums
- * each owner element's border-box origin plus its client offset, so borders and
- * nested frames are accounted for. Returns null when a frame cannot be reached.
+ * in the parent document, i.e. on a neighbour of the frame.
+ *
+ * Walks the ref's whole root chain rather than the frame segments alone: a frame
+ * can sit inside a shadow root (`[shadow:html/body/x-shell, frame:iframe, ...]`),
+ * and then its path is relative to that root, not to `document`. Pulling just the
+ * frame paths out and re-resolving them from the top with `querySelector` picks
+ * the first same-tag element in the document — a decoy iframe — and clicks in the
+ * wrong frame with no error at all. Every hop is walked the same way the resolver
+ * walks it, so the offset belongs to the frame the ref is actually in.
  */
 async function frameViewportOffset(
   cdp: CdpConnection,
   targetId: string,
-  framePaths: string[],
+  steps: RootChainStep[],
 ): Promise<{ x: number; y: number } | null> {
-  if (framePaths.length === 0) return { x: 0, y: 0 };
+  if (!steps.some((step) => step.kind === "frame")) return { x: 0, y: 0 };
   const script = `(() => {
-    const paths = ${JSON.stringify(framePaths)};
-    const toCss = (xpath) => xpath
-      .split('/')
-      .filter(Boolean)
-      .map((segment) => {
-        const open = segment.indexOf('[');
-        if (open < 0) return segment;
-        const close = segment.indexOf(']', open);
-        const tag = segment.slice(0, open);
-        const index = segment.slice(open + 1, close);
-        return tag && index ? tag + ':nth-of-type(' + index + ')' : segment;
-      })
-      .join(' > ');
+    const steps = ${JSON.stringify(steps)};
+    // Same indexed descent as the resolver, for the same reason: a CSS
+    // descendant combinator matches at any depth and would find a look-alike.
+    const descend = (container, segment) => {
+      const open = segment.indexOf('[');
+      const tag = (open < 0 ? segment : segment.slice(0, open)).toLowerCase();
+      const close = open < 0 ? -1 : segment.indexOf(']', open);
+      const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
+      const matches = [];
+      const children = container.children;
+      for (let i = 0; i < children.length; i += 1) {
+        if (children[i].nodeName.toLowerCase() === tag) matches.push(children[i]);
+      }
+      return matches[index > 0 ? index - 1 : 0] || null;
+    };
     let root = document;
     let x = 0;
     let y = 0;
-    for (const path of paths) {
-      const frame = root.querySelector(toCss(path));
-      if (!frame) return null;
-      const rect = frame.getBoundingClientRect();
-      x += rect.left + (frame.clientLeft || 0);
-      y += rect.top + (frame.clientTop || 0);
-      root = frame.contentDocument;
-      if (!root) return null;
+    for (let i = 0; i < steps.length; i += 1) {
+      const path = steps[i].path.split('/').filter(Boolean);
+      let element = null;
+      for (let j = 0; j < path.length; j += 1) {
+        element = descend(root, path[j]);
+        if (!element) return null;
+        root = element;
+      }
+      if (steps[i].kind === 'shadow') {
+        root = element.shadowRoot;
+        if (!root) return null;
+      } else if (steps[i].kind === 'frame') {
+        // Border-box origin plus the frame's own border: the content viewport of
+        // the frame starts inside its border, and a click is dispatched in the
+        // parent's coordinate space.
+        const rect = element.getBoundingClientRect();
+        x += rect.left + (element.clientLeft || 0);
+        y += rect.top + (element.clientTop || 0);
+        root = element.contentDocument;
+        if (!root) return null;
+      } else {
+        break; // last step: the target element itself
+      }
     }
     return { x, y };
   })()`;
@@ -576,7 +598,7 @@ async function getInteractablePoint(
   cdp: CdpConnection,
   targetId: string,
   backendNodeId: number,
-  framePaths: string[] = [],
+  steps: RootChainStep[] = [],
 ): Promise<{ x: number; y: number; topFrame: boolean }> {
   const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
     targetId,
@@ -624,10 +646,14 @@ async function getInteractablePoint(
   }
 
   const topFrame = point.topFrame === true;
-  if (topFrame || framePaths.length === 0) {
+  // `topFrame` is authoritative: the element's own window says whether it is in
+  // the top document, and a chain can say "frame" while the element ended up
+  // reachable from here. Both shortcuts must be consistent with the chain walk
+  // below, which is why the chain is passed whole and not pre-filtered.
+  if (topFrame || !steps.some((step) => step.kind === "frame")) {
     return { x: point.x, y: point.y, topFrame };
   }
-  const offset = await frameViewportOffset(cdp, targetId, framePaths);
+  const offset = await frameViewportOffset(cdp, targetId, steps);
   if (!offset) {
     throw new Error(
       "Element is inside a frame that cannot be reached from the top document " +
@@ -1055,12 +1081,11 @@ export async function dispatchRequest(
       // parseRef/getInteractablePoint cannot leave a listener behind.
       await ensureSoftFocus(cdp, target.id);
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
-      // Frame segments give the offset from the element's viewport to the top
-      // one; shadow segments contribute none.
-      const framePaths = (refInfo?.rootChain ?? [])
-        .filter((step) => step.kind === "frame")
-        .map((step) => step.path);
-      const point = await getInteractablePoint(cdp, target.id, backendNodeId, framePaths);
+      // The whole chain, not just its frame segments: a frame can sit inside a
+      // shadow root, and its path means nothing outside that root. Passing the
+      // tail alone made `frameViewportOffset` look the frame up in the top
+      // document and click inside a decoy frame with no error.
+      const point = await getInteractablePoint(cdp, target.id, backendNodeId, refInfo?.rootChain ?? []);
       // The probe lives in the top-level document only, so a ref inside an iframe
       // can only ever miss it. Skip the probe there: that path can lose a click,
       // but it can never trigger a replay (and therefore never a double click).

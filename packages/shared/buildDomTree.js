@@ -494,11 +494,14 @@ window.buildDomTree = (
     } else if (root.nodeType === 9 && root !== document) {
       // An iframe's document. Its owner element is the only way back, and only
       // for same-origin frames: cross-origin contentDocument is null, so
-      // buildDomTree never descends into it in the first place.
+      // buildDomTree never descends into it in the first place. `frameElement`
+      // reads as null from inside a cross-origin frame (measured, not thrown);
+      // the try/catch stays because the access crosses realms and an engine that
+      // throws would otherwise abort the whole snapshot.
       try {
         hop = root.defaultView ? root.defaultView.frameElement : null;
       } catch {
-        hop = null; // cross-origin: frameElement is not readable
+        hop = null;
       }
       kind = 'frame';
       if (!hop) {

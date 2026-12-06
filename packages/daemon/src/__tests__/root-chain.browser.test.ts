@@ -52,6 +52,7 @@ const PAGES: Record<string, string> = {
 <iframe id="same-origin" src="/frame" width="400" height="120"></iframe>
 <iframe id="with-shadow" src="/frame-shadow" width="400" height="120"></iframe>
 <iframe id="cross-origin" src="http://localhost:__PORT__/frame" width="400" height="120"></iframe>
+<frame-in-shadow></frame-in-shadow>
 <script>
   window.__hits = [];
   const mark = (id) => top.__hits.push(id);
@@ -86,6 +87,22 @@ const PAGES: Record<string, string> = {
     }
   });
 
+  // A frame inside a shadow root. Its ref's chain is shadow -> frame -> element,
+  // so the frame's path is relative to the shadow root, not to the document.
+  // The top document also holds three same-tag iframes above it: a resolver that
+  // looks the frame up from the document finds the first of those and clicks
+  // there instead.
+  customElements.define('frame-in-shadow', class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({ mode: 'open' });
+      // A 12px border, and a button with margin, so dropping the frame's
+      // clientLeft/clientTop shifts the press outside the button instead of
+      // merely landing a few pixels off inside it.
+      root.innerHTML = '<iframe src="/frame-nested" style="width:300px;height:120px;border:12px solid #ddd"></iframe>';
+    }
+  });
+
   document.getElementById('light').addEventListener('click', () => mark('light'));
 </script>
 </body></html>`,
@@ -105,6 +122,14 @@ const PAGES: Record<string, string> = {
 <button id="deep" type="button">deep-framed-button</button>
 <script>
   document.getElementById('deep').addEventListener('click', () => top.__hits.push('deep'));
+</script>
+</body></html>`,
+
+  "/frame-nested": `<!doctype html>
+<html><body style="margin:0">
+<button id="nested" type="button" style="margin:6px;height:20px;width:200px">nested-frame-button</button>
+<script>
+  document.getElementById('nested').addEventListener('click', () => top.__hits.push('nested-frame-button'));
 </script>
 </body></html>`,
 
@@ -189,8 +214,8 @@ async function removeDir(dir: string): Promise<void> {
 }
 
 const READY_PROBE = `(() => {
-  const allFramesComplete = (doc) => {
-    for (const frame of doc.querySelectorAll('iframe')) {
+  const allFramesComplete = (container) => {
+    for (const frame of container.querySelectorAll('iframe')) {
       let inner = null;
       try {
         inner = frame.contentDocument;
@@ -200,6 +225,11 @@ const READY_PROBE = `(() => {
       if (!inner) continue;
       if (inner.readyState !== 'complete') return false;
       if (!allFramesComplete(inner)) return false;
+    }
+    // Frames inside shadow roots are invisible to document.querySelectorAll, so
+    // the walk has to go through the roots too.
+    for (const host of container.querySelectorAll('*')) {
+      if (host.shadowRoot && !allFramesComplete(host.shadowRoot)) return false;
     }
     return true;
   };
@@ -419,6 +449,28 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
 
     await clickNamed(tab, refs, "shadow-in-frame");
     assert.deepEqual(await hits(tab), ["shadow-in-frame"]);
+  });
+
+  it("clicks into a frame that lives inside a shadow root", async () => {
+    // The hard shape: shadow -> frame -> element. The frame's path is relative to
+    // the shadow root, so anything that re-resolves it from the document finds
+    // one of the three same-tag frames above it and clicks in there instead.
+    // The frame also has a 12px border and the button a margin, so dropping the
+    // frame's clientLeft/clientTop moves the press off the button rather than a
+    // few pixels inside it.
+    const { tab, refs } = await snapPage();
+
+    const ref = refs[refNamed(refs, "nested-frame-button")];
+    assert.ok(ref.rootChain, "a ref behind a frame and a shadow root needs a chain");
+    assert.deepEqual(
+      ref.rootChain!.map((step) => step.kind ?? ""),
+      ["shadow", "frame", ""],
+      `chain was ${JSON.stringify(ref.rootChain)}`,
+    );
+
+    await clickNamed(tab, refs, "nested-frame-button");
+    const hitsSoFar = await hits(tab);
+    assert.deepEqual(hitsSoFar, ["nested-frame-button"], `clicked the wrong frame: ${JSON.stringify(hitsSoFar)}`);
   });
 
   it("leaves out cross-origin frame content instead of mis-resolving it", async () => {
