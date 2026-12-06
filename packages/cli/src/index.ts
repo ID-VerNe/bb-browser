@@ -131,7 +131,7 @@ bb-browser - AI Agent 浏览器自动化工具
   --limit <n>          限制返回条数
   --request-id <id>    请求 ID（trace body）
   --wait-for <js>      press 前轮询布尔表达式（异步下拉选项就绪等）
-  --timeout <ms>       --wait-for 的超时，默认 5000
+  --timeout <ms>       --wait-for 的超时，默认 5000，上限 2147483647
   --help, -h           显示帮助信息
   --version, -v        显示版本号
 `.trim();
