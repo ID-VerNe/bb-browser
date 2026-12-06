@@ -254,6 +254,14 @@ export const COMMANDS: CommandDef[] = [
       url: { type: "string", required: false, position: 0, description: "URL to open in the new tab (defaults to about:blank)" },
     },
   },
+  {
+    method: "tab_select", group: "tab",
+    description: "Make a tab the browser's active tab (raises it to the foreground). Requires a tab argument.",
+    requiresTab: false,
+    params: {
+      tab: { type: "string", required: true, position: 0, description: "Tab short ID, full target ID, or numeric index" },
+    },
+  },
 
   // ---------------------------------------------------------------------------
   // Frame
@@ -409,6 +417,12 @@ export const COMMANDS: CommandDef[] = [
 /**
  * Convert ParamDef record to JSON Schema string for Hub registration.
  * The `tab` param is excluded — Hub handles tab routing separately.
+ *
+ * This applies to every command, including the ones whose only parameter is
+ * `tab` (`back`, `reload`, `tab_select`, ...): those register an empty schema
+ * today and callers still pass `tab`, which `additionalProperties: true` allows
+ * and `hub-bridge` maps to `Request.tabId`. Changing it for one command would
+ * make the registry inconsistent, so the gap is tracked separately.
  */
 export function commandToJsonSchema(cmd: CommandDef): string {
   const properties: Record<string, Record<string, unknown>> = {};

@@ -126,7 +126,7 @@ describe("assertHubCommandAllowed", () => {
   });
 
   it("allows ordinary browser commands", () => {
-    for (const command of ["open", "snap", "click", "fill", "tab_list", "stream.start", "site_run"]) {
+    for (const command of ["open", "snap", "click", "fill", "tab_list", "tab_select", "stream.start", "site_run"]) {
       assert.doesNotThrow(() => assertHubCommandAllowed(command, {}));
     }
   });

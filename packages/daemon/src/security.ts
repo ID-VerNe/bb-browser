@@ -50,6 +50,11 @@ export const REMOTE_ALLOWED_COMMANDS = [
   // tabs / frames / dialogs
   "tab_list",
   "tab_new",
+  // Reads nothing, but a remote caller can repeatedly raise the host's window
+  // and change its active tab. Same class as `tab_new` (which already creates
+  // visible tabs on the host) and less than `open` (which navigates anywhere),
+  // so it stays reachable for the Clip UI.
+  "tab_select",
   "frame",
   "frame_main",
   "dialog",
