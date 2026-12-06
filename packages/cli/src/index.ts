@@ -91,7 +91,7 @@ bb-browser - AI Agent 浏览器自动化工具
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
 
 标签页：
-  tab [list|new]               管理标签页
+  tab [list|new|select]        管理标签页
   tab select <ref>             切换到指定标签页（短 ID / targetId / 索引）
   close                        关闭标签页 (--tab required)
   status                       查看受管浏览器状态

@@ -643,7 +643,8 @@ describe("dispatchRequest tab_select", () => {
     assert.equal(activateCalls(cdp).length, 1);
   });
 
-  it("fails without activating when no tab is named", async () => {    const { cdp } = twoTabs();
+  it("fails without activating when no tab is named", async () => {
+    const { cdp } = twoTabs();
 
     const response = await dispatchRequest(cdp, { method: "tab_select" } satisfies Request);
 

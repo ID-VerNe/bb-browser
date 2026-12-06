@@ -124,7 +124,7 @@ bb-browser open https://example.com --tab 8c08   # 在指定 tab 打开
 bb-browser goto https://example.com/next --tab 8c08  # 保持上下文跳转
 ```
 
-`tab` 有三个子命令：`tab list`、`tab new [url]`、`tab select <ref>`。日常操作用 `--tab` 指定 tab；只有需要让 Chrome 把某个 tab 变成前台活动 tab 时才用 `tab select`（它会抬升窗口，位置会还原但焦点不会）。没有 `tab close <index>`，关 tab 用 `close --tab <id>`。
+`tab` 有三个子命令：`tab list`、`tab new [url]`、`tab select <ref>`。日常操作用 `--tab` 指定 tab；只有需要让 Chrome 把某个 tab 变成前台活动 tab 时才用 `tab select`（它会抬升窗口：窗口位置通常会还原、失败时 CLI 会提示，焦点不会还原）。没有 `tab close <index>`，关 tab 用 `close --tab <id>`。
 
 ## 核心工作流
 
