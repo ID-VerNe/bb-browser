@@ -15,7 +15,7 @@
 
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execSync } from "node:child_process";
+import { spawn, execSync, type ChildProcess } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, unlinkSync, mkdirSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -195,6 +195,49 @@ function killProcess(pid: number): void {
 
 function isProcessAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+/**
+ * A port that is free *right now*, obtained the way the OS hands one out.
+ *
+ * Tests that need "nothing is listening here" must not name a port (9222 is
+ * empty on some machines and taken on others), because a hard-coded port makes
+ * the test's precondition depend on the host.
+ */
+function findFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.on("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const port = (probe.address() as net.AddressInfo).port;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+/**
+ * Wait for the child to exit; the timeout is a guard, not a schedule.
+ *
+ * "Sleep 3s then look at a file" cannot tell "exited immediately" from "still
+ * starting up on a cold runner", so it proves nothing about a daemon that is
+ * supposed to terminate.
+ */
+function waitForExit(
+  child: ChildProcess,
+  timeoutMs: number,
+): Promise<{ code: number | null; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`daemon did not exit within ${timeoutMs}ms\n--- stderr ---\n${stderr}`));
+    }, timeoutMs);
+    child.on("exit", code => {
+      clearTimeout(timer);
+      resolve({ code, stderr });
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -451,24 +494,30 @@ describe("core bug: daemon spawned without --cdp-port fails silently (#136)", ()
     cleanupDaemonJson();
   });
 
-  it("daemon with default port 9222 and nothing listening → exits, no daemon.json", async (t) => {
-    if (await isPortInUse("127.0.0.1", 9222)) {
-      t.skip("Port 9222 is in use on this machine, skipping test that requires 9222 free");
-      return;
-    }
-    // This is exactly what ensureDaemon() does: spawn daemon with NO args
-    // Default --cdp-port is 9222, nothing listening there → daemon exits
-    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY], {
-      detached: true,
-      stdio: "ignore",
-      env: { ...process.env, BB_BROWSER_CDP_URL: undefined },
+  it("does not write daemon.json when the external CDP endpoint is unreachable", async () => {
+    // The precondition is "no CDP anywhere", and the daemon itself would break
+    // it: without --no-chrome it calls chrome.ensureBinary() → chrome.launch()
+    // → waitForCdp(), which succeeds on any machine that has Chrome installed.
+    // The old version spawned with no arguments and hard-coded 9222, so on a
+    // dev machine it asserted "this host has no Chrome" and failed for a reason
+    // unrelated to the bug. --no-chrome + a freshly freed port pins it.
+    const cdpPort = await findFreePort();
+    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--no-chrome", "--cdp-port", String(cdpPort)], {
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    child.unref();
 
-    // daemon should exit within 3 seconds, daemon.json never appears
-    await new Promise(r => setTimeout(r, 3000));
-    assert.equal(readDaemonJson(), null,
-      "BUG CONFIRMED: daemon exits without daemon.json when spawned with no args and no Chrome on default port");
+    // Exiting is deterministic here: discoverCdpPort() throws and the entry
+    // point calls process.exit(1) before the HTTP server (and therefore
+    // daemon.json) exists.
+    const { code, stderr } = await waitForExit(child, 30000);
+
+    assert.notEqual(code, 0, `daemon must exit when no CDP is reachable, got code ${code}\n${stderr}`);
+    assert.match(
+      stderr,
+      /Cannot connect to Chrome CDP/,
+      `daemon should report the real reason, got:\n${stderr}`,
+    );
+    assert.equal(readDaemonJson(), null, "daemon.json must never appear for a daemon that cannot connect");
   });
 
   it("daemon with explicit --cdp-port pointing to fake CDP → starts successfully", async () => {
@@ -685,25 +734,50 @@ describe("port conflict pre-check (#217 variant)", () => {
 // ---------------------------------------------------------------------------
 
 describe("default DevToolsActivePort locations", () => {
+  /**
+   * The win32 branch reads LOCALAPPDATA and filters out whatever comes back
+   * non-absolute. Under turbo's strict env mode LOCALAPPDATA is not forwarded,
+   * so the list collapsed to [] and this suite failed on every Windows box
+   * while passing on Linux CI — the flake was in the ambient environment, not
+   * in the code under test. Pin the input instead of inheriting it.
+   */
   it("returns absolute paths for the current platform", async () => {
-    const { defaultDevToolsActivePortFiles } = await import("../cdp-discovery.js");
-    const files = defaultDevToolsActivePortFiles();
-    assert.ok(files.length > 0, "must not be empty — the filter used to invert this and return []");
-    for (const file of files) {
-      assert.ok(path.isAbsolute(file), `expected an absolute path, got ${file}`);
-      assert.ok(file.endsWith("DevToolsActivePort"), `unexpected file name: ${file}`);
+    const savedLocalAppData = process.env.LOCALAPPDATA;
+    const savedOverride = process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE;
+    // The override short-circuits the whole function on its first line, so
+    // leaving it set would test the override, not the default paths.
+    delete process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE;
+    process.env.LOCALAPPDATA = path.join(os.tmpdir(), "bb-test-localappdata");
+    try {
+      const { defaultDevToolsActivePortFiles } = await import("../cdp-discovery.js");
+      const files = defaultDevToolsActivePortFiles();
+      assert.ok(files.length > 0, "must not be empty — the filter used to invert this and return []");
+      for (const file of files) {
+        assert.ok(path.isAbsolute(file), `expected an absolute path, got ${file}`);
+        assert.ok(file.endsWith("DevToolsActivePort"), `unexpected file name: ${file}`);
+      }
+    } finally {
+      if (savedLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = savedLocalAppData;
+      if (savedOverride !== undefined) process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE = savedOverride;
     }
   });
 
-  it("drops relative paths when LOCALAPPDATA is missing on win32", async () => {
-    if (process.platform !== "win32") return;
-    const saved = process.env.LOCALAPPDATA;
+  it("drops relative paths when LOCALAPPDATA is missing on win32", async (t) => {
+    if (process.platform !== "win32") {
+      t.skip("win32-only branch");
+      return;
+    }
+    const savedLocalAppData = process.env.LOCALAPPDATA;
+    const savedOverride = process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE;
     delete process.env.LOCALAPPDATA;
+    delete process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE;
     try {
       const { defaultDevToolsActivePortFiles } = await import("../cdp-discovery.js");
       assert.deepEqual(defaultDevToolsActivePortFiles(), [], "no absolute paths exist without LOCALAPPDATA");
     } finally {
-      if (saved !== undefined) process.env.LOCALAPPDATA = saved;
+      if (savedLocalAppData !== undefined) process.env.LOCALAPPDATA = savedLocalAppData;
+      if (savedOverride !== undefined) process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE = savedOverride;
     }
   });
 });
