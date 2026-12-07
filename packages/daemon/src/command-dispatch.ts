@@ -40,7 +40,6 @@ import {
   replayWithFocusEmulation,
   restoreWindowBounds,
   scrollByOffset,
-  type ReplayStatus,
   withTargetInputLock,
 } from "./input-focus.js";
 
