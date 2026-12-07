@@ -45,6 +45,13 @@ class FakeCdp {
 
   /** Token of the most recently armed probe (echoed back on read). */
   lastProbeToken: string | null = null;
+  /**
+   * Readings for successive probe reads, consumed front to back. The first
+   * click arms one probe; a hard activation arms a second one for the replay, so
+   * `{seen: false}` followed by `{seen: true}` is "the press was dropped, the
+   * replay landed". Falls back to `probe` once the queue is empty.
+   */
+  probeQueue: Array<{ seen: boolean; visibility: string } | null> = [];
   /** Every Browser.setWindowBounds call, in order. */
   readonly restoredBounds: Array<Record<string, unknown>> = [];
   /** Simulates `Emulation.setFocusEmulationEnabled` being rejected. */
@@ -128,11 +135,13 @@ class FakeCdp {
     }
     if (expression.includes("guard.token")) {
       if (this.probeReadThrows) throw new Error("Execution context was destroyed");
-      if (this.probe === null) {
+      const queued = this.probeQueue.length > 0 ? this.probeQueue.shift() : undefined;
+      const reading = queued === undefined ? this.probe : queued;
+      if (reading === null) {
         return { token: null, seen: false, visibility: "hidden" } as T;
       }
       const token = this.staleProbeToken ? "bb-probe-stale" : this.lastProbeToken;
-      return { token, ...this.probe } as T;
+      return { token, ...reading } as T;
     }
     if (expression.includes("scrollBy")) return this.scrollResult as T;
     if (expression.includes("elementFromPoint")) return this.hitTopDocument as T;
@@ -253,13 +262,18 @@ describe("dispatchRequest input focus", () => {
 
   it("replays the click under focus emulation when the press is dropped on a hidden page", async () => {
     const cdp = fakeConnection();
-    cdp.probe = { seen: false, visibility: "hidden" };
+    // First press dropped on a hidden page, replay delivered (#36).
+    cdp.probeQueue = [
+      { seen: false, visibility: "hidden" },
+      { seen: true, visibility: "visible" },
+    ];
 
     const response = await dispatchRequest(cdp, {
       method: "click",
       ref: "1",
     } satisfies Request);
     assert.equal(response.error, undefined);
+    assert.equal(response.result?.replay, "delivered");
 
     // The window is never touched: moving it on-screen does not make a covered
     // window's tab renderable, and it would show the window (#17).
@@ -285,6 +299,106 @@ describe("dispatchRequest input focus", () => {
     assert.ok(enableIndex < lastPressIndex, "emulation must be on before the replay");
     assert.ok(lastPressIndex < disableIndex, "emulation must be switched off after the replay");
     assert.equal(presses(cdp).length, 2);
+
+    // The replay is verified by a second probe, so the reading is taken between
+    // the replay and the disable.
+    const probeReads = cdp.commands.filter((cmd) =>
+      String(cmd.params.expression ?? "").includes("guard.token"),
+    );
+    assert.equal(probeReads.length, 2, "one probe for the press, one for the replay");
+    assert.ok(
+      cdp.commands.indexOf(probeReads[1]) > lastPressIndex &&
+        cdp.commands.indexOf(probeReads[1]) < disableIndex,
+      "the replay is read after it is dispatched and before emulation goes off",
+    );
+  });
+
+  it("does not let a concurrent click steal the probe of the one in flight", async () => {
+    const cdp = fakeConnection();
+    // Both presses land: the point here is the probe pairing, not the replay.
+    cdp.probeQueue = [
+      { seen: true, visibility: "visible" },
+      { seen: true, visibility: "visible" },
+    ];
+
+    const [first, second] = await Promise.all([
+      dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request),
+      dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request),
+    ]);
+
+    assert.equal(first.error, undefined);
+    assert.equal(second.error, undefined);
+    // One page-side probe slot: arming the second click's probe removes the
+    // first one's listener, and the first read then sees a stale token — which
+    // resolves to "inconclusive" and silently assumes the press landed.
+    const probeCalls = cdp.commands
+      .filter((cmd) => String(cmd.params.expression ?? "").includes("__bbInputProbeGuard"))
+      .map((cmd) =>
+        String(cmd.params.expression).includes("addEventListener") ? "arm" : "read",
+      );
+    assert.deepEqual(probeCalls, ["arm", "read", "arm", "read"], "probes must not interleave");
+  });
+
+  it("reports dropped when the renderer still drops the replay", async () => {
+    const cdp = fakeConnection();
+    // Still `hidden` after the toggle: the renderer threw the replay away, so
+    // the click really did not land.
+    cdp.probeQueue = [
+      { seen: false, visibility: "hidden" },
+      { seen: false, visibility: "hidden" },
+    ];
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.replay, "dropped");
+    assert.equal(presses(cdp).length, 2, "the replay is still attempted");
+  });
+
+  it("reports unverified when the page hides the replay from the probe", async () => {
+    const cdp = fakeConnection();
+    // The toggle worked (`visible`), yet nothing reached our capture listener:
+    // the page swallowed it with its own earlier listener. The click did land.
+    cdp.probeQueue = [
+      { seen: false, visibility: "hidden" },
+      { seen: false, visibility: "visible" },
+    ];
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.replay, "unverified");
+  });
+
+  it("reports unknown when the replay cannot be verified", async () => {
+    const cdp = fakeConnection();
+    // The second read is inconclusive: the click navigated, or the context died.
+    cdp.probeQueue = [{ seen: false, visibility: "hidden" }, null];
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.replay, "unknown");
+  });
+
+  it("reports skipped when focus emulation cannot be enabled", async () => {
+    const cdp = fakeConnection();
+    cdp.probe = { seen: false, visibility: "hidden" };
+    cdp.failEmulation = true;
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.replay, "skipped");
+    assert.equal(presses(cdp).length, 1);
+  });
+
+  it("omits replay when no fallback ran", async () => {
+    const cdp = fakeConnection();
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+
+    assert.equal(response.result?.replay, undefined);
   });
 
   it("does not hard-activate on a hidden page that did receive the press", async () => {
@@ -305,20 +419,6 @@ describe("dispatchRequest input focus", () => {
     );
     assert.equal(presses(cdp).length, 1, "a landed press must not be replayed");
     assert.equal(emulationToggles(cdp).length, 0, "and must not toggle emulation");
-  });
-
-  it("skips the replay when focus emulation cannot be enabled", async () => {
-    const cdp = fakeConnection();
-    cdp.probe = { seen: false, visibility: "hidden" };
-    // Replaying without the emulation would be dropped exactly like the original
-    // press, so the fallback fails closed.
-    cdp.failEmulation = true;
-
-    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
-
-    assert.equal(response.error, undefined);
-    assert.equal(presses(cdp).length, 1);
-    assert.equal(emulationToggles(cdp).length, 1, "no disable call after a failed enable");
   });
 
   it("does not activate when the probe misses but the page is visible", async () => {

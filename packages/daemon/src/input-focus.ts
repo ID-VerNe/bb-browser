@@ -275,6 +275,139 @@ export async function setFocusEmulation(
 }
 
 /**
+ * Outcome reported back for a hard-activation replay (#36).
+ *
+ * - `delivered` — the second probe saw the replay.
+ * - `unverified` — the page was visible but the probe saw nothing, i.e. the page
+ *   swallowed it from our capture listener. Measured: the click still lands.
+ * - `dropped` — still `hidden` (or `prerender`) after the toggle, so the replay
+ *   very likely did not arrive. `visibility` is only a proxy: a hidden document
+ *   can still accept input after a toggle (#17).
+ * - `unknown` — the reading could not be taken (navigation, probe unavailable).
+ * - `skipped` — focus emulation could not be enabled, so nothing was replayed.
+ */
+export type ReplayStatus =
+  | "delivered"
+  | "unverified"
+  | "dropped"
+  | "unknown"
+  | "skipped";
+
+/** How long a queued input section waits for the tab's previous one. */
+const INPUT_LOCK_WAIT_MS = 30_000;
+
+/**
+ * Tail of the in-flight input section per tab.
+ *
+ * Everything that touches one tab's input has to be atomic: the page-side probe
+ * registry is a single slot (`__bbInputProbeGuard`), so a second click arming its
+ * probe removes the first one's listener, and the first press then reads a token
+ * that no longer matches — `readInputProbe` calls that inconclusive and the
+ * click is silently assumed to have landed. The `Emulation` toggle has the same
+ * problem: enable/replay/disable from two commands can interleave as enable,
+ * enable, replay(A), disable, replay(B), disable, and B's replay lands with
+ * emulation already off.
+ *
+ * Different tabs are independent and stay parallel.
+ */
+const inputChains = new Map<string, Promise<unknown>>();
+
+/**
+ * Run `task` after every earlier section for `targetId` has settled.
+ *
+ * `waitMs` bounds the wait: CDP calls have no timeout of their own, so a socket
+ * that dies mid-section would otherwise wedge this tab forever. Timing out logs
+ * loudly and runs anyway — ordering can interleave, but a stuck tab is worse.
+ */
+export async function withTargetInputLock<T>(
+  targetId: string,
+  task: () => Promise<T>,
+  waitMs: number = INPUT_LOCK_WAIT_MS,
+): Promise<T> {
+  for (;;) {
+    const pending = inputChains.get(targetId);
+    if (!pending) break;
+    // The timer is cleared when the predecessor settles: `Promise.race` alone
+    // leaves it pending, and one per queued section is enough to keep a Node
+    // process alive for the whole budget (observed as a 30s test run).
+    const outcome = await new Promise<"settled" | "timeout">((resolve) => {
+      const timer = setTimeout(() => resolve("timeout"), waitMs);
+      // A rejected predecessor still releases the queue.
+      const done = () => {
+        clearTimeout(timer);
+        resolve("settled");
+      };
+      pending.then(done, done);
+    });
+    if (outcome === "timeout") {
+      console.error(
+        `[bb-browser] input for ${targetId} has been in flight for over ${waitMs}ms; ` +
+          "running anyway (this tab's input ordering may interleave)",
+      );
+      break;
+    }
+  }
+
+  const current = task();
+  inputChains.set(targetId, current);
+  try {
+    return await current;
+  } finally {
+    // Only the tail clears the slot; a queued section already replaced it.
+    if (inputChains.get(targetId) === current) inputChains.delete(targetId);
+  }
+}
+
+/** Number of tabs with an in-flight input section (test seam). */
+export function pendingInputLockCount(): number {
+  return inputChains.size;
+}
+
+/**
+ * Replay one click under focus emulation and report whether it landed.
+ *
+ * `needsHardActivation` has already established that the first press was dropped
+ * on a hidden page, so the replay is the only chance to deliver it. The probe is
+ * armed *before* enabling emulation so the reading covers the replay itself, and
+ * read *before* disabling so a stuck disable cannot swallow the result. A probe
+ * that cannot be armed is reported as `unknown`, not as a failure: verification
+ * is best effort, the replay is the point.
+ *
+ * The caller must already hold `withTargetInputLock(targetId, …)`; this function
+ * does not lock, so the section it runs in can cover the press and its probe too.
+ */
+export async function replayWithFocusEmulation(
+  cdp: CdpConnection,
+  targetId: string,
+  replay: () => Promise<void>,
+): Promise<ReplayStatus> {
+  const token = await armInputProbe(cdp, targetId, "mousedown");
+
+  if (!(await setFocusEmulation(cdp, targetId, true))) {
+    // Nothing was replayed, so there is no reading to take — just take the probe
+    // back down; leaving it would keep a capture listener on the page.
+    if (token) await readInputProbe(cdp, targetId, token);
+    return "skipped";
+  }
+
+  let reading: InputProbeResult | null = null;
+  try {
+    await replay();
+  } finally {
+    if (token) reading = await readInputProbe(cdp, targetId, token);
+    await setFocusEmulation(cdp, targetId, false);
+  }
+
+  if (!reading) return "unknown";
+  if (reading.seen) return "delivered";
+  // Emulation is on, so the page reports `visible`. A miss there cannot be a
+  // hidden renderer dropping input: the page itself is hiding the event from
+  // our capture listener (measured with `stopImmediatePropagation`, #36).
+  // `prerender` is not a rendered page either, so it counts as dropped.
+  return reading.visibility === "visible" ? "unverified" : "dropped";
+}
+
+/**
  * Put the window back where it was (normally off-screen at -3200,-3200).
  *
  * Best effort, position only: `Target.activateTarget` steals focus and z-order,

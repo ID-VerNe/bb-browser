@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch",
-    "test": "tsx --test src/openclaw-json.test.ts src/openclaw-bridge.test.ts src/commands/open.test.ts src/__tests__/cdp-discovery.test.ts src/__tests__/daemon-startup.test.ts src/__tests__/daemon-reuse.test.ts src/__tests__/upload.test.ts src/__tests__/site-args.test.ts src/__tests__/tab-command.test.ts src/__tests__/command-alias.test.ts src/__tests__/press-wait.test.ts"
+    "test": "tsx --test src/openclaw-json.test.ts src/openclaw-bridge.test.ts src/commands/open.test.ts src/__tests__/cdp-discovery.test.ts src/__tests__/daemon-startup.test.ts src/__tests__/daemon-reuse.test.ts src/__tests__/upload.test.ts src/__tests__/site-args.test.ts src/__tests__/tab-command.test.ts src/__tests__/command-alias.test.ts src/__tests__/press-wait.test.ts src/__tests__/click-replay.test.ts"
   },
   "dependencies": {
     "@bb-browser/shared": "workspace:*"
