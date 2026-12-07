@@ -63,6 +63,35 @@ type WaitContext = {
 
 const DIAG_TAIL_CHARS = 4000;
 const DIAG_LOG_LINES = 20;
+const REDACTED = "<redacted>";
+
+/**
+ * Never echo a bearer token into CI logs.
+ *
+ * The daemon prints `[Daemon] Auth token: <token>` to stderr as soon as it
+ * listens (packages/daemon/src/index.ts), and a startup timeout is precisely
+ * the moment that line is still sitting in the tail we attach to the error.
+ * The value is scrubbed at this single choke point so that no call site has to
+ * remember to — but the *line* survives as `[Daemon] Auth token: <redacted>`,
+ * because "the daemon got that far" is the diagnostic we are after.
+ */
+function redactSecrets(text: string): string {
+  if (!text) return text;
+  return text
+    // `[Daemon] Auth token: abc123` — keep the label, drop the value.
+    .replace(/(\[Daemon\] Auth token:\s*)\S+/gi, `$1${REDACTED}`)
+    // `"token":"abc123"` / `"token" : "abc123"` (JSON).
+    .replace(/("token"\s*:\s*)"[^"]*"/gi, `$1"${REDACTED}"`)
+    // `token=abc123` / `token: abc123` (query string, prose, env dump).
+    .replace(
+      /(\btoken\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&"'}]+)/gi,
+      `$1${REDACTED}`,
+    )
+    // `Authorization: Bearer abc123` — the credential follows the scheme.
+    .replace(/(\bauthorization\s*[=:]\s*)(?:bearer\s+)?\S+/gi, `$1${REDACTED}`)
+    // Bare `Bearer abc123`, long enough not to be ordinary prose.
+    .replace(/(\bbearer\s+)[\w.~+/-]{8,}=*/gi, `$1${REDACTED}`);
+}
 
 function keepTail(text: string, maxChars = DIAG_TAIL_CHARS): string {
   return text.length <= maxChars ? text : text.slice(-maxChars);
@@ -104,12 +133,15 @@ function describeChild(child?: ChildProcess): string {
 
 function formatTimeoutDiagnostics(timeoutMs: number, context: WaitContext): string {
   const logPath = context.logPath ?? DAEMON_LOG;
+  // daemon-manager spawns the child with stdio "ignore", so nothing in this
+  // repo ever writes daemon.log — say so instead of letting "(missing)" read
+  // like a second failure on top of the timeout.
   return [
     `daemon.json not created in time (waited ${timeoutMs}ms)`,
     `child: ${describeChild(context.child)}`,
-    `--- stdout tail ---\n${formatTail(context.output?.stdout)}`,
-    `--- stderr tail ---\n${formatTail(context.output?.stderr)}`,
-    `--- ${logPath} tail ---\n${readDaemonLogTail(logPath)}`,
+    `--- stdout tail ---\n${formatTail(redactSecrets(context.output?.stdout ?? ""))}`,
+    `--- stderr tail ---\n${formatTail(redactSecrets(context.output?.stderr ?? ""))}`,
+    `--- ${logPath} tail (if present; usually absent) ---\n${redactSecrets(readDaemonLogTail(logPath))}`,
   ].join("\n");
 }
 
@@ -404,6 +436,44 @@ describe("waitForDaemonJson diagnostics", () => {
     } finally {
       child.kill("SIGKILL");
     }
+  });
+
+  /**
+   * The daemon echoes its bearer token on stderr at startup, so the diagnostics
+   * that exist to help debug a timeout are also a token leak into CI logs.
+   * Sentinels are long and unique: a short one like "abc" would match ordinary
+   * text and make the assertion pass (or fail) for the wrong reason.
+   */
+  it("redacts auth tokens from child output and daemon.log, keeping the line", () => {
+    const authToken = "s3cr3t-token-value-9f2a";
+    const queryToken = "s3cr3t-query-token-7d1e";
+    const jsonToken = "s3cr3t-json-token-4c8b";
+    const bearerToken = "s3cr3t-bearer-token-5e0c";
+    writeFileSync(DAEMON_LOG, `[Daemon] Auth token: ${authToken}\nready\n`);
+    const output: CapturedOutput = {
+      stdout: `booting\n[Daemon] Auth token: ${authToken}\nlistening\n`,
+      stderr: [
+        `[Daemon] Auth token: ${authToken}`,
+        `GET /status?token=${queryToken}`,
+        `{"token": "${jsonToken}"}`,
+        `Authorization: Bearer ${bearerToken}`,
+      ].join("\n"),
+    };
+
+    const message = formatTimeoutDiagnostics(1500, { output });
+
+    for (const secret of [authToken, queryToken, jsonToken, bearerToken]) {
+      assert.ok(
+        !message.includes(secret),
+        `diagnostics must not leak "${secret}", got:\n${message}`,
+      );
+    }
+    // The redaction must stay informative: the label survives, the value doesn't.
+    assert.match(message, /\[Daemon\] Auth token: <redacted>/);
+    assert.match(message, /token=<redacted>/);
+    assert.match(message, /"token": "<redacted>"/);
+    assert.match(message, /Authorization: <redacted>/);
+    assert.match(message, /daemon\.log tail \(if present/, "missing daemon.log must not read as a failure");
   });
 });
 
