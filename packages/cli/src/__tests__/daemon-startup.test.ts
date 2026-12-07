@@ -37,6 +37,7 @@ const DAEMON_DIR = path.join(os.tmpdir(), `bb-browser-test-startup-${process.pid
 mkdirSync(DAEMON_DIR, { recursive: true });
 process.env.BB_BROWSER_HOME = DAEMON_DIR;
 const DAEMON_JSON = path.join(DAEMON_DIR, "daemon.json");
+const DAEMON_LOG = path.join(DAEMON_DIR, "daemon.log");
 const MANAGED_PORT_FILE = path.join(DAEMON_DIR, "browser", "cdp-port");
 const DEVTOOLS_ACTIVE_PORT_FILE = path.join(DAEMON_DIR, "DevToolsActivePort");
 const DAEMON_ENTRY = path.resolve(
@@ -52,7 +53,67 @@ const TSX_CLI = path.resolve(
 // Helpers
 // ---------------------------------------------------------------------------
 
-function readDaemonJson(): { pid: number; host: string; port: number; token: string } | null {
+type DaemonInfo = { pid: number; host: string; port: number; token: string };
+type CapturedOutput = { stdout: string; stderr: string };
+type WaitContext = {
+  child?: ChildProcess;
+  output?: CapturedOutput;
+  logPath?: string;
+};
+
+const DIAG_TAIL_CHARS = 4000;
+const DIAG_LOG_LINES = 20;
+
+function keepTail(text: string, maxChars = DIAG_TAIL_CHARS): string {
+  return text.length <= maxChars ? text : text.slice(-maxChars);
+}
+
+function formatTail(text: string | undefined): string {
+  const trimmed = (text ?? "").trim();
+  return trimmed ? keepTail(trimmed) : "(none)";
+}
+
+function readDaemonLogTail(logPath: string): string {
+  try {
+    const lines = readFileSync(logPath, "utf8").split(/\r?\n/);
+    const tail = lines.slice(-DIAG_LOG_LINES).join("\n").trim();
+    return tail || "(empty)";
+  } catch {
+    return "(missing)";
+  }
+}
+
+/** Drain both pipes so a failed startup produces evidence, not a bare timeout. */
+function captureChildOutput(child: ChildProcess): CapturedOutput {
+  const output: CapturedOutput = { stdout: "", stderr: "" };
+  child.stdout?.on("data", (chunk: Buffer) => {
+    output.stdout = keepTail(output.stdout + chunk.toString(), DIAG_TAIL_CHARS * 2);
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    output.stderr = keepTail(output.stderr + chunk.toString(), DIAG_TAIL_CHARS * 2);
+  });
+  return output;
+}
+
+function describeChild(child?: ChildProcess): string {
+  if (!child) return "unknown (no child handle passed)";
+  const alive = child.exitCode === null && child.signalCode === null &&
+    (child.pid === undefined ? false : isProcessAlive(child.pid));
+  return `${alive ? "alive" : "exited"} (pid=${child.pid ?? "unknown"}, exitCode=${child.exitCode ?? "null"}, signalCode=${child.signalCode ?? "null"})`;
+}
+
+function formatTimeoutDiagnostics(timeoutMs: number, context: WaitContext): string {
+  const logPath = context.logPath ?? DAEMON_LOG;
+  return [
+    `daemon.json not created in time (waited ${timeoutMs}ms)`,
+    `child: ${describeChild(context.child)}`,
+    `--- stdout tail ---\n${formatTail(context.output?.stdout)}`,
+    `--- stderr tail ---\n${formatTail(context.output?.stderr)}`,
+    `--- ${logPath} tail ---\n${readDaemonLogTail(logPath)}`,
+  ].join("\n");
+}
+
+function readDaemonJson(): DaemonInfo | null {
   try {
     return JSON.parse(readFileSync(DAEMON_JSON, "utf8"));
   } catch {
@@ -62,6 +123,10 @@ function readDaemonJson(): { pid: number; host: string; port: number; token: str
 
 function cleanupDaemonJson(): void {
   try { unlinkSync(DAEMON_JSON); } catch {}
+}
+
+function cleanupDaemonLog(): void {
+  try { unlinkSync(DAEMON_LOG); } catch {}
 }
 
 function cleanupManagedPortFile(): void {
@@ -78,16 +143,18 @@ function cleanupDevToolsActivePortFile(): void {
  * 20s, not 8s: the child is `node tsx <entry>`, and on a cold CI runner the
  * first transform of the daemon entry costs several seconds before the process
  * even starts listening. The assertion is "it eventually shows up", not "it is
- * fast", so the budget should absorb that.
+ * fast", so the budget should absorb that. On timeout, include whatever the
+ * child and daemon.log left behind so the next failure doesn't need a rerun to
+ * learn whether the daemon died or was merely slow.
  */
-async function waitForDaemonJson(timeoutMs = 20000): Promise<{ pid: number; host: string; port: number; token: string }> {
+async function waitForDaemonJson(timeoutMs = 20000, context: WaitContext = {}): Promise<DaemonInfo> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const info = readDaemonJson();
     if (info) return info;
     await new Promise(r => setTimeout(r, 200));
   }
-  throw new Error("daemon.json not created in time");
+  throw new Error(formatTimeoutDiagnostics(timeoutMs, context));
 }
 
 /** Start a fake CDP server that responds to /json/version */
@@ -287,6 +354,60 @@ describe("daemon startup without Chrome", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Test: waitForDaemonJson diagnostics (#43)
+// ---------------------------------------------------------------------------
+
+describe("waitForDaemonJson diagnostics", () => {
+  beforeEach(() => {
+    cleanupDaemonJson();
+    cleanupDaemonLog();
+  });
+
+  afterEach(() => {
+    cleanupDaemonJson();
+    cleanupDaemonLog();
+  });
+
+  it("reports child state, output tails and daemon.log tail on startup failure", async () => {
+    writeFileSync(DAEMON_LOG, "old line\nDAEMON-LOG-SENTINEL\n");
+    // A tiny stub for "daemon died before writing daemon.json": no tsx
+    // transform, no CDP, deterministic exit code and output markers.
+    const child = spawn(process.execPath, [
+      "-e",
+      "process.stdout.write('STDOUT-SENTINEL\\n'); process.stderr.write('STDERR-SENTINEL\\n'); process.exit(7)",
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+    const output = captureChildOutput(child);
+
+    await assert.rejects(
+      () => waitForDaemonJson(1500, { child, output }),
+      (err: unknown) => {
+        const message = (err as Error).message;
+        assert.match(message, /daemon\.json not created in time/);
+        assert.match(message, /child: exited \(pid=\d+, exitCode=7/);
+        assert.match(message, /STDOUT-SENTINEL/);
+        assert.match(message, /STDERR-SENTINEL/);
+        assert.match(message, /DAEMON-LOG-SENTINEL/);
+        return true;
+      },
+    );
+  });
+
+  it("reports a still-running child instead of claiming it exited", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    try {
+      await assert.rejects(
+        () => waitForDaemonJson(600, { child }),
+        /child: alive \(pid=\d+/,
+      );
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Test: Daemon with fake Chrome — proves fix works
 // ---------------------------------------------------------------------------
 
@@ -318,11 +439,12 @@ describe("daemon startup with CDP available", () => {
   it("daemon starts successfully when CDP port is reachable", async () => {
     const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39997"], {
       detached: true,
-      stdio: "ignore",
+      stdio: ["ignore", "pipe", "pipe"],
     });
+    const output = captureChildOutput(child);
     child.unref();
 
-    const info = await waitForDaemonJson();
+    const info = await waitForDaemonJson(20000, { child, output });
     daemonPid = info.pid;
 
     assert.equal(typeof info.pid, "number");
@@ -334,11 +456,12 @@ describe("daemon startup with CDP available", () => {
   it("daemon writes correct host/port in daemon.json", async () => {
     const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--host", "127.0.0.1", "--port", "39996"], {
       detached: true,
-      stdio: "ignore",
+      stdio: ["ignore", "pipe", "pipe"],
     });
+    const output = captureChildOutput(child);
     child.unref();
 
-    const info = await waitForDaemonJson();
+    const info = await waitForDaemonJson(20000, { child, output });
     daemonPid = info.pid;
 
     assert.equal(info.host, "127.0.0.1");
@@ -348,11 +471,12 @@ describe("daemon startup with CDP available", () => {
   it("daemon HTTP /status responds when CDP is connected", async () => {
     const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39995"], {
       detached: true,
-      stdio: "ignore",
+      stdio: ["ignore", "pipe", "pipe"],
     });
+    const output = captureChildOutput(child);
     child.unref();
 
-    const info = await waitForDaemonJson();
+    const info = await waitForDaemonJson(20000, { child, output });
     daemonPid = info.pid;
 
     // Wait a bit for CDP connection
@@ -398,15 +522,16 @@ describe("daemon startup with CDP available", () => {
         "--no-chrome",
       ], {
         detached: true,
-        stdio: "ignore",
+        stdio: ["ignore", "pipe", "pipe"],
         env: {
           ...process.env,
           BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE: DEVTOOLS_ACTIVE_PORT_FILE,
         },
       });
+      const output = captureChildOutput(child);
       child.unref();
 
-      const info = await waitForDaemonJson();
+      const info = await waitForDaemonJson(20000, { child, output });
       daemonPid = info.pid;
 
       assert.equal((info as Record<string, unknown>).cdpWsUrl, `ws://127.0.0.1:${wsPort}/devtools/browser/fake`);
@@ -456,23 +581,14 @@ describe("ensureDaemon passes CDP info to daemon", () => {
     // display-less runner) before it ever looks at the port file.
     const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--port", "39993", "--no-chrome"], {
       detached: true,
-      // Keep the child's output so a startup failure is diagnosable instead of
-      // surfacing as a bare "daemon.json not created in time".
+      // Keep the child's output: waitForDaemonJson folds it into timeout
+      // diagnostics for every call site, not just this one.
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const output = captureChildOutput(child);
     child.unref();
-    let childOutput = "";
-    child.stdout?.on("data", (chunk) => { childOutput += chunk.toString(); });
-    child.stderr?.on("data", (chunk) => { childOutput += chunk.toString(); });
 
-    let info;
-    try {
-      info = await waitForDaemonJson();
-    } catch (err) {
-      throw new Error(
-        `${(err as Error).message}\n--- daemon output ---\n${childOutput.trim() || "(none)"}`,
-      );
-    }
+    const info = await waitForDaemonJson(20000, { child, output });
     assert.ok(isProcessAlive(info.pid), "daemon should be running");
 
     // Cleanup
@@ -528,11 +644,12 @@ describe("core bug: daemon spawned without --cdp-port fails silently (#136)", ()
     try {
       const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39991"], {
         detached: true,
-        stdio: "ignore",
+        stdio: ["ignore", "pipe", "pipe"],
       });
+      const output = captureChildOutput(child);
       child.unref();
 
-      const info = await waitForDaemonJson();
+      const info = await waitForDaemonJson(20000, { child, output });
       assert.ok(isProcessAlive(info.pid), "daemon should be running when given correct CDP port");
       killProcess(info.pid);
     } finally {
@@ -565,11 +682,12 @@ describe("CDP 503 error includes diagnostics", () => {
     try {
       const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", String(daemonPort)], {
         detached: true,
-        stdio: "ignore",
+        stdio: ["ignore", "pipe", "pipe"],
       });
+      const output = captureChildOutput(child);
       child.unref();
 
-      const info = await waitForDaemonJson();
+      const info = await waitForDaemonJson(20000, { child, output });
       daemonPid = info.pid;
 
       // Wait for daemon to try and fail CDP WebSocket
