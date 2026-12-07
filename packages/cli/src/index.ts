@@ -30,9 +30,9 @@ import { cookiesCommand } from "./commands/cookies.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
 import { shutdownCommand, startCommand, statusCommand } from "./commands/daemon.js";
-import { getDaemonPath } from "./daemon-manager.js";
+import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { setJqExpression } from "./client.js";
-import { checkForUpdate } from "./update-check.js";
+import { checkForUpdate, updateCheckFlags } from "./update-check.js";
 
 declare const __BB_BROWSER_VERSION__: string;
 
@@ -304,13 +304,20 @@ function parseArgs(argv: string[]): ParsedArgs {
 }
 
 /**
+ * A validation failure that has already printed its own message. It unwinds
+ * to main() without a hard process exit so a pending background refresh can
+ * still finish; main() turns it into exit code 1.
+ */
+class CliExitError extends Error {}
+
+/**
  * Check --tab requirement at CLI level.
  * Returns the tab ID string or exits with error.
  */
 function requireTab(command: string, globalTabId: string | undefined): string {
   if (!globalTabId) {
     console.error(`Missing --tab. Run 'bb-browser tab list' to see open tabs.`);
-    process.exit(1);
+    throw new CliExitError();
   }
   return globalTabId;
 }
@@ -318,6 +325,7 @@ function requireTab(command: string, globalTabId: string | undefined): string {
 async function main(): Promise<void> {
   const parsed = parseArgs(process.argv);
   setJqExpression(parsed.flags.jq);
+  setProtocolWarningSuppressed(parsed.flags.json);
 
   // Parse global --tab
   const tabArgIdx = process.argv.indexOf('--tab');
@@ -349,14 +357,13 @@ async function main(): Promise<void> {
   // Behind a 24h cache, background refresh and TTY/--json gates (#38).
   checkForUpdate({
     currentVersion: VERSION,
-    isTTY: process.stderr.isTTY === true,
-    json: parsed.flags.json,
+    ...updateCheckFlags(parsed.flags, process.stderr.isTTY),
   });
 
   // Enforce --tab for commands that require it
   if (TAB_REQUIRED_COMMANDS.has(parsed.command) && !globalTabId) {
     console.error(`Missing --tab. Run 'bb-browser tab list' to see open tabs.`);
-    process.exit(1);
+    process.exitCode = 1; return;
   }
 
   try {
@@ -366,7 +373,7 @@ async function main(): Promise<void> {
         if (!url) {
           console.error("错误：缺少 URL 参数");
           console.error("用法：bb-browser open <url> [--tab current|<tabId>]");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         const tabIndex = process.argv.findIndex(a => a === "--tab");
         const tab = tabIndex >= 0 ? process.argv[tabIndex + 1] : undefined;
@@ -378,7 +385,7 @@ async function main(): Promise<void> {
         const gotoUrl = parsed.args[0];
         if (!gotoUrl) {
           console.error("用法：bb-browser goto <url> --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await gotoCommand(gotoUrl, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -401,7 +408,7 @@ async function main(): Promise<void> {
         if (!ref) {
           console.error("错误：缺少 ref 参数");
           console.error("用法：bb-browser click <ref> --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await clickCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -411,7 +418,7 @@ async function main(): Promise<void> {
         const ref = parsed.args[0];
         if (!ref) {
           console.error("错误：缺少 ref 参数");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await hoverCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -421,7 +428,7 @@ async function main(): Promise<void> {
         const ref = parsed.args[0];
         if (!ref) {
           console.error("错误：缺少 ref 参数");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await checkCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -431,7 +438,7 @@ async function main(): Promise<void> {
         const ref = parsed.args[0];
         if (!ref) {
           console.error("错误：缺少 ref 参数");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await uncheckCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -442,7 +449,7 @@ async function main(): Promise<void> {
         const text = parsed.args[1];
         if (!ref || text === undefined) {
           console.error("用法：bb-browser fill <ref> <text> --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await fillCommand(ref, text, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -453,7 +460,7 @@ async function main(): Promise<void> {
         const text = parsed.args[1];
         if (!ref || text === undefined) {
           console.error("用法：bb-browser type <ref> <text> --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await typeCommand(ref, text, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -464,7 +471,7 @@ async function main(): Promise<void> {
         const value = parsed.args[1];
         if (!ref || value === undefined) {
           console.error("用法：bb-browser select <ref> <value> --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await selectCommand(ref, value, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -484,12 +491,12 @@ async function main(): Promise<void> {
         if (!target && !parsed.flags.selector) {
           console.error("错误：缺少 ref 或 selector 参数");
           console.error("用法：bb-browser upload <ref|selector> <file-paths...> --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         if (filePaths.length === 0) {
           console.error("错误：缺少待上传的文件路径");
           console.error("用法：bb-browser upload <ref|selector> <file-paths...> --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await uploadCommand(target, filePaths, {
           json: parsed.flags.json,
@@ -503,11 +510,11 @@ async function main(): Promise<void> {
         const script = parsed.args[0];
         if (!script) {
           console.error("用法：bb-browser eval <script> [--tab <tabId>] [--domain <domain>] [--args <json>]");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         if (!globalTabId && !parsed.flags.domain) {
           console.error("Missing --tab or --domain. Run 'bb-browser tab list' to see open tabs.");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await evalCommand(script, {
           json: parsed.flags.json,
@@ -522,12 +529,12 @@ async function main(): Promise<void> {
         const attribute = parsed.args[0] as GetAttribute | undefined;
         if (!attribute) {
           console.error("用法：bb-browser get <text|url|title|value|html> [ref] --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         if (!["text", "url", "title", "value", "html"].includes(attribute)) {
           console.error(`错误：未知属性 "${attribute}"`);
           console.error("支持的属性：text, url, title, value, html");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         const ref = parsed.args[1];
         await getCommand(attribute, ref, { json: parsed.flags.json, tabId: globalTabId });
@@ -560,7 +567,7 @@ async function main(): Promise<void> {
             process.kill(process.pid, signal);
             return;
           }
-          process.exit(code ?? 0);
+          process.exitCode = code ?? 0;
         });
         return;
       }
@@ -595,7 +602,7 @@ async function main(): Promise<void> {
         const key = parsed.args[0];
         if (!key) {
           console.error("用法：bb-browser press <key> --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await pressCommand(key, {
           json: parsed.flags.json,
@@ -611,7 +618,7 @@ async function main(): Promise<void> {
         const pixels = parsed.args[1];
         if (!direction) {
           console.error("用法：bb-browser scroll <up|down|left|right> [pixels] --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await scrollCommand(direction, pixels, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -632,7 +639,7 @@ async function main(): Promise<void> {
         if (!selectorOrMain) {
           console.error("用法：bb-browser frame <selector> --tab <tabId>");
           console.error("      bb-browser frame main --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         if (selectorOrMain === "main") {
           await frameMainCommand({ json: parsed.flags.json, tabId: globalTabId });
@@ -646,7 +653,7 @@ async function main(): Promise<void> {
         const subCommand = parsed.args[0];
         if (!subCommand) {
           console.error("用法：bb-browser dialog <accept|dismiss> [text] --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         const promptText = parsed.args[1];
         await dialogCommand(subCommand, promptText, { json: parsed.flags.json, tabId: globalTabId });
@@ -696,7 +703,7 @@ async function main(): Promise<void> {
         const srcPattern = parsed.args[1];
         if (!srcSubCmd || !srcPattern) {
           console.error("用法：bb-browser source grep <pattern> --tab <tabId>");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         await sourceCmd(srcSubCmd, srcPattern, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -706,7 +713,7 @@ async function main(): Promise<void> {
         const subCmd = parsed.args[0] as 'start' | 'stop' | 'status' | 'events' | 'body' | undefined;
         if (!subCmd || !['start', 'stop', 'status', 'events', 'body'].includes(subCmd)) {
           console.error("用法：bb-browser trace <start|stop|status|events|body> [--tab <tabId>]");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         const f = parsed.flags as Record<string, unknown>;
         await traceCommand(subCmd, {
@@ -741,7 +748,7 @@ async function main(): Promise<void> {
           execSync("gh auth status", { stdio: "pipe" });
         } catch {
           console.error("需要先安装并登录 GitHub CLI: https://cli.github.com");
-          process.exit(1);
+          process.exitCode = 1; return;
         }
         const repos = ["epiral/bb-browser", "epiral/bb-sites"];
         for (const repo of repos) {
@@ -782,10 +789,14 @@ async function main(): Promise<void> {
       default: {
         console.error(`错误：未知命令 "${parsed.command}"`);
         console.error("运行 bb-browser --help 查看可用命令");
-        process.exit(1);
+        process.exitCode = 1; return;
       }
     }
   } catch (error) {
+    if (error instanceof CliExitError) {
+      process.exitCode = 1;
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
 
     if (parsed.flags.json) {
@@ -798,8 +809,10 @@ async function main(): Promise<void> {
       console.error(`错误：${message}`);
     }
 
-    process.exit(1);
+    process.exitCode = 1; return;
   }
 }
 
-main().then(() => process.exit(0));
+main().then(() => {
+  if (process.exitCode === undefined) process.exitCode = 0;
+});

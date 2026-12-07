@@ -158,6 +158,13 @@ export function isReusableDaemonStatus(status: ReusableDaemonStatus): boolean {
 /** Observed protocol versions already announced in this CLI process. */
 const warnedProtocolVersions = new Set<string>();
 
+/** Set from the CLI entry for --json / --jq, whose stderr must stay clean. */
+let suppressProtocolWarnings = false;
+
+export function setProtocolWarningSuppressed(value: boolean): void {
+  suppressProtocolWarnings = value;
+}
+
 /**
  * Reusing an old daemon is still the right call — killing it would discard
  * in-memory tab refs (#4 / #180) and interrupt whatever is in flight. But the
@@ -169,7 +176,7 @@ export function warnIfProtocolMismatch(
   status: ReusableDaemonStatus,
   warn: (message: string) => void = (message) => console.error(message),
 ): boolean {
-  if (!status.running) return false;
+  if (!status.running || suppressProtocolWarnings) return false;
 
   // `absent` is its own bucket: pre-handshake daemons are the common stale
   // case, and a later mismatch must still be announced.
@@ -215,8 +222,10 @@ export async function ensureDaemon(): Promise<void> {
     // Quick re-check: is it still alive and CDP connected?
     try {
       const status = await httpJson<ReusableDaemonStatus>("GET", "/status", cachedInfo, undefined, 2000);
-      warnIfProtocolMismatch(status);
       if (isReusableDaemonStatus(status)) {
+        // Warn only when we actually keep it — a daemon about to be stopped
+        // would make the "still in use" advice false.
+        warnIfProtocolMismatch(status);
         return;
       }
     } catch {}
@@ -257,8 +266,8 @@ export async function ensureDaemon(): Promise<void> {
   if (info) {
     try {
       const status = await httpJson<ReusableDaemonStatus>("GET", "/status", info, undefined, 2000);
-      warnIfProtocolMismatch(status);
       if (isReusableDaemonStatus(status)) {
+        warnIfProtocolMismatch(status);
         cachedInfo = info;
         daemonReady = true;
         return;

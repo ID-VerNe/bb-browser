@@ -8,10 +8,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   checkForUpdate,
   compareVersions,
   parseLatestVersion,
+  updateCheckFlags,
   type CheckForUpdateOptions,
 } from "../update-check.js";
 
@@ -83,6 +86,45 @@ describe("parseLatestVersion", () => {
       assert.equal(parseLatestVersion(payload), null);
     });
   }
+});
+
+describe("updateCheckFlags", () => {
+  const cases: Array<[boolean | undefined, boolean | undefined, boolean, boolean]> = [
+    [true, true, true, true],
+    [true, false, true, false],
+    [false, true, false, true],
+    [undefined, undefined, false, false],
+  ];
+  for (const [json, isTTY, expectJson, expectTTY] of cases) {
+    it(`json=${json} TTY=${isTTY} -> json=${expectJson} isTTY=${expectTTY}`, () => {
+      assert.deepEqual(updateCheckFlags({ json }, isTTY), {
+        json: expectJson,
+        isTTY: expectTTY,
+      });
+    });
+  }
+});
+
+describe("command-style exit", () => {
+  it("lets the background refresh land after the command has finished", () => {
+    const { cachePath } = freshCache();
+    writeCache(cachePath, 0, "2026.1201.1");
+    const fixture = fileURLToPath(new URL("./fixtures/update-exit.mjs", import.meta.url));
+
+    const child = spawnSync(process.execPath, ["--import", "tsx", fixture, cachePath], {
+      encoding: "utf8",
+    });
+
+    assert.equal(child.status, 0, child.stderr);
+    const cached = JSON.parse(readFileSync(cachePath, "utf8"));
+    assert.equal(cached.latest, "2026.1207.15345");
+    assert.ok(cached.checkedAt > 0);
+  });
+
+  it("CLI entry never hard-exits in a way that would cancel that refresh", () => {
+    const source = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
+    assert.doesNotMatch(source, /\bprocess\.exit\(/);
+  });
 });
 
 describe("checkForUpdate gates", () => {
@@ -174,7 +216,7 @@ describe("checkForUpdate with a stale cache", () => {
 
   it("treats a future checkedAt as stale (clock skew)", async () => {
     const { cachePath } = freshCache();
-    writeCache(cachePath, NOW + 60_000, "2026.1207.15345");
+    writeCache(cachePath, NOW + 10 * 60_000, "2026.1207.15345");
     const opts = baseOptions({ cachePath, fetchLatest: async () => "2026.1207.15345" });
 
     checkForUpdate(opts);
@@ -209,27 +251,48 @@ describe("checkForUpdate with a stale cache", () => {
     assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).latest, "2026.1207.15345");
   });
 
-  it("stays silent when the registry is unreachable", async () => {
+  it("records a failed refresh so the registry is not retried every command", async () => {
     const { cachePath } = freshCache();
-    const opts = baseOptions({
-      cachePath,
-      fetchLatest: async () => { throw new Error("ENOTFOUND"); },
+    let calls = 0;
+    const failing = () => {
+      calls++;
+      return Promise.reject(new Error("ENOTFOUND"));
+    };
+
+    for (let i = 0; i < 3; i++) {
+      checkForUpdate(baseOptions({ cachePath, fetchLatest: failing }));
+      await flush();
+    }
+
+    assert.equal(calls, 1, "a failed refresh still starts the 24h window");
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), {
+      checkedAt: NOW,
+      latest: null,
     });
-
-    checkForUpdate(opts);
-    await flush();
-
-    assert.deepEqual(opts.warnings, []);
-    assert.throws(() => readFileSync(cachePath));
   });
 
-  it("does not write a cache entry for a malformed registry response", async () => {
+  it("records a malformed registry response the same way as an offline one", async () => {
     const { cachePath } = freshCache();
     const opts = baseOptions({ cachePath, fetchLatest: async () => null });
 
     checkForUpdate(opts);
     await flush();
 
-    assert.throws(() => readFileSync(cachePath));
+    assert.deepEqual(opts.warnings, []);
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), {
+      checkedAt: NOW,
+      latest: null,
+    });
+  });
+
+  it("keeps the newer checkedAt when two processes refresh concurrently", async () => {
+    const { cachePath } = freshCache();
+    writeCache(cachePath, NOW + 1000, "2026.1207.15345");
+    const opts = baseOptions({ cachePath, fetchLatest: async () => "2026.1208.1" });
+
+    checkForUpdate(opts);
+    await flush();
+
+    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).checkedAt, NOW + 1000);
   });
 });

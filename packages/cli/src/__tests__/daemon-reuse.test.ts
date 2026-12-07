@@ -46,6 +46,7 @@ let baseInfo: FakeDaemonInfo;
 // Filled in `before()`: @bb-browser/shared freezes DAEMON_JSON at import time,
 // so it must not be imported until BB_BROWSER_HOME has been redirected.
 let protocolVersion = 0;
+let setSuppressed: (value: boolean) => void = () => {};
 let statusResponse: Record<string, unknown> = { running: true };
 let shutdownCalls = 0;
 let statusCalls = 0;
@@ -107,6 +108,7 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
 
 before(async () => {
   protocolVersion = (await import("@bb-browser/shared")).PROTOCOL_VERSION;
+  setSuppressed = (await import("../daemon-manager.js")).setProtocolWarningSuppressed;
   statusResponse = { running: true, protocolVersion };
   fakeCdp = http.createServer((req, res) => {
     if (req.url !== "/json/version") {
@@ -263,6 +265,30 @@ describe("daemon protocol handshake (#38)", () => {
   it("stays silent on a matching protocol", async () => {
     statusResponse = { running: true, protocolVersion: protocolVersion, cdpConnected: true };
     const warnings = await ensureWithCapturedWarnings();
+    assert.deepEqual(warnings, []);
+  });
+
+  it("does not warn about a daemon it is about to stop", async () => {
+    statusResponse = { running: true, protocolVersion: 8, cdpConnected: false };
+    respawnSimulated = false;
+    shutdownCalls = 0;
+
+    const warnings = await ensureWithCapturedWarnings();
+
+    assert.equal(shutdownCalls, 1);
+    assert.deepEqual(warnings, [], "the old daemon is being replaced, not reused");
+  });
+
+  it("stays silent under --json even for a stale daemon", async () => {
+    statusResponse = { running: true, protocolVersion: 7, cdpConnected: true };
+    respawnSimulated = false;
+    setSuppressed(true);
+    let warnings: string[];
+    try {
+      warnings = await ensureWithCapturedWarnings();
+    } finally {
+      setSuppressed(false);
+    }
     assert.deepEqual(warnings, []);
   });
 });

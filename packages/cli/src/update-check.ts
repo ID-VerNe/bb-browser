@@ -7,18 +7,21 @@
  * user.
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 
 const REGISTRY_URL = "https://registry.npmjs.org/@id-verne%2Fbb-browser";
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 1500;
+/** A cache timestamp this far in the future is a broken clock, not a rival writer. */
+const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
 
 interface CachedUpdate {
   checkedAt: number;
-  latest: string;
+  /** null means the last refresh failed — it still starts the 24h window. */
+  latest: string | null;
 }
 
 export interface CheckForUpdateOptions {
@@ -86,8 +89,9 @@ function readCache(cachePath: string): CachedUpdate | null {
       !parsed ||
       typeof parsed.checkedAt !== "number" ||
       !Number.isFinite(parsed.checkedAt) ||
-      typeof parsed.latest !== "string" ||
-      !VERSION_RE.test(parsed.latest)
+      !("latest" in parsed) ||
+      !(parsed.latest === null ||
+        (typeof parsed.latest === "string" && VERSION_RE.test(parsed.latest)))
     ) {
       return null;
     }
@@ -97,14 +101,21 @@ function readCache(cachePath: string): CachedUpdate | null {
   }
 }
 
-function writeCache(cachePath: string, value: CachedUpdate): void {
+function writeCache(cachePath: string, value: CachedUpdate, force = false): void {
+  // A concurrent CLI may have refreshed more recently; never move the
+  // checkedAt timestamp backwards — unless the old clock was in the future.
+  const existing = readCache(cachePath);
+  if (!force && existing && existing.checkedAt > value.checkedAt) return;
+
+  const tmp = `${cachePath}.${process.pid}.tmp`;
   try {
     mkdirSync(dirname(cachePath), { recursive: true });
-    const tmp = `${cachePath}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(value), "utf8");
     renameSync(tmp, cachePath);
   } catch {
     // A read-only home must not break the command.
+  } finally {
+    try { unlinkSync(tmp); } catch {}
   }
 }
 
@@ -128,7 +139,7 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
   const age = cached ? now() - cached.checkedAt : Number.POSITIVE_INFINITY;
 
   if (cached && age >= 0 && age < CACHE_TTL_MS) {
-    if (compareVersions(currentVersion, cached.latest) < 0) {
+    if (cached.latest && compareVersions(currentVersion, cached.latest) < 0) {
       warn(
         `bb-browser ${cached.latest} 可用（当前 ${currentVersion}）。` +
         "升级：npm install -g @id-verne/bb-browser",
@@ -137,12 +148,19 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
     return;
   }
 
+  // Record the attempt either way. Without this, an offline registry would
+  // be retried on every invocation instead of once a day.
+  const force = age < -CLOCK_SKEW_MS;
   void Promise.resolve()
     .then(fetchLatest)
-    .then((latest) => {
-      if (latest) writeCache(cachePath, { checkedAt: now(), latest });
-    })
-    .catch(() => {
-      // Offline registry is a normal state, not a command failure.
-    });
+    .then((latest) => writeCache(cachePath, { checkedAt: now(), latest }, force))
+    .catch(() => writeCache(cachePath, { checkedAt: now(), latest: null }, force));
+}
+
+/** Map CLI flags to the check's gates; kept separate so the wiring is testable. */
+export function updateCheckFlags(
+  flags: { json?: boolean },
+  stderrIsTTY: boolean | undefined,
+): { json: boolean; isTTY: boolean } {
+  return { json: flags.json === true, isTTY: stderrIsTTY === true };
 }
