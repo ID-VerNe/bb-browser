@@ -667,10 +667,34 @@ async function getInteractablePoint(
   return { x: point.x + offset.x, y: point.y + offset.y, topFrame };
 }
 
-async function mouseClick(cdp: CdpConnection, targetId: string, x: number, y: number): Promise<void> {
-  await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
-    type: "mouseMoved", x, y, button: "none",
-  });
+/**
+ * Send one press/release pair at `x,y`.
+ *
+ * `mouseMoved` is what puts the pointer over the element (so `mouseover`,
+ * `:hover` and the pointer-derived hit test all see the click), but it is also
+ * the expensive part: on a hidden renderer one `mouseMoved` takes ~5s because
+ * the ack waits for a frame that a hidden page never produces (#47). A caller
+ * that has already moved the pointer to exactly this point (the `click` branch,
+ * which moves before arming the press probe) must pass
+ * `pointerAlreadyMoved: true`, otherwise every click pays that ~5s twice.
+ *
+ * The replay path deliberately does NOT pass it: it runs right after
+ * `Emulation.setFocusEmulationEnabled` flips the renderer's input mode, and
+ * re-asserting the pointer position after that toggle is a cheap, once-per-
+ * -fallback safety net (#36).
+ */
+async function mouseClick(
+  cdp: CdpConnection,
+  targetId: string,
+  x: number,
+  y: number,
+  opts?: { pointerAlreadyMoved?: boolean },
+): Promise<void> {
+  if (!opts?.pointerAlreadyMoved) {
+    await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved", x, y, button: "none",
+    });
+  }
   await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
     type: "mousePressed", x, y, button: "left", clickCount: 1,
   });
@@ -1242,7 +1266,10 @@ export async function dispatchRequest(
           : null;
         await movePointer();
         try {
-          await mouseClick(cdp, target.id, point.x, point.y);
+          // The pointer is already on the point: sending the second
+          // `mouseMoved` inside `mouseClick` costs another ~5s on a hidden
+          // renderer and changes nothing (#47).
+          await mouseClick(cdp, target.id, point.x, point.y, { pointerAlreadyMoved: true });
         } catch (err) {
           // Clear the probe even when the press failed, otherwise the guard and
           // its capture listener stay in the page until the next click.

@@ -562,6 +562,53 @@ describe("dispatchRequest input focus", () => {
     assert.equal(moves.length, 1);
   });
 
+  it("sends exactly one mouseMoved per click (#47)", async () => {
+    const cdp = fakeConnection();
+    // The press lands, so no replay runs and the only moves are the click's own.
+    cdp.probe = { seen: true, visibility: "visible" };
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const moves = cdp.commands.filter(
+      (cmd) => cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mouseMoved",
+    );
+    // A single `mouseMoved` costs ~5s on a hidden renderer (#47), so the
+    // duplicate move that used to precede the press was a second 5s on every
+    // click. The move the click branch does before arming the probe already
+    // left the pointer on the point, so `mouseClick` must not move it again.
+    assert.equal(moves.length, 1, "one click must move the pointer exactly once");
+    const moveIndex = cdp.commands.indexOf(moves[0]);
+    const firstPressIndex = cdp.commands.findIndex(
+      (cmd) => cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mousePressed",
+    );
+    assert.ok(moveIndex < firstPressIndex, "the move must still precede the press");
+  });
+
+  it("keeps its own mouseMoved for the focus-emulation replay (#36)", async () => {
+    const cdp = fakeConnection();
+    cdp.probeQueue = [
+      { seen: false, visibility: "hidden" },
+      { seen: true, visibility: "visible" },
+    ];
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+    assert.equal(response.result?.replay, "delivered");
+
+    const moves = cdp.commands.filter(
+      (cmd) => cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mouseMoved",
+    );
+    // One for the click, one for the replay: after the focus-emulation toggle
+    // the pointer position is re-asserted on purpose. Only the duplicate in
+    // front of the first press is gone.
+    assert.equal(moves.length, 2);
+    const enableIndex = cdp.commands.indexOf(emulationToggles(cdp)[0]);
+    assert.ok(
+      cdp.commands.indexOf(moves[1]) > enableIndex,
+      "the replay must still move the pointer after focus emulation is enabled",
+    );
+  });
+
   it("skips the probe and the fallback for a ref that lives in an iframe", async () => {
     const cdp = fakeConnection();
     // `snap` pierces same-origin iframes, so a ref can point inside a child
