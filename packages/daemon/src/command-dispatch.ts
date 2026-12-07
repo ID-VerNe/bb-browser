@@ -695,8 +695,9 @@ async function activateTarget(cdp: CdpConnection, targetId: string): Promise<voi
 function tabSelectWarning(visibility: ObservedVisibility): string | undefined {
   if (visibility === "visible") return undefined;
   if (visibility === "unknown") {
-    return "Target.activateTarget succeeded, but document.visibilityState could not be read; " +
-      "tab_select only switches the active tab and cannot confirm the page is interactive.";
+    return "Target.activateTarget succeeded, but document.visibilityState could not be read " +
+      "or returned an unrecognised value; tab_select only switches the active tab and cannot " +
+      "confirm the page is interactive.";
   }
   return `Target.activateTarget succeeded, but the tab is still ${visibility} (off-screen windows stay hidden); ` +
     "tab_select only switches the active tab, not to an interactive page. " +

@@ -14,6 +14,9 @@ import { ensureDaemonRunning } from "../daemon-manager.js";
 export interface TabOptions {
   json?: boolean;
   globalTabId?: string;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 export function parseTabSubcommand(
@@ -67,7 +70,8 @@ export async function tabCommand(
   args: string[],
   options: TabOptions = {}
 ): Promise<void> {
-  await ensureDaemonRunning();
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const parsed = parseTabSubcommand(args, options.globalTabId);
 
@@ -77,7 +81,8 @@ export async function tabCommand(
     tabId: parsed.tab,
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
@@ -100,6 +105,11 @@ export async function tabCommand(
           const url = response.result?.url ?? "";
           const title = response.result?.title || "(无标题)";
           console.log(`已切换到 [${shortId}] ${url} - ${title}`);
+          // The daemon logs this, but it runs with stdio "ignore" — the text
+          // path is where a human actually sees the caveat (#45 review).
+          if (response.result?.warning) {
+            console.error(`提示：${response.result.warning}`);
+          }
           if (response.result?.windowRestored === false) {
             console.error(
               "提示：窗口位置未能还原（读不到窗口信息或 Browser.setWindowBounds 被拒），窗口可能停在主屏。"
