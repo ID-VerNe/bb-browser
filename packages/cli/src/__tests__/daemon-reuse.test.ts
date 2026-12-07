@@ -43,6 +43,9 @@ let fakeDaemon: http.Server | null = null;
 let cdpPort = 0;
 let daemonPort = 0;
 let baseInfo: FakeDaemonInfo;
+// Filled in `before()`: @bb-browser/shared freezes DAEMON_JSON at import time,
+// so it must not be imported until BB_BROWSER_HOME has been redirected.
+let protocolVersion = 0;
 let statusResponse: Record<string, unknown> = { running: true };
 let shutdownCalls = 0;
 let statusCalls = 0;
@@ -93,7 +96,7 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
   if (req.method === "GET" && req.url === "/status") {
     statusCalls++;
     send(respawnSimulated
-      ? { running: true, cdpConnected: true, cdpReconnecting: false }
+      ? { running: true, cdpConnected: true, cdpReconnecting: false, protocolVersion: protocolVersion }
       : statusResponse);
     return;
   }
@@ -103,6 +106,8 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
 }
 
 before(async () => {
+  protocolVersion = (await import("@bb-browser/shared")).PROTOCOL_VERSION;
+  statusResponse = { running: true, protocolVersion };
   fakeCdp = http.createServer((req, res) => {
     if (req.url !== "/json/version") {
       res.writeHead(404);
@@ -171,6 +176,7 @@ describe("ensureDaemon reuses a reconnecting daemon", () => {
   it("cold cache: reconnecting daemon is reused, not stopped or respawned", async () => {
     statusResponse = {
       running: true,
+      protocolVersion: protocolVersion,
       cdpConnected: false,
       cdpReconnecting: true,
       cdpReconnectAttempts: 2,
@@ -198,7 +204,7 @@ describe("ensureDaemon reuses a reconnecting daemon", () => {
   });
 
   it("genuine disconnect: stop and respawn still happen", async () => {
-    statusResponse = { running: true, cdpConnected: false };
+    statusResponse = { running: true, protocolVersion: protocolVersion, cdpConnected: false };
     respawnSimulated = false;
     shutdownCalls = 0;
     statusCalls = 0;
@@ -210,5 +216,53 @@ describe("ensureDaemon reuses a reconnecting daemon", () => {
       statusCalls >= 2,
       `expected /status polling after respawn, got ${statusCalls} call(s)`,
     );
+  });
+});
+
+describe("daemon protocol handshake (#38)", () => {
+  async function ensureWithCapturedWarnings(): Promise<string[]> {
+    const warnings: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+    try {
+      await manager.ensureDaemon();
+    } finally {
+      console.error = original;
+    }
+    return warnings;
+  }
+
+  it("still reuses an old-protocol daemon, but tells the user how to restart it", async () => {
+    statusResponse = { running: true, protocolVersion: 0, cdpConnected: true };
+    respawnSimulated = false;
+    shutdownCalls = 0;
+    statusCalls = 0;
+
+    const warnings = await ensureWithCapturedWarnings();
+
+    assert.equal(shutdownCalls, 0, "a mismatched daemon must not be killed mid-command");
+    assert.deepEqual(readInfo(), baseInfo, "daemon.json must be left untouched");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /协议版本不匹配/);
+    assert.match(warnings[0], /bb-browser daemon stop/);
+  });
+
+  it("does not repeat the warning on a warm status re-check", async () => {
+    statusResponse = { running: true, protocolVersion: 0, cdpConnected: true };
+    const warnings = await ensureWithCapturedWarnings();
+    assert.deepEqual(warnings, []);
+  });
+
+  it("flags a daemon that predates the handshake as stale", async () => {
+    statusResponse = { running: true, cdpConnected: true };
+    const warnings = await ensureWithCapturedWarnings();
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /旧版本（未上报）/);
+  });
+
+  it("stays silent on a matching protocol", async () => {
+    statusResponse = { running: true, protocolVersion: protocolVersion, cdpConnected: true };
+    const warnings = await ensureWithCapturedWarnings();
+    assert.deepEqual(warnings, []);
   });
 });

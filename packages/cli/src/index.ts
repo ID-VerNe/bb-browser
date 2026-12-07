@@ -32,6 +32,7 @@ import { siteCommand } from "./commands/site.js";
 import { shutdownCommand, startCommand, statusCommand } from "./commands/daemon.js";
 import { getDaemonPath } from "./daemon-manager.js";
 import { setJqExpression } from "./client.js";
+import { checkForUpdate } from "./update-check.js";
 
 declare const __BB_BROWSER_VERSION__: string;
 
@@ -344,6 +345,13 @@ async function main(): Promise<void> {
     console.log(HELP_TEXT);
     return;
   }
+
+  // Behind a 24h cache, background refresh and TTY/--json gates (#38).
+  checkForUpdate({
+    currentVersion: VERSION,
+    isTTY: process.stderr.isTTY === true,
+    json: parsed.flags.json,
+  });
 
   // Enforce --tab for commands that require it
   if (TAB_REQUIRED_COMMANDS.has(parsed.command) && !globalTabId) {

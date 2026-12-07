@@ -15,6 +15,7 @@ import {
   DAEMON_HOST,
   DAEMON_JSON,
   DAEMON_PORT,
+  PROTOCOL_VERSION,
   type DaemonInfo,
   readDaemonJson,
   isProcessAlive,
@@ -133,6 +134,8 @@ export async function isDaemonAnswered(host: string, port: number): Promise<bool
 /** Minimal `/status` shape needed to decide whether a daemon is reusable. */
 export interface ReusableDaemonStatus {
   running?: boolean;
+  /** Absent means a daemon built before the handshake was introduced (#38). */
+  protocolVersion?: number;
   cdpConnected?: boolean;
   /** Chrome briefly went away and the daemon is actively retrying (#180). */
   cdpReconnecting?: boolean;
@@ -150,6 +153,39 @@ export function isReusableDaemonStatus(status: ReusableDaemonStatus): boolean {
     status.running &&
     (status.cdpConnected !== false || status.cdpReconnecting === true),
   );
+}
+
+/** Observed protocol versions already announced in this CLI process. */
+const warnedProtocolVersions = new Set<string>();
+
+/**
+ * Reusing an old daemon is still the right call — killing it would discard
+ * in-memory tab refs (#4 / #180) and interrupt whatever is in flight. But the
+ * user needs to know the CLI and daemon are running different protocols.
+ *
+ * Returns true when a warning was emitted.
+ */
+export function warnIfProtocolMismatch(
+  status: ReusableDaemonStatus,
+  warn: (message: string) => void = (message) => console.error(message),
+): boolean {
+  if (!status.running) return false;
+
+  // `absent` is its own bucket: pre-handshake daemons are the common stale
+  // case, and a later mismatch must still be announced.
+  const observed = status.protocolVersion === undefined ? "absent" : String(status.protocolVersion);
+  if (status.protocolVersion === PROTOCOL_VERSION || warnedProtocolVersions.has(observed)) {
+    return false;
+  }
+  warnedProtocolVersions.add(observed);
+
+  warn(
+    `bb-browser: daemon 协议版本不匹配（daemon: ${
+      observed === "absent" ? "旧版本（未上报）" : observed
+    }, CLI: ${PROTOCOL_VERSION}）。当前命令仍用这个 daemon；` +
+    "建议先运行 bb-browser daemon stop，下次命令会自动启动新 daemon。",
+  );
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +215,7 @@ export async function ensureDaemon(): Promise<void> {
     // Quick re-check: is it still alive and CDP connected?
     try {
       const status = await httpJson<ReusableDaemonStatus>("GET", "/status", cachedInfo, undefined, 2000);
+      warnIfProtocolMismatch(status);
       if (isReusableDaemonStatus(status)) {
         return;
       }
@@ -220,6 +257,7 @@ export async function ensureDaemon(): Promise<void> {
   if (info) {
     try {
       const status = await httpJson<ReusableDaemonStatus>("GET", "/status", info, undefined, 2000);
+      warnIfProtocolMismatch(status);
       if (isReusableDaemonStatus(status)) {
         cachedInfo = info;
         daemonReady = true;

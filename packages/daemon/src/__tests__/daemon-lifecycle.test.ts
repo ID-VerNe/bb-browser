@@ -17,6 +17,7 @@ import { createServer, type Server } from "node:http";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { PROTOCOL_VERSION } from "@bb-browser/shared";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -187,6 +188,8 @@ describe("daemon lifecycle (no Chrome needed)", () => {
 
     assert.equal(status.running, true);
     assert.equal(typeof status.uptime, "number");
+    // #38: the CLI uses this to detect a daemon built from an older package.
+    assert.equal(status.protocolVersion, PROTOCOL_VERSION);
   });
 
   it("daemon.json is deleted on graceful shutdown (SIGTERM)", {
