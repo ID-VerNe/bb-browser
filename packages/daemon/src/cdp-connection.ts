@@ -25,6 +25,14 @@ interface PendingCommand {
   method: string;
 }
 
+/** One in-flight session command, bound to the socket that sent it. */
+interface PendingSessionCommand {
+  socket: WebSocket;
+  reject: (reason?: unknown) => void;
+  /** Remove the listener, cancel the timer, drop the registry entry. */
+  cleanup: () => void;
+}
+
 export interface CdpTargetInfo {
   id: string;
   type: string;
@@ -322,6 +330,8 @@ export interface CdpConnectionOptions {
 export class CdpConnection {
   private socket: WebSocket | null = null;
   private pending = new Map<number, PendingCommand>();
+  /** id -> session command, so a dead socket can settle all of them at once. */
+  private sessionPending = new Map<number, PendingSessionCommand>();
   private nextId = 1;
 
   /** targetId -> sessionId (flat-mode) */
@@ -453,6 +463,15 @@ export class CdpConnection {
   }
 
   /**
+   * Session commands whose response has not arrived (and whose per-command
+   * message listener is still attached). Diagnostics only; must be zero after
+   * a response, a timeout, a socket close, or an explicit disconnect.
+   */
+  get inFlightSessionCommands(): number {
+    return this.sessionPending.size;
+  }
+
+  /**
    * Target sessions and attached targets held by this connection. Diagnostics
    * only: they belong to the socket that created them and must not survive it,
    * or the next connection inherits stale bookkeeping.
@@ -525,6 +544,11 @@ export class CdpConnection {
     }
     this.pending.clear();
 
+    // A session command promised a reply from *this* socket. Once it is gone
+    // no reply can arrive, so settle those promises now instead of leaving the
+    // caller (and its message listener) waiting forever.
+    this.rejectSessionCommands(socket ?? undefined);
+
     // Sessions died with the socket, and target ids change when Chrome comes
     // back; drop the maps instead of letting them leak into the next
     // connection's bookkeeping.
@@ -535,6 +559,22 @@ export class CdpConnection {
     try {
       socket?.close();
     } catch {}
+  }
+
+  /**
+   * Settle every session command sent on `socket` (all of them when no socket
+   * is given). Each entry's cleanup removes its own message listener and timer,
+   * so a dead socket never accumulates listeners across reconnects.
+   */
+  private rejectSessionCommands(socket?: WebSocket): void {
+    const entries = [...this.sessionPending.values()].filter(
+      (entry) => !socket || entry.socket === socket,
+    );
+    const error = new Error("CDP connection closed");
+    for (const entry of entries) {
+      entry.cleanup();
+      entry.reject(error);
+    }
   }
 
   /**
@@ -792,18 +832,11 @@ export class CdpConnection {
   disconnect(): void {
     this.stopped = true;
     this.clearReconnect();
-    if (this.socket) {
-      try {
-        this.socket.close();
-      } catch {}
-    }
-    this.socket = null;
-    this._connected = false;
-
-    for (const p of this.pending.values()) {
-      p.reject(new Error("CDP connection closed"));
-    }
-    this.pending.clear();
+    // One teardown path for explicit and unexpected disconnects: socket,
+    // pending commands, session listeners and the target->session maps all
+    // belong to that socket. Reusing teardownSocket() also keeps #25's close
+    // identity guard intact — the close it causes is ignored there.
+    this.teardownSocket();
 
     // Reject any waiters
     for (const waiter of this.readyWaiters) {
@@ -1473,26 +1506,60 @@ export class CdpConnection {
     if (!this.socket) throw new Error("CDP not connected");
     const sessionId =
       this.sessions.get(targetId) ?? (await this.attachAndEnable(targetId));
+    // Attach can await; take the socket that will actually carry this command.
+    // Responses and teardown are then matched against that instance, not
+    // whatever `this.socket` happens to be when the reply arrives.
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      throw new Error("CDP connection closed");
+    }
     const id = this.nextId++;
     const payload = JSON.stringify({ id, method, params, sessionId });
     return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        socket.off("message", check);
+        if (timer) clearTimeout(timer);
+        timer = undefined;
+        this.sessionPending.delete(id);
+      };
       const check = (raw: WebSocket.RawData) => {
-        const msg = JSON.parse(raw.toString()) as JsonObject;
-        if (msg.id === id && msg.sessionId === sessionId) {
-          this.socket!.off("message", check);
-          if (msg.error) {
-            reject(
-              new Error(
-                `${method}: ${(msg.error as JsonObject).message ?? "Unknown CDP error"}`,
-              ),
-            );
-          } else {
-            resolve(msg.result as T);
-          }
+        let msg: JsonObject;
+        try {
+          msg = JSON.parse(raw.toString()) as JsonObject;
+        } catch {
+          return;
+        }
+        if (msg.id !== id || msg.sessionId !== sessionId) return;
+        cleanup();
+        if (msg.error) {
+          reject(
+            new Error(
+              `${method}: ${(msg.error as JsonObject).message ?? "Unknown CDP error"}`,
+            ),
+          );
+        } else {
+          resolve(msg.result as T);
         }
       };
-      this.socket!.on("message", check);
-      this.socket!.send(payload);
+
+      this.sessionPending.set(id, { socket, reject, cleanup });
+      socket.on("message", check);
+      // An abnormal socket that never emits close still gets a bounded wait.
+      // The timer is cleared on every other settling path and unref'd so a
+      // daemon shutdown is not held open by a command budget.
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`${method}: timed out after ${COMMAND_TIMEOUT}ms`));
+      }, COMMAND_TIMEOUT);
+      timer.unref?.();
+
+      try {
+        socket.send(payload);
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
     });
   }
 
