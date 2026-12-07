@@ -6,6 +6,7 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { MAX_TIMEOUT_MS } from "../timeout.js";
 
 export interface PressOptions {
   json?: boolean;
@@ -25,8 +26,11 @@ const DEFAULT_WAIT_TIMEOUT_MS = 5000;
  * `setTimeout` takes a signed 32-bit delay; anything larger overflows and fires
  * almost immediately (~1ms). A `--timeout` beyond this ceiling cannot be
  * honoured, so it is rejected instead of silently degrading (#31).
+ *
+ * The ceiling is shared with `parseTimeoutMs()` so the CLI and this command
+ * cannot drift apart (#42 review).
  */
-const MAX_TIMER_MS = 2_147_483_647;
+const MAX_TIMER_MS = MAX_TIMEOUT_MS;
 
 /**
  * Poll a page predicate through the existing `eval` command.

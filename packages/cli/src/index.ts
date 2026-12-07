@@ -33,6 +33,7 @@ import { shutdownCommand, startCommand, statusCommand } from "./commands/daemon.
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { setJqExpression } from "./client.js";
 import { checkForUpdate, updateCheckFlags } from "./update-check.js";
+import { parseTimeoutMs } from "./timeout.js";
 
 declare const __BB_BROWSER_VERSION__: string;
 
@@ -157,8 +158,8 @@ interface ParsedArgs {
     domain?: string;
     /** Boolean JS expression polled by `press` before sending the key. */
     waitFor?: string;
-    /** Milliseconds allowed for --wait-for (default 5000). */
-    timeout?: number;
+    /** Raw --timeout value; parsed once, before any daemon work (#42). */
+    timeoutRaw?: string;
     args?: string;
   };
 }
@@ -247,7 +248,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       skipNext = true;
       const nextIdx = args.indexOf(arg) + 1;
       if (nextIdx < args.length) {
-        result.flags.timeout = parseInt(args[nextIdx], 10);
+        result.flags.timeoutRaw = args[nextIdx];
       }
     } else if (arg === "--args") {
       skipNext = true;
@@ -604,11 +605,17 @@ async function main(): Promise<void> {
           console.error("用法：bb-browser press <key> --tab <tabId>");
           process.exitCode = 1; return;
         }
+        // Only `press` accepts --timeout. Strict parse + range check (#42 /
+        // #31) must run before pressCommand(), which calls ensureDaemon() and
+        // may spawn Chrome on first use.
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
         await pressCommand(key, {
           json: parsed.flags.json,
           tabId: globalTabId,
           waitFor: parsed.flags.waitFor,
-          timeoutMs: parsed.flags.timeout,
+          timeoutMs,
         });
         break;
       }
