@@ -28,6 +28,88 @@ function recordingSender(
 
 const noEnsure = async () => {};
 
+interface FakeTimer {
+  id: number;
+  at: number;
+  fn: (...args: unknown[]) => void;
+  args: unknown[];
+}
+
+interface FakeClock {
+  readonly now: number;
+  /** Every setTimeout delay requested while the clock is installed. */
+  readonly delays: number[];
+  setNow(value: number): void;
+  advance(ms: number): Promise<void>;
+  flush(): Promise<void>;
+}
+
+/**
+ * A deterministic clock for the wait-loop tests. Wall-clock upper bounds turn
+ * scheduler overshoot into false reds (#44); driving the timers ourselves lets
+ * the assertions describe semantics ("timeout wins at the deadline", "sleep is
+ * derived from remaining") instead of how busy the CI machine happened to be.
+ * Globals are restored in `finally` so the rest of the file runs untouched.
+ */
+async function withFakeClock<T>(run: (clock: FakeClock) => Promise<T>): Promise<T> {
+  const realNow = Date.now;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const realSetImmediate = globalThis.setImmediate;
+  let now = 1_700_000_000_000;
+  let nextId = 1;
+  const timers = new Map<number, FakeTimer>();
+  const delays: number[] = [];
+  const flush = async () => {
+    await new Promise<void>(resolve => realSetImmediate(resolve));
+  };
+
+  globalThis.Date.now = () => now;
+  globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay = 0, ...args: unknown[]) => {
+    const id = nextId++;
+    timers.set(id, { id, at: now + delay, fn: callback, args });
+    delays.push(delay);
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: unknown) => {
+    timers.delete(id as number);
+  }) as typeof clearTimeout;
+
+  const clock: FakeClock = {
+    get now() {
+      return now;
+    },
+    delays,
+    setNow(value: number) {
+      now = value;
+    },
+    async advance(ms: number) {
+      const target = now + ms;
+      for (;;) {
+        const due = [...timers.values()]
+          .filter(timer => timer.at <= target)
+          .sort((a, b) => a.at - b.at || a.id - b.id)[0];
+        if (!due) break;
+        timers.delete(due.id);
+        now = due.at;
+        due.fn(...due.args);
+        await flush();
+      }
+      now = target;
+      await flush();
+    },
+    flush,
+  };
+
+  try {
+    return await run(clock);
+  } finally {
+    globalThis.Date.now = realNow;
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+}
+
 describe("press --wait-for", () => {
   it("polls the predicate before sending the key", async () => {
     const requests: Request[] = [];
@@ -61,54 +143,115 @@ describe("press --wait-for", () => {
     assert.match(String(requests[0].script), /async \(\) => !!\(await \(/);
   });
 
-  it("fails with a readable error when the predicate never becomes true", async () => {
-    const requests: Request[] = [];
-    const started = Date.now();
-    await assert.rejects(
-      pressCommand("Enter", {
+  it("spends the whole budget before giving up and sleeps only the remaining time", async () => {
+    await withFakeClock(async clock => {
+      const requests: Request[] = [];
+      const run = pressCommand("Enter", {
         waitFor: "false",
         timeoutMs: 120,
         json: true,
         ensure: noEnsure,
         send: recordingSender([{ result: false }], requests),
-      }),
-      /Timed out after 120ms waiting for: false/,
-    );
-    const elapsed = Date.now() - started;
-    // Timing, not just text: polling in a tight loop would also produce the
-    // right message, so the budget has to be observably spent. The upper bound
-    // is what keeps the poll sleep derived from the remaining budget: a fixed
-    // 100ms sleep overshoots a 120ms budget by a full extra interval (~200ms).
-    assert.ok(elapsed >= 110, `timed out after ${elapsed}ms; the 120ms budget was not spent`);
-    assert.ok(elapsed < 180, `timed out after ${elapsed}ms; overshoot of the 120ms budget is too large`);
-    assert.equal(requests.some(r => r.method === "press"), false, "no key may be sent on timeout");
+      });
+      let timedOut = false;
+      run.catch(() => {
+        timedOut = true;
+      });
+
+      await clock.flush();
+      await clock.advance(100);
+      assert.equal(timedOut, false, "must not give up before the 120ms deadline");
+
+      await clock.advance(20);
+      assert.equal(timedOut, true, "must give up exactly when the deadline arrives");
+      await assert.rejects(run, /Timed out after 120ms waiting for: false/);
+
+      // A race timer and a poll sleep are scheduled per iteration. The sleeps
+      // must be [100, 20], not [100, 100]: the old wall-clock bound existed to
+      // catch a fixed 100ms sleep overshooting the 120ms budget (#44).
+      assert.deepEqual(clock.delays, [120, 100, 20, 20], "poll sleeps must use the remaining budget");
+      assert.equal(requests.some(r => r.method === "press"), false, "no key may be sent on timeout");
+    });
   });
 
-  it("bounds a slow eval request by the wall-clock budget", async () => {
+  it("bounds a slow eval request by racing it against the deadline", async () => {
     // The daemon gives an eval up to 30s. Awaiting it unchecked means
     // --timeout 50 can block for seconds and still press afterwards.
-    const requests: Request[] = [];
-    const started = Date.now();
-    await assert.rejects(
-      pressCommand("Enter", {
+    await withFakeClock(async clock => {
+      const requests: Request[] = [];
+      let evalResolved = false;
+      let resolveEval: (() => void) | undefined;
+      const run = pressCommand("Enter", {
         waitFor: "true",
         timeoutMs: 50,
         json: true,
         ensure: noEnsure,
         send: async (request: Request) => {
           requests.push(request);
-          await new Promise(resolve => setTimeout(resolve, 200));
-          return { result: { result: true } };
+          if (request.method !== "eval") return { result: { result: true } };
+          return new Promise<Response>(resolve => {
+            resolveEval = () => {
+              evalResolved = true;
+              resolve({ result: { result: true } });
+            };
+          });
         },
-      }),
-      /Timed out after 50ms/,
-    );
-    const elapsed = Date.now() - started;
-    // Two implementations are distinguishable here: racing the request finishes
-    // at the 50ms budget, awaiting it finishes at the fake's 200ms. 120ms keeps
-    // that gap while leaving ~70ms of scheduler slack for a loaded CI box.
-    assert.ok(elapsed < 120, `--timeout 50 took ${elapsed}ms; the eval request must be raced, not awaited`);
-    assert.equal(requests.some(r => r.method === "press"), false);
+      });
+      let timedOut = false;
+      run.catch(() => {
+        timedOut = true;
+      });
+
+      await clock.flush();
+      await clock.advance(50);
+      assert.equal(timedOut, true, "the deadline must win while the eval is still pending");
+      await assert.rejects(run, /Timed out after 50ms/);
+      assert.equal(evalResolved, false, "the eval must not have been awaited");
+      assert.equal(requests.some(r => r.method === "press"), false);
+
+      // Resolve the losing request so no promise is left dangling.
+      resolveEval?.();
+    });
+  });
+
+  it("does not press when the predicate wins the race at the deadline", async () => {
+    // Mutation guard for press.ts: removing the deadline re-check before the
+    // key is sent makes this test fail (the key would be pressed after 50ms).
+    await withFakeClock(async clock => {
+      const requests: Request[] = [];
+      let resolveEval: ((response: Response) => void) | undefined;
+      const run = pressCommand("Enter", {
+        waitFor: "true",
+        timeoutMs: 50,
+        json: true,
+        ensure: noEnsure,
+        send: async (request: Request) => {
+          requests.push(request);
+          if (request.method !== "eval") return { result: { result: true } };
+          return new Promise<Response>(resolve => {
+            resolveEval = resolve;
+          });
+        },
+      });
+      let timedOut = false;
+      run.catch(() => {
+        timedOut = true;
+      });
+
+      await clock.flush();
+      assert.ok(resolveEval, "the eval request must have been sent");
+      // Reach the deadline without firing the race timer, then let the eval
+      // response win. Date.now() is already at the deadline, so the re-check
+      // must reject instead of pressing.
+      const deadline = clock.now + 50;
+      clock.setNow(deadline);
+      resolveEval({ result: { result: true } });
+      await clock.flush();
+
+      assert.equal(timedOut, true, "a true predicate at the deadline must still time out");
+      await assert.rejects(run, /Timed out after 50ms/);
+      assert.equal(requests.some(r => r.method === "press"), false, "no key may be sent after the deadline");
+    });
   });
 
   it("rejects a timeout past the setTimeout ceiling instead of overflowing", async () => {
