@@ -354,6 +354,16 @@ export interface ResponseData {
   /** 激活后窗口位置已还原（tab_select 命令返回） */
   windowRestored?: boolean;
   /**
+   * tab_select 之后目标 tab 的 document.visibilityState。
+   * `unknown` 表示读取失败；`activated` 只说明 CDP activate 成功，不等于可交互。
+   */
+  visibility?: "visible" | "hidden" | "prerender" | "unknown";
+  /**
+   * 命令已完成但有需要调用方知道的限制（例如离屏窗口下 tab_select 后仍 hidden）。
+   * 出现这个字段时不要推断 `activated` 代表页面可交互。
+   */
+  warning?: string;
+  /**
    * 硬激活重放的落地结论（click 命令返回，仅当「探针未命中 + hidden」兜底被
    * 触发时出现）。
    *

@@ -271,7 +271,7 @@ export const COMMANDS: CommandDef[] = [
   },
   {
     method: "tab_select", group: "tab",
-    description: "Make a tab the browser's active tab (raises it to the foreground). Requires a tab argument.",
+    description: "Make a tab the browser's active tab. Does not guarantee visibilityState is visible in an off-screen window; the response reports visibility/warning. Requires a tab argument.",
     requiresTab: false,
     tabOperand: true,
     params: {

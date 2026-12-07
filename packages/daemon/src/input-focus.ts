@@ -36,6 +36,9 @@ export type ProbeEvent = "mousedown";
 /** `document.visibilityState` as reported by Chrome. */
 export type VisibilityState = "visible" | "hidden" | "prerender";
 
+/** A visibility read that could not be completed. */
+export type ObservedVisibility = VisibilityState | "unknown";
+
 export interface InputProbeResult {
   /** Whether the probe listener observed the event. */
   seen: boolean;
@@ -173,6 +176,28 @@ export async function readInputProbe(
 /** Map an arbitrary reported value onto the states we act on. */
 function normalizeVisibility(value: unknown): VisibilityState {
   return value === "hidden" || value === "prerender" ? value : "visible";
+}
+
+/**
+ * Read `document.visibilityState` for observation only.
+ *
+ * Unlike `normalizeVisibility`, an unrecognized value is reported as `unknown`
+ * rather than assumed visible: callers that expose this to users must not claim
+ * the tab is interactive when Chrome did not give us a reading. This helper
+ * never toggles focus emulation or touches the window.
+ */
+export async function readDocumentVisibility(
+  cdp: CdpConnection,
+  targetId: string,
+): Promise<ObservedVisibility> {
+  try {
+    const value = await cdp.evaluate<unknown>(targetId, "document.visibilityState");
+    return value === "visible" || value === "hidden" || value === "prerender"
+      ? value
+      : "unknown";
+  } catch {
+    return "unknown";
+  }
 }
 
 export function needsHardActivation(probe: InputProbeResult | null): boolean {

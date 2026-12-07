@@ -42,6 +42,10 @@ class FakeCdp {
   failRestore = false;
   /** Simulates Target.activateTarget failing (target died mid-command). */
   failActivate = false;
+  /** `document.visibilityState` returned to tab_select after activation. */
+  visibilityState = "visible";
+  /** Simulates a Runtime.evaluate failure while reading visibilityState. */
+  failVisibilityRead = false;
 
   /** Token of the most recently armed probe (echoed back on read). */
   lastProbeToken: string | null = null;
@@ -128,6 +132,10 @@ class FakeCdp {
     returnByValue = true,
   ): Promise<T> {
     this.commands.push({ scope: "session", targetId, method: "Runtime.evaluate", params: { expression, returnByValue } });
+    if (expression === "document.visibilityState") {
+      if (this.failVisibilityRead) throw new Error("Execution context was destroyed");
+      return this.visibilityState as T;
+    }
     const token = /token: "([^"]+)"/.exec(expression)?.[1] ?? null;
     if (expression.includes("addEventListener")) {
       this.lastProbeToken = token;
@@ -795,6 +803,68 @@ describe("dispatchRequest tab_select", () => {
 
     // Follow-up calls without --tab must land on the selected target.
     assert.equal(cdp.currentTargetId, targetId);
+  });
+
+  it("reports an off-screen hidden tab instead of claiming it is interactive", async () => {
+    const { cdp, shortId, targetId } = twoTabs();
+    cdp.visibilityState = "hidden";
+
+    const response = await dispatchRequest(cdp, {
+      method: "tab_select",
+      tabId: shortId,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.activated, true);
+    assert.equal(response.result?.tabId, targetId);
+    assert.equal(response.result?.visibility, "hidden");
+    assert.match(response.result?.warning ?? "", /hidden/);
+    assert.match(response.result?.warning ?? "", /only switches the active tab/);
+
+    // Neither the withdrawn "move back to 0,0 + activate" hack nor #36's
+    // click-only focus emulation may be pulled into tab_select.
+    assert.equal(
+      cdp.commands.some((cmd) => cmd.method === "Emulation.setFocusEmulationEnabled"),
+      false,
+    );
+    const raised = cdp.commands.some((cmd) => {
+      const bounds = cmd.params.bounds as Record<string, unknown> | undefined;
+      return cmd.method === "Browser.setWindowBounds" && bounds?.left === 0 && bounds?.top === 0;
+    });
+    assert.equal(raised, false);
+  });
+
+  it("omits the warning when activation is followed by a visible tab", async () => {
+    const { cdp, shortId } = twoTabs();
+    cdp.visibilityState = "visible";
+
+    const response = await dispatchRequest(cdp, {
+      method: "tab_select",
+      tabId: shortId,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.visibility, "visible");
+    assert.equal(response.result?.warning, undefined);
+  });
+
+  it("reports unknown visibility with a warning when the probe cannot be read", async () => {
+    const { cdp, shortId } = twoTabs();
+    cdp.failVisibilityRead = true;
+
+    const response = await dispatchRequest(cdp, {
+      method: "tab_select",
+      tabId: shortId,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.activated, true);
+    assert.equal(response.result?.visibility, "unknown");
+    assert.match(response.result?.warning ?? "", /could not be read/);
+    assert.equal(
+      cdp.commands.some((cmd) => cmd.method === "Emulation.setFocusEmulationEnabled"),
+      false,
+    );
   });
 
   it("resolves the tab by numeric index", async () => {
