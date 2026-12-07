@@ -575,14 +575,20 @@ describe("dispatchRequest input focus", () => {
     );
     // A single `mouseMoved` costs ~5s on a hidden renderer (#47), so the
     // duplicate move that used to precede the press was a second 5s on every
-    // click. The move the click branch does before arming the probe already
-    // left the pointer on the point, so `mouseClick` must not move it again.
+    // click. The move the click branch does after arming the probe and before
+    // the press already left the pointer on the point, so `mouseClick` must not
+    // move it again.
     assert.equal(moves.length, 1, "one click must move the pointer exactly once");
     const moveIndex = cdp.commands.indexOf(moves[0]);
     const firstPressIndex = cdp.commands.findIndex(
       (cmd) => cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mousePressed",
     );
     assert.ok(moveIndex < firstPressIndex, "the move must still precede the press");
+    const press = cdp.commands[firstPressIndex];
+    // Guard the *point*, not just the count: a move that lands somewhere else
+    // would still satisfy `moves.length === 1` while clicking nothing.
+    assert.equal(moves[0].params.x, press.params.x, "the move must target the same x as the press");
+    assert.equal(moves[0].params.y, press.params.y, "the move must target the same y as the press");
   });
 
   it("keeps its own mouseMoved for the focus-emulation replay (#36)", async () => {

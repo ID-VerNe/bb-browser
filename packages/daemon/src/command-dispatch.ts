@@ -675,7 +675,7 @@ async function getInteractablePoint(
  * the expensive part: on a hidden renderer one `mouseMoved` takes ~5s because
  * the ack waits for a frame that a hidden page never produces (#47). A caller
  * that has already moved the pointer to exactly this point (the `click` branch,
- * which moves before arming the press probe) must pass
+ * which moves right after arming the press probe and before the press) must pass
  * `pointerAlreadyMoved: true`, otherwise every click pays that ~5s twice.
  *
  * The replay path deliberately does NOT pass it: it runs right after
