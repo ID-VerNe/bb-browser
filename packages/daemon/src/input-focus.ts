@@ -274,6 +274,92 @@ export async function setFocusEmulation(
   }
 }
 
+/** Outcome reported back for a hard-activation replay (#36). */
+export type ReplayStatus = "delivered" | "dropped" | "unknown" | "skipped";
+
+/**
+ * Tail of the in-flight hard activation for each target.
+ *
+ * The toggle is three separate CDP calls (`enable`, replay, `disable`) and CDP
+ * does not order calls made from two different commands. Two concurrent clicks
+ * on one tab can interleave as enable, enable, replay(A), disable, replay(B),
+ * disable — B's replay then lands with emulation already off and is dropped.
+ * Chaining per target makes the whole enable → replay → read → disable section
+ * atomic for that tab, without serializing different tabs against each other.
+ */
+const replayChains = new Map<string, Promise<unknown>>();
+
+/** Run `task` after every earlier task for `key` has settled. */
+async function runSerialized<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = replayChains.get(key) ?? Promise.resolve();
+  // A failed predecessor must not wedge the chain: the next click still runs.
+  const current = previous.catch(() => undefined).then(task);
+  replayChains.set(key, current);
+  try {
+    return await current;
+  } finally {
+    // Only the tail clears the slot; a click that queued behind us already
+    // replaced the entry with its own promise.
+    if (replayChains.get(key) === current) replayChains.delete(key);
+  }
+}
+
+/** Number of targets with an in-flight hard activation (test seam). */
+export function pendingReplayCount(): number {
+  return replayChains.size;
+}
+
+/**
+ * Replay one click under focus emulation and report whether it landed.
+ *
+ * `needsHardActivation` has already established that the first press was dropped
+ * on a hidden page, so the replay is the only chance to deliver it. Two things
+ * this adds over calling `setFocusEmulation` inline:
+ *
+ *   - **Verification.** A second probe is armed before the replay and read after
+ *     it. `Input.dispatchMouseEvent` fails silently on a hidden renderer, which
+ *     is the entire reason #144 exists; without the reading, `click` reports
+ *     success for a press that may never have arrived.
+ *   - **Serialization per target.** See `replayChains`.
+ *
+ * The probe is armed *before* enabling emulation so the reading covers the
+ * replay itself, and read *before* disabling so a stuck disable cannot swallow
+ * the result. A probe that cannot be armed is reported as `unknown`, not as a
+ * failure: verification is best effort, the replay is the point.
+ *
+ * `dropped` must be read as "not verified", not "not delivered": a page that
+ * calls `stopImmediatePropagation()` from its own earlier capture listener makes
+ * both probes blind while the click still lands (measured, see #36). The
+ * alternative — never reporting — is what made a lost click look like success.
+ */
+export async function replayWithFocusEmulation(
+  cdp: CdpConnection,
+  targetId: string,
+  replay: () => Promise<void>,
+): Promise<ReplayStatus> {
+  return runSerialized(targetId, async () => {
+    const token = await armInputProbe(cdp, targetId, "mousedown");
+
+    if (!(await setFocusEmulation(cdp, targetId, true))) {
+      // Nothing was replayed, so there is no reading to take — just take the
+      // probe back down.
+      if (token) await readInputProbe(cdp, targetId, token);
+      return "skipped" as ReplayStatus;
+    }
+
+    let reading: InputProbeResult | null = null;
+    try {
+      await replay();
+    } finally {
+      if (token) reading = await readInputProbe(cdp, targetId, token);
+      await setFocusEmulation(cdp, targetId, false);
+    }
+
+    if (!reading) return "unknown";
+    return reading.seen ? "delivered" : "dropped";
+  });
+}
+
 /**
  * Put the window back where it was (normally off-screen at -3200,-3200).
  *

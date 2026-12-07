@@ -353,6 +353,18 @@ export interface ResponseData {
   activated?: boolean;
   /** 激活后窗口位置已还原（tab_select 命令返回） */
   windowRestored?: boolean;
+  /**
+   * 硬激活重放的落地结论（click 命令返回，仅当「探针未命中 + hidden」兜底被
+   * 触发时出现）。
+   *
+   * - `delivered`：第二个探针确认重放落到页面。
+   * - `dropped`：重放已派发，但探针没看到。**不等于「一定没落地」**——页面在
+   *   自己的 capture 监听里 `stopImmediatePropagation()` 同样会让探针失明
+   *   （实测如此），所以它是「未确认」，只是最常见的原因是隐藏 renderer 丢弃。
+   * - `unknown`：读不到（导航销毁了执行上下文、探针装不上）。
+   * - `skipped`：焦点模拟开不起来，重放根本没发（页面上只有最初那一次点击）。
+   */
+  replay?: "delivered" | "dropped" | "unknown" | "skipped";
   /** Frame 信息（frame 命令返回） */
   frameInfo?: {
     /** iframe 的 CSS 选择器 */

@@ -35,11 +35,12 @@ import {
   captureWindowBounds,
   ensureSoftFocus,
   hitTestsTopDocument,
-  setFocusEmulation,
   needsHardActivation,
   readInputProbe,
+  replayWithFocusEmulation,
   restoreWindowBounds,
   scrollByOffset,
+  type ReplayStatus,
 } from "./input-focus.js";
 
 // ---------------------------------------------------------------------------
@@ -1197,6 +1198,8 @@ export async function dispatchRequest(
         point.topFrame &&
         (await hitTestsTopDocument(cdp, target.id, point.x, point.y));
       let probeToken: string | null = null;
+      /** Set only when the hidden-input fallback ran (#36). */
+      let replayStatus: ReplayStatus | undefined;
       if (canProbe) {
         probeToken = await armInputProbe(cdp, target.id, "mousedown");
       }
@@ -1216,21 +1219,21 @@ export async function dispatchRequest(
         if (needsHardActivation(probe)) {
           // The window is not moved and no focus is taken: the only step that
           // actually makes a hidden renderer accept input is the scoped
-          // `Emulation.setFocusEmulationEnabled` toggle (see setFocusEmulation).
-          // It is turned on after the probe has already answered "was this press
-          // dropped", and always turned back off.
-          if (await setFocusEmulation(cdp, target.id, true)) {
-            try {
-              // Probe said nothing arrived in the top document, so replaying
-              // cannot click twice there.
-              await mouseClick(cdp, target.id, point.x, point.y);
-            } finally {
-              await setFocusEmulation(cdp, target.id, false);
-            }
-          }
+          // `Emulation.setFocusEmulationEnabled` toggle, applied here after the
+          // probe has already answered "was this press dropped". The call also
+          // serializes per tab and reports whether the replay landed (#36).
+          replayStatus = await replayWithFocusEmulation(cdp, target.id, () =>
+            // Probe said nothing arrived in the top document, so replaying
+            // cannot click twice there.
+            mouseClick(cdp, target.id, point.x, point.y),
+          );
         }
       }
-      return ok({ tab: shortId, seq });
+      return ok({
+        tab: shortId,
+        seq,
+        ...(replayStatus ? { replay: replayStatus } : {}),
+      });
     }
 
     case "fill":
