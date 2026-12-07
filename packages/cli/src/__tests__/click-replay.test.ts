@@ -58,7 +58,11 @@ describe("click replay reporting", () => {
 
     assert.equal(stderr.length, 1);
     assert.match(stderr[0], /重放/);
-    assert.doesNotMatch(stderr[0], /核对页面状态/);
+    // Only this status may suggest retrying, and only after checking the page:
+    // the others mean "not confirmed", where a blind retry double submits.
+    assert.match(stderr[0], /重试/);
+    assert.match(stderr[0], /确认页面状态/);
+    assert.doesNotMatch(stderr[0], /不要盲目重试/);
   });
 
   it("warns when the replay never ran", async () => {

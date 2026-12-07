@@ -325,14 +325,18 @@ export async function withTargetInputLock<T>(
   for (;;) {
     const pending = inputChains.get(targetId);
     if (!pending) break;
-    const outcome = await Promise.race([
+    // The timer is cleared when the predecessor settles: `Promise.race` alone
+    // leaves it pending, and one per queued section is enough to keep a Node
+    // process alive for the whole budget (observed as a 30s test run).
+    const outcome = await new Promise<"settled" | "timeout">((resolve) => {
+      const timer = setTimeout(() => resolve("timeout"), waitMs);
       // A rejected predecessor still releases the queue.
-      pending.then(
-        () => "settled" as const,
-        () => "settled" as const,
-      ),
-      new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), waitMs)),
-    ]);
+      const done = () => {
+        clearTimeout(timer);
+        resolve("settled");
+      };
+      pending.then(done, done);
+    });
     if (outcome === "timeout") {
       console.error(
         `[bb-browser] input for ${targetId} has been in flight for over ${waitMs}ms; ` +
@@ -397,7 +401,8 @@ export async function replayWithFocusEmulation(
   // Emulation is on, so the page reports `visible`. A miss there cannot be a
   // hidden renderer dropping input: the page itself is hiding the event from
   // our capture listener (measured with `stopImmediatePropagation`, #36).
-  return reading.visibility === "hidden" ? "dropped" : "unverified";
+  // `prerender` is not a rendered page either, so it counts as dropped.
+  return reading.visibility === "visible" ? "unverified" : "dropped";
 }
 
 /**
