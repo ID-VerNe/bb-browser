@@ -83,6 +83,20 @@ jobs:
             exit 0
           fi
 
+          # One commit, one release (#53). `workflow_run` can fire more than once
+          # for the same sha (a re-run, or two CI runs finishing moments apart),
+          # and the version is stamped from the wall clock inside each run — so a
+          # duplicate trigger would otherwise publish a second, different version
+          # for a commit that was already shipped. An exact tag on HEAD means the
+          # commit is released: stop here, silently. This sits after the manual
+          # branch on purpose — a human re-dispatching is an explicit decision.
+          ALREADY_RELEASED="$(git describe --tags --exact-match --match 'v*' HEAD 2>/dev/null || true)"
+          if [ -n "$ALREADY_RELEASED" ]; then
+            echo "HEAD ($(git rev-parse --short HEAD)) is already released as $ALREADY_RELEASED; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           # Diff against the last release tag. Anything that can change the
           # tarball counts: package sources, the web UI asset, the bundler
           # config, the manifest, the lockfile (dependency bumps land there).
@@ -158,9 +172,38 @@ jobs:
         if: ${{ !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
         run: |
           TAG="v${{ steps.version.outputs.value }}"
+          # Check the remote, not just the local repo: a fresh checkout has no
+          # tags copied locally unless they were fetched, so `git rev-parse
+          # --verify` would happily let us re-tag something origin already has —
+          # and the push then fails, turning a no-op into a red X (#53).
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            echo "Tag $TAG already exists on origin, nothing to do"
+            exit 0
+          fi
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "Tag $TAG already exists, nothing to do"
+            echo "Tag $TAG already exists locally, nothing to do"
             exit 0
           fi
           git tag "$TAG"
-          git push origin "$TAG"
+          # The push is the only step that talks to GitHub, and it can fail for
+          # transient reasons we do not control (`fatal error in commit_refs_rules`
+          # on 2026-12-07 cost us a release that was on npm but never tagged).
+          # Retry with a growing backoff; re-check the remote first, because a
+          # retry that loses a race to someone else's push is a success, not a
+          # failure to report.
+          for attempt in 1 2 3; do
+            if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+              echo "Tag $TAG reached origin on attempt $attempt (or was already there); done"
+              exit 0
+            fi
+            if git push origin "$TAG"; then
+              echo "Pushed $TAG on attempt $attempt"
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::pushing $TAG failed (attempt $attempt); retrying"
+              sleep $((attempt * 5))
+            fi
+          done
+          echo "::error::could not push tag $TAG after 3 attempts"
+          exit 1
