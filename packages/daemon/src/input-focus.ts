@@ -280,7 +280,9 @@ export async function setFocusEmulation(
  * - `delivered` — the second probe saw the replay.
  * - `unverified` — the page was visible but the probe saw nothing, i.e. the page
  *   swallowed it from our capture listener. Measured: the click still lands.
- * - `dropped` — still `hidden` after the toggle, so the renderer dropped it.
+ * - `dropped` — still `hidden` (or `prerender`) after the toggle, so the replay
+ *   very likely did not arrive. `visibility` is only a proxy: a hidden document
+ *   can still accept input after a toggle (#17).
  * - `unknown` — the reading could not be taken (navigation, probe unavailable).
  * - `skipped` — focus emulation could not be enabled, so nothing was replayed.
  */

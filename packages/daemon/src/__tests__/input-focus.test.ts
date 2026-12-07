@@ -249,6 +249,33 @@ describe("withTargetInputLock", () => {
     await stuck;
   });
 
+  it("does not leave its wait timer behind when the predecessor settles", async () => {
+    // `Promise.race` alone leaves the 30s budget pending after the predecessor
+    // wins, one timer per queued section — enough to keep a Node process alive
+    // for the whole budget (the two-file suite went 2.6s -> 30s without the
+    // clearTimeout).
+    const activeTimeouts = () =>
+      process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length;
+
+    const before = activeTimeouts();
+    let release = () => {};
+    const first = withTargetInputLock("tab-a", () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    const queued = withTargetInputLock("tab-a", async () => "second");
+    release();
+    await Promise.all([first, queued]);
+    // Let any leftover timer fire or be collected before counting.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.ok(
+      activeTimeouts() <= before,
+      `wait timer leaked: ${before} before, ${activeTimeouts()} after`,
+    );
+  });
+
   it("drops the chain entry once the section completes", async () => {
     await withTargetInputLock("tab-a", async () => undefined);
     assert.equal(pendingInputLockCount(), 0);

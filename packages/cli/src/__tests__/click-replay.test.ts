@@ -50,7 +50,8 @@ describe("click replay reporting", () => {
 
     assert.equal(stdout.length, 1);
     assert.equal(stderr.length, 1);
-    assert.match(stderr[0], /千万不要|不要盲目重试|核对页面状态/);
+    assert.match(stderr[0], /不代表没落地/);
+    assert.match(stderr[0], /核对页面状态/);
   });
 
   it("warns distinctly when the renderer dropped the replay", async () => {
@@ -62,7 +63,7 @@ describe("click replay reporting", () => {
     // the others mean "not confirmed", where a blind retry double submits.
     assert.match(stderr[0], /重试/);
     assert.match(stderr[0], /确认页面状态/);
-    assert.doesNotMatch(stderr[0], /不要盲目重试/);
+    assert.doesNotMatch(stderr[0], /不要.*重试/);
   });
 
   it("warns when the replay never ran", async () => {
@@ -70,6 +71,24 @@ describe("click replay reporting", () => {
 
     assert.equal(stderr.length, 1);
     assert.match(stderr[0], /未执行/);
+  });
+
+  it("warns when the replay could not be read", async () => {
+    const { stderr } = await runClick("unknown");
+
+    assert.equal(stderr.length, 1);
+    assert.match(stderr[0], /无法确认/);
+  });
+
+  it("only lets the confirmed-drop status suggest a retry", async () => {
+    // `dropped` is the only status whose reading says the press did not arrive.
+    // The others mean "not confirmed", where a blind retry double submits — the
+    // round-2 blocking finding was exactly this text.
+    for (const status of ["unverified", "unknown", "skipped"] as const) {
+      const { stderr } = await runClick(status);
+      assert.equal(stderr.length, 1, status);
+      assert.doesNotMatch(stderr[0], /重试|再执行/, status);
+    }
   });
 
   it("stays silent when no fallback ran", async () => {
