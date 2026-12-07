@@ -214,16 +214,21 @@ describe("checkForUpdate with a stale cache", () => {
     assert.equal(next.warnings.length, 1);
   });
 
-  it("treats a future checkedAt as stale (clock skew)", async () => {
+  it("does not hammer the registry while the cache clock is ahead", async () => {
     const { cachePath } = freshCache();
-    writeCache(cachePath, NOW + 10 * 60_000, "2026.1207.15345");
-    const opts = baseOptions({ cachePath, fetchLatest: async () => "2026.1207.15345" });
-
-    checkForUpdate(opts);
-
-    assert.deepEqual(opts.warnings, []);
-    await flush();
-    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).checkedAt, NOW);
+    for (const skew of [10_000, 60_000, 5 * 60_000]) {
+      writeCache(cachePath, NOW + skew, "2026.1207.15345");
+      let calls = 0;
+      for (let i = 0; i < 3; i++) {
+        checkForUpdate(baseOptions({
+          cachePath,
+          fetchLatest: async () => { calls++; return "2026.1207.15345"; },
+        }));
+        await flush();
+      }
+      assert.equal(calls, 0, `future skew of ${skew}ms must not trigger a refresh`);
+      assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).checkedAt, NOW + skew);
+    }
   });
 
   it("never awaits the registry on the calling command", () => {

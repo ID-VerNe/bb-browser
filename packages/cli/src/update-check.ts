@@ -14,8 +14,6 @@ import { homedir } from "node:os";
 const REGISTRY_URL = "https://registry.npmjs.org/@id-verne%2Fbb-browser";
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 1500;
-/** A cache timestamp this far in the future is a broken clock, not a rival writer. */
-const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
 
 interface CachedUpdate {
@@ -101,11 +99,11 @@ function readCache(cachePath: string): CachedUpdate | null {
   }
 }
 
-function writeCache(cachePath: string, value: CachedUpdate, force = false): void {
+function writeCache(cachePath: string, value: CachedUpdate): void {
   // A concurrent CLI may have refreshed more recently; never move the
-  // checkedAt timestamp backwards — unless the old clock was in the future.
+  // checkedAt timestamp backwards.
   const existing = readCache(cachePath);
-  if (!force && existing && existing.checkedAt > value.checkedAt) return;
+  if (existing && existing.checkedAt > value.checkedAt) return;
 
   const tmp = `${cachePath}.${process.pid}.tmp`;
   try {
@@ -138,7 +136,13 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
   const cached = readCache(cachePath);
   const age = cached ? now() - cached.checkedAt : Number.POSITIVE_INFINITY;
 
-  if (cached && age >= 0 && age < CACHE_TTL_MS) {
+  // A cache timestamp in the future (clock skew or another writer) means
+  // "already checked recently" from this process's point of view. Refreshing
+  // it here would be rejected by the write guard and repeated on every
+  // command until the clock catches up, so just leave it alone.
+  if (cached && age < 0) return;
+
+  if (cached && age < CACHE_TTL_MS) {
     if (cached.latest && compareVersions(currentVersion, cached.latest) < 0) {
       warn(
         `bb-browser ${cached.latest} 可用（当前 ${currentVersion}）。` +
@@ -150,11 +154,10 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
 
   // Record the attempt either way. Without this, an offline registry would
   // be retried on every invocation instead of once a day.
-  const force = age < -CLOCK_SKEW_MS;
   void Promise.resolve()
     .then(fetchLatest)
-    .then((latest) => writeCache(cachePath, { checkedAt: now(), latest }, force))
-    .catch(() => writeCache(cachePath, { checkedAt: now(), latest: null }, force));
+    .then((latest) => writeCache(cachePath, { checkedAt: now(), latest }))
+    .catch(() => writeCache(cachePath, { checkedAt: now(), latest: null }));
 }
 
 /** Map CLI flags to the check's gates; kept separate so the wiring is testable. */
