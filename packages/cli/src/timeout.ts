@@ -14,11 +14,20 @@ export const MAX_TIMEOUT_MS = 2_147_483_647;
  * argument error. Every rejection happens before the daemon is ensured.
  */
 export function parseTimeoutMs(raw: string): number {
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_TIMEOUT_MS) {
+  const reject = (): never => {
     throw new Error(
       `--timeout must be a safe integer between 0 and ${MAX_TIMEOUT_MS}ms, got ${JSON.stringify(raw)}`,
     );
+  };
+
+  // `Number("")`, `Number("   ")` and `Number("\t\n")` are all 0, which would
+  // only surface later as a confusing `got 0` from pressCommand. An empty
+  // --timeout is a mistake, not a request for a zero timeout.
+  if (raw.trim() === "") reject();
+
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_TIMEOUT_MS) {
+    reject();
   }
   return value;
 }

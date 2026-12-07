@@ -52,4 +52,17 @@ describe("--timeout strict parsing (#42)", () => {
       assert.throws(() => parseTimeoutMs(raw), /--timeout must be a safe integer/, raw);
     }
   });
+
+  it("rejects empty or blank input instead of coercing it to zero", () => {
+    for (const raw of ["", "   ", "\t\n"]) {
+      assert.throws(
+        () => parseTimeoutMs(raw),
+        (error: unknown) =>
+          error instanceof Error &&
+          /--timeout must be a safe integer/.test(error.message) &&
+          error.message.includes(JSON.stringify(raw)),
+        `expected ${JSON.stringify(raw)} to be rejected with its original value`,
+      );
+    }
+  });
 });

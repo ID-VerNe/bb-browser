@@ -368,12 +368,6 @@ async function main(): Promise<void> {
   }
 
   try {
-    // Strict parse + range check (#42 / #31) before pressCommand(), which
-    // calls ensureDaemon() and may spawn Chrome on first use.
-    const timeoutMs = parsed.flags.timeoutRaw === undefined
-      ? undefined
-      : parseTimeoutMs(parsed.flags.timeoutRaw);
-
     switch (parsed.command) {
       case "open": {
         const url = parsed.args[0];
@@ -611,6 +605,12 @@ async function main(): Promise<void> {
           console.error("用法：bb-browser press <key> --tab <tabId>");
           process.exitCode = 1; return;
         }
+        // Only `press` accepts --timeout. Strict parse + range check (#42 /
+        // #31) must run before pressCommand(), which calls ensureDaemon() and
+        // may spawn Chrome on first use.
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
         await pressCommand(key, {
           json: parsed.flags.json,
           tabId: globalTabId,
