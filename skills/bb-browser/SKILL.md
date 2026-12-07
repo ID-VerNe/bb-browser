@@ -124,7 +124,7 @@ bb-browser open https://example.com --tab 8c08   # 在指定 tab 打开
 bb-browser goto https://example.com/next --tab 8c08  # 保持上下文跳转
 ```
 
-`tab` 有三个子命令：`tab list`、`tab new [url]`、`tab select <ref>`。日常操作用 `--tab` 指定 tab；只有需要让 Chrome 把某个 tab 变成前台活动 tab 时才用 `tab select`（它会抬升窗口：窗口位置通常会还原、失败时 CLI 会提示，焦点不会还原）。没有 `tab close <index>`，关 tab 用 `close --tab <id>`。
+`tab` 有三个子命令：`tab list`、`tab new [url]`、`tab select <ref>`。日常操作用 `--tab` 指定 tab；只有需要让 Chrome 把某个 tab 变成前台活动 tab 时才用 `tab select`（窗口位置通常会还原、失败时 CLI 会提示，焦点不会还原）。它只保证切活动 tab，不保证离屏窗口下的页面变成 `visible` 或可交互：响应里的 `visibility` / `warning` 会明确回报这一点，需要可靠输入时仍走 `click` 的 hidden 兜底。没有 `tab close <index>`，关 tab 用 `close --tab <id>`。
 
 ## 核心工作流
 
@@ -194,7 +194,7 @@ bb-browser get html @5 --tab <id>       # 获取元素 HTML
 ```bash
 bb-browser tab list             # 列出所有 tab（含 tabId、当前标记 *）
 bb-browser tab new [url]        # 新建 tab，返回 tabId
-bb-browser tab select <ref>     # 让 Chrome 切到该 tab（前台活动 tab），ref 可用 tabId / 全 ID / 索引
+bb-browser tab select <ref>     # 切到该活动 tab（不保证离屏窗口下 visible/可交互），ref 可用 tabId / 全 ID / 索引
 ```
 
 ### 截图

@@ -7,7 +7,8 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseTabSubcommand } from "../commands/tab.js";
+import type { Response } from "@bb-browser/shared";
+import { parseTabSubcommand, tabCommand } from "../commands/tab.js";
 
 describe("parseTabSubcommand", () => {
   it("defaults to list", () => {
@@ -59,5 +60,53 @@ describe("parseTabSubcommand", () => {
     // Users (and upstream #71) still type `bb-browser tab 3`, which used to
     // mean "switch to tab index 3".
     assert.throws(() => parseTabSubcommand(["3"]), /tab select <ref>/);
+  });
+});
+
+describe("tabCommand text output", () => {
+  async function run(result: Record<string, unknown>): Promise<{ logs: string[]; errors: string[] }> {
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = (...parts: unknown[]) => { logs.push(parts.map(String).join(" ")); };
+    console.error = (...parts: unknown[]) => { errors.push(parts.map(String).join(" ")); };
+    try {
+      await tabCommand(["select", "3ef9"], {
+        ensure: async () => {},
+        send: async () => ({ result } as unknown as Response),
+      });
+    } finally {
+      console.log = originalLog;
+      console.error = originalError;
+    }
+    return { logs, errors };
+  }
+
+  it("surfaces the visibility warning in text mode", async () => {
+    const { logs, errors } = await run({
+      tab: "3ef9",
+      url: "https://example.com",
+      title: "Example",
+      activated: true,
+      visibility: "hidden",
+      warning: "Target.activateTarget succeeded, but the tab is still hidden",
+    });
+
+    assert.match(logs.join("\n"), /已切换到 \[3ef9\]/);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /提示：.*still hidden/);
+  });
+
+  it("stays quiet when the tab is actually visible", async () => {
+    const { errors } = await run({
+      tab: "3ef9",
+      url: "https://example.com",
+      title: "Example",
+      activated: true,
+      visibility: "visible",
+    });
+
+    assert.deepEqual(errors, []);
   });
 });

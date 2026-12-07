@@ -36,10 +36,12 @@ import {
   ensureSoftFocus,
   hitTestsTopDocument,
   needsHardActivation,
+  readDocumentVisibility,
   readInputProbe,
   replayWithFocusEmulation,
   restoreWindowBounds,
   scrollByOffset,
+  type ObservedVisibility,
   withTargetInputLock,
 } from "./input-focus.js";
 
@@ -679,6 +681,27 @@ async function mouseClick(cdp: CdpConnection, targetId: string, x: number, y: nu
 
 async function activateTarget(cdp: CdpConnection, targetId: string): Promise<void> {
   await cdp.browserCommand("Target.activateTarget", { targetId });
+}
+
+/**
+ * `tab_select` promises a Chrome active-tab switch, not an interactive page.
+ *
+ * #17 measured that `Target.activateTarget` alone leaves an off-screen tab
+ * `hidden`, and the withdrawn "move to 0,0 + activate" workaround was
+ * unreliable (3/3 failures after earlier successes). Focus emulation is
+ * reserved for the click replay in #36, so the only honest report here is the
+ * observed visibility plus a warning that says what was not achieved.
+ */
+function tabSelectWarning(visibility: ObservedVisibility): string | undefined {
+  if (visibility === "visible") return undefined;
+  if (visibility === "unknown") {
+    return "Target.activateTarget succeeded, but document.visibilityState could not be read " +
+      "or returned an unrecognised value; tab_select only switches the active tab and cannot " +
+      "confirm the page is interactive.";
+  }
+  return `Target.activateTarget succeeded, but the tab is still ${visibility} (off-screen windows stay hidden); ` +
+    "tab_select only switches the active tab, not to an interactive page. " +
+    "click uses the #36 focus-emulation replay when input is dropped.";
 }
 
 async function insertTextIntoNode(
@@ -1584,13 +1607,12 @@ export async function dispatchRequest(
     // tab_new is handled before ensurePageTarget() above
 
     case "tab_select": {
-      // The one place where raising the window is the point of the command.
-      // click/scroll dropped `Target.activateTarget` on purpose (#9 / PR #12):
-      // there it was an implicit side effect that dragged the off-screen window
-      // onto the primary monitor. Here the caller asked for the switch, so
-      // activation is allowed — but the position is snapshotted first so the
-      // window does not stay parked on the user's desktop afterwards. Z-order
-      // and focus are NOT restored; CDP offers no way back from them.
+      // Semantics: switch Chrome's active tab, nothing more. `Target.activateTarget`
+      // does NOT make an off-screen tab visible or interactive (#17), and the
+      // withdrawn "move to 0,0 + activate" workaround is not coming back. Focus
+      // emulation stays reserved for #36's click replay. The window position is
+      // snapshotted/restored best effort so activation does not park the window
+      // on the user's desktop; z-order and focus are not restorable via CDP.
       if (tabRef === undefined) {
         return fail("Missing tab parameter. Run 'tab list' to see open tabs.");
       }
@@ -1602,12 +1624,17 @@ export async function dispatchRequest(
       } finally {
         windowRestored = await restoreWindowBounds(cdp, snapshot);
       }
+      const visibility = await readDocumentVisibility(cdp, target.id);
+      const warning = tabSelectWarning(visibility);
+      if (warning) console.error(`[bb-browser] tab_select: ${warning}`);
       return ok({
         tab: shortId,
         tabId: target.id,
         title: target.title,
         url: target.url,
         activated: true,
+        visibility,
+        ...(warning ? { warning } : {}),
         windowRestored,
         seq,
       });
