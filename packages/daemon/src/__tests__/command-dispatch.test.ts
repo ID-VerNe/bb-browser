@@ -313,10 +313,52 @@ describe("dispatchRequest input focus", () => {
     );
   });
 
-  it("reports dropped when the replay is dispatched but never lands", async () => {
+  it("does not let a concurrent click steal the probe of the one in flight", async () => {
     const cdp = fakeConnection();
-    // Both presses miss: the page swallows them, or the point does not hit the
-    // top document after all.
+    // Both presses land: the point here is the probe pairing, not the replay.
+    cdp.probeQueue = [
+      { seen: true, visibility: "visible" },
+      { seen: true, visibility: "visible" },
+    ];
+
+    const [first, second] = await Promise.all([
+      dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request),
+      dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request),
+    ]);
+
+    assert.equal(first.error, undefined);
+    assert.equal(second.error, undefined);
+    // One page-side probe slot: arming the second click's probe removes the
+    // first one's listener, and the first read then sees a stale token — which
+    // resolves to "inconclusive" and silently assumes the press landed.
+    const probeCalls = cdp.commands
+      .filter((cmd) => String(cmd.params.expression ?? "").includes("__bbInputProbeGuard"))
+      .map((cmd) =>
+        String(cmd.params.expression).includes("addEventListener") ? "arm" : "read",
+      );
+    assert.deepEqual(probeCalls, ["arm", "read", "arm", "read"], "probes must not interleave");
+  });
+
+  it("reports dropped when the renderer still drops the replay", async () => {
+    const cdp = fakeConnection();
+    // Still `hidden` after the toggle: the renderer threw the replay away, so
+    // the click really did not land.
+    cdp.probeQueue = [
+      { seen: false, visibility: "hidden" },
+      { seen: false, visibility: "hidden" },
+    ];
+
+    const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.replay, "dropped");
+    assert.equal(presses(cdp).length, 2, "the replay is still attempted");
+  });
+
+  it("reports unverified when the page hides the replay from the probe", async () => {
+    const cdp = fakeConnection();
+    // The toggle worked (`visible`), yet nothing reached our capture listener:
+    // the page swallowed it with its own earlier listener. The click did land.
     cdp.probeQueue = [
       { seen: false, visibility: "hidden" },
       { seen: false, visibility: "visible" },
@@ -325,8 +367,7 @@ describe("dispatchRequest input focus", () => {
     const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
 
     assert.equal(response.error, undefined);
-    assert.equal(response.result?.replay, "dropped");
-    assert.equal(presses(cdp).length, 2, "the replay is still attempted");
+    assert.equal(response.result?.replay, "unverified");
   });
 
   it("reports unknown when the replay cannot be verified", async () => {

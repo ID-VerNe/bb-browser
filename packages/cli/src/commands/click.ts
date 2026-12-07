@@ -10,6 +10,9 @@ import { ensureDaemonRunning } from "../daemon-manager.js";
 export interface ClickOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 function parseRef(ref: string): string {
@@ -18,8 +21,9 @@ function parseRef(ref: string): string {
 
 /** Printed to stderr when a hidden-tab replay could not be confirmed (#36). */
 const REPLAY_WARNINGS: Record<string, string> = {
-  dropped:
-    "警告：重放已派发，但探针没有观察到落地（可能被隐藏页面丢弃，也可能被页面自身吞掉）；如需重试请再执行一次",
+  unverified:
+    "警告：重放已派发，页面已可见但探针没看到——多半被页面自身的监听吞掉（不代表没落地）；不要盲目重试，如业务需要请核对页面状态",
+  dropped: "警告：页面仍处于隐藏状态，重放被丢弃，这次点击没有送达；如需重试请再执行一次",
   unknown: "警告：点击已派发，但无法确认是否落地（页面已导航或探针不可用）",
   skipped: "警告：后台标签页吞掉了这次点击，且无法开启焦点模拟，重放未执行",
 };
@@ -32,7 +36,8 @@ export async function clickCommand(
     throw new Error("缺少 ref 参数");
   }
 
-  await ensureDaemonRunning();
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const request: Request = {
     method: "click",
@@ -40,7 +45,8 @@ export async function clickCommand(
     tabId: options.tabId,
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));

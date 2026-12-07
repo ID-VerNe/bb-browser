@@ -1,20 +1,24 @@
 /**
- * `replayWithFocusEmulation` — the two properties that cannot be observed from
- * `dispatchRequest` alone (#36):
+ * The two properties #36 added, at the unit level:
  *
- *   1. the enable → replay → read → disable section is atomic **per target**, so
- *      two concurrent clicks on one tab cannot close each other's window;
- *   2. different targets stay parallel — a global lock would serialize unrelated
- *      clicks behind one another.
+ *   1. `withTargetInputLock` makes one tab's input section atomic — FIFO, failure
+ *      tolerant, no leaked entries, bounded wait so a dead CDP socket cannot wedge
+ *      the tab forever — while different tabs stay parallel;
+ *   2. `replayWithFocusEmulation` verifies the replay with a second probe and
+ *      distinguishes "the renderer dropped it" from "the page hid it from us".
  *
- * Plus the bookkeeping: no leaked chain entries and a failed replay does not
- * wedge the next one.
+ * The press itself lives in `command-dispatch.test.ts`; here the replay callback
+ * is a marker so the observed order is exactly the toggle and the replay.
  */
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { CdpConnection } from "../cdp-connection.js";
-import { pendingReplayCount, replayWithFocusEmulation } from "../input-focus.js";
+import {
+  pendingInputLockCount,
+  replayWithFocusEmulation,
+  withTargetInputLock,
+} from "../input-focus.js";
 
 type RecordedCall = {
   method: string;
@@ -25,8 +29,12 @@ type RecordedCall = {
 /** Minimal CDP double: records the calls a replay makes, in order. */
 class FakeCdp {
   readonly calls: RecordedCall[] = [];
-  /** What the next probe read reports. */
+  /** What the next probe read reports for `seen`. */
   probeSeen = true;
+  /** What `document.visibilityState` reports in that same reading. */
+  probeVisibility = "visible";
+  /** Return an inconclusive probe reading (context destroyed / stale token). */
+  probeUnreadable = false;
   /** Reject `Emulation.setFocusEmulationEnabled`. */
   failEmulation = false;
   /** Armed probe token per target: two targets can hold one each. */
@@ -53,14 +61,17 @@ class FakeCdp {
   async evaluate<T = unknown>(targetId: string, expression: string): Promise<T> {
     const token = /token: "([^"]+)"/.exec(expression)?.[1] ?? null;
     if (expression.includes("addEventListener")) {
+      this.calls.push({ method: "probe:arm" });
       this.tokens.set(targetId, token);
       return true as T;
     }
     if (expression.includes("guard.token")) {
+      this.calls.push({ method: "probe:read" });
+      if (this.probeUnreadable) return { token: null, seen: false, visibility: "hidden" } as T;
       return {
         token: this.tokens.get(targetId) ?? null,
         seen: this.probeSeen,
-        visibility: "visible",
+        visibility: this.probeVisibility,
       } as T;
     }
     return undefined as T;
@@ -71,17 +82,19 @@ function fake(): FakeCdp & CdpConnection {
   return new FakeCdp() as unknown as FakeCdp & CdpConnection;
 }
 
-/** Enable/disable and replay markers, in the order they were observed. */
+/** Enable/disable, probe calls and replay markers, in the order observed. */
 function trace(cdp: FakeCdp): string[] {
-  return cdp.calls
-    .filter((call) => call.method === "Test.marker" || call.method === "Emulation.setFocusEmulationEnabled")
-    .map((call) =>
-      call.method === "Test.marker" ? `replay:${call.tool}` : `emulation:${call.enabled}`,
-    );
+  return cdp.calls.map((call) => {
+    if (call.method === "Test.marker") return `replay:${call.tool}`;
+    if (call.method === "Emulation.setFocusEmulationEnabled") {
+      return `emulation:${call.enabled}`;
+    }
+    return call.method;
+  });
 }
 
 describe("replayWithFocusEmulation", () => {
-  it("wraps the replay in one enable/disable pair", async () => {
+  it("arms the replay probe before enabling and reads it before disabling", async () => {
     const cdp = fake();
 
     const status = await replayWithFocusEmulation(cdp, "tab-a", async () => {
@@ -89,37 +102,98 @@ describe("replayWithFocusEmulation", () => {
     });
 
     assert.equal(status, "delivered");
-    assert.deepEqual(trace(cdp), ["emulation:true", "replay:a", "emulation:false"]);
+    assert.deepEqual(trace(cdp), [
+      "probe:arm",
+      "emulation:true",
+      "replay:a",
+      "probe:read",
+      "emulation:false",
+    ]);
   });
 
-  it("serializes two clicks on the same target", async () => {
+  it("reports unverified when the page is visible but hides the replay from us", async () => {
+    const cdp = fake();
+    cdp.probeSeen = false;
+    cdp.probeVisibility = "visible";
+
+    const status = await replayWithFocusEmulation(cdp, "tab-a", async () => {});
+
+    assert.equal(status, "unverified");
+  });
+
+  it("reports dropped when the page is still hidden after the toggle", async () => {
+    const cdp = fake();
+    cdp.probeSeen = false;
+    cdp.probeVisibility = "hidden";
+
+    const status = await replayWithFocusEmulation(cdp, "tab-a", async () => {});
+
+    assert.equal(status, "dropped");
+  });
+
+  it("reports unknown when the reading is inconclusive", async () => {
+    const cdp = fake();
+    cdp.probeUnreadable = true;
+
+    const status = await replayWithFocusEmulation(cdp, "tab-a", async () => {});
+
+    assert.equal(status, "unknown");
+  });
+
+  it("reports skipped, replays nothing, and takes the probe back down", async () => {
+    const cdp = fake();
+    cdp.failEmulation = true;
+
+    let replayed = false;
+    const status = await replayWithFocusEmulation(cdp, "tab-a", async () => {
+      replayed = true;
+    });
+
+    assert.equal(status, "skipped");
+    assert.equal(replayed, false);
+    assert.deepEqual(trace(cdp), ["probe:arm", "emulation:true", "probe:read"]);
+  });
+
+  it("switches emulation back off and still reads the probe when the replay throws", async () => {
     const cdp = fake();
 
-    await Promise.all([
+    await assert.rejects(
       replayWithFocusEmulation(cdp, "tab-a", async () => {
-        await cdp.sessionCommand("tab-a", "Test.marker", { name: "a1" });
+        throw new Error("Target closed");
       }),
-      replayWithFocusEmulation(cdp, "tab-a", async () => {
-        await cdp.sessionCommand("tab-a", "Test.marker", { name: "a2" });
+      /Target closed/,
+    );
+    assert.deepEqual(trace(cdp), [
+      "probe:arm",
+      "emulation:true",
+      "probe:read",
+      "emulation:false",
+    ]);
+  });
+});
+
+describe("withTargetInputLock", () => {
+  it("runs same-target sections in FIFO order", async () => {
+    const order: string[] = [];
+
+    await Promise.all([
+      withTargetInputLock("tab-a", async () => {
+        order.push("a1:start");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        order.push("a1:end");
+      }),
+      withTargetInputLock("tab-a", async () => {
+        order.push("a2:start");
+        order.push("a2:end");
       }),
     ]);
 
-    // Without the per-target chain this interleaves (enable, enable, ...) and the
-    // second replay runs with emulation already switched off.
-    assert.deepEqual(trace(cdp), [
-      "emulation:true",
-      "replay:a1",
-      "emulation:false",
-      "emulation:true",
-      "replay:a2",
-      "emulation:false",
-    ]);
+    assert.deepEqual(order, ["a1:start", "a1:end", "a2:start", "a2:end"]);
   });
 
   it("keeps different targets parallel", async () => {
-    const cdp = fake();
-    // A barrier: both replays must be in flight at the same time. A global lock
-    // would leave the first one waiting forever.
+    // A barrier: both sections must be in flight at once. A global lock would
+    // leave the first one waiting and the guard would trip.
     let arrived = 0;
     let release = () => {};
     const bothInFlight = new Promise<void>((resolve) => {
@@ -132,81 +206,64 @@ describe("replayWithFocusEmulation", () => {
       release();
       await bothInFlight;
     };
-
     const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("replays were serialized across targets")), 2000),
+      setTimeout(() => reject(new Error("sections were serialized across targets")), 2000),
     );
 
     const run = Promise.all([
-      replayWithFocusEmulation(cdp, "tab-a", async () => {
-        await cdp.sessionCommand("tab-a", "Test.marker", { name: "a" });
-        await joinBarrier();
-      }),
-      replayWithFocusEmulation(cdp, "tab-b", async () => {
-        await cdp.sessionCommand("tab-b", "Test.marker", { name: "b" });
-        await joinBarrier();
-      }),
+      withTargetInputLock("tab-a", joinBarrier),
+      withTargetInputLock("tab-b", joinBarrier),
     ]);
 
-    assert.deepEqual(await Promise.race([run, timeout]), ["delivered", "delivered"]);
+    await Promise.race([run, timeout]);
   });
 
-  it("reports skipped without replaying when the toggle cannot be enabled", async () => {
-    const cdp = fake();
-    cdp.failEmulation = true;
-
-    let replayed = false;
-    const status = await replayWithFocusEmulation(cdp, "tab-a", async () => {
-      replayed = true;
+  it("keeps running after a rejected section", async () => {
+    const first = withTargetInputLock("tab-a", async () => {
+      throw new Error("boom");
     });
+    // Queued behind the failing one before it settles.
+    const second = withTargetInputLock("tab-a", async () => "after");
 
-    assert.equal(status, "skipped");
-    assert.equal(replayed, false);
-    // No stray disable either.
-    assert.deepEqual(trace(cdp), ["emulation:true"]);
+    await assert.rejects(first, /boom/);
+    assert.equal(await second, "after", "a rejected predecessor must not wedge the queue");
   });
 
-  it("reports dropped when the replay probe misses", async () => {
-    const cdp = fake();
-    cdp.probeSeen = false;
-
-    const status = await replayWithFocusEmulation(cdp, "tab-a", async () => {});
-
-    assert.equal(status, "dropped");
-  });
-
-  it("switches emulation back off and keeps the chain usable when the replay throws", async () => {
-    const cdp = fake();
-
-    await assert.rejects(
-      replayWithFocusEmulation(cdp, "tab-a", async () => {
-        throw new Error("Target closed");
+  it("starts a queued section while the previous one is still running, after the wait budget", async () => {
+    // The wait budget is what keeps a dead CDP socket from wedging the tab
+    // forever: the section runs anyway, with a warning.
+    let release = () => {};
+    const stuck = withTargetInputLock("tab-a", () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
       }),
-      /Target closed/,
     );
-    assert.deepEqual(trace(cdp), ["emulation:true", "emulation:false"]);
-    assert.equal(pendingReplayCount(), 0, "the chain entry must not leak");
 
-    // A failure must not wedge the next click on the same tab.
-    const status = await replayWithFocusEmulation(cdp, "tab-a", async () => {
-      await cdp.sessionCommand("tab-a", "Test.marker", { name: "after" });
-    });
-    assert.equal(status, "delivered");
-    assert.deepEqual(trace(cdp).slice(-3), [
-      "emulation:true",
-      "replay:after",
-      "emulation:false",
-    ]);
+    const started = Date.now();
+    const result = await withTargetInputLock("tab-a", async () => "ran anyway", 50);
+    const waited = Date.now() - started;
+
+    assert.equal(result, "ran anyway");
+    assert.ok(waited >= 50, `queued section did not wait for the budget (${waited}ms)`);
+    release();
+    await stuck;
   });
 
   it("drops the chain entry once the section completes", async () => {
-    const cdp = fake();
+    await withTargetInputLock("tab-a", async () => undefined);
+    assert.equal(pendingInputLockCount(), 0);
 
-    await replayWithFocusEmulation(cdp, "tab-a", async () => {});
-    assert.equal(pendingReplayCount(), 0);
+    // A leaked entry would also make the next run wait for a settled promise.
+    assert.equal(await withTargetInputLock("tab-a", async () => "ok"), "ok");
+  });
 
-    // A leaked entry would also break the next run on that target.
-    const status = await replayWithFocusEmulation(cdp, "tab-a", async () => {});
-    assert.equal(status, "delivered");
+  it("drops the chain entry when the section throws synchronously", async () => {
+    await assert.rejects(
+      withTargetInputLock("tab-a", (() => {
+        throw new Error("sync boom");
+      }) as () => Promise<never>),
+      /sync boom/,
+    );
+    assert.equal(pendingInputLockCount(), 0);
   });
 });

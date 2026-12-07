@@ -274,90 +274,130 @@ export async function setFocusEmulation(
   }
 }
 
-/** Outcome reported back for a hard-activation replay (#36). */
-export type ReplayStatus = "delivered" | "dropped" | "unknown" | "skipped";
+/**
+ * Outcome reported back for a hard-activation replay (#36).
+ *
+ * - `delivered` — the second probe saw the replay.
+ * - `unverified` — the page was visible but the probe saw nothing, i.e. the page
+ *   swallowed it from our capture listener. Measured: the click still lands.
+ * - `dropped` — still `hidden` after the toggle, so the renderer dropped it.
+ * - `unknown` — the reading could not be taken (navigation, probe unavailable).
+ * - `skipped` — focus emulation could not be enabled, so nothing was replayed.
+ */
+export type ReplayStatus =
+  | "delivered"
+  | "unverified"
+  | "dropped"
+  | "unknown"
+  | "skipped";
+
+/** How long a queued input section waits for the tab's previous one. */
+const INPUT_LOCK_WAIT_MS = 30_000;
 
 /**
- * Tail of the in-flight hard activation for each target.
+ * Tail of the in-flight input section per tab.
  *
- * The toggle is three separate CDP calls (`enable`, replay, `disable`) and CDP
- * does not order calls made from two different commands. Two concurrent clicks
- * on one tab can interleave as enable, enable, replay(A), disable, replay(B),
- * disable — B's replay then lands with emulation already off and is dropped.
- * Chaining per target makes the whole enable → replay → read → disable section
- * atomic for that tab, without serializing different tabs against each other.
+ * Everything that touches one tab's input has to be atomic: the page-side probe
+ * registry is a single slot (`__bbInputProbeGuard`), so a second click arming its
+ * probe removes the first one's listener, and the first press then reads a token
+ * that no longer matches — `readInputProbe` calls that inconclusive and the
+ * click is silently assumed to have landed. The `Emulation` toggle has the same
+ * problem: enable/replay/disable from two commands can interleave as enable,
+ * enable, replay(A), disable, replay(B), disable, and B's replay lands with
+ * emulation already off.
+ *
+ * Different tabs are independent and stay parallel.
  */
-const replayChains = new Map<string, Promise<unknown>>();
+const inputChains = new Map<string, Promise<unknown>>();
 
-/** Run `task` after every earlier task for `key` has settled. */
-async function runSerialized<T>(key: string, task: () => Promise<T>): Promise<T> {
-  const previous = replayChains.get(key) ?? Promise.resolve();
-  // A failed predecessor must not wedge the chain: the next click still runs.
-  const current = previous.catch(() => undefined).then(task);
-  replayChains.set(key, current);
+/**
+ * Run `task` after every earlier section for `targetId` has settled.
+ *
+ * `waitMs` bounds the wait: CDP calls have no timeout of their own, so a socket
+ * that dies mid-section would otherwise wedge this tab forever. Timing out logs
+ * loudly and runs anyway — ordering can interleave, but a stuck tab is worse.
+ */
+export async function withTargetInputLock<T>(
+  targetId: string,
+  task: () => Promise<T>,
+  waitMs: number = INPUT_LOCK_WAIT_MS,
+): Promise<T> {
+  for (;;) {
+    const pending = inputChains.get(targetId);
+    if (!pending) break;
+    const outcome = await Promise.race([
+      // A rejected predecessor still releases the queue.
+      pending.then(
+        () => "settled" as const,
+        () => "settled" as const,
+      ),
+      new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), waitMs)),
+    ]);
+    if (outcome === "timeout") {
+      console.error(
+        `[bb-browser] input for ${targetId} has been in flight for over ${waitMs}ms; ` +
+          "running anyway (this tab's input ordering may interleave)",
+      );
+      break;
+    }
+  }
+
+  const current = task();
+  inputChains.set(targetId, current);
   try {
     return await current;
   } finally {
-    // Only the tail clears the slot; a click that queued behind us already
-    // replaced the entry with its own promise.
-    if (replayChains.get(key) === current) replayChains.delete(key);
+    // Only the tail clears the slot; a queued section already replaced it.
+    if (inputChains.get(targetId) === current) inputChains.delete(targetId);
   }
 }
 
-/** Number of targets with an in-flight hard activation (test seam). */
-export function pendingReplayCount(): number {
-  return replayChains.size;
+/** Number of tabs with an in-flight input section (test seam). */
+export function pendingInputLockCount(): number {
+  return inputChains.size;
 }
 
 /**
  * Replay one click under focus emulation and report whether it landed.
  *
  * `needsHardActivation` has already established that the first press was dropped
- * on a hidden page, so the replay is the only chance to deliver it. Two things
- * this adds over calling `setFocusEmulation` inline:
+ * on a hidden page, so the replay is the only chance to deliver it. The probe is
+ * armed *before* enabling emulation so the reading covers the replay itself, and
+ * read *before* disabling so a stuck disable cannot swallow the result. A probe
+ * that cannot be armed is reported as `unknown`, not as a failure: verification
+ * is best effort, the replay is the point.
  *
- *   - **Verification.** A second probe is armed before the replay and read after
- *     it. `Input.dispatchMouseEvent` fails silently on a hidden renderer, which
- *     is the entire reason #144 exists; without the reading, `click` reports
- *     success for a press that may never have arrived.
- *   - **Serialization per target.** See `replayChains`.
- *
- * The probe is armed *before* enabling emulation so the reading covers the
- * replay itself, and read *before* disabling so a stuck disable cannot swallow
- * the result. A probe that cannot be armed is reported as `unknown`, not as a
- * failure: verification is best effort, the replay is the point.
- *
- * `dropped` must be read as "not verified", not "not delivered": a page that
- * calls `stopImmediatePropagation()` from its own earlier capture listener makes
- * both probes blind while the click still lands (measured, see #36). The
- * alternative — never reporting — is what made a lost click look like success.
+ * The caller must already hold `withTargetInputLock(targetId, …)`; this function
+ * does not lock, so the section it runs in can cover the press and its probe too.
  */
 export async function replayWithFocusEmulation(
   cdp: CdpConnection,
   targetId: string,
   replay: () => Promise<void>,
 ): Promise<ReplayStatus> {
-  return runSerialized(targetId, async () => {
-    const token = await armInputProbe(cdp, targetId, "mousedown");
+  const token = await armInputProbe(cdp, targetId, "mousedown");
 
-    if (!(await setFocusEmulation(cdp, targetId, true))) {
-      // Nothing was replayed, so there is no reading to take — just take the
-      // probe back down.
-      if (token) await readInputProbe(cdp, targetId, token);
-      return "skipped" as ReplayStatus;
-    }
+  if (!(await setFocusEmulation(cdp, targetId, true))) {
+    // Nothing was replayed, so there is no reading to take — just take the probe
+    // back down; leaving it would keep a capture listener on the page.
+    if (token) await readInputProbe(cdp, targetId, token);
+    return "skipped";
+  }
 
-    let reading: InputProbeResult | null = null;
-    try {
-      await replay();
-    } finally {
-      if (token) reading = await readInputProbe(cdp, targetId, token);
-      await setFocusEmulation(cdp, targetId, false);
-    }
+  let reading: InputProbeResult | null = null;
+  try {
+    await replay();
+  } finally {
+    if (token) reading = await readInputProbe(cdp, targetId, token);
+    await setFocusEmulation(cdp, targetId, false);
+  }
 
-    if (!reading) return "unknown";
-    return reading.seen ? "delivered" : "dropped";
-  });
+  if (!reading) return "unknown";
+  if (reading.seen) return "delivered";
+  // Emulation is on, so the page reports `visible`. A miss there cannot be a
+  // hidden renderer dropping input: the page itself is hiding the event from
+  // our capture listener (measured with `stopImmediatePropagation`, #36).
+  return reading.visibility === "hidden" ? "dropped" : "unverified";
 }
 
 /**

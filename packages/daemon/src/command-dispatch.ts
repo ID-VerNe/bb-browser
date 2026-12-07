@@ -41,6 +41,7 @@ import {
   restoreWindowBounds,
   scrollByOffset,
   type ReplayStatus,
+  withTargetInputLock,
 } from "./input-focus.js";
 
 // ---------------------------------------------------------------------------
@@ -1197,16 +1198,27 @@ export async function dispatchRequest(
         !tab.activeFrameId &&
         point.topFrame &&
         (await hitTestsTopDocument(cdp, target.id, point.x, point.y));
-      let probeToken: string | null = null;
-      /** Set only when the hidden-input fallback ran (#36). */
-      let replayStatus: ReplayStatus | undefined;
-      if (canProbe) {
-        probeToken = await armInputProbe(cdp, target.id, "mousedown");
+
+      const movePointer = () =>
+        cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+          type: "mouseMoved", x: point.x, y: point.y, button: "none",
+        });
+
+      if (request.method === "hover") {
+        await movePointer();
+        return ok({ tab: shortId, seq });
       }
-      await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
-        type: "mouseMoved", x: point.x, y: point.y, button: "none",
-      });
-      if (request.method === "click") {
+
+      // One critical section per tab (#36). The page-side probe registry is a
+      // single slot, so a concurrent click arming its probe would remove this
+      // one's listener and this press would read a stale token — indistinguishable
+      // from "nothing arrived" except that it resolves to "inconclusive" and the
+      // click is silently assumed to have landed.
+      const replayStatus = await withTargetInputLock(target.id, async () => {
+        const probeToken = canProbe
+          ? await armInputProbe(cdp, target.id, "mousedown")
+          : null;
+        await movePointer();
         try {
           await mouseClick(cdp, target.id, point.x, point.y);
         } catch (err) {
@@ -1216,19 +1228,18 @@ export async function dispatchRequest(
           throw err;
         }
         const probe = probeToken ? await readInputProbe(cdp, target.id, probeToken) : null;
-        if (needsHardActivation(probe)) {
-          // The window is not moved and no focus is taken: the only step that
-          // actually makes a hidden renderer accept input is the scoped
-          // `Emulation.setFocusEmulationEnabled` toggle, applied here after the
-          // probe has already answered "was this press dropped". The call also
-          // serializes per tab and reports whether the replay landed (#36).
-          replayStatus = await replayWithFocusEmulation(cdp, target.id, () =>
-            // Probe said nothing arrived in the top document, so replaying
-            // cannot click twice there.
-            mouseClick(cdp, target.id, point.x, point.y),
-          );
-        }
-      }
+        if (!needsHardActivation(probe)) return undefined;
+        // The window is not moved and no focus is taken: the only step that
+        // actually makes a hidden renderer accept input is the scoped
+        // `Emulation.setFocusEmulationEnabled` toggle, applied after the probe
+        // has already answered "was this press dropped".
+        return await replayWithFocusEmulation(cdp, target.id, () =>
+          // Probe said nothing arrived in the top document, so replaying
+          // cannot click twice there.
+          mouseClick(cdp, target.id, point.x, point.y),
+        );
+      });
+
       return ok({
         tab: shortId,
         seq,

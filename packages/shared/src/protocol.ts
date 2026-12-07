@@ -358,13 +358,14 @@ export interface ResponseData {
    * 触发时出现）。
    *
    * - `delivered`：第二个探针确认重放落到页面。
-   * - `dropped`：重放已派发，但探针没看到。**不等于「一定没落地」**——页面在
-   *   自己的 capture 监听里 `stopImmediatePropagation()` 同样会让探针失明
-   *   （实测如此），所以它是「未确认」，只是最常见的原因是隐藏 renderer 丢弃。
+   * - `unverified`：重放已派发，页面也已 `visible`，但探针没看到。这**不是**
+   *   丢弃：页面在自己的 capture 监听里 `stopImmediatePropagation()` 会让探针
+   *   失明而点击照样落地（实测如此），所以不要据此重试。
+   * - `dropped`：开关打开后页面仍是 `hidden`，renderer 确实把它丢了。
    * - `unknown`：读不到（导航销毁了执行上下文、探针装不上）。
    * - `skipped`：焦点模拟开不起来，重放根本没发（页面上只有最初那一次点击）。
    */
-  replay?: "delivered" | "dropped" | "unknown" | "skipped";
+  replay?: "delivered" | "unverified" | "dropped" | "unknown" | "skipped";
   /** Frame 信息（frame 命令返回） */
   frameInfo?: {
     /** iframe 的 CSS 选择器 */
