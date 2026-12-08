@@ -34,9 +34,6 @@ import {
   HeartbeatSchema,
   HubErrorSchema,
 } from "@pinixai/hub-client";
-// GetClipWebResultSchema is not re-exported from @pinixai/hub-client index;
-// import directly from the gen file via relative path to node_modules.
-import { GetClipWebResultSchema, type GetClipWebCommand } from "../../../node_modules/@pinixai/hub-client/src/gen/hub_pb.ts";
 
 import { COMMANDS, commandToJsonSchema } from "@bb-browser/shared";
 import type { Request } from "@bb-browser/shared";
@@ -51,6 +48,28 @@ import {
   sanitizeClipName,
   verifyClipToken,
 } from "./security.js";
+
+// ---------------------------------------------------------------------------
+// Types the hub client does not re-export (#57)
+// ---------------------------------------------------------------------------
+
+// `@pinixai/hub-client@0.2.0` exports neither `pinix.v2.GetClipWebCommand` nor
+// the `GetClipWebResult` schema from its index, and its `exports` map lists only
+// ".", so the `src/gen/hub_pb` subpath cannot be imported either. The index does
+// export ProviderMessage — whose payload oneof declares the command type — and
+// create() fills a nested init from the descriptor of that same field, so
+// neither symbol has to be imported.
+//
+// The alias below is `any` in practice, and so is every other symbol this file
+// imports from that package: the package's own index.ts uses extensionless
+// relative imports, which NodeNext refuses to resolve (three TS2835 errors), so
+// TypeScript falls back to `any` for the whole surface. That predates this file
+// and is tracked separately. What keeps the wire format correct here is the
+// runtime descriptor, not the type — see hub-wire-format.test.ts, which pins the
+// bytes and drives the handler.
+type ProviderPayload<C extends ProviderMessage["payload"]["case"]> =
+  Extract<ProviderMessage["payload"], { case: C }>["value"];
+type GetClipWebCommand = ProviderPayload<"getClipWebCommand">;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -858,12 +877,12 @@ export class HubBridge {
         queue.push(create(ProviderMessageSchema, {
           payload: {
             case: "getClipWebResult",
-            value: create(GetClipWebResultSchema, {
+            value: {
               requestId,
               notModified: true,
               etag,
               totalSize: BigInt(content.length),
-            }),
+            },
           },
         }));
         return;
@@ -883,13 +902,13 @@ export class HubBridge {
       queue.push(create(ProviderMessageSchema, {
         payload: {
           case: "getClipWebResult",
-          value: create(GetClipWebResultSchema, {
+          value: {
             requestId,
             content: slice,
             contentType,
             etag,
             totalSize: BigInt(content.length),
-          }),
+          },
         },
       }));
     } catch (err) {
@@ -898,10 +917,10 @@ export class HubBridge {
       queue.push(create(ProviderMessageSchema, {
         payload: {
           case: "getClipWebResult",
-          value: create(GetClipWebResultSchema, {
+          value: {
             requestId,
-            error: create(HubErrorSchema, { code, message }),
-          }),
+            error: { code, message },
+          },
         },
       }));
     }
