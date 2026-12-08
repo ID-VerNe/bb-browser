@@ -85,9 +85,9 @@ adapter 返回 `{error: "...", hint: "..."}` 时，系统自动检测登录相�
 
 <!-- 证据来源：site.ts:406-427 错误处理逻辑 -->
 
-## 36 平台完整列表
+## 平台完整列表
 
-<!-- 证据来源：README.md "36 platforms, 103 commands"，具体 adapter 数量以 bb-browser site list 实际输出为准 -->
+<!-- 具体 adapter / 平台数量以 `bb-browser site list` 实际输出为准，下表为示例分类，不是全量清单 -->
 
 ### 搜索引擎
 

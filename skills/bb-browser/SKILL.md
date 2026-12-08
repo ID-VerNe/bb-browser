@@ -1,29 +1,16 @@
 ---
 name: bb-browser
-description: 所有需要浏览器的操作都用这个工具。通过真实浏览器 + 用户登录态访问任意网页、内部系统、登录后页面，执行信息获取、表单填写、点击、数据提取、截图、测试与自动化。也用于打开/调试本地开发页面（如 http://localhost:8000），以及 site 系统（36 平台 103 命令一键调用）、带登录态的 fetch、网络请求拦截与 mock、操作录制等高级功能。
+description: 所有需要浏览器的操作都用这个工具。通过真实浏览器 + 用户登录态访问任意网页、内部系统、登录后页面，执行信息获取、表单填写、点击、数据提取、截图、测试与自动化。也用于打开/调试本地开发页面，以及 site 系统（50+ 平台一键调用，列表以 `bb-browser site list` 为准）、带登录态的 fetch、网络请求拦截与 mock、操作录制等高级功能。
 allowed-tools: Bash(bb-browser:*)
 ---
 
 # bb-browser - 信息获取与浏览器自动化
 
-## 首次使用（必做，不可跳过）
+## 首次使用
 
-**无论之前是否打开过浏览器，本会话第一次使用 bb-browser 必须先执行：**
-
-```bash
-bb-browser open http://localhost:8000
-```
-
-这条命令用于初始化浏览器连接 / 扩展通道，**必须先执行它，否则后续任何命令都会报错**。
-执行完这条再打开或操作目标页面，例如：
-
-```bash
-bb-browser open http://localhost:8000   # 第一步，固定命令，必做
-bb-browser open <目标URL>                # 第二步，再打开真正要操作的页面
-```
-
-注意：即使用户第一句就是要打开别的网址，也要先跑 `bb-browser open http://localhost:8000`，
-再跑目标 URL 的 `open`。这是硬性前置步骤，不是可选项。
+首次操作直接 `bb-browser open <目标URL>` 即可：daemon / Chrome 不在时会自动拉起，
+**不需要**先打开某个固定页面（如 localhost:8000）。实测（2026-12-08）：未在 8000
+端口起任何服务，直接 `bb-browser open https://example.com` 即成功返回 tabId 并加载页面。
 
 ## 核心价值
 
@@ -37,10 +24,9 @@ bb-browser open <目标URL>                # 第二步，再打开真正要操�
 
 ## 快速开始
 
-`open` 会返回 tabId（4 位短 ID，如 `8c08`）。**除 `open` / `tab` / `site` / `daemon` / `guide` / `star` / `status` 外，其余命令都必须带 `--tab <tabId>`，否则报 `Missing --tab`。**
+`open` 会返回 tabId（4 位短 ID，如 `8c08`）。**除 `open` / `tab` / `site` / `daemon` / `guide` / `star` / `status` / `trace` 外，其余命令都必须带 `--tab <tabId>`，否则报 `Missing --tab`；`eval` 可用 `--domain <host>` 代替 `--tab`。**
 
 ```bash
-bb-browser open http://localhost:8000   # 首次使用必做，先初始化连接
 bb-browser open <url>                   # 打开页面，输出里带 tabId（如 8c08）
 bb-browser snap -i --tab 8c08           # 获取可交互元素（返回 @ref）
 bb-browser click @5 --tab 8c08          # 点击元素
@@ -52,7 +38,7 @@ bb-browser close --tab 8c08             # 完成后关闭 tab
 
 ## Site 系统 — 把任何网站变成命令行 API
 
-site 系统是 bb-browser 的核心特性，通过 adapter 将网站功能 CLI 化，覆盖 36+ 平台。site 命令不需要 `--tab`。
+site 系统是 bb-browser 的核心特性，通过 adapter 将网站功能 CLI 化，覆盖 50+ 平台。site 命令不需要 `--tab`。
 
 ```bash
 # 常用命令
@@ -74,7 +60,7 @@ bb-browser site arxiv/search "transformer"    # 论文搜索
 
 adapter 自动处理 tab 管理（查找匹配域名的 tab 或新建），自动检测登录错误并提示。
 
-详细用法和 36 平台完整列表：参见 [references/site-system.md](references/site-system.md)
+详细用法和完整列表：参见 [references/site-system.md](references/site-system.md)
 创建自定义 adapter：参见 [references/adapter-development.md](references/adapter-development.md)
 
 ## 带登录态的请求（eval + fetch）
@@ -266,13 +252,12 @@ bb-browser trace status                                    # 查看录制状态
 ## 全局选项
 
 ```bash
---tab <tabId>        # 指定标签页 ID —— 除 open/tab/site/daemon 等少数命令外均为必填
+--tab <tabId>        # 指定标签页 ID —— 除 open/tab/site/daemon/guide/star/status/trace 外均为必填
 --json               # 以 JSON 格式输出（所有命令通用）
 --since <seq>        # 增量查询（network/console/errors/trace events）
 --filter <str>       # URL 或文字过滤
 --limit <n>          # 限制返回条数
 --jq <expr>          # 对 JSON 输出应用 jq 过滤
---mcp                # 启动 MCP server（用于 Claude Code / Cursor 等 AI 工具）
 ```
 
 ## Ref 使用说明
@@ -390,7 +375,7 @@ done
 
 | 文档 | 说明 |
 |------|------|
-| [references/site-system.md](references/site-system.md) | Site 系统完整指南：35 平台列表、命令用法、自动 tab 管理 |
+| [references/site-system.md](references/site-system.md) | Site 系统完整指南：平台列表、命令用法、自动 tab 管理 |
 | [references/adapter-development.md](references/adapter-development.md) | Adapter 开发指南：API 逆向、三层复杂度、元数据格式 |
 | [references/fetch-and-network.md](references/fetch-and-network.md) | 网络抓取与拦截：eval+fetch、network route、mock |
 | [references/snapshot-refs.md](references/snapshot-refs.md) | Ref 生命周期、最佳实践、常见问题 |

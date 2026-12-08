@@ -36,7 +36,10 @@ bb-browser site youtube/transcript VIDEO_ID      # full transcript
 bb-browser site stackoverflow/search "async"     # search SO questions
 ```
 
-**103 commands across 36 platforms.** All using your real browser's login state. [Full list →](https://github.com/epiral/bb-sites)
+**50+ platforms, hundreds of commands** — the exact list and counts change as
+adapters are added; run `bb-browser site list` for the current surface (measured
+50 platforms / 145 commands on 2026-12-08 via `bb-browser site list --json`). All
+using your real browser's login state. [Community adapters →](https://github.com/epiral/bb-sites)
 
 ## The idea
 
@@ -59,9 +62,9 @@ bb-browser flips this: **instead of forcing websites to provide machine interfac
 npm install -g @id-verne/bb-browser
 ```
 
-Each release is also attached as a tarball to
-[Releases](https://github.com/ID-VerNe/bb-browser/releases) if you prefer an
-offline install.
+Releases are published to npm only; there are no attached tarballs on
+[Releases](https://github.com/ID-VerNe/bb-browser/releases). To inspect or
+bundle the package yourself, run `npm pack` in a clone of this repository.
 
 From source:
 
@@ -78,9 +81,9 @@ bb-browser site recommend     # see which adapters match your browsing habits
 bb-browser site zhihu/hot     # go
 ```
 
-### OpenClaw (no extension needed)
+### OpenClaw
 
-If you use [OpenClaw](https://openclaw.ai), bb-browser runs directly through OpenClaw's built-in browser — no Chrome extension or daemon required:
+If you use [OpenClaw](https://openclaw.ai), bb-browser runs directly through OpenClaw's built-in browser — no daemon or separate browser setup required:
 
 ```bash
 bb-browser site reddit/hot --openclaw
@@ -89,7 +92,7 @@ bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[] | {name, changePerc
 
 Skill on ClawHub: [bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
 
-### MCP (Claude Code / Cursor)
+### Agent integration (Claude Code / Cursor)
 
 bb-browser does **not** ship an MCP server — it was removed upstream before 0.14, and
 the `--mcp` flag still documented in the upstream README does not exist
@@ -103,9 +106,11 @@ bb-browser snap -i          # refs for the interactive elements
 bb-browser click 3
 ```
 
-## 36 platforms, 103 commands
+## Community site adapters
 
-Community-driven via [bb-sites](https://github.com/epiral/bb-sites). One JS file per command.
+Community-driven via [bb-sites](https://github.com/epiral/bb-sites). One JS file per
+command; run `bb-browser site list` for the current, authoritative list. The table
+below is an illustrative sample, not a full inventory.
 
 | Category | Platforms | Commands |
 |----------|-----------|----------|
@@ -163,17 +168,45 @@ Six platforms, six dimensions, structured JSON. Faster and broader than any huma
 
 ```bash
 bb-browser open https://example.com    # prints tabId, e.g. 8c08
+bb-browser goto https://example.com/next --tab 8c08   # navigate in the same tab
 bb-browser snap -i --tab 8c08          # accessibility tree
 bb-browser click @3 --tab 8c08         # click element
 bb-browser fill @5 "hello" --tab 8c08  # fill input
 bb-browser upload @5 "./file.png" --tab 8c08   # upload file
+bb-browser frame "#iframe-id" --tab 8c08  # switch into an iframe
+bb-browser frame main --tab 8c08          # back to the main frame
+bb-browser dialog accept --tab 8c08       # accept a native alert/confirm
+bb-browser dialog accept "text" --tab 8c08 # accept a prompt with text
+bb-browser press Enter --tab 8c08        # send a key
+bb-browser press Control+a --wait-for "document.readyState==='complete'" --timeout 5000 --tab 8c08
 bb-browser eval "document.title" --tab 8c08    # run JS
 bb-browser eval "fetch('/api/me').then(r=>r.json())" --tab 8c08  # authenticated fetch
 bb-browser network requests --with-body --json --tab 8c08        # capture traffic
+bb-browser trace start --tab 8c08        # record action + network timeline
+bb-browser trace events --tab 8c08       # inspect the timeline
+bb-browser trace stop                    # stop recording (data kept)
+bb-browser status                        # managed browser / daemon state
 bb-browser screenshot page.png --tab 8c08      # take screenshot
 ```
 
-Every command except `open` / `tab` / `site` / `daemon` requires `--tab <id>` (the tabId printed by `open`). All commands support `--json` output and `--jq <expr>` for inline filtering.
+### Command surface
+
+| Group | Commands |
+|-------|----------|
+| Navigation | `open <url> [--tab]`, `goto <url> --tab`, `back`, `forward`, `reload`, `close` |
+| Observe | `snap [-i] [-c] [-d <n>]`, `screenshot [path]`, `get text\|url\|title\|value\|html [ref]`, `eval "<js>"` |
+| Interact | `click`, `hover`, `fill`, `type`, `check`, `uncheck`, `select`, `upload`, `press`, `scroll` |
+| Frame / dialog | `frame <selector>`, `frame main`, `dialog accept\|dismiss ["text"]` |
+| Tabs | `tab list`, `tab new [url]`, `tab select <ref>` |
+| Site | `site list`, `site search <query>`, `site info <name>`, `site recommend`, `site update`, `site <name> [args]` |
+| Debug | `network`, `console`, `errors`, `trace start\|events\|body\|stop\|status`, `cookies`, `source grep` |
+| Process | `daemon start\|status\|stop`, `status`, `guide`, `star` |
+
+`--tab <id>` (the tabId printed by `open`) is required by the navigation, observe,
+interact, frame/dialog and debug commands above. It is **not** required for `open`,
+`tab`, the `site` group, `daemon`, `guide`, `star`, `status`, or `trace` (whose
+`--tab` is optional). `eval` takes either `--tab <id>` or `--domain <host>`.
+All commands support `--json` output and `--jq <expr>` for inline filtering.
 
 ```bash
 bb-browser site xueqiu/hot-stock 5 --jq '.items[] | {name, changePercent}'
@@ -214,9 +247,9 @@ only.
 
 ```
 AI Agent (Claude Code, Codex, Cursor, etc.)
-       │ CLI or MCP (stdio)
+       │ CLI (HTTP)
        ▼
-bb-browser CLI ──HTTP──▶ Daemon ──CDP WebSocket──▶ Your Real Browser
+bb-browser CLI ──HTTP──▶ Daemon ──controlConn CDP──▶ Your Real Browser
                            │
                     ┌──────┴──────┐
                     │ Per-tab     │
@@ -225,6 +258,10 @@ bb-browser CLI ──HTTP──▶ Daemon ──CDP WebSocket──▶ Your Real
                     │  console,   │
                     │  errors)    │
                     └─────────────┘
+                           │ --hub mode (optional)
+                           ├──▶ Pinix Hub ──▶ Clip Web UI
+                           └──▶ Streamer (bb-viewer) ──captureConn + inputConn CDP──▶ Browser
+                                        └── WebRTC video + DataChannel ──▶ Clip Web UI
 ```
 
 ## License

@@ -1,6 +1,6 @@
 ---
 name: bb-browser-openclaw
-description: Turn any website into a CLI command. 36 platforms, 103 commands — Twitter, Reddit, GitHub, YouTube, Zhihu, Bilibili, Weibo, and more. Uses OpenClaw's browser directly, no extra extension needed.
+description: Turn any website into a CLI command. 50+ platforms — Twitter, Reddit, GitHub, YouTube, Zhihu, Bilibili, Weibo, and more. Uses OpenClaw's browser directly, no daemon or separate browser setup needed.
 requires:
   bins: bb-browser
 allowed-tools: Bash(bb-browser:*)
@@ -8,9 +8,9 @@ allowed-tools: Bash(bb-browser:*)
 
 # bb-browser sites — The web as CLI
 
-36 platforms, 103 commands. One-liner structured data from any website using your login state.
+50+ platforms. One-liner structured data from any website using your login state.
 
-**All commands use `--openclaw` to run through OpenClaw's browser. No Chrome extension or daemon needed.**
+**All commands use `--openclaw` to run through OpenClaw's browser. No daemon or separate browser setup needed.**
 
 ## Quick Start
 
@@ -40,7 +40,7 @@ bb-browser site twitter/search "AI agent" --openclaw
 bb-browser site zhihu/hot 10 --openclaw --json
 bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[] | {name, changePercent}'
 
-# Wrong (requires separate Chrome extension)
+# Wrong (runs through the local daemon/Chrome, not OpenClaw)
 bb-browser site twitter/search "AI agent"
 ```
 
@@ -125,7 +125,7 @@ bb-browser guide
 # I'll reverse-engineer the API, write the adapter, test it, and submit a PR.
 ```
 
-## All 36 Platforms
+## Sample platforms
 
 | Category | Platforms |
 |----------|-----------|

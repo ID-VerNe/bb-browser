@@ -34,7 +34,9 @@ bb-browser site youtube/transcript VIDEO_ID      # YouTube 字幕全文
 bb-browser site stackoverflow/search "async"     # 搜 StackOverflow
 ```
 
-**36 个平台，103 个命令，全部用你真实浏览器的登录态。** [完整列表 →](https://github.com/epiral/bb-sites)
+**50+ 平台、数百个命令** —— 具体列表与数量随 adapter 增减，以 `bb-browser site list`
+当前输出为准（2026-12-08 实测：50 平台 / 145 命令，来源 `bb-browser site list --json`）。
+全部用你真实浏览器的登录态。[社区 adapter →](https://github.com/epiral/bb-sites)
 
 ## 核心理念
 
@@ -57,8 +59,8 @@ bb-browser 翻转了这个逻辑：**不是让网站适配机器，而是让机�
 npm install -g @id-verne/bb-browser
 ```
 
-每个版本也会以 tarball 形式挂在
-[Releases](https://github.com/ID-VerNe/bb-browser/releases) 上，适合离线安装。
+发布仅经 npm 分发；[Releases](https://github.com/ID-VerNe/bb-browser/releases)
+上不附带 tarball。需要离线包可在源码克隆里运行 `npm pack` 自取。
 
 从源码构建：
 
@@ -75,9 +77,9 @@ bb-browser site recommend     # 看看哪些和你的浏览习惯匹配
 bb-browser site zhihu/hot     # 开搞
 ```
 
-### OpenClaw（无需安装扩展）
+### OpenClaw
 
-如果你使用 [OpenClaw](https://openclaw.ai)，bb-browser 可以直接通过 OpenClaw 内置浏览器运行，不需要额外安装 Chrome 扩展或 daemon：
+如果你使用 [OpenClaw](https://openclaw.ai)，bb-browser 可以直接通过 OpenClaw 内置浏览器运行，不需要 daemon 或额外的浏览器配置：
 
 ```bash
 bb-browser site reddit/hot --openclaw
@@ -86,7 +88,7 @@ bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[] | {name, changePerc
 
 ClawHub Skill: [bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
 
-### MCP 接入（Claude Code / Cursor）
+### Agent 接入（Claude Code / Cursor）
 
 bb-browser **不提供** MCP server —— 上游在 0.14 之前就已移除，上游 README 里仍在写的
 `--mcp` 参数并不存在（上游 [#233](https://github.com/epiral/bb-browser/issues/233)、
@@ -99,9 +101,10 @@ bb-browser snap -i          # 拿到可交互元素的 ref
 bb-browser click 3
 ```
 
-## 36 个平台，103 个命令
+## 社区 site adapter
 
-社区驱动，通过 [bb-sites](https://github.com/epiral/bb-sites) 维护。每个命令一个 JS 文件。
+社区驱动，通过 [bb-sites](https://github.com/epiral/bb-sites) 维护。每个命令一个 JS
+文件；以 `bb-browser site list` 为当前权威列表。下表为示例分类，不是全量清单。
 
 | 类别 | 平台 | 命令 |
 |------|------|------|
@@ -159,17 +162,44 @@ bb-browser site 36kr/newsflash
 
 ```bash
 bb-browser open https://example.com    # 输出 tabId，如 8c08
+bb-browser goto https://example.com/next --tab 8c08   # 在当前 tab 导航（保持上下文）
 bb-browser snap -i --tab 8c08          # 可访问性树
 bb-browser click @3 --tab 8c08         # 点击元素
 bb-browser fill @5 "hello" --tab 8c08  # 填写输入框
 bb-browser upload @5 "./file.png" --tab 8c08   # 上传本地文件
+bb-browser frame "#iframe-id" --tab 8c08  # 切换到 iframe
+bb-browser frame main --tab 8c08          # 返回主 frame
+bb-browser dialog accept --tab 8c08       # 确认原生 alert/confirm
+bb-browser dialog accept "text" --tab 8c08 # 确认 prompt 并输入文本
+bb-browser press Enter --tab 8c08        # 发送按键
+bb-browser press Control+a --wait-for "document.readyState==='complete'" --timeout 5000 --tab 8c08
 bb-browser eval "document.title" --tab 8c08    # 执行 JS
 bb-browser eval "fetch('/api/me').then(r=>r.json())" --tab 8c08  # 带登录态的请求
 bb-browser network requests --with-body --json --tab 8c08        # 抓包
+bb-browser trace start --tab 8c08        # 录制操作 + 网络时间线
+bb-browser trace events --tab 8c08       # 查看时间线
+bb-browser trace stop                    # 停止录制（数据保留）
+bb-browser status                        # 受管浏览器 / daemon 状态
 bb-browser screenshot page.png --tab 8c08      # 截图
 ```
 
-除 `open` / `tab` / `site` / `daemon` 外，所有命令都必须带 `--tab <id>`（`open` 输出的 tabId）。所有命令支持 `--json` 输出和 `--jq <expr>` 内联过滤。
+### 命令面
+
+| 分组 | 命令 |
+|------|------|
+| 导航 | `open <url> [--tab]`、`goto <url> --tab`、`back`、`forward`、`reload`、`close` |
+| 观察 | `snap [-i] [-c] [-d <n>]`、`screenshot [path]`、`get text\|url\|title\|value\|html [ref]`、`eval "<js>"` |
+| 交互 | `click`、`hover`、`fill`、`type`、`check`、`uncheck`、`select`、`upload`、`press`、`scroll` |
+| Frame / 对话框 | `frame <selector>`、`frame main`、`dialog accept\|dismiss ["text"]` |
+| Tab | `tab list`、`tab new [url]`、`tab select <ref>` |
+| Site | `site list`、`site search <query>`、`site info <name>`、`site recommend`、`site update`、`site <name> [args]` |
+| 调试 | `network`、`console`、`errors`、`trace start\|events\|body\|stop\|status`、`cookies`、`source grep` |
+| 进程 | `daemon start\|status\|stop`、`status`、`guide`、`star` |
+
+上述导航、观察、交互、Frame/对话框、调试命令需要带 `--tab <id>`（`open` 输出的
+tabId）。`open`、`tab`、`site` 组、`daemon`、`guide`、`star`、`status`、`trace`
+（其 `--tab` 可选）不需要 `--tab`。`eval` 二选一：`--tab <id>` 或 `--domain <host>`。
+所有命令支持 `--json` 输出和 `--jq <expr>` 内联过滤。
 
 ```bash
 bb-browser site xueqiu/hot-stock 5 --jq '.items[] | {name, changePercent}'
@@ -188,13 +218,30 @@ bb-browser daemon --host 127.0.0.1    # 仅 IPv4（解决 macOS IPv6 问题）
 bb-browser daemon --host 0.0.0.0      # 监听所有网卡（用于 Tailscale / ZeroTier 跨机器访问）
 ```
 
+### Hub 模式安全
+
+daemon 以 `--hub` 启动时，任何能访问到 Hub 的调用者都可以调用 `browser` clip。
+远程调用者只能使用一组 allowlist 命令（导航、观察、交互、tab、frame、对话框、
+site adapter、stream）；`eval`、`cookies`、`source`、`network`、`trace`、
+`console`、`errors`、`upload` 会被拒绝。三个环境变量可调整该策略（见
+[SECURITY.md](SECURITY.md)）：
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `BB_ALLOW_SENSITIVE_REMOTE` | 未设置（拒绝） | 置 `1` 后为远程调用者重新开放 `eval`、`cookies`、`source`、`network`、`trace`、`console`、`errors`、`upload`；本地 CLI 不受影响。 |
+| `BB_ALLOW_PRIVATE_NETWORK_REMOTE` | 未设置（拒绝） | 置 `1` 后允许远程调用者导航到回环 / RFC1918 私网地址。 |
+| `BB_CLIP_TOKEN`（或 `PINIX_CLIP_TOKEN`） | 未设置 | 设置后 clip 以 `tokenProtected` 注册，每次远程 invoke 都必须携带该 token；Hub 只转发，校验在 daemon 侧完成。 |
+
+远程调用者只能导航到 `http:`、`https:`、`about:blank` URL，且不能访问回环 /
+私网；`file://` 仅本地 CLI 可用。
+
 ## 架构
 
 ```
 AI Agent (Claude Code, Codex, Cursor 等)
-       │ CLI 或 MCP (stdio)
+       │ CLI（HTTP）
        ▼
-bb-browser CLI ──HTTP──▶ Daemon ──CDP WebSocket──▶ 你的真实浏览器
+bb-browser CLI ──HTTP──▶ Daemon ──controlConn CDP──▶ 你的真实浏览器
                            │
                     ┌──────┴──────┐
                     │ Per-tab     │
@@ -203,6 +250,10 @@ bb-browser CLI ──HTTP──▶ Daemon ──CDP WebSocket──▶ 你的真
                     │  console,   │
                     │  errors)    │
                     └─────────────┘
+                           │ --hub 模式（可选）
+                           ├──▶ Pinix Hub ──▶ Clip Web UI
+                           └──▶ Streamer (bb-viewer) ──captureConn + inputConn CDP──▶ 浏览器
+                                        └── WebRTC video + DataChannel ──▶ Clip Web UI
 ```
 
 ## 许可证
