@@ -24,6 +24,19 @@ const REPO_ROOT = path.resolve(__dirname, "../../../..");
 // Ephemeral range: 32768–60999.
 const EPHEMERAL_PORTS = "(3[2-9]\\d{3}|[45]\\d{4}|60[0-9]{3})";
 
+// Allocated test-port bands. Each entry records the file, the base of its
+// derived window, and the inclusive span (number of ports) it can occupy at
+// any pid. The guard asserts these bands are pairwise disjoint and stay below
+// the ephemeral range, so two suites cannot bind the same port by pid
+// coincidence. Keep this table in sync when a test file moves its ports.
+const PORT_BANDS = [
+  { file: "packages/cli/src/__tests__/daemon-startup.test.ts", base: 18000, span: 13 },
+  { file: "packages/daemon/src/__tests__/daemon-lifecycle.test.ts", base: 18100, span: 12 },
+  { file: "packages/daemon/src/__tests__/port-selection.test.ts", base: 18200, span: 153 },
+  { file: "packages/daemon/src/__tests__/cdp-session-disconnect.test.ts", base: 18500, span: 203 },
+  { file: "packages/daemon/src/__tests__/cdp-reconnect.test.ts", base: 18800, span: 512 },
+] as const;
+
 // Port-context patterns. For the declaration pattern group 1 is the identifier
 // (checked for "port", case insensitive, so a timeout constant named `deadline`
 // is not flagged) and group 2 is the offending literal.
@@ -83,6 +96,37 @@ describe("test port range guard (#65)", () => {
         "",
         ...violations,
       ].join("\n"),
+    );
+  });
+});
+
+describe("test port band layout (#65)", () => {
+  it("allocated bands are pairwise disjoint and below the ephemeral range", () => {
+    const problems: string[] = [];
+
+    for (const band of PORT_BANDS) {
+      const top = band.base + band.span - 1;
+      if (top >= 32768) {
+        problems.push(`${band.file}: band top ${top} reaches the ephemeral range`);
+      }
+    }
+
+    const sorted = [...PORT_BANDS].sort((a, b) => a.base - b.base);
+    for (let i = 1; i < sorted.length; i++) {
+      const previous = sorted[i - 1];
+      const current = sorted[i];
+      const previousTop = previous.base + previous.span - 1;
+      if (previousTop >= current.base) {
+        problems.push(
+          `${previous.file} (ends ${previousTop}) overlaps ${current.file} (starts ${current.base})`,
+        );
+      }
+    }
+
+    assert.deepEqual(
+      problems,
+      [],
+      ["Test port bands must be pairwise disjoint:", "", ...problems].join("\n"),
     );
   });
 });
