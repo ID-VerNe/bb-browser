@@ -62,9 +62,11 @@ bb-browser flips this: **instead of forcing websites to provide machine interfac
 npm install -g @id-verne/bb-browser
 ```
 
-Releases are published to npm only; there are no attached tarballs on
-[Releases](https://github.com/ID-VerNe/bb-browser/releases). To inspect or
-bundle the package yourself, run `npm pack` in a clone of this repository.
+Each release publishes to npm and attaches the matching `.tgz` tarball to
+[Releases](https://github.com/ID-VerNe/bb-browser/releases). Older releases
+that predate this may have no attached asset; fetch that version from npm
+with `npm pack @id-verne/bb-browser@<version>`. To build an offline bundle
+yourself, run `npm pack` in a clone of this repository.
 
 From source:
 

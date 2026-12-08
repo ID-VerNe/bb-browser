@@ -59,8 +59,10 @@ bb-browser 翻转了这个逻辑：**不是让网站适配机器，而是让机�
 npm install -g @id-verne/bb-browser
 ```
 
-发布仅经 npm 分发；[Releases](https://github.com/ID-VerNe/bb-browser/releases)
-上不附带 tarball。需要离线包可在源码克隆里运行 `npm pack` 自取。
+每次发布会同步推送到 npm，并在 [Releases](https://github.com/ID-VerNe/bb-browser/releases)
+附上对应的 `.tgz` 离线包。更早的历史版本可能没有附件；可用
+`npm pack @id-verne/bb-browser@<version>` 从 npm 自取，也可在源码克隆里
+运行 `npm pack` 自行打包。
 
 从源码构建：
 

@@ -757,7 +757,7 @@ async function main(): Promise<void> {
           console.error("需要先安装并登录 GitHub CLI: https://cli.github.com");
           process.exitCode = 1; return;
         }
-        const repos = ["epiral/bb-browser", "epiral/bb-sites"];
+        const repos = ["ID-VerNe/bb-browser", "epiral/bb-sites"];
         for (const repo of repos) {
           try {
             execSync(`gh api user/starred/${repo} -X PUT`, { stdio: "pipe" });
