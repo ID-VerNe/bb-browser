@@ -5,7 +5,7 @@
 # `npm pack --dry-run` only lists what would go into the tarball; it never loads
 # a byte of it. Tests run from source through `tsx`, so `packages/*/dist` is not
 # exercised anywhere either. That gap let a workspace daemon build ship that
-# crashed before printing its help text. This script closes it in three steps:
+# crashed before printing its help text. This script closes it in four steps:
 #
 #   1. run the workspace daemon bundle (`pnpm -C packages/daemon build`);
 #   2. pack the publishable tarball, install it into a throwaway consumer
@@ -132,13 +132,17 @@ wait_for_status() { # pid  port  status-file  label
 
 # Give it a moment to actually let go of the port. Backgrounding it and exiting
 # straight away leaves a window where the next run's pre-flight probe sees a
-# daemon that is on its way out and fails a run that should have passed.
+# daemon that is on its way out and fails a run that should have passed. If it
+# ignores /shutdown, kill it here rather than leaving an orphan that the next
+# step (which overwrites DAEMON_PID) can no longer clean up.
 stop_daemon() { # port
   curl -fsS -m 5 -X POST -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$1/shutdown" > /dev/null 2>&1 || true
   for _ in $(seq 1 30); do
-    kill -0 "$DAEMON_PID" 2>/dev/null || break
+    kill -0 "$DAEMON_PID" 2>/dev/null || return 0
     sleep 0.1
   done
+  kill -9 "$DAEMON_PID" 2>/dev/null || true
+  wait "$DAEMON_PID" 2>/dev/null || true
 }
 
 wait_for_status "$DAEMON_PID" "$PORT" "$STATUS" "packed daemon"
@@ -152,6 +156,7 @@ stop_daemon "$PORT"
 #    actually dials. A refused connection is the expected outcome, since there is
 #    no Hub at :1. (Build-time resolution of `hub-bridge.ts` is caught earlier,
 #    by `pnpm build` and by the `--help` run in step 2.)
+LOG=""  # nothing to tail yet; the step-3 log belongs to a daemon that already left
 if curl -fsS -m 1 -H "Authorization: Bearer $TOKEN" "$HUB_BASE_URL/status" > /dev/null 2>&1; then
   fail "something is already answering on $HUB_BASE_URL; refusing to grade the hub-mode daemon against it"
 fi

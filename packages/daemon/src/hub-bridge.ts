@@ -55,12 +55,18 @@ import {
 
 // `@pinixai/hub-client@0.2.0` exports neither `pinix.v2.GetClipWebCommand` nor
 // the `GetClipWebResult` schema from its index, and its `exports` map lists only
-// ".", so the `src/gen/hub_pb` subpath cannot be imported either. Both are
-// reachable through the exports that do exist: ProviderMessage's payload oneof
-// already carries the command type, and create() builds the nested result from
-// the descriptor of that same field. Nothing here refers to a package file path,
-// so a bundler change or a future release of the upstream package (compiled dist,
-// re-exports) cannot break it.
+// ".", so the `src/gen/hub_pb` subpath cannot be imported either. The index does
+// export ProviderMessage — whose payload oneof declares the command type — and
+// create() fills a nested init from the descriptor of that same field, so
+// neither symbol has to be imported.
+//
+// The alias below is `any` in practice, and so is every other symbol this file
+// imports from that package: the package's own index.ts uses extensionless
+// relative imports, which NodeNext refuses to resolve (three TS2835 errors), so
+// TypeScript falls back to `any` for the whole surface. That predates this file
+// and is tracked separately. What keeps the wire format correct here is the
+// runtime descriptor, not the type — see hub-wire-format.test.ts, which pins the
+// bytes and drives the handler.
 type ProviderPayload<C extends ProviderMessage["payload"]["case"]> =
   Extract<ProviderMessage["payload"], { case: C }>["value"];
 type GetClipWebCommand = ProviderPayload<"getClipWebCommand">;

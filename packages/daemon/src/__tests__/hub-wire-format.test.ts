@@ -24,7 +24,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
-import { ProviderMessageSchema } from "@pinixai/hub-client";
+import { ProviderMessageSchema, type ProviderMessage } from "@pinixai/hub-client";
+import { HubBridge } from "../hub-bridge.js";
+import type { CdpConnection } from "../cdp-connection.js";
 
 const HUB_BRIDGE_SOURCE = fileURLToPath(new URL("../hub-bridge.ts", import.meta.url));
 
@@ -108,8 +110,109 @@ describe("GetClipWebResult without the deep node_modules import (#57)", () => {
     );
   });
 
-  it("loads the module graph without a resolver error", async () => {
-    const mod = await import("../hub-bridge.js");
-    assert.equal(typeof mod.HubBridge, "function");
+  it("exposes HubBridge through its own module graph", () => {
+    assert.equal(typeof HubBridge, "function");
+  });
+});
+
+/**
+ * The golden strings above prove the API is equivalent, but they build their own
+ * message: mutating `handleGetClipWeb` itself (dropping `content`, flipping
+ * `notModified`, forgetting `error`) would leave them green. So drive the real
+ * handler and read what it puts on the wire.
+ */
+describe("handleGetClipWeb puts the file on the wire (#57)", () => {
+  type GetClipWebCommandInput = {
+    requestId?: string;
+    path?: string;
+    ifNoneMatch?: string;
+    offset?: bigint;
+    length?: bigint;
+  };
+
+  // `handleGetClipWeb` is private and only calls `queue.push`. TypeScript's
+  // private is compile-time only, so a narrow cast is enough — no fake messages,
+  // no stub of AsyncMessageQueue.
+  function drive(cmd: GetClipWebCommandInput): Promise<ProviderMessage["payload"]> {
+    const bridge = new HubBridge({
+      hubUrl: "https://127.0.0.1:1/none",
+      cdp: undefined as unknown as CdpConnection,
+    });
+    const internals = bridge as unknown as {
+      handleGetClipWeb(
+        queue: { push(message: ProviderMessage): void },
+        cmd: GetClipWebCommandInput,
+      ): Promise<void>;
+    };
+
+    const sent: ProviderMessage[] = [];
+    return internals
+      .handleGetClipWeb({ push: (message) => { sent.push(message); } }, cmd)
+      .then(() => {
+        assert.equal(sent.length, 1, "exactly one reply per request");
+        return sent[0].payload;
+      });
+  }
+
+  async function fetchWhole(): Promise<{ content: Uint8Array; etag: string; totalSize: bigint }> {
+    const payload = await drive({ requestId: "r1", path: "view.html" });
+    assert.equal(payload.case, "getClipWebResult");
+    const value = payload.value;
+    assert.equal(value.error, undefined, "a reachable file must not produce an error message");
+    assert.equal(value.contentType, "text/html; charset=utf-8");
+    assert.ok(value.content && value.content.length > 0, "the file body must be on the wire");
+    assert.equal(value.totalSize, BigInt(value.content.length));
+    return { content: value.content, etag: value.etag ?? "", totalSize: value.totalSize ?? 0n };
+  }
+
+  it("returns the whole file with its content type and size", async () => {
+    const { content, etag } = await fetchWhole();
+    const text = Buffer.from(content).toString("utf8");
+    assert.match(text, /^<!DOCTYPE html>/i, "view.html is served, not some other file");
+    assert.match(etag, /^"[0-9a-f]+"$/, "etag is derived from the byte length");
+  });
+
+  it("honours offset and length instead of sending the whole file", async () => {
+    const whole = await fetchWhole();
+    const payload = await drive({
+      requestId: "r2",
+      path: "view.html",
+      offset: 5n,
+      length: 5n,
+    });
+    assert.equal(payload.case, "getClipWebResult");
+    const value = payload.value;
+
+    assert.equal(value.content?.length, 5);
+    assert.deepEqual(Array.from(value.content ?? []), Array.from(whole.content.slice(5, 10)));
+    // totalSize stays the size of the file, not of the slice: the client seeks
+    // by offset, so reporting the chunk length would truncate the download.
+    assert.equal(value.totalSize, BigInt(whole.content.length));
+  });
+
+  it("answers a matching If-None-Match with notModified and no body", async () => {
+    const { etag, totalSize } = await fetchWhole();
+    const payload = await drive({ requestId: "r3", path: "view.html", ifNoneMatch: etag });
+    assert.equal(payload.case, "getClipWebResult");
+    const value = payload.value;
+
+    assert.equal(value.notModified, true);
+    // A bytes field defaults to an empty Uint8Array, not undefined — what matters
+    // is that no body was copied in.
+    assert.equal(value.content?.length ?? 0, 0, "304 must not carry a body");
+    assert.ok(!value.contentType, "304 must not claim a content type");
+    assert.equal(value.etag, etag);
+    assert.equal(value.totalSize, totalSize);
+  });
+
+  it("turns a path escape into an invalid_argument HubError", async () => {
+    const payload = await drive({ requestId: "r4", path: "../package.json" });
+    assert.equal(payload.case, "getClipWebResult");
+    const value = payload.value;
+
+    assert.equal(value.content?.length ?? 0, 0);
+    assert.ok(value.error, "an unservable path must report an error, not an empty file");
+    assert.equal(value.error.code, "invalid_argument");
+    assert.equal(value.error.message, "Invalid path");
   });
 });
