@@ -145,6 +145,29 @@ export function verifyClipToken(
   }
 }
 
+/**
+ * Gate for the clip data path (`pinix.v2.DataCommand`). The 0.2.0 protocol
+ * descriptor for `DataCommand` has no `clip_token` field — only
+ * `request_id / clip_name / operation / path / content / mime` — so unlike
+ * `InvokeCommand` there is nothing on the wire to compare against. When no
+ * token is configured this stays a no-op (policy-only mode); when one is
+ * configured the data command is refused up front with a diagnosable error
+ * that points at the missing protocol field, instead of the generic
+ * "Invalid clip token", which would blame the caller for a wire-level gap.
+ */
+export function assertDataCommandTokenUnsupported(
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (!expectedClipToken(env)) return;
+  throw new Error(
+    "Clip token is configured, but pinix.v2.DataCommand carries no " +
+      "clip_token field, so the token cannot be verified on the clip data " +
+      "read/write path; this data command is refused. Either unset " +
+      "BB_CLIP_TOKEN/PINIX_CLIP_TOKEN to run without a token gate, or wait " +
+      "for the upstream protocol to add clip_token to DataCommand.",
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Path containment
 // ---------------------------------------------------------------------------
