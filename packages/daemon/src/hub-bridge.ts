@@ -34,9 +34,6 @@ import {
   HeartbeatSchema,
   HubErrorSchema,
 } from "@pinixai/hub-client";
-// GetClipWebResultSchema is not re-exported from @pinixai/hub-client index;
-// import directly from the gen file via relative path to node_modules.
-import { GetClipWebResultSchema, type GetClipWebCommand } from "../../../node_modules/@pinixai/hub-client/src/gen/hub_pb.ts";
 
 import { COMMANDS, commandToJsonSchema } from "@bb-browser/shared";
 import type { Request } from "@bb-browser/shared";
@@ -51,6 +48,22 @@ import {
   sanitizeClipName,
   verifyClipToken,
 } from "./security.js";
+
+// ---------------------------------------------------------------------------
+// Types the hub client does not re-export (#57)
+// ---------------------------------------------------------------------------
+
+// `@pinixai/hub-client@0.2.0` exports neither `pinix.v2.GetClipWebCommand` nor
+// the `GetClipWebResult` schema from its index, and its `exports` map lists only
+// ".", so the `src/gen/hub_pb` subpath cannot be imported either. Both are
+// reachable through the exports that do exist: ProviderMessage's payload oneof
+// already carries the command type, and create() builds the nested result from
+// the descriptor of that same field. Nothing here refers to a package file path,
+// so a bundler change or a future release of the upstream package (compiled dist,
+// re-exports) cannot break it.
+type ProviderPayload<C extends ProviderMessage["payload"]["case"]> =
+  Extract<ProviderMessage["payload"], { case: C }>["value"];
+type GetClipWebCommand = ProviderPayload<"getClipWebCommand">;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -858,12 +871,12 @@ export class HubBridge {
         queue.push(create(ProviderMessageSchema, {
           payload: {
             case: "getClipWebResult",
-            value: create(GetClipWebResultSchema, {
+            value: {
               requestId,
               notModified: true,
               etag,
               totalSize: BigInt(content.length),
-            }),
+            },
           },
         }));
         return;
@@ -883,13 +896,13 @@ export class HubBridge {
       queue.push(create(ProviderMessageSchema, {
         payload: {
           case: "getClipWebResult",
-          value: create(GetClipWebResultSchema, {
+          value: {
             requestId,
             content: slice,
             contentType,
             etag,
             totalSize: BigInt(content.length),
-          }),
+          },
         },
       }));
     } catch (err) {
@@ -898,10 +911,10 @@ export class HubBridge {
       queue.push(create(ProviderMessageSchema, {
         payload: {
           case: "getClipWebResult",
-          value: create(GetClipWebResultSchema, {
+          value: {
             requestId,
-            error: create(HubErrorSchema, { code, message }),
-          }),
+            error: { code, message },
+          },
         },
       }));
     }
