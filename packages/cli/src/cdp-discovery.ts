@@ -154,7 +154,8 @@ export async function tryDevToolsActivePort(host: string, port: number): Promise
       // outlives the process that wrote it (the browser GUID changes on every
       // launch). Handshake before returning: a stale file must not shadow the
       // auto-launch fallback further down `discoverCdpPort()`.
-      if (!(await canUpgradeWebSocket(endpoint.browserWebSocketUrl))) {
+      const wsUrl = endpoint.browserWebSocketUrl;
+      if (!wsUrl || !(await canUpgradeWebSocket(wsUrl))) {
         continue;
       }
 

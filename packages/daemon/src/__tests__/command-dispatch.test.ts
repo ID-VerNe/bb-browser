@@ -228,7 +228,6 @@ describe("dispatchRequest input focus", () => {
     const cdp = fakeConnection();
 
     const response = await dispatchRequest(cdp, {
-      id: "click-1",
       method: "click",
       ref: "1",
     } satisfies Request);
@@ -449,7 +448,6 @@ describe("dispatchRequest input focus", () => {
     const cdp = fakeConnection();
 
     const response = await dispatchRequest(cdp, {
-      id: "scroll-1",
       method: "scroll",
       direction: "down",
       pixels: 200,

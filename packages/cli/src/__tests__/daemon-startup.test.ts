@@ -794,8 +794,9 @@ describe("CDP 503 error includes diagnostics", () => {
 
       // Must have diagnostics (new protocol: error is {message, hint})
       assert.ok(response.error, "should have error");
-      assert.match(response.error.message as string, /Chrome not connected/, "error should mention Chrome");
-      assert.ok(typeof response.error.hint === "string", "should include hint");
+      const err = response.error as { message: string; hint?: string };
+      assert.match(err.message, /Chrome not connected/, "error should mention Chrome");
+      assert.ok(typeof err.hint === "string", "should include hint");
     } finally {
       await new Promise<void>(resolve => fakeCdp.close(() => resolve()));
     }

@@ -49,7 +49,7 @@ export async function openCommand(
   if (options.tab !== undefined) {
     if (options.tab === "current") {
       // 使用当前活动 tab
-      (request as Record<string, unknown>).tabId = "current";
+      request.tabId = "current";
     } else {
       // 使用指定 tabId
       request.tabId = resolveOpenTabOption(options.tab);

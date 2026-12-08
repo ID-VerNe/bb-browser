@@ -27,5 +27,6 @@ jobs:
       # printing its help text (#56); this step runs the artifacts instead.
       - name: Smoke-test the packed artifact
         run: bash scripts/smoke-packed-artifact.sh
+      - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test

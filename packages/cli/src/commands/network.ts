@@ -22,10 +22,12 @@ export async function networkCommand(
   urlOrFilter?: string,
   options: NetworkOptions = {}
 ): Promise<void> {
-  let since: string | number | undefined;
+  let since: Request["since"];
   if (subCommand === "requests" && options.since) {
     const num = parseInt(options.since, 10);
-    since = (!isNaN(num) && String(num) === options.since) ? num : options.since;
+    since = (!isNaN(num) && String(num) === options.since)
+      ? num
+      : (options.since as Request["since"]);
   }
 
   // For `route`, --status sets the mock status code instead of filtering.
@@ -51,7 +53,7 @@ export async function networkCommand(
     tabId: options.tabId,
   };
 
-  const response = await sendCommand(request as Request);
+  const response = await sendCommand(request);
 
   // Failures first — `--json` must not turn a failed command into exit code 0.
   if (response.error) {

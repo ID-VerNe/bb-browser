@@ -40,7 +40,7 @@ export async function traceCommand(
     request.requestId = options.requestId;
   }
 
-  const response = await sendCommand(request as Request);
+  const response = await sendCommand(request as unknown as Request);
 
   if (options.json) {
     console.log(JSON.stringify(response));

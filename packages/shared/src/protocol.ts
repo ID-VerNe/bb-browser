@@ -341,6 +341,8 @@ export interface ResponseData {
   value?: string;
   /** 截图路径（screenshot 操作返回） */
   screenshotPath?: string;
+  /** 截图在 pinix 数据区的 URI（screenshot 操作返回，`pinix://…`） */
+  path?: string;
   /** 截图 data URL（screenshot 操作返回） */
   dataUrl?: string;
   /** eval 执行结果 */

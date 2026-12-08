@@ -475,7 +475,11 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
       source: "cli",
     });
     assert.equal(snapshot.error, undefined, `snap failed: ${snapshot.error?.message ?? ""}`);
-    return { tab, refs: (snapshot.result as { snapshotData: { refs: never } }).snapshotData.refs };
+    const refs = (snapshot.result?.snapshotData?.refs ?? {}) as Record<
+      string,
+      { rootChain?: Array<{ kind?: string; path: string }>; xpath?: string; name?: string }
+    >;
+    return { tab, refs };
   }
 
   async function hits(tab: string): Promise<string[]> {
