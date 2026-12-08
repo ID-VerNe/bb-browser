@@ -42,6 +42,7 @@ import { DAEMON_DIR as SHARED_DAEMON_DIR } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import { dispatchRequest } from "./command-dispatch.js";
 import {
+  assertDataCommandTokenUnsupported,
   assertHubCommandAllowed,
   expectedClipToken,
   resolveWithinRoot,
@@ -58,12 +59,6 @@ import {
 type HubPayload<C extends HubMessage["payload"]["case"]> =
   Extract<HubMessage["payload"], { case: C }>["value"];
 type GetClipWebCommand = HubPayload<"getClipWebCommand">;
-
-// The 0.2.0 descriptor for DataCommand omits clip_token, but the ProviderStream
-// protocol carries a clip token on data commands too (mirroring InvokeCommand),
-// and the security gate in `handleData` reads it. The cast is kept narrow: the
-// only added member is the optional `clipToken` the gate expects.
-type DataCommandWithToken = DataCommand & { clipToken?: string };
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -792,9 +787,10 @@ export class HubBridge {
     if (!requestId) return;
 
     try {
-      // Clip data I/O is a file primitive on the host — same token gate as
-      // commands, otherwise the token would protect invoke but not read/write.
-      verifyClipToken((cmd as DataCommandWithToken).clipToken);
+      // DataCommand has no clip_token field in the 0.2.0 protocol, so the
+      // token cannot be verified on this path. When one is configured this
+      // fails with a diagnosable error; otherwise data I/O proceeds as usual.
+      assertDataCommandTokenUnsupported();
       const output = await handleDataCommand(cmd);
       this.sendDataResult(queue, requestId, output, undefined);
     } catch (err) {

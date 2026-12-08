@@ -18,6 +18,7 @@ import { dispatchRequest } from "../command-dispatch.js";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 import {
+  assertDataCommandTokenUnsupported,
   assertHubCommandAllowed,
   assertNavigableUrl,
   assertRemoteUrlPublic,
@@ -178,6 +179,26 @@ describe("verifyClipToken", () => {
     assert.throws(() => verifyClipToken(undefined, { BB_CLIP_TOKEN: "s3cret" }), /Invalid clip token/);
     assert.throws(() => verifyClipToken("", { BB_CLIP_TOKEN: "s3cret" }), /Invalid clip token/);
     assert.throws(() => verifyClipToken("wrong", { BB_CLIP_TOKEN: "s3cret" }), /Invalid clip token/);
+  });
+});
+
+describe("assertDataCommandTokenUnsupported", () => {
+  it("is a no-op when no token is configured", () => {
+    assert.doesNotThrow(() => assertDataCommandTokenUnsupported({}));
+  });
+
+  it("refuses with a diagnosable error when a token is configured", () => {
+    const env = { BB_CLIP_TOKEN: "s3cret" };
+    assert.throws(
+      () => assertDataCommandTokenUnsupported(env),
+      (err: unknown) => {
+        const msg = (err as Error).message;
+        assert.match(msg, /DataCommand/);
+        assert.match(msg, /clip_token/);
+        assert.doesNotMatch(msg, /Invalid clip token/);
+        return true;
+      },
+    );
   });
 });
 
@@ -728,11 +749,29 @@ describe("HubBridge invoke gate", () => {
 });
 
 describe("HubBridge data gate", () => {
-  it("refuses data I/O with a bad token", async () => {
+  it("refuses data I/O with a configured token, with a diagnosable error", async () => {
     await withClipToken("s3cret", async () => {
       const { bridge } = makeBridge();
-      const queue = await sendData(bridge, { clipToken: "wrong" });
-      assert.match(queue.errorMessage(), /Invalid clip token/);
+      // Wire shape: pinix.v2.DataCommand has no clip_token field — do not add
+      // one to this object; the old false-positive test injected it in-process.
+      const queue = await sendData(bridge, {});
+      const message = queue.errorMessage();
+      assert.notEqual(message, "", "expected a refusal error");
+      assert.match(message, /DataCommand/);
+      assert.match(message, /clip_token/);
+      assert.doesNotMatch(message, /Invalid clip token/);
+    });
+  });
+
+  it("still refuses when an in-process clipToken is attached", async () => {
+    await withClipToken("s3cret", async () => {
+      const { bridge } = makeBridge();
+      // The wire never carries this field, so a process-injected copy must not
+      // pass the gate even when its value matches the configured token.
+      const queue = await sendData(bridge, { clipToken: "s3cret" });
+      const message = queue.errorMessage();
+      assert.match(message, /DataCommand/);
+      assert.doesNotMatch(message, /Invalid clip token/);
     });
   });
 

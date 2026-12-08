@@ -48,10 +48,16 @@ Consequences, by design:
   Hostnames are resolved and re-checked, so a name pointing at a private address
   is caught as well.
 - If `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) is set, the clip registers with
-  `tokenProtected: true` and each remote invoke **and** each clip data read/write
-  must carry a matching token (constant-time comparison). Without it, the command
-  policy above is the only gate — set a token if your Hub is reachable by anyone
-  you do not trust.
+  `tokenProtected: true`, and each remote invoke must carry a matching token
+  (constant-time comparison). The clip data read/write path is **not** covered:
+  `pinix.v2.DataCommand` in the 0.2.0 upstream protocol (`@pinixai/hub-client`
+  generated `hub_pb.ts`, message `file_pinix_v2_hub` 55) has no `clip_token`
+  field, so the token cannot be verified on the wire there. When a token is
+  configured, incoming data commands are refused up front with a diagnosable
+  error explaining the missing protocol field; unset the token to run data I/O
+  without a gate, or wait for the upstream protocol to add `clip_token` to
+  `DataCommand`. Without a token configured, the command policy above is the
+  only gate — set a token if your Hub is reachable by anyone you do not trust.
 - `GetClipWeb` (the static Clip Web UI served from `web/`) is **not** behind the
   token: `pinix.v2.GetClipWebCommand` has no `clip_token` field, so there is
   nothing to compare. It only serves the bundled viewer assets, never clip data,
