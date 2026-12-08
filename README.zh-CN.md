@@ -34,7 +34,7 @@ bb-browser site youtube/transcript VIDEO_ID      # YouTube 字幕全文
 bb-browser site stackoverflow/search "async"     # 搜 StackOverflow
 ```
 
-**50+ 平台、数百个命令** —— 具体列表与数量随 adapter 增减，以 `bb-browser site list`
+**50+ 平台、约 150 条命令** —— 具体列表与数量随 adapter 增减，以 `bb-browser site list`
 当前输出为准（2026-12-08 实测：50 平台 / 145 命令，来源 `bb-browser site list --json`）。
 全部用你真实浏览器的登录态。[社区 adapter →](https://github.com/epiral/bb-sites)
 

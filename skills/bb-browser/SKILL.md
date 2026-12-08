@@ -331,7 +331,7 @@ bb-browser click @1 --tab <id>
 
 ## MCP 集成
 
-bb-browser 自身**不提供 MCP server**：`--mcp` 参数不存在（传了只会打印帮助），
+bb-browser 自身**不提供 MCP server**：`--mcp` 不是已识别参数（单独使用时落到帮助输出，跟在其他命令后会被静默忽略），
 `npx -y @id-verne/bb-browser --mcp` 也不会启动任何服务。需要 MCP 形态时，用
 `bb-browser` 的 HTTP daemon（默认 `127.0.0.1:19824`，凭据在 `~/.bb-browser/daemon.json`）
 自己包一层 MCP server，或直接用 CLI / Hub invoke。

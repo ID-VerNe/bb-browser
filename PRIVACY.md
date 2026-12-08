@@ -20,17 +20,45 @@ AI Agent ↔ CLI ↔ daemon (127.0.0.1:19824) ↔ Chrome (CDP)
 **No data is sent to any external server.** There is no telemetry, no analytics, no
 cloud service.
 
-## What data is accessed
+## What data is held in memory
 
-When you use bb-browser, the daemon accesses the following data **in memory only**:
+The following **session-state data** lives in memory only; it is not persisted to
+disk and is released when the tab closes, the trace/network buffer is cleared, or
+the daemon stops:
 
-| Data type | How it's used | Stored? |
-|-----------|---------------|---------|
+| Data type | How it's used | Retention |
+|-----------|---------------|-----------|
 | **Tab URLs and titles** | To list tabs and route commands to the correct tab | In memory only, cleared when the tab closes |
 | **Page content** | Snapshot (accessibility tree) and `eval` commands read the page DOM | Not stored; returned to the local CLI only |
-| **Authentication state** | Adapter / `eval` fetches use the browser's existing cookies/sessions | Cookies are not read, extracted, or stored; the browser handles them natively |
 | **User activity** | The trace feature records clicks, keystrokes, and scrolling for replay | In memory only, cleared on stop |
 | **Network requests** | Network monitoring captures request/response data | In memory only, bounded buffer, cleared on tab close |
+
+### Cookies
+
+Cookie handling has two separate layers:
+
+- **Adapter / `eval` fetches** reuse the browser's existing cookies and session
+  state. The daemon does not read those cookies out or make a separate copy; the
+  browser handles them natively.
+- **The `cookies` command** reads cookies on demand for the selected tab via CDP
+  `Network.getCookies` (including `httpOnly` cookies). The values are returned in
+  memory only and are **not written to disk**; the command is refused for remote/Hub
+  callers by default. See [SECURITY.md](SECURITY.md).
+
+## What touches disk
+
+The daemon does write a small set of local artifacts to disk. These are listed
+below with their paths, when they are written, and how long they are kept. **None
+of these files is uploaded anywhere**; in local mode they are served only to the
+local CLI, and in Hub mode only to authorized Hub callers under the Hub rules in
+the next section.
+
+| Artifact | Path | Written when | Retention / cleanup |
+|----------|------|--------------|----------------------|
+| **Screenshot PNG** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/browser/screenshots/<timestamp>.png` | Each `screenshot` command; the command returns a `pinix://` URI to the file | Retained until you delete it; not removed when the tab closes or the daemon stops |
+| **Hub clip data** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/<clip>/...` | Hub clip write commands persist clip assets/data | Retained until you delete it |
+| **Daemon state file** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/daemon.json`, mode `0600`; holds PID, host, port, bearer token, CDP host/port | Daemon starts | Removed on graceful shutdown (SIGINT, SIGTERM, or `POST /shutdown`) |
+| **Chrome discovery files** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/version`, `/cdp-port` | Chrome launch and CDP discovery | Kept across launches for discovery; not auto-cleaned on stop |
 
 ## What data is NOT collected
 
@@ -38,13 +66,8 @@ When you use bb-browser, the daemon accesses the following data **in memory only
 - No browsing history is recorded or persisted
 - No data is transmitted to external servers in local mode
 - No analytics or telemetry
-- No cookies or credentials are extracted or stored
-
-## Data retention
-
-All data exists only in memory during the browser session. Nothing is written to
-disk by the daemon. When the browser is closed or the daemon stops, the in-memory
-data is gone.
+- No cookies or credentials are persisted to a separate store; the `cookies`
+  command reads them in memory for the selected tab and does not write them to disk
 
 ## Hub mode (`--hub`)
 

@@ -217,7 +217,7 @@ daemon 启动 streamer 时自动请求，不需要用户配置。
 
 ## 代码规范
 
-- Commit：`<type>(<scope>): <summary>`，英文；类型 `fix` / `feat` / `refactor` / `chore` / `docs`
+- Commit：`<type>(<scope>): <summary>`，英文；类型 `fix` / `feat` / `refactor` / `chore` / `docs` / `test` / `perf` / `ci`
 - 本地测试入口（与 `.github/workflows/ci.yml` 一致）：
 
 ```bash
