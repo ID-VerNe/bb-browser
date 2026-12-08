@@ -26,6 +26,13 @@ BASE_TMP="${TMPDIR:-/tmp}"
 case "$BASE_TMP" in *\\*) BASE_TMP=/tmp ;; esac
 WORK="$(mktemp -d "$BASE_TMP/bb-smoke.XXXXXX")"
 DAEMON_PID=""
+# Never touch the developer's real state. The daemon writes
+# `$BB_BROWSER_HOME/daemon.json` and, on boot, `cleanupStaleDaemon()` SIGKILLs
+# whatever pid that file points at — so without this the smoke test could kill a
+# daemon someone is actively using (#58 review).
+SMOKE_HOME="$WORK/home"
+mkdir -p "$SMOKE_HOME"
+export BB_BROWSER_HOME="$SMOKE_HOME"
 
 cleanup() {
   if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
@@ -34,7 +41,10 @@ cleanup() {
   fi
   rm -rf "$WORK" 2>/dev/null || echo "smoke: could not remove $WORK" >&2
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# A trapped signal handler that returns keeps the script running, which would
+# make Ctrl-C look like a pass. Re-raise the exit after cleaning up.
+trap 'cleanup; exit 130' INT TERM
 
 fail() {
   echo "smoke: $1" >&2
