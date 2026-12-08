@@ -29,6 +29,11 @@ import { HubBridge } from "../hub-bridge.js";
 import type { CdpConnection } from "../cdp-connection.js";
 
 const HUB_BRIDGE_SOURCE = fileURLToPath(new URL("../hub-bridge.ts", import.meta.url));
+// The one file these tests fetch. Comparing against the file on disk (rather
+// than against the body that arrived) is what makes a truncated reply fail:
+// a handler that sends 20 bytes and calls it the total would otherwise agree
+// with itself.
+const VIEW_HTML = readFileSync(new URL("../../../../web/view.html", import.meta.url));
 
 function hex(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("hex");
@@ -161,7 +166,9 @@ describe("handleGetClipWeb puts the file on the wire (#57)", () => {
     assert.equal(value.error, undefined, "a reachable file must not produce an error message");
     assert.equal(value.contentType, "text/html; charset=utf-8");
     assert.ok(value.content && value.content.length > 0, "the file body must be on the wire");
-    assert.equal(value.totalSize, BigInt(value.content.length));
+    // Pinned to the real file, not to what we just received.
+    assert.equal(value.content.length, VIEW_HTML.length, "the whole file, not a prefix of it");
+    assert.equal(value.totalSize, BigInt(VIEW_HTML.length));
     return { content: value.content, etag: value.etag ?? "", totalSize: value.totalSize ?? 0n };
   }
 
