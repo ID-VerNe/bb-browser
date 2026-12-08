@@ -12,6 +12,7 @@ import { before, after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +27,33 @@ mkdirSync(DAEMON_DIR, { recursive: true });
 // the dynamic import in `before()` so the user's daemon.json is never touched.
 process.env.BB_BROWSER_HOME = DAEMON_DIR;
 const DAEMON_JSON = path.join(DAEMON_DIR, "daemon.json");
+
+// When `ensureDaemon()` replaces a daemon it spawns a real one. That child must
+// not see this fixture: our fake daemon.json advertises a live pid and the fake
+// daemon's port, so a real daemon would treat it as a stale daemon, POST
+// /shutdown to it, and add a second "shutdown" the assertions would blame on
+// the CLI (#59). `before()` switches BB_BROWSER_HOME to this throwaway home
+// once DAEMON_JSON is frozen, so only the spawned child is redirected.
+const CHILD_HOME = path.join(os.tmpdir(), `bb-browser-test-reuse-child-${process.pid}`);
+mkdirSync(CHILD_HOME, { recursive: true });
+
+// daemon.json must advertise a *live* pid so `isProcessAlive()` accepts it, but
+// that pid must not be the test runner: `stopDaemon()` force-kills it when
+// daemon.json is still there after 5 s, and a stalled machine reached exactly
+// that branch (#59) — the runner got SIGKILLed and the file reported only a
+// fraction of its cases. A throwaway child process absorbs that signal instead,
+// and it exits by itself after 60 s so nothing is left behind if we are killed.
+let dummyDaemonPid = 0;
+function startDummyDaemonProcess(): number {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 60000)"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  if (!child.pid) throw new Error("failed to spawn the dummy daemon process");
+  dummyDaemonPid = child.pid;
+  child.unref();
+  return dummyDaemonPid;
+}
 
 type Manager = typeof import("../daemon-manager.js");
 type FakeDaemonInfo = {
@@ -82,14 +110,17 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
 
   if (req.method === "POST" && req.url === "/shutdown") {
     shutdownCalls++;
-    // A real daemon removes daemon.json on graceful stop. Recreate it a moment
-    // later to emulate the replacement process spawned by ensureDaemon; the
-    // short delay lets stopDaemon() see the file vanish before force-killing.
+    // A real daemon removes daemon.json when it stops, and the replacement
+    // writes it again. Recreate it only after the CLI has had its look: its
+    // "is daemon.json gone?" check runs in the tick right after this reply
+    // (measured at 6-22 ms even on a busy machine), and its respawn poll waits
+    // 200 ms before reading the file. 120 ms sits between the two with margin
+    // on both sides, so neither side of the hand-off races.
     try { rmSync(DAEMON_JSON); } catch {}
     setTimeout(() => {
       writeFileSync(DAEMON_JSON, JSON.stringify(baseInfo));
       respawnSimulated = true;
-    }, 50);
+    }, 120);
     send({});
     return;
   }
@@ -109,6 +140,9 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
 before(async () => {
   protocolVersion = (await import("@bb-browser/shared")).PROTOCOL_VERSION;
   setSuppressed = (await import("../daemon-manager.js")).setProtocolWarningSuppressed;
+  // DAEMON_JSON is frozen on DAEMON_DIR now, so the CLI keeps using the
+  // fixture while any spawned daemon inherits CHILD_HOME and stays away from it.
+  process.env.BB_BROWSER_HOME = CHILD_HOME;
   statusResponse = { running: true, protocolVersion };
   fakeCdp = http.createServer((req, res) => {
     if (req.url !== "/json/version") {
@@ -129,7 +163,7 @@ before(async () => {
   fakeDaemon = http.createServer(handleDaemonRequest);
   daemonPort = await listen(fakeDaemon);
   baseInfo = {
-    pid: process.pid,
+    pid: startDummyDaemonProcess(),
     host: "127.0.0.1",
     port: daemonPort,
     token: "test-token",
@@ -143,7 +177,9 @@ before(async () => {
 after(async () => {
   await close(fakeDaemon);
   await close(fakeCdp);
+  try { if (dummyDaemonPid) process.kill(dummyDaemonPid, "SIGKILL"); } catch {}
   rmSync(DAEMON_DIR, { recursive: true, force: true });
+  rmSync(CHILD_HOME, { recursive: true, force: true });
   if (savedCdpUrl === undefined) delete process.env.BB_BROWSER_CDP_URL;
   else process.env.BB_BROWSER_CDP_URL = savedCdpUrl;
   if (savedHome === undefined) delete process.env.BB_BROWSER_HOME;
