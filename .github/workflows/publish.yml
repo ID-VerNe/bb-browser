@@ -207,3 +207,58 @@ jobs:
           done
           echo "::error::could not push tag $TAG after 3 attempts"
           exit 1
+
+      - name: Package tarball for release
+        id: pack
+        if: ${{ !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
+        run: |
+          VERSION="${{ steps.version.outputs.value }}"
+          TARBALL="id-verne-bb-browser-$VERSION.tgz"
+          # Pack into the runner temp dir so the working tree stays clean.
+          npm pack --pack-destination "$RUNNER_TEMP"
+          ASSET="$RUNNER_TEMP/$TARBALL"
+          if [ ! -f "$ASSET" ]; then
+            echo "::error::expected tarball $TARBALL not found after npm pack"
+            ls -la "$RUNNER_TEMP"
+            exit 1
+          fi
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+          echo "Packed $(basename "$ASSET")"
+
+      - name: Create GitHub Release with tarball
+        if: ${{ !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.version.outputs.value }}"
+          TAG="v$VERSION"
+          ASSET="${{ steps.pack.outputs.asset }}"
+          COMMIT="$(git rev-parse HEAD)"
+          TARBALL="$(basename "$ASSET")"
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## bb-browser $VERSION"
+            echo
+            echo "- Install: \`npm install -g @id-verne/bb-browser@$VERSION\`"
+            echo "- Commit: $COMMIT"
+          } > "$NOTES_FILE"
+
+          # Idempotent: an existing release with the asset attached is a green
+          # no-op; a release missing the asset gets it uploaded with --clobber.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+            if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$TARBALL"; then
+              echo "Asset $TARBALL already attached; nothing to do"
+              exit 0
+            fi
+            echo "Release exists but asset missing; uploading with --clobber"
+            gh release upload "$TAG" "$ASSET" --clobber
+            exit 0
+          fi
+
+          echo "Creating release $TAG for $COMMIT"
+          gh release create "$TAG" "$ASSET" \
+            --target "$COMMIT" \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE"
