@@ -13,19 +13,21 @@ interface ConsoleOptions {
 }
 
 export async function consoleCommand(options: ConsoleOptions = {}): Promise<void> {
-  let since: string | number | undefined;
+  let since: Request["since"];
   if (options.since) {
     const num = parseInt(options.since, 10);
-    since = (!isNaN(num) && String(num) === options.since) ? num : options.since;
+    since = (!isNaN(num) && String(num) === options.since)
+      ? num
+      : (options.since as Request["since"]);
   }
 
-  const request: Request & { since?: string | number } = {
+  const request: Request = {
     method: "console",
     action: options.clear ? "clear" : "get",
     tabId: options.tabId,
     since,
   };
-  const response = await sendCommand(request as Request);
+  const response = await sendCommand(request);
 
   if (options.json) {
     console.log(JSON.stringify(response));

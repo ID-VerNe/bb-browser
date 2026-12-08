@@ -22,7 +22,7 @@ function recordingSender(
       if (next?.error) return { error: { message: next.error } };
       return { result: { result: next?.result ?? false } };
     }
-    return { result: { ok: true } };
+    return { result: {} };
   };
 }
 

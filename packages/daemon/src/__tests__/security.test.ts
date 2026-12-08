@@ -580,7 +580,7 @@ describe("dispatchRequest url policy", () => {
     ];
     for (const [label, request] of cases) {
       const cdp = fakeConnection();
-      const response = await dispatchRequest(cdp, request as Request, { source: "hub" });
+      const response = await dispatchRequest(cdp, request as unknown as Request, { source: "hub" });
       assert.ok(response.error, `${label} accepted a loopback target`);
       assert.match(response.error!.message, /Host not allowed for remote/);
       assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${label} reached CDP`);

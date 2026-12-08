@@ -62,7 +62,7 @@ export function ocFindTabByDomain(tabs: OCTab[], domain: string): OCTab | undefi
 export function ocOpenTab(url: string): string {
   const raw = runOpenClaw(["open", url, "--json"], 30000);
   const data = parseOpenClawJson<{ id?: string; targetId?: string }>(raw);
-  return data.id || data.targetId;
+  return data.id ?? data.targetId!;
 }
 
 export function ocEvaluate(targetId: string, fn: string): unknown {

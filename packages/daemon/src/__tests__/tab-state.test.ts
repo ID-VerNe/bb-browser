@@ -342,6 +342,7 @@ describe("TabState", () => {
         tab.addNetworkRequest(`req-${i}`, {
           url: `https://example.com/${i}`,
           method: "GET",
+          type: "Document",
           timestamp: Date.now(),
         });
       }

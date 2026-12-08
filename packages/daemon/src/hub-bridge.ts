@@ -53,23 +53,17 @@ import {
 // Types the hub client does not re-export (#57)
 // ---------------------------------------------------------------------------
 
-// `@pinixai/hub-client@0.2.0` exports neither `pinix.v2.GetClipWebCommand` nor
-// the `GetClipWebResult` schema from its index, and its `exports` map lists only
-// ".", so the `src/gen/hub_pb` subpath cannot be imported either. The index does
-// export ProviderMessage — whose payload oneof declares the command type — and
-// create() fills a nested init from the descriptor of that same field, so
-// neither symbol has to be imported.
-//
-// The alias below is `any` in practice, and so is every other symbol this file
-// imports from that package: the package's own index.ts uses extensionless
-// relative imports, which NodeNext refuses to resolve (three TS2835 errors), so
-// TypeScript falls back to `any` for the whole surface. That predates this file
-// and is tracked separately. What keeps the wire format correct here is the
-// runtime descriptor, not the type — see hub-wire-format.test.ts, which pins the
-// bytes and drives the handler.
-type ProviderPayload<C extends ProviderMessage["payload"]["case"]> =
-  Extract<ProviderMessage["payload"], { case: C }>["value"];
-type GetClipWebCommand = ProviderPayload<"getClipWebCommand">;
+// Oneof payload helper. `getClipWebCommand` lives on HubMessage (server →
+// client), not ProviderMessage.
+type HubPayload<C extends HubMessage["payload"]["case"]> =
+  Extract<HubMessage["payload"], { case: C }>["value"];
+type GetClipWebCommand = HubPayload<"getClipWebCommand">;
+
+// The 0.2.0 descriptor for DataCommand omits clip_token, but the ProviderStream
+// protocol carries a clip token on data commands too (mirroring InvokeCommand),
+// and the security gate in `handleData` reads it. The cast is kept narrow: the
+// only added member is the optional `clipToken` the gate expects.
+type DataCommandWithToken = DataCommand & { clipToken?: string };
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -179,7 +173,6 @@ async function downloadStreamerBinary(destPath: string): Promise<void> {
 
   mkdirSync(dirname(destPath), { recursive: true });
   const tmpPath = destPath + ".tmp";
-  // @ts-expect-error ReadableStream vs NodeJS.ReadableStream
   await pipeline(resp.body, createWriteStream(tmpPath));
 
   const { renameSync } = await import("node:fs");
@@ -579,7 +572,9 @@ export class HubBridge {
 
   private async runStream(): Promise<void> {
     console.error(`${LOG_PREFIX} Connecting to ${this.hubUrl}`);
-    const transport = createGrpcTransport({ baseUrl: this.hubUrl, httpVersion: "2" });
+    // createGrpcTransport speaks HTTP/2 internally; httpVersion is not part of
+    // its options type.
+    const transport = createGrpcTransport({ baseUrl: this.hubUrl });
     const client = createClient(HubService, transport) as unknown as ProviderClient;
 
     const ac = new AbortController();
@@ -799,7 +794,7 @@ export class HubBridge {
     try {
       // Clip data I/O is a file primitive on the host — same token gate as
       // commands, otherwise the token would protect invoke but not read/write.
-      verifyClipToken(cmd.clipToken);
+      verifyClipToken((cmd as DataCommandWithToken).clipToken);
       const output = await handleDataCommand(cmd);
       this.sendDataResult(queue, requestId, output, undefined);
     } catch (err) {
