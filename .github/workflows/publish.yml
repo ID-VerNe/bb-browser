@@ -11,6 +11,9 @@ name: Publish
 #     (`workflow_run`, not `push`): publishing must never race ahead of the
 #     build/lint/test gate, and a failed CI must not produce a release.
 #   - manually (`workflow_dispatch`) with an explicit version or `dry_run`.
+#   - manually with `repair_tag`: a repair-only entry that backfills a missing
+#     or incomplete GitHub Release for an already-tagged commit. It does not
+#     publish to npm and does not create a new tag.
 #
 # A main commit that touches nothing publishable (docs, workflows, agent
 # workspace) still runs CI, but the "Decide whether to publish" step then skips
@@ -25,6 +28,10 @@ on:
     inputs:
       version:
         description: "Version to publish (YYYY.MMDD.HHmmss). Defaults to the current UTC time."
+        required: false
+        type: string
+      repair_tag:
+        description: "Existing tag (vYYYY.MMDD.HHmmss) whose GitHub Release to repair; does not publish to npm or create a tag."
         required: false
         type: string
       dry_run:
@@ -59,6 +66,51 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      - name: Prepare release mode
+        id: prepare
+        env:
+          # Caller-supplied values arrive via env, never interpolated into the
+          # shell: they are validated here before any command is built.
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REPAIR_TAG: ${{ inputs.repair_tag }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${INPUT_VERSION:-}" ] && [ -n "${INPUT_REPAIR_TAG:-}" ]; then
+            echo "::error::version and repair_tag are mutually exclusive; provide only one of them"
+            exit 1
+          fi
+
+          if [ -z "${INPUT_REPAIR_TAG:-}" ]; then
+            echo "mode=normal" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAG="$INPUT_REPAIR_TAG"
+          # Same no-leading-zero rule as Resolve version, with the `v` prefix.
+          if ! echo "$TAG" | grep -Eq '^v(19|20)[0-9]{2}\.[1-9][0-9]{2,3}\.(0|[1-9][0-9]{0,5})$'; then
+            echo "::error::repair_tag '$TAG' is not vYYYY.MMDD.HHmmss without leading zeros"
+            exit 1
+          fi
+          # Check the remote, not just the local clone: a fresh checkout may not
+          # carry every tag locally.
+          if ! git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            echo "::error::repair_tag '$TAG' does not exist on origin"
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null; then
+            echo "::error::repair_tag '$TAG' does not resolve to a commit locally"
+            exit 1
+          fi
+
+          # Check out the tagged commit, not main's HEAD.
+          git checkout --detach "$TAG"
+          VERSION="${TAG#v}"
+          echo "mode=repair" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Repairing release for $TAG (commit $(git rev-parse --short HEAD)); no npm publish, no new tag."
+
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -76,6 +128,7 @@ jobs:
 
       - name: Decide whether to publish
         id: decide
+        if: steps.prepare.outputs.mode != 'repair'
         run: |
           # Manual runs always publish unless asked for a dry run.
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -121,7 +174,7 @@ jobs:
 
       - name: Resolve version
         id: version
-        if: steps.decide.outputs.skip != 'true'
+        if: ${{ steps.prepare.outputs.mode != 'repair' && steps.decide.outputs.skip != 'true' }}
         env:
           # Passed through env, not interpolated into the script: the value is
           # caller-supplied and must not reach the shell before validation.
@@ -151,25 +204,34 @@ jobs:
         # Only the root package is published; this rewrites package.json in the
         # runner and is not committed back, so the repo keeps the last released
         # version as its placeholder.
-        if: steps.decide.outputs.skip != 'true'
+        if: ${{ steps.prepare.outputs.mode != 'repair' && steps.decide.outputs.skip != 'true' }}
         run: npm pkg set version="${{ steps.version.outputs.value }}"
 
+      - name: Set version from repaired tag
+        # Repair mode: the version comes from the existing tag. Like the normal
+        # step, this rewrites package.json in the runner only and is not
+        # committed back, so the repo's placeholder version stays untouched.
+        if: steps.prepare.outputs.mode == 'repair'
+        env:
+          REPAIR_VERSION: ${{ steps.prepare.outputs.version }}
+        run: npm pkg set version="${REPAIR_VERSION}"
+
       - name: Build
-        if: steps.decide.outputs.skip != 'true'
+        if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
         run: pnpm build
 
       - name: Verify tarball
-        if: steps.decide.outputs.skip != 'true'
+        if: ${{ steps.prepare.outputs.mode != 'repair' && steps.decide.outputs.skip != 'true' }}
         run: npm pack --dry-run
 
       - name: Publish to npm
-        if: ${{ !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
+        if: ${{ steps.prepare.outputs.mode != 'repair' && !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
         run: pnpm publish --no-git-checks --access public --tag latest
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Tag the commit
-        if: ${{ !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
+        if: ${{ steps.prepare.outputs.mode != 'repair' && !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
         run: |
           TAG="v${{ steps.version.outputs.value }}"
           # Check the remote, not just the local repo: a fresh checkout has no
@@ -210,7 +272,7 @@ jobs:
 
       - name: Package tarball for release
         id: pack
-        if: ${{ !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
+        if: ${{ steps.prepare.outputs.mode != 'repair' && !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
         run: |
           VERSION="${{ steps.version.outputs.value }}"
           TARBALL="id-verne-bb-browser-$VERSION.tgz"
@@ -225,8 +287,29 @@ jobs:
           echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
           echo "Packed $(basename "$ASSET")"
 
+      - name: Package tarball for repair
+        id: pack-repair
+        # Repair packs even in dry_run: the tarball name is part of the plan we
+        # print; only the GitHub calls are withheld in dry_run.
+        if: steps.prepare.outputs.mode == 'repair'
+        env:
+          REPAIR_VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="$REPAIR_VERSION"
+          TARBALL="id-verne-bb-browser-$VERSION.tgz"
+          npm pack --pack-destination "$RUNNER_TEMP"
+          ASSET="$RUNNER_TEMP/$TARBALL"
+          if [ ! -f "$ASSET" ]; then
+            echo "::error::expected tarball $TARBALL not found after npm pack"
+            ls -la "$RUNNER_TEMP"
+            exit 1
+          fi
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+          echo "Packed $(basename "$ASSET")"
+
       - name: Create GitHub Release with tarball
-        if: ${{ !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
+        if: ${{ steps.prepare.outputs.mode != 'repair' && !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -243,6 +326,61 @@ jobs:
             echo "- Install: \`npm install -g @id-verne/bb-browser@$VERSION\`"
             echo "- Commit: $COMMIT"
           } > "$NOTES_FILE"
+
+          # Idempotent: an existing release with the asset attached is a green
+          # no-op; a release missing the asset gets it uploaded with --clobber.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+            if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$TARBALL"; then
+              echo "Asset $TARBALL already attached; nothing to do"
+              exit 0
+            fi
+            echo "Release exists but asset missing; uploading with --clobber"
+            gh release upload "$TAG" "$ASSET" --clobber
+            exit 0
+          fi
+
+          echo "Creating release $TAG for $COMMIT"
+          gh release create "$TAG" "$ASSET" \
+            --target "$COMMIT" \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE"
+
+      - name: Repair GitHub Release
+        if: steps.prepare.outputs.mode == 'repair'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPAIR_TAG: ${{ steps.prepare.outputs.tag }}
+          REPAIR_VERSION: ${{ steps.prepare.outputs.version }}
+          ASSET: ${{ steps.pack-repair.outputs.asset }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          TAG="$REPAIR_TAG"
+          VERSION="$REPAIR_VERSION"
+          TARBALL="$(basename "$ASSET")"
+          COMMIT="$(git rev-parse HEAD)"
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes-$TAG.md"
+          {
+            echo "## bb-browser $VERSION"
+            echo
+            echo "- Install: \`npm install -g @id-verne/bb-browser@$VERSION\`"
+            echo "- Commit: $COMMIT"
+          } > "$NOTES_FILE"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            # Dry run: do not call GitHub at all. Print the plan for both cases
+            # (missing release vs. release missing the asset); the real run below
+            # decides which one applies.
+            echo "::group::dry run: planned GitHub release commands (not executed)"
+            echo "If the release does not exist:"
+            echo "  gh release create \"$TAG\" \"$ASSET\" --target \"$COMMIT\" --title \"$TAG\" --notes-file \"$NOTES_FILE\""
+            echo "If the release exists but the asset is missing:"
+            echo "  gh release upload \"$TAG\" \"$ASSET\" --clobber"
+            echo "::endgroup::"
+            exit 0
+          fi
 
           # Idempotent: an existing release with the asset attached is a green
           # no-op; a release missing the asset gets it uploaded with --clobber.

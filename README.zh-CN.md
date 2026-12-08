@@ -64,6 +64,10 @@ npm install -g @id-verne/bb-browser
 `npm pack @id-verne/bb-browser@<version>` 从 npm 自取，也可在源码克隆里
 运行 `npm pack` 自行打包。
 
+若某个 Release 缺失或附件丢失，可手动重跑 Publish 工作流并传入
+`repair_tag=<tag>` 补回；该操作只修复既有 Release，不会发布新的 npm 版本，
+也不会打新 tag。
+
 从源码构建：
 
 ```bash
