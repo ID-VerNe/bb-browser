@@ -30,10 +30,11 @@ DAEMON_PID=""
 cleanup() {
   if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
     kill "$DAEMON_PID" 2>/dev/null || true
+    wait "$DAEMON_PID" 2>/dev/null || true
   fi
   rm -rf "$WORK" 2>/dev/null || echo "smoke: could not remove $WORK" >&2
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 fail() {
   echo "smoke: $1" >&2
@@ -73,24 +74,48 @@ echo "smoke: packed cli.js reports $VERSION"
 node "$BIN/daemon.js" --help > /dev/null 2>&1 || fail "packed daemon.js cannot print its help text"
 echo "smoke: packed daemon.js starts"
 
-# 3. Boot it and ask for /status. `--no-chrome` keeps this independent of any
-#    browser on the runner; the daemon is expected to serve while CDP is down.
-node "$BIN/daemon.js" --no-chrome --port "$PORT" --token "$TOKEN" > "$WORK/daemon.log" 2>&1 &
+# 3. Boot it and ask for /status.
+#
+#    Two traps to avoid here, both found in review:
+#    - `--no-chrome` only skips *launching* Chrome. Without a reachable CDP,
+#      `discoverCdpPort` throws and the daemon calls `process.exit(1)` before it
+#      ever listens, so a runner with no browser would always fail this step.
+#      Passing `--cdp-ws-url` with a dead endpoint short-circuits discovery (it
+#      is returned as-is) and the daemon serves while it retries — no browser
+#      needed, same code path, deterministic on CI.
+#    - Something else may already be listening on $PORT. Checking "did /status
+#      say running" *before* liveness lets a stray server fake a pass, so the
+#      liveness check comes first and the response must also carry the daemon's
+#      own `protocolVersion` field.
+if curl -fsS -m 1 -H "Authorization: Bearer $TOKEN" "$BASE_URL/status" > /dev/null 2>&1; then
+  fail "something is already answering on $BASE_URL; refusing to grade the packed daemon against it"
+fi
+
+node "$BIN/daemon.js" --no-chrome --cdp-ws-url "ws://127.0.0.1:9/devtools/browser/none" \
+  --port "$PORT" --token "$TOKEN" > "$WORK/daemon.log" 2>&1 &
 DAEMON_PID=$!
 
 STATUS="$WORK/status.json"
 RUNNING=""
 for _ in $(seq 1 40); do
+  kill -0 "$DAEMON_PID" 2>/dev/null || fail "packed daemon exited before answering /status"
   if curl -fsS -m 2 -H "Authorization: Bearer $TOKEN" "$BASE_URL/status" -o "$STATUS" 2>/dev/null \
-    && grep -q '"running":true' "$STATUS"; then
+    && grep -q '"running":true' "$STATUS" \
+    && grep -q '"protocolVersion"' "$STATUS"; then
     RUNNING="yes"
     break
   fi
-  kill -0 "$DAEMON_PID" 2>/dev/null || fail "packed daemon exited before answering /status"
   sleep 0.25
 done
 [ -n "$RUNNING" ] || fail "packed daemon never reported running on $BASE_URL/status"
 echo "smoke: packed daemon answered /status"
 
 curl -fsS -m 5 -X POST -H "Authorization: Bearer $TOKEN" "$BASE_URL/shutdown" > /dev/null 2>&1 || true
+# Give it a moment to actually let go of the port. Backgrounding it and exiting
+# straight away leaves a window where the next run's pre-flight probe sees a
+# daemon that is on its way out and fails a run that should have passed.
+for _ in $(seq 1 30); do
+  kill -0 "$DAEMON_PID" 2>/dev/null || break
+  sleep 0.1
+done
 echo "smoke: ok"
