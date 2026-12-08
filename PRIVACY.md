@@ -58,7 +58,7 @@ the next section.
 | **Screenshot PNG** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/browser/screenshots/<timestamp>.png` | Each `screenshot` command; the command returns a `pinix://` URI to the file | Retained until you delete it; not removed when the tab closes or the daemon stops |
 | **Hub clip data** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/<clip>/...` | Hub clip write commands persist clip assets/data | Retained until you delete it |
 | **Daemon state file** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/daemon.json`, mode `0600`; holds PID, host, port, bearer token, CDP host/port | Daemon starts | Removed on graceful shutdown (SIGINT, SIGTERM, or `POST /shutdown`) |
-| **Chrome discovery files** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/version`, `/cdp-port` | Chrome launch and CDP discovery | Kept across launches for discovery; not auto-cleaned on stop |
+| **Chrome discovery files** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/browser/version`, `/browser/cdp-port` | Chrome launch and CDP discovery | Kept across launches for discovery; not auto-cleaned on stop |
 
 ## What data is NOT collected
 
