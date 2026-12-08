@@ -3,6 +3,9 @@
  *
  * These tests verify the daemon.json file lifecycle WITHOUT requiring Chrome.
  * Each test uses unique ports to avoid EADDRINUSE conflicts.
+ *
+ * Ports start at 18100: below the Linux ephemeral range 32768–60999, so they
+ * cannot collide with ports handed out by listen(0).
  */
 
 import { describe, it, afterEach } from "node:test";
@@ -32,7 +35,7 @@ process.env.BB_BROWSER_HOME = TEST_HOME;
 const DAEMON_JSON = path.join(TEST_HOME, "daemon.json");
 
 // Each test gets unique ports to avoid EADDRINUSE
-let portCounter = 49800;
+let portCounter = 18100;
 function nextPorts(): { daemonPort: number; cdpPort: number } {
   const daemonPort = portCounter++;
   const cdpPort = portCounter++;
