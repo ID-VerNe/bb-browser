@@ -23,14 +23,28 @@
  * and cross-origin iframes are the point, and `file://` pages all share one
  * opaque origin unless Chrome is started with a special flag.
  *
- * Chrome is launched from the machine; when no browser is available the suite
- * skips instead of failing, so `pnpm test` stays green on machines without one.
+ * Chrome is launched from the machine. Launch outcomes are split three ways
+ * (#68) so an environment that cannot start the browser does not masquerade as
+ * a traversal regression:
+ *
+ *  - no binary on this machine            -> the whole describe skips.
+ *  - binary present but it exits early,
+ *    never opens a CDP port, or spawns
+ *    with an error                        -> environment-unavailable: a
+ *                                             `::warning::` with the Chrome
+ *                                             stdout/stderr tail is logged and
+ *                                             every test skips; the suite does
+ *                                             not fail.
+ *  - browser up, an assertion fails       -> the test fails red as before.
+ *
+ * The launch gets one retry with `--disable-dev-shm-usage`; each attempt waits
+ * up to 30s for `DevToolsActivePort`, so the total budget stays bounded.
  */
 
-import { describe, it, before, after } from "node:test";
+import { describe, it, before, after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, openSync, closeSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -169,8 +183,15 @@ function findChrome(): string | null {
   return candidates.find((candidate) => candidate && existsSync(candidate)) ?? null;
 }
 
+/** Per-attempt wait for Chrome to write DevToolsActivePort; relaxed from 15s. */
+const PORT_TIMEOUT_MS = 30_000;
+/** First attempt bare, second attempt adds --disable-dev-shm-usage. */
+const MAX_LAUNCH_ATTEMPTS = 2;
+/** Lines of Chrome stdout/stderr kept for the warning / skip message. */
+const LOG_TAIL_LINES = 20;
+
 /** Wait for Chrome to write DevToolsActivePort, then return the port. */
-async function waitForPort(profileDir: string, child: ChildProcess, timeoutMs = 15000): Promise<number | null> {
+async function waitForPort(profileDir: string, child: ChildProcess, timeoutMs = PORT_TIMEOUT_MS): Promise<number | null> {
   const file = path.join(profileDir, "DevToolsActivePort");
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -183,6 +204,121 @@ async function waitForPort(profileDir: string, child: ChildProcess, timeoutMs = 
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return null;
+}
+
+/** Tail of the Chrome log: last non-empty lines, for diagnostics on skip/warn. */
+function readLogTail(logFile: string): string {
+  if (!existsSync(logFile)) return "(no log file captured)";
+  try {
+    const text = readFileSync(logFile, "utf8");
+    const lines = text.split(/\r?\n/).filter((line) => line.trim() !== "");
+    return lines.length > 0 ? lines.slice(-LOG_TAIL_LINES).join("\n") : "(log was empty)";
+  } catch {
+    return "(log file unreadable)";
+  }
+}
+
+function chromeArgs(profileDir: string, extraArgs: string[]): string[] {
+  return [
+    "--headless=new",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profileDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-gpu",
+    "--no-sandbox",
+    ...extraArgs,
+    "about:blank",
+  ];
+}
+
+/** Kill the whole tree either way: /T on Windows, the process group on POSIX. */
+async function killChrome(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.pid == null) return;
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
+  } else {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      child.kill("SIGKILL"); // no group: fall back to the launcher
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, 200));
+}
+
+type LaunchResult =
+  | { ok: true; port: number; child: ChildProcess; profileDir: string }
+  | { ok: false; reason: string; logTail: string };
+
+/**
+ * Launch the binary and wait for a CDP port, retrying once with
+ * `--disable-dev-shm-usage`. Every attempt writes Chrome stdout/stderr to its
+ * own `chrome.log`; a failure is reported with the reason and log tail rather
+ * than thrown, so the caller can classify it as environment-unavailable.
+ */
+async function probeChrome(chromePath: string): Promise<LaunchResult> {
+  let lastReason = "unknown launch failure";
+  let lastLog = "(no log captured)";
+
+  for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt += 1) {
+    const profileDir = mkdtempSync(path.join(os.tmpdir(), "bb-root-chain-"));
+    const logFile = path.join(profileDir, "chrome.log");
+
+    let fd = -1;
+    try {
+      fd = openSync(logFile, "a");
+    } catch {
+      fd = -1;
+    }
+
+    const extraArgs = attempt === 1 ? [] : ["--disable-dev-shm-usage"];
+    const child = spawn(chromePath, chromeArgs(profileDir, extraArgs), {
+      // Own process group on POSIX: SIGKILL to the launcher leaves Chrome's
+      // renderer and zygote processes running, and they keep writing into the
+      // profile directory after the suite is done.
+      stdio: fd >= 0 ? ["ignore", fd, fd] : "ignore",
+      detached: process.platform !== "win32",
+    });
+    if (fd >= 0) closeSync(fd); // the child keeps its own dup; parent copy can close
+
+    let spawnError: string | null = null;
+    child.on("error", (err) => {
+      spawnError = err.message;
+    });
+
+    const port = await waitForPort(profileDir, child);
+    if (port !== null) {
+      return { ok: true, port, child, profileDir };
+    }
+
+    const exitCode = child.exitCode;
+    lastReason =
+      spawnError ??
+      (exitCode !== null
+        ? `process exited with code ${exitCode} before opening a CDP port`
+        : `timed out after ${PORT_TIMEOUT_MS}ms waiting for DevToolsActivePort`);
+    lastLog = readLogTail(logFile);
+
+    await killChrome(child);
+    await removeDir(profileDir);
+  }
+
+  return { ok: false, reason: lastReason, logTail: lastLog };
+}
+
+/**
+ * An existing executable that is definitely not Chrome, used by the
+ * self-check to exercise the environment-unavailable branch. It runs and exits
+ * at once and never writes DevToolsActivePort — same shape as `/bin/false` on
+ * POSIX, where `/usr/bin/false` is the fallback.
+ */
+function bogusChromePath(): string | null {
+  if (process.platform === "win32") {
+    const candidate = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "hostname.exe");
+    return existsSync(candidate) ? candidate : null;
+  }
+  return ["/bin/false", "/usr/bin/false"].find((candidate) => existsSync(candidate)) ?? null;
 }
 
 /**
@@ -248,6 +384,8 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
   let cdp: CdpConnection | null = null;
   let server: Server | null = null;
   let origin = "";
+  /** Set when the browser cannot be launched here: tests skip, the suite does not fail. */
+  let unavailableReason = "";
 
   before(async () => {
     if (!chromePath) return;
@@ -270,51 +408,40 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     origin = `http://127.0.0.1:${port}`;
     for (const key of Object.keys(PAGES)) PAGES[key] = PAGES[key].replace(/__PORT__/g, String(port));
 
-    const profileDir = mkdtempSync(path.join(os.tmpdir(), "bb-root-chain-"));
-    tempDirs.push(profileDir);
-    child = spawn(
-      chromePath,
-      [
-        "--headless=new",
-        "--remote-debugging-port=0",
-        `--user-data-dir=${profileDir}`,
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-gpu",
-        "--no-sandbox",
-        "about:blank",
-      ],
-      // Own process group on POSIX: SIGKILL to the launcher leaves Chrome's
-      // renderer and zygote processes running, and they keep writing into the
-      // profile directory after the suite is done.
-      { stdio: "ignore", detached: process.platform !== "win32" },
-    );
+    const launch = await probeChrome(chromePath);
+    if (!launch.ok) {
+      // Environment problem, not a traversal regression: warn on CI and skip
+      // the suite's tests instead of failing over a browser that cannot come up.
+      unavailableReason = `Chrome could not start after ${MAX_LAUNCH_ATTEMPTS} attempt(s): ${launch.reason}`;
+      console.log(
+        `::warning::root-chain browser suite: ${unavailableReason}\n` +
+          `Chrome stdout/stderr tail:\n${launch.logTail}`,
+      );
+      return;
+    }
 
-    const port2 = await waitForPort(profileDir, child);
-    assert.ok(port2, "Chrome did not open a CDP port");
-
-    cdp = new CdpConnection("127.0.0.1", port2, new TabStateManager());
+    child = launch.child;
+    tempDirs.push(launch.profileDir);
+    cdp = new CdpConnection("127.0.0.1", launch.port, new TabStateManager());
     await cdp.connect();
   });
 
   after(async () => {
     cdp?.disconnect();
     if (child && child.exitCode === null) {
-      // Kill the whole tree either way: /T on Windows, the process group
-      // (`detached` above) on POSIX, so no renderer survives to keep writing.
-      if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
-      else {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL"); // no group: fall back to the launcher
-        }
-      }
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await killChrome(child);
     }
     if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
     for (const dir of tempDirs) await removeDir(dir);
   });
+
+  function skipIfUnavailable(t: TestContext): boolean {
+    if (unavailableReason) {
+      t.skip(unavailableReason);
+      return true;
+    }
+    return false;
+  }
 
   /** Open a page in a fresh tab and snapshot it. */
   async function snapPage(route = "/top"): Promise<{
@@ -373,7 +500,8 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     assert.equal(clicked.error, undefined, `click failed: ${clicked.error?.message ?? ""}`);
   }
 
-  it("gives same-tag children of one shadow root distinct indices, and clicks the right one", async () => {
+  it("gives same-tag children of one shadow root distinct indices, and clicks the right one", async (t) => {
+    if (skipIfUnavailable(t)) return;
     const { tab, refs } = await snapPage();
 
     const alpha = refs[refNamed(refs, "alpha")];
@@ -390,7 +518,8 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     assert.deepEqual(await hits(tab), ["beta"]);
   });
 
-  it("keeps projected content in its own tree instead of the host's shadow root", async () => {
+  it("keeps projected content in its own tree instead of the host's shadow root", async (t) => {
+    if (skipIfUnavailable(t)) return;
     const { tab, refs } = await snapPage();
 
     const target = refs[refNamed(refs, "real-target")];
@@ -409,7 +538,8 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     assert.deepEqual(await hits(tab), ["target"]);
   });
 
-  it("crosses a same-origin frame and clicks in that frame's coordinates", async () => {
+  it("crosses a same-origin frame and clicks in that frame's coordinates", async (t) => {
+    if (skipIfUnavailable(t)) return;
     const { tab, refs } = await snapPage();
 
     const framed = refs[refNamed(refs, "framed-button")];
@@ -425,7 +555,8 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     assert.deepEqual(await hits(tab), ["framed"]);
   });
 
-  it("crosses nested frames", async () => {
+  it("crosses nested frames", async (t) => {
+    if (skipIfUnavailable(t)) return;
     const { tab, refs } = await snapPage();
 
     const deep = refs[refNamed(refs, "deep-framed-button")];
@@ -439,7 +570,8 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     assert.deepEqual(await hits(tab), ["deep"]);
   });
 
-  it("crosses a frame into a shadow root inside it", async () => {
+  it("crosses a frame into a shadow root inside it", async (t) => {
+    if (skipIfUnavailable(t)) return;
     const { tab, refs } = await snapPage();
 
     const inside = refs[refNamed(refs, "shadow-in-frame")];
@@ -453,7 +585,8 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     assert.deepEqual(await hits(tab), ["shadow-in-frame"]);
   });
 
-  it("clicks into a frame that lives inside a shadow root", async () => {
+  it("clicks into a frame that lives inside a shadow root", async (t) => {
+    if (skipIfUnavailable(t)) return;
     // The hard shape: shadow -> frame -> element. The frame's path is relative to
     // the shadow root, so anything that re-resolves it from the document finds
     // one of the three same-tag frames above it and clicks in there instead.
@@ -475,7 +608,8 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     assert.deepEqual(hitsSoFar, ["nested-frame-button"], `clicked the wrong frame: ${JSON.stringify(hitsSoFar)}`);
   });
 
-  it("leaves out cross-origin frame content instead of mis-resolving it", async () => {
+  it("leaves out cross-origin frame content instead of mis-resolving it", async (t) => {
+    if (skipIfUnavailable(t)) return;
     const { refs } = await snapPage();
 
     // The cross-origin frame serves the same document as the same-origin one,
@@ -486,12 +620,35 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     assert.equal(framed.length, 1, "only the same-origin frame's button may appear");
   });
 
-  it("still resolves a top-level element through the plain xpath", async () => {
+  it("still resolves a top-level element through the plain xpath", async (t) => {
+    if (skipIfUnavailable(t)) return;
     const { tab, refs } = await snapPage();
 
     assert.equal(refs[refNamed(refs, "light-button")].rootChain, undefined);
 
     await clickNamed(tab, refs, "light-button");
     assert.deepEqual(await hits(tab), ["light"]);
+  });
+});
+
+/**
+ * Self-check (#68): proves the environment-unavailable branch really skips
+ * instead of failing. Feeds the probe an existing executable that is not
+ * Chrome and never opens a CDP port; the probe must report unavailable with a
+ * reason and a captured log tail, not throw or return a port.
+ */
+describe("root-chain launch probe self-check", () => {
+  it("treats a non-Chrome executable as environment-unavailable (skip, not fail)", async (t) => {
+    const bogus = bogusChromePath();
+    if (!bogus) {
+      t.skip("no guaranteed-failing executable available on this platform");
+      return;
+    }
+
+    const launch = await probeChrome(bogus);
+    assert.equal(launch.ok, false, "a non-Chrome binary must not be reported as a launched browser");
+    if (launch.ok) return; // unreachable; narrows the union for the assertions below
+    assert.ok(launch.reason, "a failure reason must be recorded");
+    assert.ok(launch.logTail.length > 0, "the Chrome stdout/stderr tail must be captured");
   });
 });
