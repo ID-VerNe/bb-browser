@@ -11,6 +11,9 @@
  * discovery (including auto-launch) but daemon never uses it.
  *
  * These tests verify the startup chain WITHOUT requiring a real Chrome browser.
+ *
+ * Test ports live in the 18000–18012 block: below the Linux ephemeral range
+ * 32768–60999, so they cannot collide with ports handed out by listen(0).
  */
 
 import { describe, it, beforeEach, afterEach } from "node:test";
@@ -352,7 +355,7 @@ describe("daemon startup without Chrome", () => {
 
   it("daemon exits with error when no CDP is available", async () => {
     // Spawn daemon with a port that nothing is listening on
-    const unusedPort = 39999;
+    const unusedPort = 18012;
     const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(unusedPort)], {
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -372,7 +375,7 @@ describe("daemon startup without Chrome", () => {
   it("ensureDaemon flow fails within 5s when daemon cannot start (current bug)", async () => {
     // This reproduces what users see: CLI spawns daemon, daemon can't find Chrome, exits
     // CLI waits 5 seconds, never sees daemon.json, throws "Daemon did not start in time"
-    const unusedPort = 39999;
+    const unusedPort = 18012;
     const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(unusedPort)], {
       detached: true,
       stdio: "ignore",
@@ -483,7 +486,7 @@ describe("waitForDaemonJson diagnostics", () => {
 
 describe("daemon startup with CDP available", () => {
   let fakeCdp: http.Server | null = null;
-  const cdpPort = 39998;
+  const cdpPort = 18011;
   let daemonPid: number | null = null;
 
   beforeEach(async () => {
@@ -507,7 +510,7 @@ describe("daemon startup with CDP available", () => {
   });
 
   it("daemon starts successfully when CDP port is reachable", async () => {
-    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39997"], {
+    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "18010"], {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -524,7 +527,7 @@ describe("daemon startup with CDP available", () => {
   });
 
   it("daemon writes correct host/port in daemon.json", async () => {
-    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--host", "127.0.0.1", "--port", "39996"], {
+    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--host", "127.0.0.1", "--port", "18009"], {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -535,11 +538,11 @@ describe("daemon startup with CDP available", () => {
     daemonPid = info.pid;
 
     assert.equal(info.host, "127.0.0.1");
-    assert.equal(info.port, 39996);
+    assert.equal(info.port, 18009);
   });
 
   it("daemon HTTP /status responds when CDP is connected", async () => {
-    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39995"], {
+    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "18008"], {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -579,8 +582,8 @@ describe("daemon startup with CDP available", () => {
   });
 
   it("daemon connects via DevToolsActivePort browser WebSocket when /json/version is unavailable", async () => {
-    const wsPort = 39987;
-    const daemonPort = 39986;
+    const wsPort = 18001;
+    const daemonPort = 18000;
     const browserWs = await startFakeBrowserWebSocket(wsPort);
     writeFileSync(DEVTOOLS_ACTIVE_PORT_FILE, `${wsPort}\n/devtools/browser/fake\n`);
 
@@ -619,7 +622,7 @@ describe("daemon startup with CDP available", () => {
 
 describe("ensureDaemon passes CDP info to daemon", () => {
   let fakeCdp: http.Server | null = null;
-  const cdpPort = 39994;
+  const cdpPort = 18007;
 
   beforeEach(async () => {
     cleanupDaemonJson();
@@ -649,7 +652,7 @@ describe("ensureDaemon passes CDP info to daemon", () => {
     // `--no-chrome` matters: GitHub runners ship a real google-chrome, so
     // without it the daemon spends 15s trying to launch one (and dies on a
     // display-less runner) before it ever looks at the port file.
-    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--port", "39993", "--no-chrome"], {
+    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--port", "18006", "--no-chrome"], {
       detached: true,
       // Keep the child's output: waitForDaemonJson folds it into timeout
       // diagnostics for every call site, not just this one.
@@ -708,11 +711,11 @@ describe("core bug: daemon spawned without --cdp-port fails silently (#136)", ()
 
   it("daemon with explicit --cdp-port pointing to fake CDP → starts successfully", async () => {
     // This proves the fix: if CLI passes --cdp-port to daemon, it works
-    const cdpPort = 39992;
+    const cdpPort = 18005;
     const fakeCdp = await startFakeCdpServer(cdpPort);
 
     try {
-      const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "39991"], {
+      const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(cdpPort), "--port", "18004"], {
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -745,8 +748,8 @@ describe("CDP 503 error includes diagnostics", () => {
   });
 
   it("503 response includes CDP target, reason, and hint — responds immediately not 30s", async () => {
-    const cdpPort = 39989;
-    const daemonPort = 39988;
+    const cdpPort = 18003;
+    const daemonPort = 18002;
     const fakeCdp = await startFakeCdpServer(cdpPort);
 
     try {

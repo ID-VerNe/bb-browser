@@ -6,6 +6,9 @@
  * promise and the listener behind. `disconnect()` also left the target ->
  * session map populated, so reusing the instance sent commands with a stale
  * session id. These tests drive a local fake browser over real sockets.
+ *
+ * Ports use the 18500 block: below the Linux ephemeral range 32768–60999, so
+ * they cannot collide with ports handed out by listen(0).
  */
 
 import { describe, it } from "node:test";
@@ -18,7 +21,8 @@ import { TabStateManager } from "../tab-state.js";
 const { WebSocketServer } = createRequire(import.meta.url)("ws") as any;
 
 const TARGET_ID = "target-a";
-const PORT = 50200 + (process.pid % 200);
+// Below the Linux ephemeral range 32768–60999; see file header.
+const PORT = 18500 + (process.pid % 200);
 
 interface FakeCdp {
   port: number;

@@ -10,6 +10,9 @@
  * These tests drive a fake browser endpoint over real sockets, so the
  * interesting parts (close handling, backoff scheduling, waiter semantics, tab
  * reconciliation) are exercised end to end without a browser.
+ *
+ * Ports use the 18800 block: below the Linux ephemeral range 32768–60999, so
+ * they cannot collide with ports handed out by listen(0).
  */
 
 import { describe, it, before, after } from "node:test";
@@ -195,7 +198,8 @@ async function until(predicate: () => boolean, label: string, timeoutMs = 4000):
   throw new Error(`timed out waiting for ${label}`);
 }
 
-const PORT = 49400 + (process.pid % 500);
+// Below the Linux ephemeral range 32768–60999; see file header.
+const PORT = 18800 + (process.pid % 500);
 
 describe("nextReconnectDelay", () => {
   it("walks the backoff sequence and then repeats the cap", () => {

@@ -13,8 +13,8 @@ import type { CdpConnection } from "../cdp-connection.js";
 import { isPortAvailable, isPortConflict, selectDaemonPort } from "../port-selection.js";
 
 // A spread-out base keeps these ports away from the daemon (19824), the
-// lifecycle tests (49800+) and the Linux ephemeral range (32768+).
-const BASE = 24000 + (process.pid % 1000) * 3;
+// lifecycle tests (18100+) and below the Linux ephemeral range 32768–60999.
+const BASE = 18200 + (process.pid % 1000) * 3;
 
 function occupy(port: number): Promise<Server> {
   return new Promise((resolve, reject) => {
