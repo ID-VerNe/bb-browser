@@ -70,17 +70,23 @@ bb-browser daemon start --hub https://hub.pinixai.com --hub-token xxx
 
 ## CLI 命令
 
-`--tab` 必填（除 `open`、`site` 组、`tab list/new/select`、`daemon`）。
+命令面以 `packages/cli/src/index.ts` 的 dispatch 为准。`--tab` 规则与其中
+`TAB_REQUIRED_COMMANDS` / `TAB_OR_DOMAIN_COMMANDS` 一致：
+
+- 免 `--tab`：`open`、`tab` 组、`site` 组、`daemon`、`guide`、`star`、`status`、`trace`（子命令，`--tab` 可选）。
+- `eval`：`--tab <id>` 与 `--domain <host>` 二选一，必填其一。
+- 其余命令均需 `--tab <id>`（`open` 输出的短 ID）。
 
 | 组 | 命令 |
 |----|------|
-| 导航 | `open <url> [--tab]`, `back --tab`, `forward --tab`, `reload --tab`, `close --tab` |
-| 观察 | `snap --tab`, `screenshot --tab`, `get <attr> --tab`, `eval <js> --tab` |
-| 交互 | `click/hover/fill/type/press/scroll/check/uncheck/select --tab` |
+| 导航 | `open <url> [--tab]`, `goto <url> --tab`, `back --tab`, `forward --tab`, `reload --tab`, `close --tab` |
+| 观察 | `snap [-i] [-c] [-d <n>] --tab`, `screenshot [path] --tab`, `get text\|url\|title\|value\|html [ref] --tab`, `eval <js>` (`--tab` 或 `--domain`) |
+| 交互 | `click/hover/fill/type/press/scroll/check/uncheck/select/upload --tab`；`press --wait-for <js> --timeout <ms>` |
+| Frame / 对话框 | `frame <selector> --tab`, `frame main --tab`, `dialog accept\|dismiss ["text"] --tab` |
 | Tab | `tab list`, `tab new [url]`, `tab select <ref>` |
-| Site | `site list`, `site info <name>`, `site run <name>` |
-| 调试 | `network/console/errors/trace/cookies/source --tab` |
-| 进程 | `daemon start [--hub]`, `daemon stop`, `daemon status` |
+| Site | `site list`, `site search <query>`, `site info <name>`, `site recommend`, `site update`, `site run <name>`, `site <name> [args]` |
+| 调试 | `network/console/errors/cookies/source --tab`；`trace start\|events\|body\|stop\|status`（`--tab` 可选） |
+| 进程 / 杂项 | `daemon start\|status\|stop`, `status`, `guide`, `star` |
 
 ### Debug 命令参数约定
 
@@ -196,13 +202,31 @@ TURN 凭证通过 Hub API `GET /turn/credentials` 动态获取（24h TTL），se
 daemon 启动 streamer 时自动请求，不需要用户配置。
 环境变量 `TURN_URL` / `TURN_SECRET` 可覆盖（standalone 模式）。
 
+## 研发流程
+
+仓库按以下管线走，新 agent 接手时照此执行：
+
+1. **Issue**：工作项以 issue 为准（标题、证据、验收标准、范围外都写在 issue 里），不新建重复 issue。
+2. **Worktree**：从 `origin/main` 开独立 worktree，分支名 `fix/<issue>-slug`（文档类用 `docs/<issue>-slug`）；主仓库工作区不动。
+3. **Plan 评论**：先在 issue 下贴实施计划（逐条改法、取证命令、中英对照表、范围外、验收计划），再动手改代码。
+4. **实现**：只改本分支；不改运行时行为、不新增依赖（除非 issue 明确要求）。
+5. **PR**：push 到 fork 后 `gh pr create --base main`；PR body 写清逐项处理表、实测证据（命令 + 输出摘要 + 测量日期）、未做项及原因；用 `Refs #<issue>`，合并时再关 issue。
+6. **独立评审**：PR 由其他 agent / 人独立评审，逐条核对验收标准。
+7. **冲突检查**：合并前 rebase 解决与 main 的冲突，CI 绿。
+8. **合并**：评审通过、冲突清零后合并。
+
 ## 代码规范
 
-- Commit：`<type>(<scope>): <summary>`，英文
-- 类型：`fix` / `feat` / `refactor` / `chore` / `docs`
-- 构建：`pnpm build`
-- 测试：`pnpm test`
-- lint：`pnpm lint`
+- Commit：`<type>(<scope>): <summary>`，英文；类型 `fix` / `feat` / `refactor` / `chore` / `docs`
+- 本地测试入口（与 `.github/workflows/ci.yml` 一致）：
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+bash scripts/smoke-packed-artifact.sh
+pnpm lint
+pnpm test
+```
 
 ## 参考
 
