@@ -68,6 +68,10 @@ that predate this may have no attached asset; fetch that version from npm
 with `npm pack @id-verne/bb-browser@<version>`. To build an offline bundle
 yourself, run `npm pack` in a clone of this repository.
 
+If a Release is missing or has lost its asset, re-run the Publish workflow
+manually with `repair_tag=<tag>` to backfill it; this repairs the existing
+Release only and does not publish a new npm version or create a new tag.
+
 From source:
 
 ```bash
