@@ -43,7 +43,7 @@ bb-browser site github/pr-create epiral/bb-sites --title "feat: ..." --head "use
 bb-browser site twitter/search "AI agent" --count 20
 ```
 
-<!-- 证据来源：site.ts:290-314 参数解析逻辑 -->
+<!-- 证据来源：cli/src/commands/site.ts 参数解析逻辑 -->
 
 ## Adapter 目录与优先级
 
@@ -59,7 +59,7 @@ bb-browser site twitter/search "AI agent" --count 20
 
 私有 adapter 优先于社区同名 adapter。
 
-<!-- 证据来源：site.ts:24-26 目录常量，site.ts:148-157 getAllSites() 合并逻辑 -->
+<!-- 证据来源：cli site.ts / daemon site-adapter.ts 目录常量与 getAllSites() 合并逻辑 -->
 
 ## 自动 Tab 管理
 
@@ -71,7 +71,7 @@ bb-browser site twitter/search "AI agent" --count 20
 
 域名匹配规则：精确匹配或子域名匹配（如 `x.com` 匹配 `api.x.com`）。
 
-<!-- 证据来源：site.ts:162-169 matchTabOrigin()，site.ts:342-368 tab 查找逻辑 -->
+<!-- 证据来源：daemon site-adapter.ts matchTabOrigin() 与 tab 查找逻辑 -->
 
 ## 错误处理与登录提示
 
@@ -83,11 +83,11 @@ adapter 返回 `{error: "...", hint: "..."}` 时，系统自动检测登录相�
   Hint: Please log in to https://twitter.com in your browser first, then retry.
 ```
 
-<!-- 证据来源：site.ts:406-427 错误处理逻辑 -->
+<!-- 证据来源：cli/src/commands/site.ts 错误处理与登录提示逻辑 -->
 
-## 36 平台完整列表
+## 平台完整列表
 
-<!-- 证据来源：README.md "36 platforms, 103 commands"，具体 adapter 数量以 bb-browser site list 实际输出为准 -->
+<!-- 具体 adapter / 平台数量以 `bb-browser site list` 实际输出为准，下表为示例分类，不是全量清单 -->
 
 ### 搜索引擎
 

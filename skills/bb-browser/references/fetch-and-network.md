@@ -31,7 +31,7 @@ bb-browser eval "fetch('/api/x',{headers:{'Authorization':'Bearer token'}}).then
 | 不支持顶层 `await` | 内部是 `awaitPromise: true`，写成 `.then(...)` 链即可等待结果 |
 | 相对路径基于 tab 的 origin | `/api/me.json` 就是当前页面域下的路径 |
 | 受页面 CORS 约束 | 跨域请求需目标站点允许，浏览器内不发同源外的裸请求 |
-| 返回值大小 | 长文本先 `slice()`，再用 `--output`/`--json` 更好解析 |
+| 返回值大小 | 长文本先 `slice()`，再用 `--json` 输出便于解析 |
 
 ### 保存到文件
 

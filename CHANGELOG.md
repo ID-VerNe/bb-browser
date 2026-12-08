@@ -1,14 +1,22 @@
 # Changelog
 
-## Fork releases
+## What this file tracks
+
+This CHANGELOG only records **breaking changes** and **security fixes**. It is
+not a release log: day-to-day features, fixes, and chore work live in the git
+history and between release tags.
+
+- Full change history: `git log --oneline <last-tag>..HEAD`, or the tag range on
+  [Releases](https://github.com/ID-VerNe/bb-browser/releases).
+- Per-version release notes are read from the tag range at release time; npm
+  metadata lives on the
+  [npm package](https://www.npmjs.com/package/@id-verne/bb-browser).
 
 Versions from this fork are date-stamped (`YYYY.MMDD.HHmmss`, e.g.
 `2026.1202.102454`) instead of semver-by-intent. Entries below `0.11.6` are
 inherited from upstream; everything above is this fork.
 
-Maintained by hand now — release-please was dropped because it can only bump
-semver. Add an entry here as part of the release commit, before running the
-`Publish` workflow.
+## Fork releases
 
 ### 2026.1202.102454
 

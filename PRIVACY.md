@@ -1,55 +1,103 @@
 # Privacy Policy — bb-browser
 
-**Last updated:** 2026-03-14
+**Last updated:** 2026-12-08
 
 ## What bb-browser does
 
-bb-browser is a browser automation tool that lets AI agents control your Chrome browser via the Chrome DevTools Protocol (CDP). It consists of a CLI, an MCP server, a local HTTP daemon, and a Chrome extension.
+bb-browser is a browser automation tool that lets AI agents control your real Chrome
+browser through the Chrome DevTools Protocol (CDP). Its components are a CLI and a
+local HTTP daemon. This build ships **no MCP server and no Chrome extension**; the
+daemon talks to Chrome directly over CDP.
 
 ## Data handling
 
-All communication happens **locally on your machine**:
+All communication stays **local on your machine** in local mode:
 
 ```
-AI Agent ↔ CLI/MCP ↔ localhost:19824 (daemon) ↔ Chrome Extension
+AI Agent ↔ CLI ↔ daemon (127.0.0.1:19824) ↔ Chrome (CDP)
 ```
 
-**No data is sent to any external server.** There is no telemetry, no analytics, no cloud service.
+**No data is sent to any external server.** There is no telemetry, no analytics, no
+cloud service.
 
-## What data is accessed
+## What data is held in memory
 
-When you use bb-browser, the extension may access the following data **locally**:
+The following **session-state data** lives in memory only; it is not persisted to
+disk and is released when the tab closes, the trace/network buffer is cleared, or
+the daemon stops:
 
-| Data type | How it's used | Stored? |
-|-----------|---------------|---------|
-| **Tab URLs and titles** | To list and route commands to the correct tab | In memory only, cleared on extension restart |
-| **Page content** | Snapshot (accessibility tree) and eval commands read page DOM | Not stored, returned to local CLI/MCP only |
-| **Authentication state** | Fetch commands use the browser's existing cookies/sessions | Not accessed directly, browser handles this natively |
-| **User activity** | Trace feature records clicks, keystrokes, and scrolling for replay | In memory only, cleared on stop |
+| Data type | How it's used | Retention |
+|-----------|---------------|-----------|
+| **Tab URLs and titles** | To list tabs and route commands to the correct tab | In memory only, cleared when the tab closes |
+| **Page content** | Snapshot (accessibility tree) and `eval` commands read the page DOM | Not stored; returned to the local CLI only |
+| **User activity** | The trace feature records clicks, keystrokes, and scrolling for replay | In memory only, cleared on stop |
 | **Network requests** | Network monitoring captures request/response data | In memory only, bounded buffer, cleared on tab close |
+
+### Cookies
+
+Cookie handling has two separate layers:
+
+- **Adapter / `eval` fetches** reuse the browser's existing cookies and session
+  state. The daemon does not read those cookies out or make a separate copy; the
+  browser handles them natively.
+- **The `cookies` command** reads cookies on demand for the selected tab via CDP
+  `Network.getCookies` (including `httpOnly` cookies). The values are returned in
+  memory only and are **not written to disk**; the command is refused for remote/Hub
+  callers by default. See [SECURITY.md](SECURITY.md).
+
+## What touches disk
+
+The daemon does write a small set of local artifacts to disk. These are listed
+below with their paths, when they are written, and how long they are kept. **None
+of these files is uploaded anywhere**; in local mode they are served only to the
+local CLI, and in Hub mode only to authorized Hub callers under the Hub rules in
+the next section.
+
+| Artifact | Path | Written when | Retention / cleanup |
+|----------|------|--------------|----------------------|
+| **Screenshot PNG** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/browser/screenshots/<timestamp>.png` | Each `screenshot` command; the command returns a `pinix://` URI to the file | Retained until you delete it; not removed when the tab closes or the daemon stops |
+| **Hub clip data** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/<clip>/...` | Hub clip write commands persist clip assets/data | Retained until you delete it |
+| **Daemon state file** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/daemon.json`, mode `0600`; holds PID, host, port, bearer token, CDP host/port | Daemon starts | Removed on graceful shutdown (SIGINT, SIGTERM, or `POST /shutdown`) |
+| **Chrome discovery files** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/browser/version`, `/browser/cdp-port` | Chrome launch and CDP discovery | Kept across launches for discovery; not auto-cleaned on stop |
 
 ## What data is NOT collected
 
 - No personally identifiable information
 - No browsing history is recorded or persisted
-- No data is transmitted to external servers
+- No data is transmitted to external servers in local mode
 - No analytics or telemetry
-- No cookies or credentials are extracted or stored
+- No cookies or credentials are persisted to a separate store; the `cookies`
+  command reads them in memory for the selected tab and does not write them to disk
 
-## Data retention
+## Hub mode (`--hub`)
 
-All data exists only in memory during the browser session. No data is written to disk by the extension. When the extension is unloaded or the browser is closed, all data is gone.
+When the daemon registers to a Pinix Hub, remote callers can invoke the `browser`
+clip over the Hub connection. In that mode:
+
+- A remote caller only gets an **allowlist** of commands (navigation, observation
+  that does not run attacker-supplied code, interaction, tab/frame/dialog, site
+  adapters, stream). Sensitive commands — `eval`, `cookies`, `source`, `network`,
+  `trace`, `console`, `errors`, `upload` — are refused by default.
+- Remote callers may only navigate to `http:`, `https:`, and `about:blank` URLs,
+  and are kept off loopback and private networks; `file://` stays local-only.
+- If `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) is set, every remote invoke and clip
+  data read/write must carry the matching token. The Hub only forwards it;
+  verification happens in the daemon.
+- The full threat model, opt-out environment variables, and operator hardening
+  checklist live in [SECURITY.md](SECURITY.md).
 
 ## Third parties
 
-bb-browser does not share any data with third parties. The extension communicates exclusively with a daemon process running on localhost.
+In local mode the daemon communicates exclusively with a Chrome instance on
+localhost. In Hub mode the Hub relays invokes and clip data to authorized callers;
+see SECURITY.md for what that exposes and how to lock it down.
 
 ## Open source
 
 bb-browser is fully open source. You can audit the code at:
-https://github.com/epiral/bb-browser
+https://github.com/ID-VerNe/bb-browser
 
 ## Contact
 
 For privacy questions, open an issue at:
-https://github.com/epiral/bb-browser/issues
+https://github.com/ID-VerNe/bb-browser/issues
