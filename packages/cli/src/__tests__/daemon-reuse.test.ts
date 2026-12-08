@@ -12,6 +12,7 @@ import { before, after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +36,24 @@ const DAEMON_JSON = path.join(DAEMON_DIR, "daemon.json");
 // once DAEMON_JSON is frozen, so only the spawned child is redirected.
 const CHILD_HOME = path.join(os.tmpdir(), `bb-browser-test-reuse-child-${process.pid}`);
 mkdirSync(CHILD_HOME, { recursive: true });
+
+// daemon.json must advertise a *live* pid so `isProcessAlive()` accepts it, but
+// that pid must not be the test runner: `stopDaemon()` force-kills it when
+// daemon.json is still there after 5 s, and a stalled machine reached exactly
+// that branch (#59) — the runner got SIGKILLed and the file reported only a
+// fraction of its cases. A throwaway child process absorbs that signal instead,
+// and it exits by itself after 60 s so nothing is left behind if we are killed.
+let dummyDaemonPid = 0;
+function startDummyDaemonProcess(): number {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 60000)"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  if (!child.pid) throw new Error("failed to spawn the dummy daemon process");
+  dummyDaemonPid = child.pid;
+  child.unref();
+  return dummyDaemonPid;
+}
 
 type Manager = typeof import("../daemon-manager.js");
 type FakeDaemonInfo = {
@@ -144,7 +163,7 @@ before(async () => {
   fakeDaemon = http.createServer(handleDaemonRequest);
   daemonPort = await listen(fakeDaemon);
   baseInfo = {
-    pid: process.pid,
+    pid: startDummyDaemonProcess(),
     host: "127.0.0.1",
     port: daemonPort,
     token: "test-token",
@@ -158,6 +177,7 @@ before(async () => {
 after(async () => {
   await close(fakeDaemon);
   await close(fakeCdp);
+  try { if (dummyDaemonPid) process.kill(dummyDaemonPid, "SIGKILL"); } catch {}
   rmSync(DAEMON_DIR, { recursive: true, force: true });
   rmSync(CHILD_HOME, { recursive: true, force: true });
   if (savedCdpUrl === undefined) delete process.env.BB_BROWSER_CDP_URL;
