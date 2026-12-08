@@ -21,5 +21,11 @@ jobs:
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      # `npm pack --dry-run` in the publish workflow only lists files, and the
+      # tests run from source through `tsx`, so nothing here ever *loads* the
+      # built bundles. A workspace daemon build once shipped that crashed before
+      # printing its help text (#56); this step runs the artifacts instead.
+      - name: Smoke-test the packed artifact
+        run: bash scripts/smoke-packed-artifact.sh
       - run: pnpm lint
       - run: pnpm test
