@@ -63,10 +63,10 @@ npm install -g @id-verne/bb-browser
 ```
 
 Each release publishes to npm and attaches the matching `.tgz` tarball to
-[Releases](https://github.com/ID-VerNe/bb-browser/releases). Older releases
-that predate this may have no attached asset; fetch that version from npm
-with `npm pack @id-verne/bb-browser@<version>`. To build an offline bundle
-yourself, run `npm pack` in a clone of this repository.
+[Releases](https://github.com/ID-VerNe/bb-browser/releases), so every tagged
+release ships an attached offline bundle. To pull a past version from npm
+instead, run `npm pack @id-verne/bb-browser@<version>`. To build an offline
+bundle yourself from source, run `npm pack` in a clone of this repository.
 
 If a Release is missing or has lost its asset, re-run the Publish workflow
 manually with `repair_tag=<tag>` to backfill it; this repairs the existing

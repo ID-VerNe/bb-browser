@@ -60,8 +60,8 @@ npm install -g @id-verne/bb-browser
 ```
 
 每次发布会同步推送到 npm，并在 [Releases](https://github.com/ID-VerNe/bb-browser/releases)
-附上对应的 `.tgz` 离线包。更早的历史版本可能没有附件；可用
-`npm pack @id-verne/bb-browser@<version>` 从 npm 自取，也可在源码克隆里
+附上对应的 `.tgz` 离线包，所有已打 tag 的版本都带有附件。如需从 npm 拉取
+历史版本，可运行 `npm pack @id-verne/bb-browser@<version>`；也可在源码克隆里
 运行 `npm pack` 自行打包。
 
 若某个 Release 缺失或附件丢失，可手动重跑 Publish 工作流并传入
