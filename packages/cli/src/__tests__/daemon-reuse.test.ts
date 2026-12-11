@@ -8,7 +8,7 @@
  * checks, stopDaemon and the respawn poll) is exercised.
  */
 
-import { before, after, describe, it } from "node:test";
+import { before, beforeEach, after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -177,6 +177,16 @@ before(async () => {
   writeFileSync(DAEMON_JSON, JSON.stringify(baseInfo));
 
   manager = await import("../daemon-manager.js");
+});
+
+// Every case here is allowed to leave a real daemon behind: the respawn cases
+// spawn one that connects to the fake CDP and stays healthy. It binds the
+// default port 19824, so the *next* case's ensureDaemon() would see a foreign
+// daemon and refuse ("another bb-browser daemon is already listening"). Clear it
+// per case instead of only in after().
+beforeEach(() => {
+  stopChildDaemon();
+  try { rmSync(path.join(CHILD_HOME, "daemon.json"), { force: true }); } catch {}
 });
 
 after(async () => {
