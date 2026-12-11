@@ -55,8 +55,8 @@ export {
 
 export {
   type BrowserPlatform,
+  type BrowserProbe,
   type BrowserResolveDeps,
-  browserCandidates,
-  browserPathNames,
+  browserProbes,
   resolveSystemBrowser,
 } from "./browser-paths.js";

@@ -184,7 +184,10 @@ after(async () => {
   await close(fakeCdp);
   try { if (dummyDaemonPid) process.kill(dummyDaemonPid, "SIGKILL"); } catch {}
   rmSync(DAEMON_DIR, { recursive: true, force: true });
-  await removeEventually(CHILD_HOME);
+  stopChildDaemon();
+  // The kill is asynchronous on the daemon side: give the handle a moment.
+  await new Promise((r) => setTimeout(r, 200));
+  rmSync(CHILD_HOME, { recursive: true, force: true });
   if (savedCdpUrl === undefined) delete process.env.BB_BROWSER_CDP_URL;
   else process.env.BB_BROWSER_CDP_URL = savedCdpUrl;
   if (savedNoChrome === undefined) delete process.env.BB_BROWSER_NO_CHROME;
@@ -194,25 +197,22 @@ after(async () => {
 });
 
 /**
- * Remove a temp home that a daemon may have written a browser into.
+ * Kill the daemon `ensureDaemon()` spawned into the child home, if it outlived
+ * its case.
  *
- * Since #81 the daemon can find and launch a system Chrome on every platform it
- * supports, so a force-killed daemon leaves a live browser writing under
- * `<home>/chrome-data`. Deleting that tree in one shot fails with ENOTEMPTY
- * while Chrome is still flushing; retry until it stops or the budget runs out.
+ * It holds `CHILD_HOME/daemon.json` open on Windows, and now that discovery
+ * works on win32 (#81) it can also hold a browser under `chrome-data`; either
+ * one turns the temp-dir cleanup into ENOTEMPTY or EPERM. Killing by the pid the
+ * child itself wrote is exact, unlike retrying the delete and hoping.
  */
-async function removeEventually(dir: string, attempts = 10, delayMs = 300): Promise<void> {
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOTEMPTY" && code !== "EBUSY" && code !== "EPERM") throw error;
-      if (attempt === attempts) return; // best effort: temp dir, not worth failing the suite
-      await new Promise((r) => setTimeout(r, delayMs));
+function stopChildDaemon(): void {
+  const childJson = path.join(CHILD_HOME, "daemon.json");
+  try {
+    const info = JSON.parse(readFileSync(childJson, "utf8")) as { pid?: number };
+    if (typeof info.pid === "number" && info.pid > 0 && info.pid !== process.pid) {
+      process.kill(info.pid, "SIGKILL");
     }
-  }
+  } catch {}
 }
 
 describe("isReusableDaemonStatus", () => {

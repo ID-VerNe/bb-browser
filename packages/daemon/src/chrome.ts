@@ -84,10 +84,10 @@ function whichOnPath(name: string): string | null {
 }
 
 function findSystemChrome(): string | null {
-  // Shared table with the CLI. Windows entries live here rather than in a
+  // Shared probe list with the CLI. Windows entries live here rather than in a
   // duplicate list, which is how win32 ended up with no candidates at all.
-  // On win32 `browserPathNames()` is empty, so no `which` probe is attempted.
-  return resolveSystemBrowser(os.platform(), { isFile: existsSync, which: whichOnPath });
+  // `browserProbes("win32")` holds no PATH probes, so no `which` is attempted.
+  return resolveSystemBrowser(os.platform(), { exists: existsSync, which: whichOnPath });
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +286,10 @@ export function createChromeManager(): ChromeManager {
   const platform = detectPlatform();
   // Cache the resolved binary path after ensureBinary()
   let resolvedBinary: string | null = null;
+  // Whether that cached path came from system discovery. Remembered instead of
+  // re-walking the probe list in launch(), which on linux costs up to four
+  // timed `which` calls per spawn.
+  let resolvedIsSystem = false;
 
   return {
     async ensureBinary(): Promise<string> {
@@ -294,6 +298,7 @@ export function createChromeManager(): ChromeManager {
       if (systemChrome) {
         console.error(`${LOG_PREFIX} Using system Chrome at ${systemChrome}`);
         resolvedBinary = systemChrome;
+        resolvedIsSystem = true;
         return systemChrome;
       }
 
@@ -304,6 +309,7 @@ export function createChromeManager(): ChromeManager {
           const version = installedVersion();
           console.error(`${LOG_PREFIX} Using managed Chrome ${version ?? "unknown"} at ${managed}`);
           resolvedBinary = managed;
+          resolvedIsSystem = false;
           return managed;
         }
       }
@@ -319,11 +325,14 @@ export function createChromeManager(): ChromeManager {
       console.error(`${LOG_PREFIX} No Chrome found — downloading Chrome for Testing...`);
       const binary = await downloadAndExtractChrome(platform);
       resolvedBinary = binary;
+      resolvedIsSystem = false;
       return binary;
     },
 
     launch(port: number, options?: LaunchOptions): ChildProcess {
-      const binary = resolvedBinary ?? findSystemChrome() ?? (platform ? chromePath(platform) : null);
+      // Only walk the probe list when ensureBinary() has not already decided.
+      const systemChrome = resolvedBinary ? null : findSystemChrome();
+      const binary = resolvedBinary ?? systemChrome ?? (platform ? chromePath(platform) : null);
       if (!binary || !existsSync(binary)) {
         throw new Error(`No Chrome binary available. Run ensureBinary() first.`);
       }
@@ -352,7 +361,7 @@ export function createChromeManager(): ChromeManager {
         "about:blank",
       ];
 
-      const isSystem = binary === findSystemChrome();
+      const isSystem = resolvedBinary ? resolvedIsSystem : binary === systemChrome;
       const label = isSystem ? "system Chrome" : `managed Chrome ${installedVersion() ?? ""}`;
       console.error(`${LOG_PREFIX} Launching ${label.trim()} on port ${port}`);
 

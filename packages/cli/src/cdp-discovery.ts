@@ -243,9 +243,9 @@ function whichOnPath(name: string): string | null {
 }
 
 export function findBrowserExecutable(): string | null {
-  // Shared table with the daemon (#81). Keeping two copies is what let the
+  // Shared probe list with the daemon (#81). Keeping two copies is what let the
   // daemon lose its win32 support while this list kept working.
-  return resolveSystemBrowser(process.platform, { isFile: existsSync, which: whichOnPath });
+  return resolveSystemBrowser(process.platform, { exists: existsSync, which: whichOnPath });
 }
 
 export async function isManagedBrowserRunning(): Promise<boolean> {

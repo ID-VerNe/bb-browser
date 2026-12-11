@@ -126,6 +126,8 @@ Options:
       --hub <url>            Pinix Hub gRPC URL (enables Hub mode)
       --hub-token <token>    Pinix Hub auth token
       --no-chrome            Skip auto Chrome management (use external Chrome)
+                             (also honours BB_BROWSER_NO_CHROME=1, for spawns that
+                             cannot pass flags — e.g. the CLI's ensureDaemon)
   -h, --help                 Show this help message
 
 Endpoints:
@@ -173,7 +175,9 @@ Hub mode:
     // spawns this daemon itself and callers cannot add flags to that spawn
     // (tests, embedding hosts). Without it a spawn meant to run browserless
     // starts a real browser now that discovery works on win32 (#81).
-    noChrome: values["no-chrome"] ?? process.env.BB_BROWSER_NO_CHROME === "1",
+    // The flag has `default: false`, so `??` would never reach the env: it has
+    // to be an explicit OR.
+    noChrome: values["no-chrome"] === true || process.env.BB_BROWSER_NO_CHROME === "1",
   };
 }
 
@@ -429,6 +433,12 @@ async function main(): Promise<void> {
 
   // Auto-manage Chrome headless-shell (unless --no-chrome)
   let chromeProcess: ChildProcess | null = null;
+
+  if (options.noChrome) {
+    // Say it out loud: this can now come from the environment rather than a
+    // flag, and a browserless daemon is otherwise indistinguishable in the log.
+    console.error("[Daemon] Chrome management disabled (--no-chrome or BB_BROWSER_NO_CHROME=1)");
+  }
 
   if (!options.noChrome && !options.cdpWsUrl) {
     const chrome = createChromeManager();
