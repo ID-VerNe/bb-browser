@@ -14,6 +14,10 @@ dist/
 # Local agent workspace (contains credentials during release work)
 .workbuddy/
 
+# Local scratch: benchmark trees and ad-hoc worktree dirs
+.tmp-*/
+.worktrees/
+
 # IDE
 .idea/
 .vscode/
