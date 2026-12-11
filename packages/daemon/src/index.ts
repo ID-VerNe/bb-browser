@@ -169,7 +169,11 @@ Hub mode:
     token,
     hubUrl,
     hubToken: values["hub-token"]?.trim() || undefined,
-    noChrome: values["no-chrome"] ?? false,
+    // `--no-chrome` wins; the env fallback exists because `ensureDaemon()`
+    // spawns this daemon itself and callers cannot add flags to that spawn
+    // (tests, embedding hosts). Without it a spawn meant to run browserless
+    // starts a real browser now that discovery works on win32 (#81).
+    noChrome: values["no-chrome"] ?? process.env.BB_BROWSER_NO_CHROME === "1",
   };
 }
 

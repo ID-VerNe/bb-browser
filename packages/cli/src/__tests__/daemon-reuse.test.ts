@@ -20,6 +20,7 @@ import type { ReusableDaemonStatus } from "../daemon-manager.js";
 
 const savedHome = process.env.BB_BROWSER_HOME;
 const savedCdpUrl = process.env.BB_BROWSER_CDP_URL;
+const savedNoChrome = process.env.BB_BROWSER_NO_CHROME;
 
 const DAEMON_DIR = path.join(os.tmpdir(), `bb-browser-test-reuse-${process.pid}`);
 mkdirSync(DAEMON_DIR, { recursive: true });
@@ -159,6 +160,10 @@ before(async () => {
   });
   cdpPort = await listen(fakeCdp);
   process.env.BB_BROWSER_CDP_URL = `http://127.0.0.1:${cdpPort}`;
+  // The daemon `ensureDaemon()` spawns here must stay browserless: the fixture
+  // supplies its own fake CDP, and a real Chrome would outlive the killed daemon
+  // and hold port 19824 for the next case (#81).
+  process.env.BB_BROWSER_NO_CHROME = "1";
 
   fakeDaemon = http.createServer(handleDaemonRequest);
   daemonPort = await listen(fakeDaemon);
@@ -179,12 +184,36 @@ after(async () => {
   await close(fakeCdp);
   try { if (dummyDaemonPid) process.kill(dummyDaemonPid, "SIGKILL"); } catch {}
   rmSync(DAEMON_DIR, { recursive: true, force: true });
-  rmSync(CHILD_HOME, { recursive: true, force: true });
+  await removeEventually(CHILD_HOME);
   if (savedCdpUrl === undefined) delete process.env.BB_BROWSER_CDP_URL;
   else process.env.BB_BROWSER_CDP_URL = savedCdpUrl;
+  if (savedNoChrome === undefined) delete process.env.BB_BROWSER_NO_CHROME;
+  else process.env.BB_BROWSER_NO_CHROME = savedNoChrome;
   if (savedHome === undefined) delete process.env.BB_BROWSER_HOME;
   else process.env.BB_BROWSER_HOME = savedHome;
 });
+
+/**
+ * Remove a temp home that a daemon may have written a browser into.
+ *
+ * Since #81 the daemon can find and launch a system Chrome on every platform it
+ * supports, so a force-killed daemon leaves a live browser writing under
+ * `<home>/chrome-data`. Deleting that tree in one shot fails with ENOTEMPTY
+ * while Chrome is still flushing; retry until it stops or the budget runs out.
+ */
+async function removeEventually(dir: string, attempts = 10, delayMs = 300): Promise<void> {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOTEMPTY" && code !== "EBUSY" && code !== "EPERM") throw error;
+      if (attempt === attempts) return; // best effort: temp dir, not worth failing the suite
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+}
 
 describe("isReusableDaemonStatus", () => {
   const cases: Array<{ name: string; status: ReusableDaemonStatus; expected: boolean }> = [

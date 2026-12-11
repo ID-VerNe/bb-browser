@@ -52,3 +52,11 @@ export {
   isProcessAlive,
   httpJson,
 } from "./daemon-client.js";
+
+export {
+  type BrowserPlatform,
+  type BrowserResolveDeps,
+  browserCandidates,
+  browserPathNames,
+  resolveSystemBrowser,
+} from "./browser-paths.js";

@@ -5,6 +5,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { resolveSystemBrowser } from "@bb-browser/shared";
 import { parseOpenClawJson } from "./openclaw-json.js";
 
 const DEFAULT_CDP_PORT = 9222;
@@ -229,52 +230,22 @@ export async function canUpgradeWebSocket(
   });
 }
 
-export function findBrowserExecutable(): string | null {
-  if (process.platform === "darwin") {
-    const candidates = [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev",
-      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-      "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
-      "/Applications/Arc.app/Contents/MacOS/Arc",
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-    ];
-    return candidates.find((candidate) => existsSync(candidate)) ?? null;
-  }
-
-  if (process.platform === "linux") {
-    const candidates = ["google-chrome", "google-chrome-stable", "chromium-browser", "chromium"];
-    for (const candidate of candidates) {
-      try {
-        const resolved = execSync(`which ${candidate}`, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-        if (resolved) {
-          return resolved;
-        }
-      } catch {
-      }
-    }
+function whichOnPath(name: string): string | null {
+  try {
+    const resolved = execSync(`which ${name}`, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return resolved || null;
+  } catch {
     return null;
   }
+}
 
-  if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA ?? "";
-    const candidates = [
-      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-      ...(localAppData ? [
-        `${localAppData}\\Google\\Chrome Dev\\Application\\chrome.exe`,
-        `${localAppData}\\Google\\Chrome SxS\\Application\\chrome.exe`,
-        `${localAppData}\\Google\\Chrome Beta\\Application\\chrome.exe`,
-      ] : []),
-      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-      "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
-    ];
-    return candidates.find((candidate) => existsSync(candidate)) ?? null;
-  }
-
-  return null;
+export function findBrowserExecutable(): string | null {
+  // Shared table with the daemon (#81). Keeping two copies is what let the
+  // daemon lose its win32 support while this list kept working.
+  return resolveSystemBrowser(process.platform, { isFile: existsSync, which: whichOnPath });
 }
 
 export async function isManagedBrowserRunning(): Promise<boolean> {

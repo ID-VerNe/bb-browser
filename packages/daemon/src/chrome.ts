@@ -25,6 +25,7 @@ import { pipeline } from "node:stream/promises";
 import { createWriteStream } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { resolveSystemBrowser } from "@bb-browser/shared";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -66,39 +67,27 @@ function detectPlatform(): Platform | null {
 // System Chrome detection
 // ---------------------------------------------------------------------------
 
-const SYSTEM_CHROME_PATHS: Record<string, string[]> = {
-  darwin: [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-  ],
-  linux: [
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/snap/bin/chromium",
-    "/usr/bin/microsoft-edge",
-    "/usr/bin/brave-browser",
-  ],
-};
+// Candidate tables live in @bb-browser/shared so the CLI and the daemon cannot
+// drift apart again (see #81: the daemon table had no win32 key at all).
+
+function whichOnPath(name: string): string | null {
+  try {
+    const result = execSync(`which ${name} 2>/dev/null`, {
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["pipe", "pipe", "pipe"],
+    }).trim();
+    return result || null;
+  } catch {
+    return null;
+  }
+}
 
 function findSystemChrome(): string | null {
-  const candidates = SYSTEM_CHROME_PATHS[os.platform()] ?? [];
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
-  }
-  // Also check PATH
-  try {
-    const which = os.platform() === "darwin"
-      ? "which 'Google Chrome' 2>/dev/null || true"
-      : "which google-chrome 2>/dev/null || which chromium 2>/dev/null || which chromium-browser 2>/dev/null || true";
-    const result = execSync(which, { encoding: "utf8", timeout: 3000, stdio: ["pipe", "pipe", "pipe"] }).trim();
-    if (result && existsSync(result)) return result;
-  } catch {}
-  return null;
+  // Shared table with the CLI. Windows entries live here rather than in a
+  // duplicate list, which is how win32 ended up with no candidates at all.
+  // On win32 `browserPathNames()` is empty, so no `which` probe is attempted.
+  return resolveSystemBrowser(os.platform(), { isFile: existsSync, which: whichOnPath });
 }
 
 // ---------------------------------------------------------------------------
