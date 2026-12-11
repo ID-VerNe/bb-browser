@@ -318,6 +318,10 @@ async function buildSnapshot(
     debugMode: false,
     startId: 0,
     startHighlightIndex: 0,
+    // Overlay boxes are visual-only; their DOM writes + layout reads are O(n²)
+    // on large pages and were the cause of upstream #182. Snapshot data and
+    // refs do not depend on them.
+    highlightOverlays: false,
   };
   const expression = `(() => { ${script}; const fn = globalThis.buildDomTree ?? (typeof window !== 'undefined' ? window.buildDomTree : undefined); if (typeof fn !== 'function') { throw new Error('buildDomTree is not available after script injection'); } return fn(${JSON.stringify(buildArgs)}); })()`;
   const value = await cdp.evaluate<BuildDomTreeResult | null>(targetId, expression, true);

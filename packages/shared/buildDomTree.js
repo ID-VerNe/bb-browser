@@ -6,12 +6,20 @@ window.buildDomTree = (
     debugMode: false,
     startId: 0,
     startHighlightIndex: 0,
+    highlightOverlays: true,
   },
 ) => {
   const { showHighlightElements, focusHighlightIndex, viewportExpansion, startHighlightIndex, startId, debugMode } =
     args;
-  // Make sure to do highlight elements always, but we can hide the highlights if needed
-  const doHighlightElements = true;
+  // Highlight overlays are a *visual* aid only: they draw boxes on the page but
+  // contribute nothing to the snapshot (tag/attrs/xpath/highlightIndex are all
+  // assigned before/independently of the overlay DOM writes). Each overlay
+  // writes styles then reads offsetWidth/getClientRects, which forces a
+  // synchronous layout; on a large flat DOM (10k interactive nodes) the
+  // write/read interleaving is O(n²) and the snapshot hangs. Callers that only
+  // need snapshot data (the daemon) pass highlightOverlays:false; index
+  // assignment and every ref stay byte-for-byte identical.
+  const doHighlightElements = args.highlightOverlays !== false;
 
   let highlightIndex = startHighlightIndex; // Reset highlight index
 
@@ -118,6 +126,11 @@ window.buildDomTree = (
   // subtree, and hop elements (shadow hosts, iframe owners) are revisited from
   // each of their descendants.
   const rootChainCache = new WeakMap();
+  // Parent -> (child element -> 1-based index among same-tag siblings).
+  // getXPathTree walks every element's full ancestor chain; without this each
+  // step re-scanned all children via Array.from().filter().indexOf(), which is
+  // O(N²) on a flat DOM with N same-tag siblings. Build once per parent.
+  const siblingPositionCache = new WeakMap();
 
   // // Initialize once and reuse
   // const viewportObserver = new IntersectionObserver(
@@ -385,16 +398,30 @@ window.buildDomTree = (
 
     const tagName = currentElement.nodeName.toLowerCase();
 
-    const siblings = Array.from(parentNode.children).filter(
-      sib => sib.nodeName.toLowerCase() === tagName,
-    );
-
-    if (siblings.length === 1) {
-      return 0; // Only element of its type
+    let byChild = siblingPositionCache.get(parentNode);
+    if (!byChild) {
+      // One pass over children to assign each its 1-based same-tag position.
+      // Same result as Array.from().filter().indexOf() but O(children) once
+      // per parent instead of O(children) on every XPath segment lookup.
+      byChild = new Map();
+      const counts = new Map();
+      const children = parentNode.children;
+      for (let i = 0; i < children.length; i++) {
+        const t = children[i].nodeName.toLowerCase();
+        counts.set(t, (counts.get(t) || 0) + 1);
+      }
+      const seen = new Map();
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        const t = child.nodeName.toLowerCase();
+        const pos = (seen.get(t) || 0) + 1;
+        seen.set(t, pos);
+        byChild.set(child, counts.get(t) === 1 ? 0 : pos);
+      }
+      siblingPositionCache.set(parentNode, byChild);
     }
 
-    const index = siblings.indexOf(currentElement) + 1; // 1-based index
-    return index;
+    return byChild.get(currentElement) || 0; // 0 = no index / only of its type
   }
 
   function getXPathTree(element, stopAtBoundary = true) {
@@ -1331,8 +1358,13 @@ window.buildDomTree = (
           } else {
             highlightElement(node, nodeData.highlightIndex, parentIframe);
           }
-          return true; // Successfully highlighted
         }
+        // Report the assignment regardless of whether an overlay was drawn:
+        // handleHighlighting's return value feeds `isParentHighlighted` for
+        // descendants, which decides whether a nested interactive element is
+        // "distinct" and gets its own ref. Returning false when overlays are
+        // disabled changes ref numbering — it must not depend on the visual.
+        return true;
       } else {
         // console.log(`Skipping highlight for ${nodeData.tagName} (outside viewport)`);
       }
