@@ -354,9 +354,13 @@ describe("daemon startup without Chrome", () => {
   });
 
   it("daemon exits with error when no CDP is available", async () => {
-    // Spawn daemon with a port that nothing is listening on
+    // Spawn daemon with a port that nothing is listening on.
+    // `--no-chrome` matters: the daemon can now find and launch a system Chrome
+    // on every platform we support (#81). Without it, this spawn would start a
+    // real browser on the "unused" port and then sit there serving it, instead
+    // of exercising the no-CDP exit path.
     const unusedPort = 18012;
-    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(unusedPort)], {
+    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--no-chrome", "--cdp-port", String(unusedPort)], {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -375,8 +379,10 @@ describe("daemon startup without Chrome", () => {
   it("ensureDaemon flow fails within 5s when daemon cannot start (current bug)", async () => {
     // This reproduces what users see: CLI spawns daemon, daemon can't find Chrome, exits
     // CLI waits 5 seconds, never sees daemon.json, throws "Daemon did not start in time"
+    // `--no-chrome` pins "cannot find Chrome" now that system discovery works on
+    // win32 too (#81); otherwise this detached spawn would outlive the test.
     const unusedPort = 18012;
-    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--cdp-port", String(unusedPort)], {
+    const child = spawn(process.execPath, [TSX_CLI, DAEMON_ENTRY, "--no-chrome", "--cdp-port", String(unusedPort)], {
       detached: true,
       stdio: "ignore",
     });

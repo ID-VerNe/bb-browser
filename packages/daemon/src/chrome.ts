@@ -25,6 +25,7 @@ import { pipeline } from "node:stream/promises";
 import { createWriteStream } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { resolveSystemBrowser } from "@bb-browser/shared";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -66,39 +67,27 @@ function detectPlatform(): Platform | null {
 // System Chrome detection
 // ---------------------------------------------------------------------------
 
-const SYSTEM_CHROME_PATHS: Record<string, string[]> = {
-  darwin: [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-  ],
-  linux: [
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/snap/bin/chromium",
-    "/usr/bin/microsoft-edge",
-    "/usr/bin/brave-browser",
-  ],
-};
+// Candidate tables live in @bb-browser/shared so the CLI and the daemon cannot
+// drift apart again (see #81: the daemon table had no win32 key at all).
+
+function whichOnPath(name: string): string | null {
+  try {
+    const result = execSync(`which ${name} 2>/dev/null`, {
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["pipe", "pipe", "pipe"],
+    }).trim();
+    return result || null;
+  } catch {
+    return null;
+  }
+}
 
 function findSystemChrome(): string | null {
-  const candidates = SYSTEM_CHROME_PATHS[os.platform()] ?? [];
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
-  }
-  // Also check PATH
-  try {
-    const which = os.platform() === "darwin"
-      ? "which 'Google Chrome' 2>/dev/null || true"
-      : "which google-chrome 2>/dev/null || which chromium 2>/dev/null || which chromium-browser 2>/dev/null || true";
-    const result = execSync(which, { encoding: "utf8", timeout: 3000, stdio: ["pipe", "pipe", "pipe"] }).trim();
-    if (result && existsSync(result)) return result;
-  } catch {}
-  return null;
+  // Shared probe list with the CLI. Windows entries live here rather than in a
+  // duplicate list, which is how win32 ended up with no candidates at all.
+  // `browserProbes("win32")` holds no PATH probes, so no `which` is attempted.
+  return resolveSystemBrowser(os.platform(), { exists: existsSync, which: whichOnPath });
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +286,10 @@ export function createChromeManager(): ChromeManager {
   const platform = detectPlatform();
   // Cache the resolved binary path after ensureBinary()
   let resolvedBinary: string | null = null;
+  // Whether that cached path came from system discovery. Remembered instead of
+  // re-walking the probe list in launch(), which on linux costs up to four
+  // timed `which` calls per spawn.
+  let resolvedIsSystem = false;
 
   return {
     async ensureBinary(): Promise<string> {
@@ -305,6 +298,7 @@ export function createChromeManager(): ChromeManager {
       if (systemChrome) {
         console.error(`${LOG_PREFIX} Using system Chrome at ${systemChrome}`);
         resolvedBinary = systemChrome;
+        resolvedIsSystem = true;
         return systemChrome;
       }
 
@@ -315,6 +309,7 @@ export function createChromeManager(): ChromeManager {
           const version = installedVersion();
           console.error(`${LOG_PREFIX} Using managed Chrome ${version ?? "unknown"} at ${managed}`);
           resolvedBinary = managed;
+          resolvedIsSystem = false;
           return managed;
         }
       }
@@ -330,11 +325,14 @@ export function createChromeManager(): ChromeManager {
       console.error(`${LOG_PREFIX} No Chrome found — downloading Chrome for Testing...`);
       const binary = await downloadAndExtractChrome(platform);
       resolvedBinary = binary;
+      resolvedIsSystem = false;
       return binary;
     },
 
     launch(port: number, options?: LaunchOptions): ChildProcess {
-      const binary = resolvedBinary ?? findSystemChrome() ?? (platform ? chromePath(platform) : null);
+      // Only walk the probe list when ensureBinary() has not already decided.
+      const systemChrome = resolvedBinary ? null : findSystemChrome();
+      const binary = resolvedBinary ?? systemChrome ?? (platform ? chromePath(platform) : null);
       if (!binary || !existsSync(binary)) {
         throw new Error(`No Chrome binary available. Run ensureBinary() first.`);
       }
@@ -363,7 +361,7 @@ export function createChromeManager(): ChromeManager {
         "about:blank",
       ];
 
-      const isSystem = binary === findSystemChrome();
+      const isSystem = resolvedBinary ? resolvedIsSystem : binary === systemChrome;
       const label = isSystem ? "system Chrome" : `managed Chrome ${installedVersion() ?? ""}`;
       console.error(`${LOG_PREFIX} Launching ${label.trim()} on port ${port}`);
 

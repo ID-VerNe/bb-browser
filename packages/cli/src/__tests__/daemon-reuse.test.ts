@@ -8,7 +8,7 @@
  * checks, stopDaemon and the respawn poll) is exercised.
  */
 
-import { before, after, describe, it } from "node:test";
+import { before, beforeEach, after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -20,6 +20,7 @@ import type { ReusableDaemonStatus } from "../daemon-manager.js";
 
 const savedHome = process.env.BB_BROWSER_HOME;
 const savedCdpUrl = process.env.BB_BROWSER_CDP_URL;
+const savedNoChrome = process.env.BB_BROWSER_NO_CHROME;
 
 const DAEMON_DIR = path.join(os.tmpdir(), `bb-browser-test-reuse-${process.pid}`);
 mkdirSync(DAEMON_DIR, { recursive: true });
@@ -159,6 +160,10 @@ before(async () => {
   });
   cdpPort = await listen(fakeCdp);
   process.env.BB_BROWSER_CDP_URL = `http://127.0.0.1:${cdpPort}`;
+  // The daemon `ensureDaemon()` spawns here must stay browserless: the fixture
+  // supplies its own fake CDP, and a real Chrome would outlive the killed daemon
+  // and hold port 19824 for the next case (#81).
+  process.env.BB_BROWSER_NO_CHROME = "1";
 
   fakeDaemon = http.createServer(handleDaemonRequest);
   daemonPort = await listen(fakeDaemon);
@@ -174,17 +179,51 @@ before(async () => {
   manager = await import("../daemon-manager.js");
 });
 
+// Every case here is allowed to leave a real daemon behind: the respawn cases
+// spawn one that connects to the fake CDP and stays healthy. It binds the
+// default port 19824, so the *next* case's ensureDaemon() would see a foreign
+// daemon and refuse ("another bb-browser daemon is already listening"). Clear it
+// per case instead of only in after().
+beforeEach(() => {
+  stopChildDaemon();
+  try { rmSync(path.join(CHILD_HOME, "daemon.json"), { force: true }); } catch {}
+});
+
 after(async () => {
   await close(fakeDaemon);
   await close(fakeCdp);
   try { if (dummyDaemonPid) process.kill(dummyDaemonPid, "SIGKILL"); } catch {}
   rmSync(DAEMON_DIR, { recursive: true, force: true });
+  stopChildDaemon();
+  // The kill is asynchronous on the daemon side: give the handle a moment.
+  await new Promise((r) => setTimeout(r, 200));
   rmSync(CHILD_HOME, { recursive: true, force: true });
   if (savedCdpUrl === undefined) delete process.env.BB_BROWSER_CDP_URL;
   else process.env.BB_BROWSER_CDP_URL = savedCdpUrl;
+  if (savedNoChrome === undefined) delete process.env.BB_BROWSER_NO_CHROME;
+  else process.env.BB_BROWSER_NO_CHROME = savedNoChrome;
   if (savedHome === undefined) delete process.env.BB_BROWSER_HOME;
   else process.env.BB_BROWSER_HOME = savedHome;
 });
+
+/**
+ * Kill the daemon `ensureDaemon()` spawned into the child home, if it outlived
+ * its case.
+ *
+ * It holds `CHILD_HOME/daemon.json` open on Windows, and now that discovery
+ * works on win32 (#81) it can also hold a browser under `chrome-data`; either
+ * one turns the temp-dir cleanup into ENOTEMPTY or EPERM. Killing by the pid the
+ * child itself wrote is exact, unlike retrying the delete and hoping.
+ */
+function stopChildDaemon(): void {
+  const childJson = path.join(CHILD_HOME, "daemon.json");
+  try {
+    const info = JSON.parse(readFileSync(childJson, "utf8")) as { pid?: number };
+    if (typeof info.pid === "number" && info.pid > 0 && info.pid !== process.pid) {
+      process.kill(info.pid, "SIGKILL");
+    }
+  } catch {}
+}
 
 describe("isReusableDaemonStatus", () => {
   const cases: Array<{ name: string; status: ReusableDaemonStatus; expected: boolean }> = [
