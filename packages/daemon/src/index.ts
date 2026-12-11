@@ -24,6 +24,7 @@ import { TabStateManager } from "./tab-state.js";
 import { HubBridge } from "./hub-bridge.js";
 import { expectedClipToken } from "./security.js";
 import { createChromeManager } from "./chrome.js";
+import { isLocalHost, shouldManageChrome } from "./chrome-management.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -213,10 +214,6 @@ function cleanupDaemonJson(): void {
 // ---------------------------------------------------------------------------
 // CDP port discovery (simplified — daemon is told the port)
 // ---------------------------------------------------------------------------
-
-function isLocalHost(host: string): boolean {
-  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-}
 
 function defaultDevToolsActivePortFiles(): string[] {
   if (process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE) {
@@ -440,7 +437,22 @@ async function main(): Promise<void> {
     console.error("[Daemon] Chrome management disabled (--no-chrome or BB_BROWSER_NO_CHROME=1)");
   }
 
-  if (!options.noChrome && !options.cdpWsUrl) {
+  // A remote --cdp-host can never be served by a locally launched Chrome, so
+  // the ownership decision comes before `ensureBinary()` — otherwise a WSL2
+  // run against Windows-side Chrome downloads Chrome for Testing first (#83).
+  const manageChrome = shouldManageChrome({
+    noChrome: options.noChrome,
+    cdpWsUrl: options.cdpWsUrl,
+    cdpHost: options.cdpHost,
+  });
+  if (!manageChrome && !options.noChrome && !options.cdpWsUrl) {
+    console.error(
+      `[Daemon] --cdp-host ${options.cdpHost} is not loopback — skipping managed Chrome ` +
+        "(it would launch locally and connect to the wrong browser)",
+    );
+  }
+
+  if (manageChrome) {
     const chrome = createChromeManager();
 
     // Ensure headless-shell binary is available (download if needed)

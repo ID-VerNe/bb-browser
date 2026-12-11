@@ -122,3 +122,11 @@ test("原型链上的键不会被当成 adapter 参数", () => {
   assert.equal(Object.hasOwn(args, "toString"), false);
   assert.deepEqual(args, { status: "x" });
 });
+
+test("--cdp-host 是 CLI 全局 flag，它的值不能被当成位置参数（#83）", () => {
+  // 回归：漏进 CLI_VALUE_FLAGS 时，`site xxx --cdp-host 10.0.0.5 FAIL`
+  // 会把 10.0.0.5 填给第一个位置参数。
+  assert.deepEqual(parseSiteArgs(["--cdp-host", "10.0.0.5", "FAIL"], { status: {} }), {
+    status: "FAIL",
+  });
+});

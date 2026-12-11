@@ -21,6 +21,42 @@ export interface CdpEndpoint {
   browserWebSocketUrl?: string;
 }
 
+/**
+ * Test seams for `discoverCdpPort()` (#83). Every field defaults to the real
+ * implementation; tests inject them to observe ordering without launching a
+ * browser. Exported because the fallback order itself is the contract.
+ */
+export interface DiscoverCdpOptions {
+  /** Explicit `--cdp-host`. Non-loopback disables every local fallback. */
+  host?: string;
+  /** Explicit `--port`. Still falls back locally when no host is given. */
+  port?: number;
+  /** Step 5 of the fallback chain; a stub proves it was never reached. */
+  launchBrowser?: () => Promise<CdpEndpoint | null>;
+  /** Sink for one-line warnings; tests capture it instead of stderr. */
+  warn?: (message: string) => void;
+}
+
+/**
+ * `--cdp-host` was given but nothing answered. Thrown instead of returning
+ * `null` because `null` means "keep falling back" to the caller — and falling
+ * back here would silently attach to a *different* (local) browser.
+ */
+export class CdpHostUnreachableError extends Error {
+  constructor(host: string, port: number) {
+    super(
+      `bb-browser: 连不上 --cdp-host 指定的 Chrome CDP：${host}:${port}\n\n` +
+      "已指定 --cdp-host 时不会退回本地浏览器 —— 那会静默控制错的浏览器。\n\n" +
+      "请检查：\n" +
+      `  1. 远端 Chrome 是否带 --remote-debugging-port=${port}（远程访问还需 --remote-debugging-address=0.0.0.0）\n` +
+      `  2. 端口是否可达：curl http://${host}:${port}/json/version\n` +
+      "  3. 防火墙/端口转发是否放行（WSL2 连 Windows 侧：netsh interface portproxy）\n\n" +
+      "要用本地浏览器，请去掉 --cdp-host。",
+    );
+    this.name = "CdpHostUnreachableError";
+  }
+}
+
 function execFileAsync(command: string, args: string[], timeout: number): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(command, args, { encoding: "utf8", timeout }, (error, stdout) => {
@@ -93,7 +129,7 @@ async function canConnect(host: string, port: number): Promise<boolean> {
   }
 }
 
-function isLocalHost(host: string): boolean {
+export function isLocalHost(host: string): boolean {
   return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
 }
 
@@ -321,7 +357,57 @@ export async function launchManagedBrowser(port: number = DEFAULT_CDP_PORT): Pro
   return null;
 }
 
-export async function discoverCdpPort(): Promise<CdpEndpoint | null> {
+/**
+ * `--cdp-host` given: probe that host and stop. Never falls through — see
+ * `CdpHostUnreachableError` for why "not reachable" must not mean "keep going".
+ */
+async function resolveExplicitHost(host: string, port: number | undefined): Promise<CdpEndpoint> {
+  const targetPort = Number.isInteger(port) && (port as number) > 0 ? (port as number) : DEFAULT_CDP_PORT;
+  if (await canConnect(host, targetPort)) {
+    return { host, port: targetPort };
+  }
+  // Only reachable for loopback hosts: a remote host has no local
+  // DevToolsActivePort file to read, and the probe rejects non-local hosts.
+  const viaActivePort = await tryDevToolsActivePort(host, targetPort);
+  if (viaActivePort) return viaActivePort;
+  throw new CdpHostUnreachableError(host, targetPort);
+}
+
+function readExplicitHost(): string | undefined {
+  const raw = getArgValue("--cdp-host")?.trim();
+  if (!raw) return undefined;
+  // `--cdp-host --port 9222` would otherwise take the next flag as a host name.
+  if (raw.startsWith("-")) {
+    throw new Error("--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）");
+  }
+  return raw;
+}
+
+export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise<CdpEndpoint | null> {
+  const launchBrowser = options.launchBrowser ?? launchManagedBrowser;
+  const warn = options.warn ?? ((message: string) => console.error(message));
+
+  // 优先级0: 命令行 --cdp-host —— 显式 host 是最硬的边界，命中即终局：
+  // 不再往下走任何本地回退（env / 托管端口文件 / 缓存 / OpenClaw / 拉起浏览器），
+  // 否则「远端连不上」会退化成「静默连上本机另一个 Chrome」。
+  // 也正因如此它排在 BB_BROWSER_CDP_URL 之前：显式 flag 被环境变量静默覆盖，
+  // 等于这条边界不存在。
+  const explicitHost = options.host ?? readExplicitHost();
+  const explicitPort = options.port ?? Number.parseInt(getArgValue("--port") ?? "", 10);
+  if (explicitHost) {
+    if (process.env.BB_BROWSER_CDP_URL) {
+      warn(
+        `bb-browser: 忽略 BB_BROWSER_CDP_URL —— 已指定 --cdp-host ${explicitHost}，显式参数优先。`,
+      );
+    }
+    if (!isLocalHost(explicitHost)) {
+      warn(
+        `bb-browser: --cdp-host ${explicitHost} 不是本机地址 —— 任何能访问该 host 的一方都能控制这个浏览器。`,
+      );
+    }
+    return resolveExplicitHost(explicitHost, explicitPort);
+  }
+
   // 优先级1: 环境变量 BB_BROWSER_CDP_URL（最快，零延迟）
   const envUrl = process.env.BB_BROWSER_CDP_URL;
   if (envUrl) {
@@ -341,8 +427,7 @@ export async function discoverCdpPort(): Promise<CdpEndpoint | null> {
     } catch {}
   }
 
-  // 优先级2: 命令行 --port
-  const explicitPort = Number.parseInt(getArgValue("--port") ?? "", 10);
+  // 优先级2: 命令行 --port（探不到就继续往下走 —— 与 --cdp-host 的硬失败不同）
   if (Number.isInteger(explicitPort) && explicitPort > 0 && await canConnect("127.0.0.1", explicitPort)) {
     return { host: "127.0.0.1", port: explicitPort };
   }
@@ -382,7 +467,7 @@ export async function discoverCdpPort(): Promise<CdpEndpoint | null> {
   }
 
   // 优先级5: 自动启动浏览器
-  const launched = await launchManagedBrowser();
+  const launched = await launchBrowser();
   if (launched) {
     return launched;
   }

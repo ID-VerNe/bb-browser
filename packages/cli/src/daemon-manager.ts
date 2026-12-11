@@ -21,7 +21,7 @@ import {
   isProcessAlive,
   httpJson,
 } from "@bb-browser/shared";
-import { discoverCdpPort } from "./cdp-discovery.js";
+import { discoverCdpPort, type CdpEndpoint } from "./cdp-discovery.js";
 
 // ---------------------------------------------------------------------------
 // Cached state
@@ -144,6 +144,28 @@ export interface ReusableDaemonStatus {
 }
 
 /**
+ * Whether the daemon in daemon.json is attached to a different CDP endpoint
+ * than the one discovery just picked — in which case reuse would drive the
+ * wrong browser and the daemon must be stopped and respawned.
+ *
+ * The host counts when the daemon recorded one: the same port on another
+ * machine is another browser, and switching `--cdp-host` must not silently
+ * keep the old daemon (#83). Daemons that predate `cdpHost` in daemon.json are
+ * left alone — restarting them over an absent field would be a regression.
+ */
+export function hasCdpEndpointMoved(
+  info: Pick<DaemonInfo, "cdpPort" | "cdpWsUrl" | "cdpHost"> | null,
+  cdp: CdpEndpoint,
+): boolean {
+  if (!info) return false;
+  return (
+    info.cdpPort !== cdp.port ||
+    info.cdpWsUrl !== cdp.browserWebSocketUrl ||
+    (info.cdpHost !== undefined && info.cdpHost !== cdp.host)
+  );
+}
+
+/**
  * A daemon that is temporarily disconnected but still reconnecting must not be
  * killed: its in-memory TabState.refs would be lost, and the next `fill @n`
  * would fail with "Unknown ref" until a new snapshot is taken.
@@ -255,8 +277,9 @@ export async function ensureDaemon(): Promise<void> {
     );
   }
 
-  // If existing daemon has wrong CDP endpoint, stop it and respawn
-  if (info && (info.cdpPort !== cdpInfo.port || info.cdpWsUrl !== cdpInfo.browserWebSocketUrl)) {
+  // If existing daemon has wrong CDP endpoint, stop it and respawn.
+  const cdpEndpointMoved = hasCdpEndpointMoved(info, cdpInfo);
+  if (cdpEndpointMoved) {
     await stopDaemon();
     info = null;
     // Fall through to spawn new daemon

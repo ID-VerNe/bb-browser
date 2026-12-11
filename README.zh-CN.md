@@ -224,6 +224,22 @@ bb-browser daemon --host 127.0.0.1    # 仅 IPv4（解决 macOS IPv6 问题）
 bb-browser daemon --host 0.0.0.0      # 监听所有网卡（用于 Tailscale / ZeroTier 跨机器访问）
 ```
 
+### 连接另一台机器上的 Chrome（WSL2 / 容器 / 远程）
+
+默认只找本机 `127.0.0.1` 上的 Chrome。要用别处的浏览器（典型场景：WSL2 里跑
+bb-browser，想用 Windows 侧已登录的 Chrome），显式指定 CDP host：
+
+```bash
+bb-browser --cdp-host 172.20.144.1 --port 9222 open https://example.com
+```
+
+- 显式 `--cdp-host` 优先于 `BB_BROWSER_CDP_URL`。
+- 指定了 `--cdp-host` 就连不上**硬失败**，不会退回本地浏览器 —— 否则会静默控制错的
+  那个浏览器；只给 `--port` 时仍保持旧的「探不到就回退」行为。
+- host 不是回环地址时会向 stderr 打一行警告：能访问那个 host 的一方都能控制这个浏览器。
+- Windows 侧 Chrome 需要 `--remote-debugging-port=9222 --remote-debugging-address=0.0.0.0`，
+  并在防火墙放行（WSL2 若不通，用 `netsh interface portproxy` 转发）。
+
 ### Hub 模式安全
 
 daemon 以 `--hub` 启动时，任何能访问到 Hub 的调用者都可以调用 `browser` clip。
