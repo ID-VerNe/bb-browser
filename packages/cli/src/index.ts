@@ -119,6 +119,7 @@ bb-browser - AI Agent 浏览器自动化工具
 选项：
   --json               以 JSON 格式输出
   --port <n>           指定 Chrome CDP 端口
+  --cdp-host <host>    指定 Chrome CDP host（默认 127.0.0.1；WSL2 连 Windows 侧 Chrome）
   --openclaw           优先复用 OpenClaw 浏览器实例
   --jq <expr>          对 JSON 输出应用 jq 过滤
   -i, --interactive    只输出可交互元素（snap 命令）
@@ -154,6 +155,7 @@ interface ParsedArgs {
     jq?: string;
     openclaw?: boolean;
     port?: number;
+    cdpHost?: string;
     since?: string;
     domain?: string;
     /** Boolean JS expression polled by `press` before sending the key. */
@@ -201,6 +203,14 @@ function parseArgs(argv: string[]): ParsedArgs {
       const nextIdx = args.indexOf(arg) + 1;
       if (nextIdx < args.length) {
         result.flags.port = parseInt(args[nextIdx], 10);
+      }
+    } else if (arg === "--cdp-host") {
+      // Consumed here only so the value does not become a positional argument
+      // for `site`; cdp-discovery re-reads it from argv and owns the semantics.
+      skipNext = true;
+      const nextIdx = args.indexOf(arg) + 1;
+      if (nextIdx < args.length) {
+        result.flags.cdpHost = args[nextIdx];
       }
     } else if (arg === "--help" || arg === "-h") {
       result.flags.help = true;

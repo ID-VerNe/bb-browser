@@ -231,6 +231,26 @@ bb-browser daemon --host 127.0.0.1    # IPv4 only (fix macOS IPv6 issues)
 bb-browser daemon --host 0.0.0.0      # listen on all interfaces (for Tailscale / ZeroTier remote access)
 ```
 
+### Connecting to Chrome on another machine (WSL2 / containers / remote)
+
+Only Chrome on the local `127.0.0.1` is discovered by default. To drive a
+browser elsewhere — typically Chrome on the Windows side while bb-browser runs
+inside WSL2 — pass the CDP host explicitly:
+
+```bash
+bb-browser --cdp-host 172.20.144.1 --port 9222 open https://example.com
+```
+
+- An explicit `--cdp-host` wins over `BB_BROWSER_CDP_URL`.
+- Unreachable `--cdp-host` is a hard failure; it never falls back to a local
+  browser (that would silently drive the wrong one). `--port` alone keeps the
+  old "probe, then fall back" behaviour.
+- A non-loopback host prints one warning to stderr: whoever can reach that host
+  can drive this browser.
+- The remote Chrome needs `--remote-debugging-port=9222
+  --remote-debugging-address=0.0.0.0` plus a firewall rule (on WSL2, forward
+  with `netsh interface portproxy` if the subnet is not routed).
+
 ### Hub mode security
 
 When the daemon runs with `--hub`, anyone who can reach the Hub can invoke the

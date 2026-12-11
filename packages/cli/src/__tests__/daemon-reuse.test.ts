@@ -63,6 +63,7 @@ type FakeDaemonInfo = {
   port: number;
   token: string;
   cdpPort?: number;
+  cdpHost?: string;
   cdpWsUrl?: string;
 };
 
@@ -173,6 +174,7 @@ before(async () => {
     port: daemonPort,
     token: "test-token",
     cdpPort,
+    cdpHost: "127.0.0.1",
   };
   writeFileSync(DAEMON_JSON, JSON.stringify(baseInfo));
 
@@ -365,5 +367,59 @@ describe("daemon protocol handshake (#38)", () => {
       setSuppressed(false);
     }
     assert.deepEqual(warnings, []);
+  });
+});
+
+/**
+ * #83: a daemon is reusable only if it points at the *same* CDP endpoint.
+ * Discovery can now be redirected with `--cdp-host`, so "same port" stopped
+ * being a sufficient identity test — the same 9222 on another machine is a
+ * different browser.
+ */
+describe("hasCdpEndpointMoved (#83)", () => {
+  it("keeps the daemon when the endpoint is identical", () => {
+    assert.equal(
+      manager.hasCdpEndpointMoved(
+        { cdpPort: 9222, cdpHost: "127.0.0.1" },
+        { host: "127.0.0.1", port: 9222 },
+      ),
+      false,
+    );
+  });
+
+  it("restarts when the CDP host changes but the port does not", () => {
+    assert.equal(
+      manager.hasCdpEndpointMoved(
+        { cdpPort: 9222, cdpHost: "127.0.0.1" },
+        { host: "172.20.144.1", port: 9222 },
+      ),
+      true,
+    );
+  });
+
+  it("restarts when the port or the browser websocket moves", () => {
+    assert.equal(
+      manager.hasCdpEndpointMoved({ cdpPort: 9222 }, { host: "127.0.0.1", port: 9333 }),
+      true,
+    );
+    assert.equal(
+      manager.hasCdpEndpointMoved(
+        { cdpPort: 9222, cdpWsUrl: "ws://127.0.0.1:9222/devtools/browser/old" },
+        { host: "127.0.0.1", port: 9222, browserWebSocketUrl: "ws://127.0.0.1:9222/devtools/browser/new" },
+      ),
+      true,
+    );
+  });
+
+  it("does not restart a daemon whose daemon.json predates cdpHost", () => {
+    // Compatibility: an absent field must not be read as "different host".
+    assert.equal(
+      manager.hasCdpEndpointMoved({ cdpPort: 9222 }, { host: "172.20.144.1", port: 9222 }),
+      false,
+    );
+  });
+
+  it("reports nothing to move when there is no daemon.json", () => {
+    assert.equal(manager.hasCdpEndpointMoved(null, { host: "127.0.0.1", port: 9222 }), false);
   });
 });

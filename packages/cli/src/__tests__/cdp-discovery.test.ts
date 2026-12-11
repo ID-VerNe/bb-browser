@@ -21,7 +21,7 @@ import { createServer as createHttpServer, type Server as HttpServer } from "nod
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { canUpgradeWebSocket, tryDevToolsActivePort } from "../cdp-discovery.js";
+import { canUpgradeWebSocket, CdpHostUnreachableError, discoverCdpPort, tryDevToolsActivePort } from "../cdp-discovery.js";
 
 // `ws` is not a dependency of this package; it is hoisted from the daemon, and
 // only used here as a stand-in for a Chrome DevTools endpoint.
@@ -133,5 +133,176 @@ describe("canUpgradeWebSocket", () => {
   it("reports false when nothing is listening", async () => {
     const port = await closedPort();
     assert.equal(await canUpgradeWebSocket(`ws://127.0.0.1:${port}${DEVTOOLS_PATH}`), false);
+  });
+});
+
+/**
+ * #83: `--cdp-host` is a hard boundary. Discovery must stop at the host the
+ * user named — falling through the local chain (`BB_BROWSER_CDP_URL`, managed
+ * port file, cache, OpenClaw, auto-launch) would silently attach to a
+ * *different* browser, which is worse than failing.
+ */
+describe("discoverCdpPort with an explicit --cdp-host (#83)", () => {
+  // TEST-NET-1: reserved for documentation, guaranteed not to be routable.
+  const UNROUTABLE_HOST = "192.0.2.1";
+
+  let cdpServer: HttpServer;
+  let livePort: number;
+  const savedEnvUrl = process.env.BB_BROWSER_CDP_URL;
+
+  before(async () => {
+    cdpServer = createHttpServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ Browser: "Chrome/130.0.0.0" }));
+    });
+    await new Promise<void>((resolve) => cdpServer.listen(0, "127.0.0.1", resolve));
+    livePort = (cdpServer.address() as { port: number }).port;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => cdpServer.close(() => resolve()));
+  });
+
+  beforeEach(() => {
+    delete process.env.BB_BROWSER_CDP_URL;
+  });
+
+  afterEach(() => {
+    if (savedEnvUrl === undefined) {
+      delete process.env.BB_BROWSER_CDP_URL;
+    } else {
+      process.env.BB_BROWSER_CDP_URL = savedEnvUrl;
+    }
+  });
+
+  it("returns the explicit endpoint without touching any local fallback", async () => {
+    let launched = 0;
+    const warnings: string[] = [];
+
+    const endpoint = await discoverCdpPort({
+      host: "127.0.0.1",
+      port: livePort,
+      launchBrowser: async () => {
+        launched++;
+        return { host: "127.0.0.1", port: 9222 };
+      },
+      warn: (message) => warnings.push(message),
+    });
+
+    assert.deepEqual(endpoint, { host: "127.0.0.1", port: livePort });
+    assert.equal(launched, 0);
+    assert.deepEqual(warnings, [], "a loopback host must not warn");
+  });
+
+  it("hard-fails instead of launching a local browser when the host is unreachable", async () => {
+    let launched = 0;
+
+    await assert.rejects(
+      discoverCdpPort({
+        host: UNROUTABLE_HOST,
+        port: await closedPort(),
+        launchBrowser: async () => {
+          launched++;
+          return { host: "127.0.0.1", port: 9222 };
+        },
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CdpHostUnreachableError, "must be the dedicated error type");
+        assert.match((error as Error).message, /192\.0\.2\.1/);
+        return true;
+      },
+    );
+
+    assert.equal(launched, 0, "an explicit host must never fall back to a local browser");
+  });
+
+  it("warns exactly once for a non-loopback host", async () => {
+    const warnings: string[] = [];
+
+    await assert.rejects(
+      discoverCdpPort({
+        host: UNROUTABLE_HOST,
+        port: await closedPort(),
+        warn: (message) => warnings.push(message),
+      }),
+    );
+
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /不是本机地址/);
+  });
+
+  it("lets --cdp-host win over BB_BROWSER_CDP_URL", async () => {
+    // A leftover env var must not silently redirect the run: the explicit flag
+    // is the whole point of the hard boundary above.
+    process.env.BB_BROWSER_CDP_URL = "http://127.0.0.1:1";
+    const warnings: string[] = [];
+
+    const endpoint = await discoverCdpPort({
+      host: "127.0.0.1",
+      port: livePort,
+      warn: (message) => warnings.push(message),
+    });
+
+    assert.deepEqual(endpoint, { host: "127.0.0.1", port: livePort });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /BB_BROWSER_CDP_URL/);
+  });
+
+  it("keeps the old fallback behaviour when only --port is given", async () => {
+    // The contrast that matters: without a host, "nothing listening" still
+    // means "keep looking", never an error.
+    await assert.doesNotReject(
+      discoverCdpPort({ port: await closedPort(), launchBrowser: async () => null }),
+    );
+  });
+});
+
+/**
+ * Both argv spellings must be recognised. An unparsed `--cdp-host=...` is the
+ * dangerous case: discovery would fall through to a local browser and drive it
+ * as if it were the remote one.
+ */
+describe("--cdp-host argv forms (#83)", () => {
+  const savedArgv = process.argv.slice();
+
+  afterEach(() => {
+    process.argv = savedArgv.slice();
+  });
+
+  it("recognises the --cdp-host=<host> inline form", async () => {
+    let launched = 0;
+    process.argv = [...savedArgv, "--cdp-host=192.0.2.1", "--port", "9222"];
+
+    await assert.rejects(
+      discoverCdpPort({
+        launchBrowser: async () => {
+          launched++;
+          return { host: "127.0.0.1", port: 9222 };
+        },
+      }),
+      (error: unknown) => error instanceof CdpHostUnreachableError,
+    );
+    assert.equal(launched, 0);
+  });
+
+  it("rejects a flag with no value instead of treating it as absent", async () => {
+    let launched = 0;
+    process.argv = [...savedArgv, "--cdp-host"];
+
+    await assert.rejects(
+      discoverCdpPort({
+        launchBrowser: async () => {
+          launched++;
+          return { host: "127.0.0.1", port: 9222 };
+        },
+      }),
+      /缺少 host 值/,
+    );
+    assert.equal(launched, 0);
+  });
+
+  it("rejects a flag whose value is the next flag", async () => {
+    process.argv = [...savedArgv, "--cdp-host", "--port", "9222"];
+    await assert.rejects(discoverCdpPort({ launchBrowser: async () => null }), /缺少 host 值/);
   });
 });
