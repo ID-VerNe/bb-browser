@@ -297,32 +297,38 @@ async function discoverCdpPort(host: string, port: number, browserWebSocketUrl?:
     return activePortEndpoint;
   }
 
-  // Try reading managed browser port file
-  const managedPortFile = path.join(DAEMON_DIR, "browser", "cdp-port");
-  try {
-    const rawPort = readFileSync(managedPortFile, "utf8").trim();
-    const managedPort = parseInt(rawPort, 10);
-    if (Number.isInteger(managedPort) && managedPort > 0) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 2000);
+  // Try reading managed browser port file. Only meaningful for a local host: a
+  // non-loopback `--cdp-host` is an explicit "use that machine's browser", and
+  // rescuing it with a 127.0.0.1 browser here would attach to the wrong machine
+  // (#83). The CLI normally refuses before spawning us, but a remote that goes
+  // away between the CLI probe and this probe must not end up here either.
+  if (isLocalHost(host)) {
+    const managedPortFile = path.join(DAEMON_DIR, "browser", "cdp-port");
+    try {
+      const rawPort = readFileSync(managedPortFile, "utf8").trim();
+      const managedPort = parseInt(rawPort, 10);
+      if (Number.isInteger(managedPort) && managedPort > 0) {
         try {
-          const response = await fetch(`http://127.0.0.1:${managedPort}/json/version`, {
-            signal: controller.signal,
-          });
-          if (response.ok) {
-            return { host: "127.0.0.1", port: managedPort };
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 2000);
+          try {
+            const response = await fetch(`http://127.0.0.1:${managedPort}/json/version`, {
+              signal: controller.signal,
+            });
+            if (response.ok) {
+              return { host: "127.0.0.1", port: managedPort };
+            }
+          } finally {
+            clearTimeout(timer);
           }
-        } finally {
-          clearTimeout(timer);
+        } catch {}
+        const managedActivePortEndpoint = tryDevToolsActivePort("127.0.0.1", managedPort);
+        if (managedActivePortEndpoint) {
+          return managedActivePortEndpoint;
         }
-      } catch {}
-      const managedActivePortEndpoint = tryDevToolsActivePort("127.0.0.1", managedPort);
-      if (managedActivePortEndpoint) {
-        return managedActivePortEndpoint;
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   throw new Error(
     `Cannot connect to Chrome CDP at ${host}:${port}. ` +

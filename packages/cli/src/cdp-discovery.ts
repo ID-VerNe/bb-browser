@@ -373,12 +373,22 @@ async function resolveExplicitHost(host: string, port: number | undefined): Prom
   throw new CdpHostUnreachableError(host, targetPort);
 }
 
+const MISSING_CDP_HOST = "--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）";
+
+/**
+ * Reads `--cdp-host` in both spellings. The `=` form matters more than it looks:
+ * an unparsed `--cdp-host=10.0.0.9` would fall through to the local fallback
+ * chain and silently drive the wrong browser — exactly the failure this flag
+ * exists to prevent. A flag with no value is an error, never "absent".
+ */
 function readExplicitHost(): string | undefined {
-  const raw = getArgValue("--cdp-host")?.trim();
-  if (!raw) return undefined;
-  // `--cdp-host --port 9222` would otherwise take the next flag as a host name.
-  if (raw.startsWith("-")) {
-    throw new Error("--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）");
+  const inlineArg = process.argv.find((arg) => arg.startsWith("--cdp-host="));
+  const flagIndex = process.argv.indexOf("--cdp-host");
+  if (!inlineArg && flagIndex < 0) return undefined;
+
+  const raw = (inlineArg ? inlineArg.slice("--cdp-host=".length) : process.argv[flagIndex + 1])?.trim();
+  if (!raw || raw.startsWith("-")) {
+    throw new Error(MISSING_CDP_HOST);
   }
   return raw;
 }

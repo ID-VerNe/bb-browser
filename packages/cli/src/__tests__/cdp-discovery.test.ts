@@ -114,7 +114,8 @@ describe("tryDevToolsActivePort liveness (#33)", () => {
   });
 });
 
-describe("canUpgradeWebSocket", () => {  it("reports false for an HTTP server that answers 404 instead of 101", async () => {
+describe("canUpgradeWebSocket", () => {
+  it("reports false for an HTTP server that answers 404 instead of 101", async () => {
     const server: HttpServer = createHttpServer((_req, res) => {
       res.statusCode = 404;
       res.end("nope");
@@ -253,5 +254,55 @@ describe("discoverCdpPort with an explicit --cdp-host (#83)", () => {
     await assert.doesNotReject(
       discoverCdpPort({ port: await closedPort(), launchBrowser: async () => null }),
     );
+  });
+});
+
+/**
+ * Both argv spellings must be recognised. An unparsed `--cdp-host=...` is the
+ * dangerous case: discovery would fall through to a local browser and drive it
+ * as if it were the remote one.
+ */
+describe("--cdp-host argv forms (#83)", () => {
+  const savedArgv = process.argv.slice();
+
+  afterEach(() => {
+    process.argv = savedArgv.slice();
+  });
+
+  it("recognises the --cdp-host=<host> inline form", async () => {
+    let launched = 0;
+    process.argv = [...savedArgv, "--cdp-host=192.0.2.1", "--port", "9222"];
+
+    await assert.rejects(
+      discoverCdpPort({
+        launchBrowser: async () => {
+          launched++;
+          return { host: "127.0.0.1", port: 9222 };
+        },
+      }),
+      (error: unknown) => error instanceof CdpHostUnreachableError,
+    );
+    assert.equal(launched, 0);
+  });
+
+  it("rejects a flag with no value instead of treating it as absent", async () => {
+    let launched = 0;
+    process.argv = [...savedArgv, "--cdp-host"];
+
+    await assert.rejects(
+      discoverCdpPort({
+        launchBrowser: async () => {
+          launched++;
+          return { host: "127.0.0.1", port: 9222 };
+        },
+      }),
+      /缺少 host 值/,
+    );
+    assert.equal(launched, 0);
+  });
+
+  it("rejects a flag whose value is the next flag", async () => {
+    process.argv = [...savedArgv, "--cdp-host", "--port", "9222"];
+    await assert.rejects(discoverCdpPort({ launchBrowser: async () => null }), /缺少 host 值/);
   });
 });
