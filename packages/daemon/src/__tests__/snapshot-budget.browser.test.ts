@@ -27,6 +27,7 @@ import path from "node:path";
 import { CdpConnection } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 import { dispatchRequest } from "../command-dispatch.js";
+import { readyBudget, waitForReady } from "./helpers/browser-ready.js";
 
 const CHROME = (() => {
   const fromEnv = process.env.BB_BROWSER_CHROME;
@@ -165,16 +166,22 @@ describe("snapshot budget (#79 / upstream #182)", { skip: CHROME ? false : "no C
     // and readyState can read "complete" on about:blank before navigation even
     // starts. Count the fixture's <a> elements so we know the right page parsed.
     const expectedAnchors = route === "/big" ? N : 2;
-    const readyDeadline = Date.now() + 10_000;
-    for (;;) {
-      const probe = await dispatchRequest(cdp, {
-        method: "eval", tab, script: `document.querySelectorAll('main > a').length`,
-      } as never, { source: "cli" });
-      const count = Number((probe.result as { result?: unknown } | undefined)?.result);
-      if (count >= expectedAnchors) break;
-      assert.ok(Date.now() < readyDeadline, `page never parsed (saw ${count}/${expectedAnchors} anchors)`);
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    // Stage-aware poll (#96): a cold Chrome start used to surface as
+    // "page never parsed", indistinguishable from a real parse regression.
+    await waitForReady({
+      stage: "page parse",
+      label: "the page to parse",
+      timeoutMs: readyBudget(20_000, "BB_PAGE_READY_TIMEOUT_MS"),
+      probe: async () => {
+        const probe = await dispatchRequest(cdp, {
+          method: "eval", tab, script: `document.querySelectorAll('main > a').length`,
+        } as never, { source: "cli" });
+        const count = Number((probe.result as { result?: unknown } | undefined)?.result);
+        return count >= expectedAnchors
+          ? { ok: true as const, value: count }
+          : { ok: false as const, detail: `saw ${count}/${expectedAnchors} anchors` };
+      },
+    });
     const expression = `(() => {
       ${BUILD_SCRIPT}
       const fn = globalThis.buildDomTree ?? window.buildDomTree;
