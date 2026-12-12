@@ -501,9 +501,6 @@ describe("daemon protocol handshake (#38)", () => {
     shutdownCalls = 0;
 
     const holder = net.createServer();
-    // `net.Server.close()` waits for open connections, and the CLI's
-    // `isDaemonAnswered()` probe is exactly such a connection: it gives up after
-    // 1.5 s but the socket stays until we destroy it, so the case would hang.
     const probes = new Set<net.Socket>();
     holder.on("connection", (socket) => {
       probes.add(socket);

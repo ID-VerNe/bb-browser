@@ -97,8 +97,8 @@ function spawnDaemon(port: number, cdpPort: number): ChildProcess {
  */
 const STARTUP_TIMEOUT_MS = 30_000;
 
-async function waitForDaemonJson(timeoutMs = STARTUP_TIMEOUT_MS): Promise<Record<string, unknown>> {
-  const deadline = Date.now() + timeoutMs;
+async function waitForDaemonJson(): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + STARTUP_TIMEOUT_MS;
   while (Date.now() < deadline) {
     try {
       const raw = await readFile(DAEMON_JSON, "utf8");
@@ -202,7 +202,10 @@ describe("daemon lifecycle (no Chrome needed)", () => {
     // two independent 30 s limits would let a broken daemon stall for a minute.
     const status = await waitForStatus(
       info.host as string, info.port as number, info.token as string,
-      Math.max(1000, STARTUP_TIMEOUT_MS - (Date.now() - startedAt)),
+      // Floor of 5 s: a heavy machine can spend nearly the whole budget on
+      // registration, and one second for /status would report a slow daemon as
+      // a dead one.
+      Math.max(5000, STARTUP_TIMEOUT_MS - (Date.now() - startedAt)),
     );
 
     assert.equal(status.running, true);
