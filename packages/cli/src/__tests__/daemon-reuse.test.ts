@@ -8,10 +8,11 @@
  * checks, stopDaemon and the respawn poll) is exercised.
  */
 
-import { before, beforeEach, after, describe, it } from "node:test";
+import { before, beforeEach, afterEach, after, describe, it } from "node:test";
+import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -76,9 +77,16 @@ let baseInfo: FakeDaemonInfo;
 // Filled in `before()`: @bb-browser/shared freezes DAEMON_JSON at import time,
 // so it must not be imported until BB_BROWSER_HOME has been redirected.
 let protocolVersion = 0;
+// The default port the CLI probes before spawning; filled in `before()` for the
+// same import-order reason as DAEMON_JSON.
+let defaultPort = 0;
 let setSuppressed: (value: boolean) => void = () => {};
 let statusResponse: Record<string, unknown> = { running: true };
 let shutdownCalls = 0;
+// Never reset by a case: `afterEach` needs to know whether *this* case took the
+// stop-and-respawn path, and several cases zero `shutdownCalls` themselves.
+let shutdownsTotal = 0;
+let shutdownsAtCaseStart = 0;
 let statusCalls = 0;
 let respawnSimulated = false;
 
@@ -89,7 +97,19 @@ function listen(server: http.Server): Promise<number> {
   });
 }
 
-function close(server: http.Server | null): Promise<void> {
+/**
+ * Bind `server` to a specific port. Returns false when the port is already
+ * taken, so a case that needs to *be* the occupant can tell "I own it" from
+ * "someone already did" instead of failing with EADDRINUSE.
+ */
+function listenOn(server: net.Server, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    server.once("error", () => resolve(false));
+    server.listen(port, "127.0.0.1", () => resolve(true));
+  });
+}
+
+function close(server: net.Server | null): Promise<void> {
   return new Promise((resolve) => {
     if (!server) return resolve();
     server.close(() => resolve());
@@ -112,6 +132,7 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
 
   if (req.method === "POST" && req.url === "/shutdown") {
     shutdownCalls++;
+    shutdownsTotal++;
     // A real daemon removes daemon.json when it stops, and the replacement
     // writes it again. Recreate it only after the CLI has had its look: its
     // "is daemon.json gone?" check runs in the tick right after this reply
@@ -140,7 +161,9 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
 }
 
 before(async () => {
-  protocolVersion = (await import("@bb-browser/shared")).PROTOCOL_VERSION;
+  const shared = await import("@bb-browser/shared");
+  protocolVersion = shared.PROTOCOL_VERSION;
+  defaultPort = shared.DAEMON_PORT;
   setSuppressed = (await import("../daemon-manager.js")).setProtocolWarningSuppressed;
   // DAEMON_JSON is frozen on DAEMON_DIR now, so the CLI keeps using the
   // fixture while any spawned daemon inherits CHILD_HOME and stays away from it.
@@ -183,13 +206,75 @@ before(async () => {
 
 // Every case here is allowed to leave a real daemon behind: the respawn cases
 // spawn one that connects to the fake CDP and stays healthy. It binds the
-// default port 19824, so the *next* case's ensureDaemon() would see a foreign
-// daemon and refuse ("another bb-browser daemon is already listening"). Clear it
-// per case instead of only in after().
+// default port, so the *next* case's ensureDaemon() would see a foreign daemon
+// and refuse ("another bb-browser daemon is already listening"). The reliable
+// cleanup is `afterEach`, which knows a spawn happened and waits for the child
+// to register; the kill here is the cheap first pass for anything left over.
 beforeEach(() => {
+  shutdownsAtCaseStart = shutdownsTotal;
   stopChildDaemon();
   try { rmSync(path.join(CHILD_HOME, "daemon.json"), { force: true }); } catch {}
 });
+
+// Only the stop-and-respawn cases spawn a real daemon; waiting for it in the
+// other cases would cost seconds per run for nothing.
+afterEach(async () => {
+  if (shutdownsTotal > shutdownsAtCaseStart) await reapSpawnedChild();
+});
+
+/** How long a respawn case may take to register; it is a boot, not a request. */
+const REAP_TIMEOUT_MS = 5000;
+
+/**
+ * Wait for the daemon a respawn case spawned, then kill it.
+ *
+ * `ensureDaemon()` reports success as soon as the *fixture* answers /status,
+ * while the real child starts listening and only then writes
+ * `CHILD_HOME/daemon.json` — so reading that file in `beforeEach` usually
+ * misses it (measured: 1 case in 19 saw it). The leftover then meets the next
+ * case as the occupant of the default port, and the branch it takes depends on
+ * the moment it is probed: `findPortOccupant()` prints the "port … is in use"
+ * notice while the child does not answer /status yet (still starting, already
+ * killed, or the 1.5 s probe timed out), and `isDaemonAnswered()` makes
+ * `ensureDaemon()` refuse with "another bb-browser daemon is already
+ * listening" once it does. Both variants are the same leftover, and waiting
+ * for the registration removes both (#87).
+ */
+async function reapSpawnedChild(): Promise<void> {
+  const childJson = path.join(CHILD_HOME, "daemon.json");
+  const deadline = Date.now() + REAP_TIMEOUT_MS;
+  let pid = 0;
+  while (Date.now() < deadline) {
+    try {
+      const info = JSON.parse(readFileSync(childJson, "utf8")) as { pid?: number };
+      if (typeof info.pid === "number" && info.pid > 0 && info.pid !== process.pid) {
+        pid = info.pid;
+        break;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (pid > 0) {
+    try { process.kill(pid, "SIGKILL"); } catch {}
+    // The socket is released when the process is gone, not when the signal is
+    // sent, and the next case probes the port immediately.
+    const gone = Date.now() + 2000;
+    while (Date.now() < gone && isPidAlive(pid)) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  try { rmSync(childJson, { force: true }); } catch {}
+}
+
+/** `ESRCH` means gone; any other error (EPERM included) still means alive. */
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
 
 after(async () => {
   await close(fakeDaemon);
@@ -299,74 +384,163 @@ describe("ensureDaemon reuses a reconnecting daemon", () => {
 });
 
 describe("daemon protocol handshake (#38)", () => {
-  async function ensureWithCapturedWarnings(): Promise<string[]> {
-    const warnings: string[] = [];
+  /**
+   * The single line the spawn path is allowed to write that is not this
+   * suite's subject: `ensureDaemon()` reports a busy default port before
+   * spawning (`daemon-manager.ts`). Everything else has to stay silent, so the
+   * split below is a blacklist of known noise rather than a whitelist of
+   * expected warnings — `--json` is the only case guarding
+   * `setProtocolWarningSuppressed`, and it must keep failing on *any* stray
+   * stderr line, not just on a differently-worded one (#87 review).
+   */
+  const PORT_NOTICE = "bb-browser: port ";
+
+  type CapturedStderr = {
+    /** Everything `ensureDaemon()` wrote to stderr. */
+    all: string[];
+    /** `all` minus the busy-port notice; the respawn cases assert on this. */
+    beyondPortNotice: string[];
+  };
+
+  /**
+   * Run `ensureDaemon()` and capture its stderr.
+   *
+   * Cases that never respawn assert `all` is empty: any new line is a
+   * regression. The respawn cases assert `beyondPortNotice` instead, because a
+   * leftover child from an earlier case can make the spawn path announce the
+   * port it found taken — unrelated to the handshake (#87).
+   */
+  async function ensureWithCapturedStderr(t: TestContext): Promise<CapturedStderr> {
+    const written: string[] = [];
     const original = console.error;
-    console.error = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+    console.error = (...args: unknown[]) => { written.push(args.map(String).join(" ")); };
     try {
       await manager.ensureDaemon();
     } finally {
       console.error = original;
     }
-    return warnings;
+    const beyondPortNotice = written.filter((line) => !line.startsWith(PORT_NOTICE));
+    for (const line of written) {
+      if (line.startsWith(PORT_NOTICE)) t.diagnostic(`unrelated stderr: ${line}`);
+    }
+    return { all: written, beyondPortNotice };
   }
 
-  it("still reuses an old-protocol daemon, but tells the user how to restart it", async () => {
+  it("still reuses an old-protocol daemon, but tells the user how to restart it", async (t) => {
     statusResponse = { running: true, protocolVersion: 0, cdpConnected: true };
     respawnSimulated = false;
     shutdownCalls = 0;
     statusCalls = 0;
 
-    const warnings = await ensureWithCapturedWarnings();
+    const { all } = await ensureWithCapturedStderr(t);
 
     assert.equal(shutdownCalls, 0, "a mismatched daemon must not be killed mid-command");
     assert.deepEqual(readInfo(), baseInfo, "daemon.json must be left untouched");
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /协议版本不匹配/);
-    assert.match(warnings[0], /bb-browser daemon stop/);
+    assert.equal(all.length, 1, "reuse must write the handshake warning and nothing else");
+    assert.match(all[0], /协议版本不匹配/);
+    assert.match(all[0], /bb-browser daemon stop/);
   });
 
-  it("does not repeat the warning on a warm status re-check", async () => {
+  it("does not repeat the warning on a warm status re-check", async (t) => {
     statusResponse = { running: true, protocolVersion: 0, cdpConnected: true };
-    const warnings = await ensureWithCapturedWarnings();
-    assert.deepEqual(warnings, []);
+    const { all } = await ensureWithCapturedStderr(t);
+    assert.deepEqual(all, []);
   });
 
-  it("flags a daemon that predates the handshake as stale", async () => {
+  it("flags a daemon that predates the handshake as stale", async (t) => {
     statusResponse = { running: true, cdpConnected: true };
-    const warnings = await ensureWithCapturedWarnings();
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /旧版本（未上报）/);
+    const { all } = await ensureWithCapturedStderr(t);
+    assert.equal(all.length, 1, "reuse must write the handshake warning and nothing else");
+    assert.match(all[0], /旧版本（未上报）/);
   });
 
-  it("stays silent on a matching protocol", async () => {
+  it("stays silent on a matching protocol", async (t) => {
     statusResponse = { running: true, protocolVersion: protocolVersion, cdpConnected: true };
-    const warnings = await ensureWithCapturedWarnings();
-    assert.deepEqual(warnings, []);
+    const { all } = await ensureWithCapturedStderr(t);
+    assert.deepEqual(all, []);
   });
 
-  it("does not warn about a daemon it is about to stop", async () => {
+  it("does not warn about a daemon it is about to stop", async (t) => {
     statusResponse = { running: true, protocolVersion: 8, cdpConnected: false };
     respawnSimulated = false;
     shutdownCalls = 0;
 
-    const warnings = await ensureWithCapturedWarnings();
+    const { beyondPortNotice } = await ensureWithCapturedStderr(t);
 
     assert.equal(shutdownCalls, 1);
-    assert.deepEqual(warnings, [], "the old daemon is being replaced, not reused");
+    assert.deepEqual(beyondPortNotice, [], "the old daemon is being replaced, not reused");
   });
 
-  it("stays silent under --json even for a stale daemon", async () => {
+  it("stays silent under --json even for a stale daemon", async (t) => {
     statusResponse = { running: true, protocolVersion: 7, cdpConnected: true };
     respawnSimulated = false;
     setSuppressed(true);
-    let warnings: string[];
+    let all: string[];
     try {
-      warnings = await ensureWithCapturedWarnings();
+      ({ all } = await ensureWithCapturedStderr(t));
     } finally {
       setSuppressed(false);
     }
-    assert.deepEqual(warnings, []);
+    // The only case that guards `--json` keeping stderr clean, so it asserts on
+    // everything rather than on the warnings alone.
+    assert.deepEqual(all, []);
+  });
+
+  /**
+   * #87 in one case. A socket that does not speak HTTP holds the default port,
+   * so `findPortOccupant()` reports it and `ensureDaemon()` prints the "port is
+   * in use" notice before spawning. That notice is not a protocol mismatch:
+   * reproducing the busy port here keeps the regression deterministic instead
+   * of waiting for a leftover daemon to win the race on CI. (The replacement
+   * daemon then has to pick another port; `port-selection` covers that, this
+   * case does not assert it.)
+   */
+  it("does not read a busy-port notice as a protocol warning", async (t) => {
+    statusResponse = { running: true, protocolVersion: 8, cdpConnected: false };
+    respawnSimulated = false;
+    shutdownCalls = 0;
+
+    const holder = net.createServer();
+    const probes = new Set<net.Socket>();
+    holder.on("connection", (socket) => {
+      probes.add(socket);
+      socket.on("close", () => probes.delete(socket));
+    });
+    const holding = await listenOn(holder, defaultPort);
+    if (!holding) {
+      // Losing the port to a daemon is not "skip": every respawn case would be
+      // refused before spawning, so the suite cannot run in this environment at
+      // all. Say that instead of quietly dropping the strongest assertion.
+      if (await manager.isDaemonAnswered("127.0.0.1", defaultPort)) {
+        assert.fail(
+          `a bb-browser daemon owns port ${defaultPort}; stop it before running this suite`,
+        );
+      }
+      t.diagnostic(`port ${defaultPort} is held by another process; the notice may or may not appear`);
+    }
+
+    let captured: CapturedStderr;
+    try {
+      captured = await ensureWithCapturedStderr(t);
+    } finally {
+      if (holding) {
+        // `net.Server.close()` waits for open connections, and the CLI's
+        // `isDaemonAnswered()` probe is one: it gives up after 1.5 s but the
+        // socket stays until destroyed, so closing first would hang the case.
+        for (const socket of probes) socket.destroy();
+        await close(holder);
+      }
+    }
+
+    assert.equal(shutdownCalls, 1, "the stale daemon is still replaced");
+    assert.deepEqual(captured.beyondPortNotice, [], "a busy port is not a protocol mismatch");
+    if (holding) {
+      const notice = `port ${defaultPort} is in use`;
+      assert.ok(
+        captured.all.some((line) => line.includes(notice)),
+        `expected "${notice}" in the captured stderr, got:\n${captured.all.join("\n") || "(nothing)"}`,
+      );
+    }
   });
 });
 

@@ -85,8 +85,20 @@ function spawnDaemon(port: number, cdpPort: number): ChildProcess {
   );
 }
 
-async function waitForDaemonJson(timeoutMs = 8000): Promise<Record<string, unknown>> {
-  const deadline = Date.now() + timeoutMs;
+/**
+ * Startup budget for a real daemon child.
+ *
+ * It used to be 8 s, which is enough when this file runs alone but not when the
+ * package's 20+ test files share the machine: `tsx --test src/__tests__/*.test.ts`
+ * spawns one child per file, and the recorded failure waited 8733 ms — 733 ms
+ * over budget (#87, reproduced on the baseline commit `b962513` too). 30 s still
+ * fails loudly — the message names the missing artefact — so the extra budget
+ * only costs wall time when the daemon is genuinely broken.
+ */
+const STARTUP_TIMEOUT_MS = 30_000;
+
+async function waitForDaemonJson(): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + STARTUP_TIMEOUT_MS;
   while (Date.now() < deadline) {
     try {
       const raw = await readFile(DAEMON_JSON, "utf8");
@@ -99,7 +111,7 @@ async function waitForDaemonJson(timeoutMs = 8000): Promise<Record<string, unkno
 }
 
 async function waitForStatus(
-  host: string, port: number, token: string, timeoutMs = 8000,
+  host: string, port: number, token: string, timeoutMs = STARTUP_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -184,9 +196,16 @@ describe("daemon lifecycle (no Chrome needed)", () => {
     fakeCdp = await startFakeCdp(cdpPort);
     daemon = spawnDaemon(daemonPort, cdpPort);
 
+    const startedAt = Date.now();
     const info = await waitForDaemonJson();
+    // Both waits share one budget: the case is about "the daemon came up", and
+    // two independent 30 s limits would let a broken daemon stall for a minute.
     const status = await waitForStatus(
       info.host as string, info.port as number, info.token as string,
+      // Floor of 5 s: a heavy machine can spend nearly the whole budget on
+      // registration, and one second for /status would report a slow daemon as
+      // a dead one.
+      Math.max(5000, STARTUP_TIMEOUT_MS - (Date.now() - startedAt)),
     );
 
     assert.equal(status.running, true);
