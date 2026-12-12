@@ -51,6 +51,7 @@ import path from "node:path";
 import { CdpConnection } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 import { dispatchRequest } from "../command-dispatch.js";
+import { readyBudget, waitForReady } from "./helpers/browser-ready.js";
 
 /**
  * `top` holds a shadow tree, a same-origin frame, a frame with a shadow root
@@ -458,18 +459,25 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
 
     // Custom elements upgrade after the load event, so wait for the fixture's
     // script to have run before snapshotting: an early snap sees an empty body.
-    const deadline = Date.now() + 5000;
-    for (;;) {
-      const probe = await dispatchRequest(cdp, {
-        method: "eval",
-        tab,
-        script: READY_PROBE,
-      } as never, { source: "cli" });
-      const value = (probe.result as { result?: unknown } | undefined)?.result;
-      if (value === "ready") break;
-      assert.ok(Date.now() < deadline, "fixture script never ran");
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+    // The poll is stage-aware and configurable (#96): on a CI cold start this
+    // deadline used to fail with "fixture script never ran", which read the
+    // same as a traversal regression.
+    await waitForReady({
+      stage: "fixture script",
+      label: "the fixture script to run",
+      timeoutMs: readyBudget(20_000, "BB_FIXTURE_READY_TIMEOUT_MS"),
+      probe: async () => {
+        const probe = await dispatchRequest(cdp, {
+          method: "eval",
+          tab,
+          script: READY_PROBE,
+        } as never, { source: "cli" });
+        const value = (probe.result as { result?: unknown } | undefined)?.result;
+        return value === "ready"
+          ? { ok: true as const, value }
+          : { ok: false as const, detail: `ready probe returned ${JSON.stringify(value ?? null)}` };
+      },
+    });
 
     const snapshot = await dispatchRequest(cdp, { method: "snap", tab, interactive: true } as never, {
       source: "cli",
