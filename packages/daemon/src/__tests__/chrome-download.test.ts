@@ -1,0 +1,114 @@
+/**
+ * `downloadAndExtractChrome()` end to end, with the network stubbed out (#88).
+ *
+ * The parts that only break on the real thing — a nested `chrome-win64/`
+ * directory, `pickChromeBinary()` finding `chrome.exe`, the rename into
+ * `browser/chrome-win64/`, the version file — are invisible to unit tests of
+ * `extractZip()` alone. This drives the whole install against a zip built here,
+ * so it runs on any host and needs no 192 MB download.
+ */
+
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { strToU8, zipSync } from "fflate";
+
+// `BROWSER_DIR` is a module constant, so the home has to be in place *before*
+// chrome.ts loads — hence the dynamic import below rather than a static one.
+const home = mkdtempSync(path.join(os.tmpdir(), "bb-chrome-download-"));
+process.env.BB_BROWSER_HOME = home;
+
+const { downloadAndExtractChrome } = await import("../chrome.js");
+
+const browserDir = path.join(home, "browser");
+const targetDir = path.join(browserDir, "chrome-win64");
+
+/** Serve `body` for every fetch, the way a successful CDN response looks. */
+async function withStubbedFetch<T>(body: Uint8Array, run: () => Promise<T>): Promise<T> {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(body)) as typeof fetch;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+describe("downloadAndExtractChrome", () => {
+  before(() => {
+    rmSync(browserDir, { recursive: true, force: true });
+  });
+
+  after(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("downloads, extracts and lands the win64 binary where chromePath expects it", async () => {
+    const zip = zipSync({
+      "chrome-win64/chrome.exe": strToU8("MZ fake binary"),
+      "chrome-win64/chrome.dll": strToU8("dll"),
+      "chrome-win64/locales/en-US.pak": strToU8("locale payload"),
+    });
+
+    const binary = await withStubbedFetch(zip, () => downloadAndExtractChrome("win64"));
+
+    // The path the rest of the daemon looks for — not just "a file exists".
+    assert.equal(binary, path.join(targetDir, "chrome.exe"));
+    assert.equal(readFileSync(binary, "utf8"), "MZ fake binary");
+    // The rename moved the whole sibling tree, not only the binary.
+    assert.equal(
+      readFileSync(path.join(targetDir, "locales", "en-US.pak"), "utf8"),
+      "locale payload",
+    );
+    assert.equal(readFileSync(path.join(browserDir, "version"), "utf8").trim(), "149.0.7827.22");
+    // Neither the zip nor the scratch dir survive a successful install.
+    assert.equal(existsSync(targetDir + ".zip"), false);
+    assert.equal(existsSync(targetDir + ".extract"), false);
+  });
+
+  it("fails loudly and leaves no half-installed tree when the zip has no binary", async () => {
+    rmSync(targetDir, { recursive: true, force: true });
+    rmSync(path.join(browserDir, "version"), { force: true });
+    const zip = zipSync({ "chrome-win64/chrome.dll": strToU8("dll") });
+
+    await assert.rejects(
+      withStubbedFetch(zip, () => downloadAndExtractChrome("win64")),
+      /Chrome binary not found/,
+    );
+
+    // A half-installed directory would make `ensureBinary()` report success on
+    // every later run, so the failure path must clean up.
+    assert.equal(existsSync(targetDir), false);
+    assert.equal(existsSync(path.join(browserDir, "version")), false);
+  });
+
+  it("reports a download failure instead of hanging when every source is down", async () => {
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error("offline");
+    }) as typeof fetch;
+    try {
+      await assert.rejects(downloadAndExtractChrome("win64"), /Failed to download Chrome/);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it("surfaces the extractor's message, naming the zip", async () => {
+    // A truncated download is not a zip at all. `Unzip` scans for local file
+    // headers rather than the central directory, so without the no-entries
+    // guard this would quietly extract nothing and blame the binary.
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(strToU8("not a zip at all"))) as typeof fetch;
+    try {
+      await assert.rejects(
+        downloadAndExtractChrome("win64"),
+        /Failed to extract chrome-win64\.zip: no zip entries found/,
+      );
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});

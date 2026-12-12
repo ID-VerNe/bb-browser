@@ -19,7 +19,7 @@
  *         chrome | chrome.exe | Google Chrome for Testing   # the binary
  */
 
-import { spawn, execSync, type ChildProcess } from "node:child_process";
+import { spawn, execSync, execFileSync, type ChildProcess } from "node:child_process";
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, chmodSync, renameSync, readdirSync, statSync,
   openSync, readSync, closeSync, writeSync,
@@ -183,9 +183,11 @@ async function tryFetch(url: string): Promise<Response | null> {
 }
 
 /**
- * Exported for tests: a real install is the only way to prove the win64 zip
- * (nested `chrome-win64/chrome.exe`) extracts and lands at the expected path,
- * and doing that through a whole daemon would require hiding the host Chrome.
+ * Exported for `chrome-download.test.ts`, which drives it with a stubbed
+ * `fetch` and a throwaway `BB_BROWSER_HOME`: a real install is the only way to
+ * prove the win64 zip (nested `chrome-win64/chrome.exe`) extracts and lands at
+ * the expected path, and doing that through a whole daemon would require
+ * hiding the host Chrome.
  */
 export async function downloadAndExtractChrome(platform: Platform): Promise<string> {
   const zipPath = path.join(BROWSER_DIR, `chrome-${platform}.zip`);
@@ -229,7 +231,10 @@ export async function downloadAndExtractChrome(platform: Platform): Promise<stri
     extractChromeZip(zipPath, extractDir, platform);
   } catch (error) {
     rmSync(extractDir, { recursive: true, force: true });
-    throw new Error(`Failed to extract zip: ${error instanceof Error ? error.message : String(error)}`);
+    // Extractors already name the zip (and, on Windows, the failing entry).
+    throw error instanceof Error
+      ? error
+      : new Error(`Failed to extract ${path.basename(zipPath)}: ${String(error)}`);
   }
   rmSync(zipPath, { force: true });
 
@@ -248,7 +253,7 @@ export async function downloadAndExtractChrome(platform: Platform): Promise<stri
     : path.dirname(binary);
 
   if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
-  renameSync(binaryParent, targetDir);
+  await moveIntoPlace(binaryParent, targetDir);
 
   // Clean up extract dir
   if (existsSync(extractDir)) rmSync(extractDir, { recursive: true, force: true });
@@ -269,6 +274,35 @@ export async function downloadAndExtractChrome(platform: Platform): Promise<stri
   console.error(`${LOG_PREFIX} Installed Chrome ${CHROME_VERSION}`);
 
   return finalPath;
+}
+
+/**
+ * Move the extracted tree into its final home, retrying once on a transient lock.
+ *
+ * A freshly extracted 400 MB tree can still be open in an antivirus scanner or
+ * the Windows search indexer, which surfaces as EPERM/EBUSY on `rename` (#88).
+ * One retry after a short pause clears that; a real failure stays loud and says
+ * what to look at, instead of dying as a bare `EPERM`.
+ */
+async function moveIntoPlace(from: string, to: string): Promise<void> {
+  try {
+    renameSync(from, to);
+    return;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") throw error;
+
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    try {
+      if (existsSync(to)) rmSync(to, { recursive: true, force: true });
+      renameSync(from, to);
+    } catch {
+      throw new Error(
+        `Could not move the extracted Chrome into ${to} (${code}). Something is ` +
+        `holding the directory open — exclude it from antivirus / search indexing and retry.`,
+      );
+    }
+  }
 }
 
 /** Recursively find a binary by name in a directory tree. */
@@ -338,14 +372,20 @@ export function resolveZipEntry(destDir: string, entryName: string): string {
  * POSIX platforms therefore keep the host `unzip` (`extractChromeZip`).
  *
  * Entries are written as they are decoded, so peak memory stays at one chunk
- * rather than the whole archive.
+ * rather than the whole archive. Note what that costs on Windows: `Unzip`
+ * streams local file headers and never reads the central directory or the CRC,
+ * so a payload corrupted in transit extracts to quietly wrong bytes. HTTPS and
+ * `Content-Length` cover the realistic case; `downloadAndExtractChrome` still
+ * checks that the binary landed, which is what a truncated archive breaks.
  */
 export function extractZip(zipPath: string, destDir: string): void {
   mkdirSync(destDir, { recursive: true });
 
   let currentEntry = "";
+  let sawEntry = false;
   const unzipper = new Unzip((file) => {
     currentEntry = file.name;
+    sawEntry = true;
     if (file.name.endsWith("/")) {
       mkdirSync(resolveZipEntry(destDir, file.name), { recursive: true });
       return; // directory entry: nothing to write
@@ -406,6 +446,16 @@ export function extractZip(zipPath: string, destDir: string): void {
   } finally {
     closeSync(source);
   }
+
+  // `Unzip` scans for local file headers instead of reading the central
+  // directory, so arbitrary bytes simply yield no entries and no error. Say so
+  // here — "binary not found" for a truncated download sends people the wrong way.
+  if (!sawEntry) {
+    throw new Error(
+      `Failed to extract ${path.basename(zipPath)}: no zip entries found — ` +
+      `the download is not a valid archive`,
+    );
+  }
 }
 
 /**
@@ -431,8 +481,24 @@ export function extractChromeZip(
   (extractors.fflate ?? extractZip)(zipPath, destDir);
 }
 
+/**
+ * POSIX path: let the system `unzip` do it, because it is the only thing that
+ * restores symlinks and modes (see `extractZip`).
+ *
+ * Arguments go straight to `execFileSync` rather than through a shell: the
+ * paths come from `BB_BROWSER_HOME`, so a `"` or `$(...)` in the home path
+ * would otherwise be shell syntax.
+ */
 function hostUnzipExtract(zipPath: string, destDir: string): void {
-  execSync(`unzip -q -o "${zipPath}" -d "${destDir}"`, { stdio: "pipe" });
+  try {
+    execFileSync("unzip", ["-q", "-o", zipPath, "-d", destDir], { stdio: "pipe" });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    const hint = code === "ENOENT"
+      ? "`unzip` is not installed — install it (e.g. `apt-get install unzip`) or use --no-chrome."
+      : (error instanceof Error ? error.message : String(error));
+    throw new Error(`Failed to extract ${path.basename(zipPath)}: ${hint}`);
+  }
 }
 
 /** Find the top-level directory inside an extract dir (for macOS .app bundles). */

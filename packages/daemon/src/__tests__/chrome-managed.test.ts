@@ -312,6 +312,15 @@ describe("extractZip", () => {
     assert.equal(existsSync("/abs.txt"), false);
   });
 
+  it("rejects bytes that are not a zip at all", () => {
+    // `Unzip` scans for local file headers and never reads the central
+    // directory, so garbage yields zero entries and no error of its own. That
+    // must still surface as a failed extraction, not an empty tree.
+    writeFileSync(zipPath, "this is not a zip file");
+
+    assert.throws(() => extractZip(zipPath, outDir), /no zip entries found/);
+  });
+
   it("flattens symlinks and exec bits — the reason this is win64-only", () => {
     // Tripwire for the #88 review finding: fflate's streaming `Unzip` reads
     // local file headers only, so the central directory's external attributes
