@@ -17,6 +17,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -30,6 +31,7 @@ import {
   detectPlatform,
   extractChromeZip,
   extractZip,
+  moveIntoPlace,
   pickChromeBinary,
   resolveZipEntry,
 } from "../chrome.js";
@@ -442,3 +444,151 @@ describe("extractChromeZip", () => {
   );
 });
 
+describe("moveIntoPlace", () => {
+  let dir: string;
+  let from: string;
+  let to: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(os.tmpdir(), "bb-chrome-move-"));
+    from = path.join(dir, "chrome-win64.extract", "chrome-win64");
+    to = path.join(dir, "chrome-win64");
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** An errno-shaped error, the way libuv reports a locked directory. */
+  function errnoError(code: string): NodeJS.ErrnoException {
+    return Object.assign(new Error(`${code}: operation failed, rename`), { code });
+  }
+
+  it("retries once after a transient lock and succeeds", async () => {
+    const attempts: string[] = [];
+    const transient = errnoError("EPERM");
+
+    await moveIntoPlace(from, to, {
+      retryDelayMs: 0,
+      rename: (a, b) => {
+        attempts.push(`${a} -> ${b}`);
+        if (attempts.length === 1) throw transient;
+      },
+    });
+
+    assert.equal(attempts.length, 2, "one failure + one retry");
+  });
+
+  it("reports both errnos, both paths and keeps the cause when the retry fails too", async () => {
+    const first = errnoError("EPERM");
+    const second = errnoError("EBUSY");
+    let attempts = 0;
+
+    await assert.rejects(
+      moveIntoPlace(from, to, {
+        retryDelayMs: 0,
+        rename: () => {
+          attempts += 1;
+          throw attempts === 1 ? first : second;
+        },
+      }),
+      (error: Error & { cause?: unknown }) => {
+        // The #91 regression: only the first code survived, and `from` was lost.
+        assert.match(error.message, /first attempt failed with EPERM, retry with EBUSY/);
+        assert.ok(error.message.includes(from), "source path is named");
+        assert.ok(error.message.includes(to), "target path is named");
+        assert.equal(error.cause, second, "underlying error is preserved");
+        return true;
+      },
+    );
+    assert.equal(attempts, 2);
+  });
+
+  it("does not retry a permanent failure", async () => {
+    const permanent = errnoError("EXDEV");
+    let attempts = 0;
+
+    await assert.rejects(
+      moveIntoPlace(from, to, {
+        retryDelayMs: 0,
+        rename: () => {
+          attempts += 1;
+          throw permanent;
+        },
+      }),
+      (error: Error) => error === permanent,
+    );
+    assert.equal(attempts, 1, "EXDEV is not a lock — retrying would just waste 250ms");
+  });
+
+  it("moves a real directory with the default rename", async () => {
+    mkdirSync(from, { recursive: true });
+
+    await moveIntoPlace(from, to, { retryDelayMs: 0 });
+
+    assert.equal(existsSync(to), true);
+    assert.equal(existsSync(from), false);
+  });
+
+  it("says so when the target cannot be cleared — the retry never ran", async () => {
+    // The #91 follow-up: folding `rm` and the retry into one catch reported
+    // "retry with EPERM" even when the retry had not been attempted at all.
+    let attempts = 0;
+    const blocked = errnoError("EPERM");
+
+    await assert.rejects(
+      moveIntoPlace(from, to, {
+        retryDelayMs: 0,
+        rename: () => {
+          attempts += 1;
+          throw blocked;
+        },
+        clear: () => {
+          throw blocked;
+        },
+      }),
+      /never retried/,
+    );
+    assert.equal(attempts, 1, "the retry rename must not have been attempted");
+  });
+
+  it("clears an existing target through the default `clear` before retrying", async () => {
+    // Exercises the real `clear` (not the injected one): a previous partial
+    // install left `to` behind, and rename cannot overwrite a non-empty dir.
+    mkdirSync(to, { recursive: true });
+    writeFileSync(path.join(to, "stale.txt"), "old");
+    mkdirSync(from, { recursive: true });
+    writeFileSync(path.join(from, "chrome.exe"), "MZ");
+
+    let attempts = 0;
+    await moveIntoPlace(from, to, {
+      retryDelayMs: 0,
+      rename: (a, b) => {
+        attempts += 1;
+        if (attempts === 1) throw errnoError("EPERM");
+        renameSync(a, b); // the real one, now that `clear` has emptied the target
+      },
+    });
+
+    assert.equal(attempts, 2);
+    assert.equal(readFileSync(path.join(to, "chrome.exe"), "utf8"), "MZ");
+    assert.equal(existsSync(path.join(to, "stale.txt")), false, "the default clear ran");
+  });
+
+  it("falls back to `unknown` when the retry error carries no errno", async () => {
+    let attempts = 0;
+
+    await assert.rejects(
+      moveIntoPlace(from, to, {
+        retryDelayMs: 0,
+        clear: () => {},
+        rename: () => {
+          attempts += 1;
+          if (attempts === 1) throw errnoError("EPERM");
+          throw new Error("rename blew up without a code");
+        },
+      }),
+      /first attempt failed with EPERM, retry with unknown/,
+    );
+  });
+});
