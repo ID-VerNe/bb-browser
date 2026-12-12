@@ -40,7 +40,8 @@ const BROWSER_DIR = path.join(
   "browser",
 );
 
-const CHROME_VERSION = "149.0.7827.22";
+/** Exported so tests can assert the installed version without copying it (#90). */
+export const CHROME_VERSION = "149.0.7827.22";
 
 // Download sources — try Google CDN first, fallback to COS mirror.
 const CHROME_CDN_BASE = "https://storage.googleapis.com/chrome-for-testing-public";
@@ -215,66 +216,78 @@ export async function downloadAndExtractChrome(platform: Platform): Promise<stri
   }
 
   // Save zip to disk
-  const fileStream = createWriteStream(zipPath);
-  // @ts-expect-error ReadableStream vs NodeJS.ReadableStream
-  await pipeline(resp.body, fileStream);
-
-  // Extract
   const extractDir = targetDir + ".extract";
-  if (existsSync(extractDir)) {
-    rmSync(extractDir, { recursive: true, force: true });
-  }
-  mkdirSync(extractDir, { recursive: true });
-
-  console.error(`${LOG_PREFIX} Extracting...`);
+  const fileStream = createWriteStream(zipPath);
   try {
-    extractChromeZip(zipPath, extractDir, platform);
-  } catch (error) {
-    rmSync(extractDir, { recursive: true, force: true });
-    // Extractors already name the zip (and, on Windows, the failing entry).
-    throw error instanceof Error
-      ? error
-      : new Error(`Failed to extract ${path.basename(zipPath)}: ${String(error)}`);
+    // @ts-expect-error ReadableStream vs NodeJS.ReadableStream
+    await pipeline(resp.body, fileStream);
+
+    // Extract
+    if (existsSync(extractDir)) {
+      rmSync(extractDir, { recursive: true, force: true });
+    }
+    mkdirSync(extractDir, { recursive: true });
+
+    console.error(`${LOG_PREFIX} Extracting...`);
+    try {
+      extractChromeZip(zipPath, extractDir, platform);
+    } catch (error) {
+      // Extractors already name the zip (and, on Windows, the failing entry).
+      throw error instanceof Error
+        ? error
+        : new Error(`Failed to extract ${path.basename(zipPath)}: ${String(error)}`);
+    }
+
+    // Find the chrome binary inside extracted contents
+    const binary = pickChromeBinary(extractDir, platform);
+
+    if (!binary) {
+      throw new Error(`Chrome binary not found in zip (${platform})`);
+    }
+
+    // For macOS .app bundles, move the entire top-level extracted dir.
+    // For Linux, move the directory containing the binary.
+    const binaryParent = platform.startsWith("mac")
+      ? findAppBundleRoot(extractDir) ?? path.dirname(binary)
+      : path.dirname(binary);
+
+    if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
+    await moveIntoPlace(binaryParent, targetDir);
+
+    const finalPath = chromePath(platform);
+    if (!existsSync(finalPath)) {
+      throw new Error(`Binary not at expected path: ${finalPath}`);
+    }
+    // Windows ignores POSIX modes; a chmod failure there must not fail an
+    // otherwise complete install.
+    try {
+      chmodSync(finalPath, 0o755);
+    } catch (error) {
+      if (os.platform() !== "win32") throw error;
+    }
+
+    saveVersion(CHROME_VERSION);
+    console.error(`${LOG_PREFIX} Installed Chrome ${CHROME_VERSION}`);
+
+    return finalPath;
+  } finally {
+    // Both leftovers are big and both mislead during debugging: the zip (192 MB,
+    // `pipeline` writes it before anything else can fail — #92) and the scratch
+    // tree (~400 MB, which `moveIntoPlace` leaves behind when a scanner holds it).
+    // Cleaned independently, and never rethrown: a cleanup failure must not
+    // replace the error that got us here.
+    for (const leftover of [zipPath, extractDir]) {
+      try {
+        rmSync(leftover, { recursive: true, force: true });
+      } catch {
+        // Best effort — the next install clears what is left (`existsSync` guard above).
+      }
+    }
   }
-  rmSync(zipPath, { force: true });
-
-  // Find the chrome binary inside extracted contents
-  const binary = pickChromeBinary(extractDir, platform);
-
-  if (!binary) {
-    rmSync(extractDir, { recursive: true, force: true });
-    throw new Error(`Chrome binary not found in zip (${platform})`);
-  }
-
-  // For macOS .app bundles, move the entire top-level extracted dir.
-  // For Linux, move the directory containing the binary.
-  const binaryParent = platform.startsWith("mac")
-    ? findAppBundleRoot(extractDir) ?? path.dirname(binary)
-    : path.dirname(binary);
-
-  if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
-  await moveIntoPlace(binaryParent, targetDir);
-
-  // Clean up extract dir
-  if (existsSync(extractDir)) rmSync(extractDir, { recursive: true, force: true });
-
-  const finalPath = chromePath(platform);
-  if (!existsSync(finalPath)) {
-    throw new Error(`Binary not at expected path: ${finalPath}`);
-  }
-  // Windows ignores POSIX modes; a chmod failure there must not fail an
-  // otherwise complete install.
-  try {
-    chmodSync(finalPath, 0o755);
-  } catch (error) {
-    if (os.platform() !== "win32") throw error;
-  }
-
-  saveVersion(CHROME_VERSION);
-  console.error(`${LOG_PREFIX} Installed Chrome ${CHROME_VERSION}`);
-
-  return finalPath;
 }
+
+/** Errnos that mean "something else has it open right now", not "cannot ever move". */
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 /**
  * Move the extracted tree into its final home, retrying once on a transient lock.
@@ -283,23 +296,58 @@ export async function downloadAndExtractChrome(platform: Platform): Promise<stri
  * the Windows search indexer, which surfaces as EPERM/EBUSY on `rename` (#88).
  * One retry after a short pause clears that; a real failure stays loud and says
  * what to look at, instead of dying as a bare `EPERM`.
+ *
+ * `deps` exists so the retry branch is testable: a real transient lock needs a
+ * second process holding a handle, which is not portable to a unit test (#91).
  */
-async function moveIntoPlace(from: string, to: string): Promise<void> {
+export async function moveIntoPlace(
+  from: string,
+  to: string,
+  deps: {
+    rename?: (from: string, to: string) => void;
+    clear?: (to: string) => void;
+    retryDelayMs?: number;
+  } = {},
+): Promise<void> {
+  const rename = deps.rename ?? renameSync;
+  const clear = deps.clear ?? ((target: string) => {
+    if (existsSync(target)) rmSync(target, { recursive: true, force: true });
+  });
+
   try {
-    renameSync(from, to);
+    rename(from, to);
     return;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") throw error;
+    if (!code || !RETRYABLE_RENAME_CODES.has(code)) throw error;
 
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await new Promise((resolve) => setTimeout(resolve, deps.retryDelayMs ?? 250));
+
+    // Clearing a half-written target is a separate failure mode: if *this*
+    // throws, the retry never ran, so it must not be reported as "retry failed".
     try {
-      if (existsSync(to)) rmSync(to, { recursive: true, force: true });
-      renameSync(from, to);
-    } catch {
+      clear(to);
+    } catch (clearError) {
       throw new Error(
-        `Could not move the extracted Chrome into ${to} (${code}). Something is ` +
-        `holding the directory open — exclude it from antivirus / search indexing and retry.`,
+        `Could not clear ${to} before moving the extracted Chrome into it ` +
+        `(the rename was never retried): ` +
+        `${clearError instanceof Error ? clearError.message : String(clearError)}`,
+        { cause: clearError },
+      );
+    }
+
+    try {
+      rename(from, to);
+    } catch (retryError) {
+      // Both attempts matter: the first says *why we retried*, the second says
+      // *why it still failed*. Dropping either sends people debug the wrong thing.
+      const retryCode = (retryError as NodeJS.ErrnoException).code ?? "unknown";
+      throw new Error(
+        `Could not move the extracted Chrome from ${from} to ${to}: ` +
+        `first attempt failed with ${code}, retry with ${retryCode}. Something is ` +
+        `holding the directory open — exclude it from antivirus / search indexing and retry. ` +
+        `Underlying error: ${retryError instanceof Error ? retryError.message : String(retryError)}`,
+        { cause: retryError },
       );
     }
   }
@@ -374,9 +422,12 @@ export function resolveZipEntry(destDir: string, entryName: string): string {
  * Entries are written as they are decoded, so peak memory stays at one chunk
  * rather than the whole archive. Note what that costs on Windows: `Unzip`
  * streams local file headers and never reads the central directory or the CRC,
- * so a payload corrupted in transit extracts to quietly wrong bytes. HTTPS and
- * `Content-Length` cover the realistic case; `downloadAndExtractChrome` still
- * checks that the binary landed, which is what a truncated archive breaks.
+ * so this path has no checksum at all. HTTPS covers transport, and
+ * `downloadAndExtractChrome` only verifies that the binary landed. Truncation
+ * usually dies while decoding (`invalid zip data`), or reports `no zip entries
+ * found` when not even one local file header survived — but a cut that lands
+ * inside an entry can also decode "successfully" into quietly wrong bytes, and
+ * so can a payload corrupted in place. Nothing here would notice either.
  */
 export function extractZip(zipPath: string, destDir: string): void {
   mkdirSync(destDir, { recursive: true });

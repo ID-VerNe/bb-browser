@@ -42,7 +42,7 @@ function installFakeManagedChrome(): string {
   const binary = path.join(home, "browser", `chrome-${platform}`, chrome.chromeBinaryName(platform));
   mkdirSync(path.dirname(binary), { recursive: true });
   writeFileSync(binary, "fake binary");
-  writeFileSync(path.join(home, "browser", "version"), "149.0.7827.22");
+  writeFileSync(path.join(home, "browser", "version"), chrome.CHROME_VERSION);
   return binary;
 }
 
