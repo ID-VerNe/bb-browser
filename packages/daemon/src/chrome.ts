@@ -16,15 +16,19 @@
  *       version          # e.g. "149.0.7827.22"
  *       cdp-port         # written after launch, e.g. "9222"
  *       chrome-<platform>/
- *         chrome | Google Chrome for Testing   # the binary
+ *         chrome | chrome.exe | Google Chrome for Testing   # the binary
  */
 
 import { spawn, execSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, chmodSync, renameSync, readdirSync, statSync } from "node:fs";
+import {
+  existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, chmodSync, renameSync, readdirSync, statSync,
+  openSync, readSync, closeSync, writeSync,
+} from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { createWriteStream } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
 import { resolveSystemBrowser } from "@bb-browser/shared";
 
 // ---------------------------------------------------------------------------
@@ -48,17 +52,27 @@ const LOG_PREFIX = "[Chrome]";
 // Platform detection
 // ---------------------------------------------------------------------------
 
-type Platform = "linux64" | "linux-arm64" | "mac-arm64" | "mac-x64";
+type Platform = "linux64" | "linux-arm64" | "mac-arm64" | "mac-x64" | "win64";
 
-function detectPlatform(): Platform | null {
-  const arch = os.arch(); // arm64, x64
-  const plat = os.platform(); // darwin, linux
-
+/**
+ * Platform key used by Chrome for Testing.
+ *
+ * Parameterised so tests can pin the host: this is the switch that decides
+ * whether Windows can ever download a browser (#88).
+ * win32/arm64 stays null — Chrome for Testing publishes no win-arm64 build.
+ */
+export function detectPlatform(
+  plat: NodeJS.Platform = os.platform(),
+  arch: string = os.arch(),
+): Platform | null {
   if (plat === "darwin") {
     return arch === "arm64" ? "mac-arm64" : "mac-x64";
   }
   if (plat === "linux") {
     return arch === "arm64" ? "linux-arm64" : "linux64";
+  }
+  if (plat === "win32") {
+    return arch === "x64" ? "win64" : null;
   }
   return null;
 }
@@ -95,9 +109,12 @@ function findSystemChrome(): string | null {
 // ---------------------------------------------------------------------------
 
 /** Binary name inside the Chrome for Testing zip. */
-function chromeBinaryName(platform: Platform): string {
+export function chromeBinaryName(platform: Platform): string {
   if (platform.startsWith("mac")) {
     return "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
+  }
+  if (platform === "win64") {
+    return "chrome.exe";
   }
   return "chrome";
 }
@@ -154,7 +171,12 @@ async function tryFetch(url: string): Promise<Response | null> {
   return null;
 }
 
-async function downloadAndExtractChrome(platform: Platform): Promise<string> {
+/**
+ * Exported for tests: a real install is the only way to prove the win64 zip
+ * (nested `chrome-win64/chrome.exe`) extracts and lands at the expected path,
+ * and doing that through a whole daemon would require hiding the host Chrome.
+ */
+export async function downloadAndExtractChrome(platform: Platform): Promise<string> {
   const zipPath = path.join(BROWSER_DIR, `chrome-${platform}.zip`);
   const targetDir = chromeDir(platform);
 
@@ -193,19 +215,19 @@ async function downloadAndExtractChrome(platform: Platform): Promise<string> {
 
   console.error(`${LOG_PREFIX} Extracting...`);
   try {
-    execSync(`unzip -q -o "${zipPath}" -d "${extractDir}"`, { stdio: "pipe" });
+    extractZip(zipPath, extractDir);
   } catch (error) {
+    rmSync(extractDir, { recursive: true, force: true });
     throw new Error(`Failed to extract zip: ${error instanceof Error ? error.message : String(error)}`);
   }
   rmSync(zipPath, { force: true });
 
   // Find the chrome binary inside extracted contents
-  const binary = findBinaryRecursive(extractDir, "Google Chrome for Testing") ??
-                 findBinaryRecursive(extractDir, "chrome");
+  const binary = pickChromeBinary(extractDir, platform);
 
   if (!binary) {
     rmSync(extractDir, { recursive: true, force: true });
-    throw new Error("Chrome binary not found in zip");
+    throw new Error(`Chrome binary not found in zip (${platform})`);
   }
 
   // For macOS .app bundles, move the entire top-level extracted dir.
@@ -224,7 +246,13 @@ async function downloadAndExtractChrome(platform: Platform): Promise<string> {
   if (!existsSync(finalPath)) {
     throw new Error(`Binary not at expected path: ${finalPath}`);
   }
-  chmodSync(finalPath, 0o755);
+  // Windows ignores POSIX modes; a chmod failure there must not fail an
+  // otherwise complete install.
+  try {
+    chmodSync(finalPath, 0o755);
+  } catch (error) {
+    if (os.platform() !== "win32") throw error;
+  }
 
   saveVersion(CHROME_VERSION);
   console.error(`${LOG_PREFIX} Installed Chrome ${CHROME_VERSION}`);
@@ -233,7 +261,7 @@ async function downloadAndExtractChrome(platform: Platform): Promise<string> {
 }
 
 /** Recursively find a binary by name in a directory tree. */
-function findBinaryRecursive(dir: string, name: string): string | null {
+export function findBinaryRecursive(dir: string, name: string): string | null {
   try {
     for (const entry of readdirSync(dir)) {
       const full = path.join(dir, entry);
@@ -247,6 +275,102 @@ function findBinaryRecursive(dir: string, name: string): string | null {
     }
   } catch {}
   return null;
+}
+
+/**
+ * Pick the browser binary out of an extracted Chrome for Testing zip.
+ *
+ * The names differ per platform — the win64 zip ships `chrome-win64/chrome.exe`
+ * while POSIX ships a bare `chrome` and macOS a `.app` bundle. Looking for the
+ * literal `chrome` (as this did before #88) never matches on Windows.
+ */
+export function pickChromeBinary(extractDir: string, platform: Platform): string | null {
+  const names = platform.startsWith("mac")
+    ? ["Google Chrome for Testing"]
+    : [chromeBinaryName(platform)];
+  for (const name of names) {
+    const found = findBinaryRecursive(extractDir, name);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Resolve a zip entry inside `destDir`, refusing anything that escapes it.
+ *
+ * fflate hands out `/`-separated names, but an archive can still carry `..`,
+ * `\` or an absolute path — and an escaped write here lands wherever the
+ * process can write. This is the only place that decides where bytes go.
+ */
+export function resolveZipEntry(destDir: string, entryName: string): string {
+  const root = path.resolve(destDir);
+  const target = path.resolve(root, entryName.replace(/\\/g, "/"));
+  const rel = path.relative(root, target);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Refusing to extract ${JSON.stringify(entryName)} outside ${destDir}`);
+  }
+  return target;
+}
+
+/**
+ * Extract a zip into `destDir` with no external tool.
+ *
+ * Windows has no `unzip`, and shelling out also made this path untestable on
+ * any host without it (#88). `fflate` is a zero-dependency inflate; entries are
+ * written as they are decoded, so peak memory stays at one chunk rather than
+ * the whole archive.
+ */
+export function extractZip(zipPath: string, destDir: string): void {
+  mkdirSync(destDir, { recursive: true });
+
+  const unzipper = new Unzip((file) => {
+    if (file.name.endsWith("/")) {
+      mkdirSync(resolveZipEntry(destDir, file.name), { recursive: true });
+      return; // directory entry: nothing to write
+    }
+
+    const target = resolveZipEntry(destDir, file.name);
+    mkdirSync(path.dirname(target), { recursive: true });
+
+    const fd = openSync(target, "w");
+    let closed = false;
+    file.ondata = (err, chunk, final) => {
+      try {
+        if (err) throw err;
+        if (chunk?.length) writeSync(fd, chunk);
+      } finally {
+        if ((final || err) && !closed) {
+          closed = true;
+          closeSync(fd);
+        }
+      }
+    };
+    file.start();
+  });
+  unzipper.register(UnzipInflate);
+  // Stored (uncompressed) entries — e.g. empty files — need a pass-through
+  // decoder, otherwise `start()` throws "no decompression stream".
+  unzipper.register(UnzipPassThrough);
+
+  const source = openSync(zipPath, "r");
+  try {
+    const buffer = Buffer.alloc(1 << 20);
+    for (;;) {
+      const read = readSync(source, buffer, 0, buffer.length, null);
+      if (read === 0) {
+        unzipper.push(new Uint8Array(0), true);
+        break;
+      }
+      // Copy before pushing: a stored entry is handed back as the very chunk we
+      // pushed, and `buffer` is reused by the next read.
+      const chunk = Uint8Array.from(buffer.subarray(0, read));
+      const last = read < buffer.length;
+      unzipper.push(chunk, last);
+      if (last) break;
+    }
+  } finally {
+    closeSync(source);
+  }
 }
 
 /** Find the top-level directory inside an extract dir (for macOS .app bundles). */
@@ -282,8 +406,18 @@ export interface LaunchOptions {
   userDataDir?: string;
 }
 
-export function createChromeManager(): ChromeManager {
+export interface ChromeManagerDeps {
+  /**
+   * Test seam for the system-browser probe. Everything else (download,
+   * extraction, launch) stays real, so this can pin "no system Chrome" on a
+   * machine that has one.
+   */
+  findSystemChrome?: () => string | null;
+}
+
+export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager {
   const platform = detectPlatform();
+  const findSystem = deps.findSystemChrome ?? findSystemChrome;
   // Cache the resolved binary path after ensureBinary()
   let resolvedBinary: string | null = null;
   // Whether that cached path came from system discovery. Remembered instead of
@@ -294,7 +428,7 @@ export function createChromeManager(): ChromeManager {
   return {
     async ensureBinary(): Promise<string> {
       // 1. System Chrome (best — full browser, user-installed)
-      const systemChrome = findSystemChrome();
+      const systemChrome = findSystem();
       if (systemChrome) {
         console.error(`${LOG_PREFIX} Using system Chrome at ${systemChrome}`);
         resolvedBinary = systemChrome;
@@ -331,7 +465,7 @@ export function createChromeManager(): ChromeManager {
 
     launch(port: number, options?: LaunchOptions): ChildProcess {
       // Only walk the probe list when ensureBinary() has not already decided.
-      const systemChrome = resolvedBinary ? null : findSystemChrome();
+      const systemChrome = resolvedBinary ? null : findSystem();
       const binary = resolvedBinary ?? systemChrome ?? (platform ? chromePath(platform) : null);
       if (!binary || !existsSync(binary)) {
         throw new Error(`No Chrome binary available. Run ensureBinary() first.`);

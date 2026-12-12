@@ -251,6 +251,17 @@ bb-browser --cdp-host 172.20.144.1 --port 9222 open https://example.com
   --remote-debugging-address=0.0.0.0` plus a firewall rule (on WSL2, forward
   with `netsh interface portproxy` if the subnet is not routed).
 
+### Where Chrome comes from
+
+The daemon launches a browser for you. Order: system Chrome / Edge / Brave →
+a previously downloaded Chrome for Testing (`~/.bb-browser/browser/`) → a fresh
+Chrome for Testing download.
+
+Downloading works on Windows, macOS and Linux, and extraction needs no host
+`unzip`. To turn all of that off and attach to your own browser instead, use
+`--no-chrome` (or `BB_BROWSER_NO_CHROME=1`) together with `BB_BROWSER_CDP_URL` /
+`--cdp-host`.
+
 ### Hub mode security
 
 When the daemon runs with `--hub`, anyone who can reach the Hub can invoke the

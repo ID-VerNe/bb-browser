@@ -21,7 +21,8 @@
     "@bufbuild/protobuf": "^2.11.0",
     "@connectrpc/connect": "^2.1.1",
     "@connectrpc/connect-node": "^2.1.1",
-    "@pinixai/hub-client": "^0.2.0"
+    "@pinixai/hub-client": "^0.2.0",
+    "fflate": "^0.8.4"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
