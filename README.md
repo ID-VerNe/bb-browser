@@ -257,8 +257,10 @@ The daemon launches a browser for you. Order: system Chrome / Edge / Brave →
 a previously downloaded Chrome for Testing (`~/.bb-browser/browser/`) → a fresh
 Chrome for Testing download.
 
-Downloading works on Windows, macOS and Linux, and extraction needs no host
-`unzip`. To turn all of that off and attach to your own browser instead, use
+Downloading works on Windows, macOS and Linux. Extraction needs no host `unzip`
+on Windows (the archive is inflated in-process); macOS and Linux still use the
+system `unzip`, because that is what restores the bundle's symlinks and exec
+bits. To turn all of that off and attach to your own browser instead, use
 `--no-chrome` (or `BB_BROWSER_NO_CHROME=1`) together with `BB_BROWSER_CDP_URL` /
 `--cdp-host`.
 
