@@ -240,6 +240,16 @@ bb-browser --cdp-host 172.20.144.1 --port 9222 open https://example.com
 - Windows 侧 Chrome 需要 `--remote-debugging-port=9222 --remote-debugging-address=0.0.0.0`，
   并在防火墙放行（WSL2 若不通，用 `netsh interface portproxy` 转发）。
 
+### Chrome 从哪来
+
+daemon 不用你手动起浏览器。顺序是：系统 Chrome / Edge / Brave → 之前下载过的
+Chrome for Testing（`~/.bb-browser/browser/`）→ 自动下载一份 Chrome for Testing。
+
+下载在 Windows / macOS / Linux 上都可用。解压在 Windows 上不依赖宿主 `unzip`
+（进程内直接 inflate）；macOS / Linux 仍走系统 `unzip`，因为只有它会还原 bundle 里的
+符号链接和可执行位。想完全关掉这套管理并自己起浏览器，用 `--no-chrome`（或
+`BB_BROWSER_NO_CHROME=1`）配 `BB_BROWSER_CDP_URL` / `--cdp-host`。
+
 ### Hub 模式安全
 
 daemon 以 `--hub` 启动时，任何能访问到 Hub 的调用者都可以调用 `browser` clip。
