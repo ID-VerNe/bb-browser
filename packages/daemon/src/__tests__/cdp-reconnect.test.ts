@@ -11,13 +11,15 @@
  * interesting parts (close handling, backoff scheduling, waiter semantics, tab
  * reconciliation) are exercised end to end without a browser.
  *
- * Ports use the 18800 block: below the Linux ephemeral range 32768–60999, so
- * they cannot collide with ports handed out by listen(0).
+ * Ports are handed out by listen(0): no test pins a number, so nothing here can
+ * collide with a resident service or with another suite's fixed band (#100). The
+ * old pid-derived 18800 block overlapped tab-bridge/browser-bridge on dev hosts.
  */
 
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
 import { CdpConnection, nextReconnectDelay } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
@@ -44,12 +46,15 @@ async function startFakeCdp(
 ): Promise<FakeCdp> {
   let targetInfos = targets;
   const sockets = new Set<any>();
+  // Callers pass 0 to let the kernel pick; the /json/version body and the
+  // returned port need the real value, never the 0 we asked with.
+  let boundPort = port;
 
   const httpServer: Server = createServer((req, res) => {
     if (req.url === "/json/version") {
       const body = JSON.stringify({
         Browser: "FakeChrome/0.0",
-        webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`,
+        webSocketDebuggerUrl: `ws://127.0.0.1:${boundPort}/devtools/browser/fake`,
       });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(body);
@@ -92,11 +97,14 @@ async function startFakeCdp(
 
   await new Promise<void>((resolve, reject) => {
     httpServer.on("error", reject);
-    httpServer.listen(port, "127.0.0.1", () => resolve());
+    httpServer.listen(port, "127.0.0.1", () => {
+      boundPort = (httpServer.address() as AddressInfo).port;
+      resolve();
+    });
   });
 
   return {
-    port,
+    port: boundPort,
     setTargets(next) {
       targetInfos = next;
     },
@@ -124,12 +132,16 @@ async function startSilentServer(port: number): Promise<FakeCdp> {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
   });
+  let boundPort = port;
   await new Promise<void>((resolve, reject) => {
     httpServer.on("error", reject);
-    httpServer.listen(port, "127.0.0.1", () => resolve());
+    httpServer.listen(port, "127.0.0.1", () => {
+      boundPort = (httpServer.address() as AddressInfo).port;
+      resolve();
+    });
   });
   return {
-    port,
+    port: boundPort,
     setTargets() {},
     killSockets() {
       for (const socket of sockets) socket.destroy();
@@ -144,13 +156,14 @@ async function startSilentServer(port: number): Promise<FakeCdp> {
 /** Answers /json/version, then accepts the upgrade and stays silent. */
 async function startHandshakeStall(port: number): Promise<FakeCdp> {
   const sockets = new Set<any>();
+  let boundPort = port;
   const httpServer: Server = createServer((req, res) => {
     if (req.url === "/json/version") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           Browser: "FakeChrome/0.0",
-          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`,
+          webSocketDebuggerUrl: `ws://127.0.0.1:${boundPort}/devtools/browser/fake`,
         }),
       );
       return;
@@ -166,10 +179,13 @@ async function startHandshakeStall(port: number): Promise<FakeCdp> {
   });
   await new Promise<void>((resolve, reject) => {
     httpServer.on("error", reject);
-    httpServer.listen(port, "127.0.0.1", () => resolve());
+    httpServer.listen(port, "127.0.0.1", () => {
+      boundPort = (httpServer.address() as AddressInfo).port;
+      resolve();
+    });
   });
   return {
-    port,
+    port: boundPort,
     setTargets() {},
     killSockets() {
       for (const raw of sockets) raw.destroy();
@@ -198,8 +214,26 @@ async function until(predicate: () => boolean, label: string, timeoutMs = 4000):
   throw new Error(`timed out waiting for ${label}`);
 }
 
-// Below the Linux ephemeral range 32768–60999; see file header.
-const PORT = 18800 + (process.pid % 500);
+/**
+ * Hand back a port the kernel just freed, for the cases that need "nothing is
+ * listening". bind→close leaves a microsecond TOCTOU window, but the port comes
+ * from the ephemeral range and no resident service holds it, so the collision
+ * odds are far below the old pid-derived fixed band (#100).
+ */
+async function freePort(): Promise<number> {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = probe.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("listen(0) did not assign a port");
+  }
+  const port = address.port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return port;
+}
 
 describe("nextReconnectDelay", () => {
   it("walks the backoff sequence and then repeats the cap", () => {
@@ -232,9 +266,9 @@ describe("CdpConnection auto-reconnect", () => {
     return fake;
   }
 
-  function makeConnection(): { cdp: CdpConnection; tabManager: TabStateManager } {
+  function makeConnection(port: number): { cdp: CdpConnection; tabManager: TabStateManager } {
     const tabManager = new TabStateManager();
-    const cdp = new CdpConnection("127.0.0.1", PORT, tabManager, undefined, {
+    const cdp = new CdpConnection("127.0.0.1", port, tabManager, undefined, {
       reconnectDelaysMs: [20, 40],
     });
     connections.push(cdp);
@@ -242,8 +276,8 @@ describe("CdpConnection auto-reconnect", () => {
   }
 
   it("reconnects after Chrome restarts and lets queued requests wait for it", async () => {
-    const first = track(await startFakeCdp(PORT, [page("target-one")]));
-    const { cdp, tabManager } = makeConnection();
+    const first = track(await startFakeCdp(0, [page("target-one")]));
+    const { cdp, tabManager } = makeConnection(first.port);
     await cdp.connect();
     assert.equal(cdp.connected, true);
     assert.equal(tabManager.tabCount, 1);
@@ -266,7 +300,7 @@ describe("CdpConnection auto-reconnect", () => {
     assert.equal(settled, false, "waitUntilReady must not settle while reconnecting");
 
     // Chrome comes back with a different target id, as after a restart.
-    const second = track(await startFakeCdp(PORT, [page("target-two")]));
+    const second = track(await startFakeCdp(first.port, [page("target-two")]));
     await until(() => cdp.connected, "reconnect to succeed");
     await pending;
     assert.equal(settled, true);
@@ -282,8 +316,8 @@ describe("CdpConnection auto-reconnect", () => {
 
   it("keeps retrying while Chrome stays down, and reports attempts", async () => {
     // Fresh endpoint for this case so the previous test's state cannot leak.
-    const port = PORT + 1;
-    const localFake = track(await startFakeCdp(port, [page("target-a")]));
+    const localFake = track(await startFakeCdp(0, [page("target-a")]));
+    const port = localFake.port;
     const tabManager = new TabStateManager();
     const cdp = new CdpConnection("127.0.0.1", port, tabManager, undefined, {
       reconnectDelaysMs: [20],
@@ -305,8 +339,8 @@ describe("CdpConnection auto-reconnect", () => {
     // not ready yet, so the socket is accepted and nothing comes back. Without a
     // timeout the attempt would stay pending forever and no retry would ever be
     // scheduled.
-    const port = PORT + 8;
-    const silent = track(await startSilentServer(port));
+    const silent = track(await startSilentServer(0));
+    const port = silent.port;
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       reconnectDelaysMs: [20],
       connectAttemptTimeoutMs: 80,
@@ -328,8 +362,8 @@ describe("CdpConnection auto-reconnect", () => {
   it("gives up on a WebSocket handshake that never completes", async () => {
     // The endpoint answers /json/version but accepts the upgrade and then says
     // nothing: `ws` would wait forever without a handshake timeout.
-    const port = PORT + 9;
-    const halfOpen = track(await startHandshakeStall(port));
+    const halfOpen = track(await startHandshakeStall(0));
+    const port = halfOpen.port;
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       reconnectDelaysMs: [20],
       connectAttemptTimeoutMs: 80,
@@ -354,8 +388,8 @@ describe("CdpConnection auto-reconnect", () => {
     // command. The attempt budget fires; the abandoned attempt must not leave the
     // discovery commands queued forever — that used to leak one pending entry per
     // attempt, unbounded, on a wedged daemon.
-    const port = PORT + 11;
-    const deaf = track(await startFakeCdp(port, [page("target-h")], { ignoreCommands: true }));
+    const deaf = track(await startFakeCdp(0, [page("target-h")], { ignoreCommands: true }));
+    const port = deaf.port;
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       reconnectDelaysMs: [20],
       connectAttemptTimeoutMs: 80,
@@ -380,8 +414,8 @@ describe("CdpConnection auto-reconnect", () => {
     // Nothing else asserts on them, and dropping just one of the clears from
     // teardownSocket leaves the suite green — so pin them on the path where they
     // are actually non-zero: a live connection that then dies.
-    const port = PORT + 12;
-    const fake = track(await startFakeCdp(port, [page("target-i")]));
+    const fake = track(await startFakeCdp(0, [page("target-i")]));
+    const port = fake.port;
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       // Long enough that no retry runs inside the assertion window: a reconnect
       // would rebuild a session and the counts would be 1 for a legitimate
@@ -407,8 +441,8 @@ describe("CdpConnection auto-reconnect", () => {
   });
 
   it("leaves no request waiting after a budget expires", async () => {
-    const port = PORT + 10;
-    const first = track(await startFakeCdp(port, [page("target-g")]));
+    const first = track(await startFakeCdp(0, [page("target-g")]));
+    const port = first.port;
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       reconnectDelaysMs: [20],
       connectAttemptTimeoutMs: 80,
@@ -425,8 +459,8 @@ describe("CdpConnection auto-reconnect", () => {
   });
 
   it("does not reconnect after an explicit disconnect", async () => {
-    const port = PORT + 2;
-    const localFake = track(await startFakeCdp(port, [page("target-b")]));
+    const localFake = track(await startFakeCdp(0, [page("target-b")]));
+    const port = localFake.port;
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       reconnectDelaysMs: [20],
     });
@@ -441,7 +475,7 @@ describe("CdpConnection auto-reconnect", () => {
   });
 
   it("fails fast when nothing was ever connected", async () => {
-    const port = PORT + 3;
+    const port = await freePort();
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       autoReconnect: false,
     });
@@ -459,7 +493,7 @@ describe("CdpConnection auto-reconnect", () => {
     // connection may use the short window — otherwise the 503 for a daemon that
     // never reached Chrome claims a restart that never happened, and the caller
     // is told to "retry in a moment" for a state that will not resolve.
-    const port = PORT + 6;
+    const port = await freePort();
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager());
     connections.push(cdp);
 
@@ -488,8 +522,8 @@ describe("CdpConnection auto-reconnect", () => {
   });
 
   it("describes a lost connection as a restart, and boot as something else", async () => {
-    const port = PORT + 7;
-    const localFake = track(await startFakeCdp(port, [page("target-f")]));
+    const localFake = track(await startFakeCdp(0, [page("target-f")]));
+    const port = localFake.port;
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       reconnectDelaysMs: [20],
     });
@@ -508,8 +542,8 @@ describe("CdpConnection auto-reconnect", () => {
   });
 
   it("gives a reconnect a short grace window, then lets the request fail", async () => {
-    const port = PORT + 4;
-    const localFake = track(await startFakeCdp(port, [page("target-c")]));
+    const localFake = track(await startFakeCdp(0, [page("target-c")]));
+    const port = localFake.port;
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       reconnectDelaysMs: [20],
     });
@@ -531,8 +565,8 @@ describe("CdpConnection auto-reconnect", () => {
   });
 
   it("serves a request that arrives during a reconnect once Chrome is back within the grace", async () => {
-    const port = PORT + 5;
-    const first = track(await startFakeCdp(port, [page("target-d")]));
+    const first = track(await startFakeCdp(0, [page("target-d")]));
+    const port = first.port;
     const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
       reconnectDelaysMs: [20],
     });
