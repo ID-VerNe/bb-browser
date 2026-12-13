@@ -209,9 +209,9 @@ bb-browser screenshot page.png --tab 8c08      # take screenshot
 | Process | `daemon start\|status\|stop`, `status`, `guide`, `star` |
 
 `--tab <id>` (the tabId printed by `open`) is required by the navigation, observe,
-interact, frame/dialog and debug commands above. It is **not** required for `open`,
-`tab`, the `site` group, `daemon`, `guide`, `star`, `status`, or `trace` (whose
-`--tab` is optional). `eval` takes either `--tab <id>` or `--domain <host>`.
+interact, frame/dialog and debug commands above — **except `trace`**, whose `--tab`
+is optional. It is **not** required for `open`, `tab`, the `site` group, `daemon`,
+`guide`, `star` or `status`. `eval` takes either `--tab <id>` or `--domain <host>`.
 All commands support `--json` output and `--jq <expr>` for inline filtering.
 
 ```bash
@@ -276,7 +276,7 @@ Three environment variables adjust that policy (see [SECURITY.md](SECURITY.md)):
 |---|---|---|
 | `BB_ALLOW_SENSITIVE_REMOTE` | unset (deny) | `1` re-enables `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors` and `upload` for remote callers. They stay available to the local CLI regardless. |
 | `BB_ALLOW_PRIVATE_NETWORK_REMOTE` | unset (deny) | `1` lets remote callers navigate to loopback / RFC1918 hosts. |
-| `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) | unset | When set, the clip registers as `tokenProtected` and every remote invoke must carry this token. The Hub only forwards it — verification happens here. The clip data read/write path cannot carry the token yet (`DataCommand` has no `clip_token` field); with a token set, data commands are refused with a diagnosable error instead of being passed through. |
+| `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) | unset | When set, the clip registers as `tokenProtected` and every remote invoke must carry this token. The Hub only forwards it — verification happens here. The clip data read/write path cannot carry the token yet (`DataCommand` has no `clip_token` field); with a token set, data commands are refused with a diagnosable error instead of being passed through. With no token set, data I/O runs ungated. |
 
 Remote callers are also limited to `http:`, `https:` and `about:blank` URLs and
 kept off loopback / private networks; `file://` stays available to the local CLI
@@ -302,6 +302,11 @@ bb-browser CLI ──HTTP──▶ Daemon ──controlConn CDP──▶ Your Re
                            └──▶ Streamer (bb-viewer) ──captureConn + inputConn CDP──▶ Browser
                                         └── WebRTC video + DataChannel ──▶ Clip Web UI
 ```
+
+## Privacy & security
+
+- [PRIVACY.md](PRIVACY.md) — what is held in memory, what touches disk, what never leaves the machine.
+- [SECURITY.md](SECURITY.md) — threat model, the Hub allowlist, and the operator hardening checklist.
 
 ## License
 

@@ -1,6 +1,6 @@
 # Privacy Policy — bb-browser
 
-**Last updated:** 2026-12-08
+**Last updated:** 2026-12-13
 
 ## What bb-browser does
 
@@ -80,9 +80,13 @@ clip over the Hub connection. In that mode:
   `trace`, `console`, `errors`, `upload` — are refused by default.
 - Remote callers may only navigate to `http:`, `https:`, and `about:blank` URLs,
   and are kept off loopback and private networks; `file://` stays local-only.
-- If `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) is set, every remote invoke and clip
-  data read/write must carry the matching token. The Hub only forwards it;
-  verification happens in the daemon.
+- If `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) is set, every remote command invoke
+  must carry the matching token; the Hub only forwards it and verification happens
+  in the daemon. Two paths take no token: the clip **data** path (`pinix.v2.DataCommand`
+  has no `clip_token` field, so with a token configured those data commands are
+  refused up front rather than passed through ungated) and `GetClipWeb`, which only
+  serves the bundled viewer assets. With no token configured, data I/O runs ungated
+  — see the note in [SECURITY.md](SECURITY.md).
 - The full threat model, opt-out environment variables, and operator hardening
   checklist live in [SECURITY.md](SECURITY.md).
 
