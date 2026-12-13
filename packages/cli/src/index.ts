@@ -112,7 +112,7 @@ Frame / 对话框：
 
 调试：
   network requests [filter]    查看网络请求 (--tab required)
-  network route <pattern> [--abort|--body <json>|--status <n>]
+  network route <pattern> [--abort | --body <json> [--status <n>]]
                                拦截请求：阻断或改写响应 (--tab required)
   network unroute              移除所有拦截规则 (--tab required)
   network clear                清空请求记录 (--tab required)
