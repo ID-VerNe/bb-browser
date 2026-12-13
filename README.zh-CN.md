@@ -6,6 +6,7 @@
 
 **你的浏览器就是 API。不需要密钥，不需要爬虫，不需要模拟。**
 
+[![npm](https://img.shields.io/npm/v/@id-verne/bb-browser?color=CB3837&logo=npm)](https://www.npmjs.com/package/@id-verne/bb-browser)
 [![release](https://img.shields.io/github/v/release/ID-VerNe/bb-browser?color=CB3837)](https://github.com/ID-VerNe/bb-browser/releases)
 [![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -203,8 +204,8 @@ bb-browser screenshot page.png --tab 8c08      # 截图
 | 进程 | `daemon start\|status\|stop`、`status`、`guide`、`star` |
 
 上述导航、观察、交互、Frame/对话框、调试命令需要带 `--tab <id>`（`open` 输出的
-tabId）。`open`、`tab`、`site` 组、`daemon`、`guide`、`star`、`status`、`trace`
-（其 `--tab` 可选）不需要 `--tab`。`eval` 二选一：`--tab <id>` 或 `--domain <host>`。
+tabId），**`trace` 除外**（其 `--tab` 可选）。`open`、`tab`、`site` 组、`daemon`、
+`guide`、`star`、`status` 不需要 `--tab`。`eval` 二选一：`--tab <id>` 或 `--domain <host>`。
 所有命令支持 `--json` 输出和 `--jq <expr>` 内联过滤。
 
 ```bash
@@ -262,7 +263,7 @@ site adapter、stream）；`eval`、`cookies`、`source`、`network`、`trace`�
 |---|---|---|
 | `BB_ALLOW_SENSITIVE_REMOTE` | 未设置（拒绝） | 置 `1` 后为远程调用者重新开放 `eval`、`cookies`、`source`、`network`、`trace`、`console`、`errors`、`upload`；本地 CLI 不受影响。 |
 | `BB_ALLOW_PRIVATE_NETWORK_REMOTE` | 未设置（拒绝） | 置 `1` 后允许远程调用者导航到回环 / RFC1918 私网地址。 |
-| `BB_CLIP_TOKEN`（或 `PINIX_CLIP_TOKEN`） | 未设置 | 设置后 clip 以 `tokenProtected` 注册，每次远程 invoke 都必须携带该 token；Hub 只转发，校验在 daemon 侧完成。 |
+| `BB_CLIP_TOKEN`（或 `PINIX_CLIP_TOKEN`） | 未设置 | 设置后 clip 以 `tokenProtected` 注册，每次远程 invoke 都必须携带该 token；Hub 只转发，校验在 daemon 侧完成。clip **data** 通道不在此列：`pinix.v2.DataCommand` 没有 `clip_token` 字段，所以设了 token 后 data 命令会被直接拒绝，而不是无门禁放行；未设 token 时 data 通道无门禁。 |
 
 远程调用者只能导航到 `http:`、`https:`、`about:blank` URL，且不能访问回环 /
 私网；`file://` 仅本地 CLI 可用。
@@ -287,6 +288,11 @@ bb-browser CLI ──HTTP──▶ Daemon ──controlConn CDP──▶ 你的�
                            └──▶ Streamer (bb-viewer) ──captureConn + inputConn CDP──▶ 浏览器
                                         └── WebRTC video + DataChannel ──▶ Clip Web UI
 ```
+
+## 隐私与安全
+
+- [PRIVACY.md](PRIVACY.md) — 哪些数据只在内存、哪些会落盘、什么永远不会离开本机。
+- [SECURITY.md](SECURITY.md) — 威胁模型、Hub 命令 allowlist、运维加固清单。
 
 ## 许可证
 

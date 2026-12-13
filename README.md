@@ -209,9 +209,9 @@ bb-browser screenshot page.png --tab 8c08      # take screenshot
 | Process | `daemon start\|status\|stop`, `status`, `guide`, `star` |
 
 `--tab <id>` (the tabId printed by `open`) is required by the navigation, observe,
-interact, frame/dialog and debug commands above. It is **not** required for `open`,
-`tab`, the `site` group, `daemon`, `guide`, `star`, `status`, or `trace` (whose
-`--tab` is optional). `eval` takes either `--tab <id>` or `--domain <host>`.
+interact, frame/dialog and debug commands above — **except `trace`**, whose `--tab`
+is optional. It is **not** required for `open`, `tab`, the `site` group, `daemon`,
+`guide`, `star` or `status`. `eval` takes either `--tab <id>` or `--domain <host>`.
 All commands support `--json` output and `--jq <expr>` for inline filtering.
 
 ```bash
@@ -302,6 +302,11 @@ bb-browser CLI ──HTTP──▶ Daemon ──controlConn CDP──▶ Your Re
                            └──▶ Streamer (bb-viewer) ──captureConn + inputConn CDP──▶ Browser
                                         └── WebRTC video + DataChannel ──▶ Clip Web UI
 ```
+
+## Privacy & security
+
+- [PRIVACY.md](PRIVACY.md) — what is held in memory, what touches disk, what never leaves the machine.
+- [SECURITY.md](SECURITY.md) — threat model, the Hub allowlist, and the operator hardening checklist.
 
 ## License
 

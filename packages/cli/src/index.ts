@@ -69,6 +69,7 @@ bb-browser - AI Agent 浏览器自动化工具
 开始使用：
   site recommend               推荐你可能需要的 adapter（基于浏览历史）
   site list                    列出所有 adapter
+  site search <query>          按关键词搜索 adapter
   site info <name>             查看 adapter 用法（参数、返回值、示例）
   site <name> [args]           运行 adapter
   site update                  更新社区 adapter 库
@@ -103,8 +104,18 @@ bb-browser - AI Agent 浏览器自动化工具
 导航：
   back / forward / reload      后退 / 前进 / 刷新 (--tab required)
 
+Frame / 对话框：
+  frame <selector>             切换到 iframe (--tab required)
+  frame main                   回到主 frame (--tab required)
+  dialog accept [text]         接受原生 alert/confirm/prompt (--tab required)
+  dialog dismiss               取消原生 alert/confirm (--tab required)
+
 调试：
   network requests [filter]    查看网络请求 (--tab required)
+  network route <pattern> [--abort|--body <json>|--status <n>]
+                               拦截请求：阻断或改写响应 (--tab required)
+  network unroute              移除所有拦截规则 (--tab required)
+  network clear                清空请求记录 (--tab required)
   cookies [--filter <str>]     查看页面 cookies (--tab required)
   source grep <pattern>        搜索已加载 JS 源码 (--tab required)
   console [--clear]            查看/清空控制台 (--tab required)
