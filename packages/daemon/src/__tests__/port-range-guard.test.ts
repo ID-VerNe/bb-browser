@@ -34,7 +34,6 @@ const PORT_BANDS = [
   { file: "packages/daemon/src/__tests__/daemon-lifecycle.test.ts", base: 18100, span: 12 },
   { file: "packages/daemon/src/__tests__/port-selection.test.ts", base: 18200, span: 153 },
   { file: "packages/daemon/src/__tests__/cdp-session-disconnect.test.ts", base: 18500, span: 203 },
-  { file: "packages/daemon/src/__tests__/cdp-reconnect.test.ts", base: 18800, span: 512 },
 ] as const;
 
 // Port-context patterns. For the declaration pattern group 1 is the identifier
