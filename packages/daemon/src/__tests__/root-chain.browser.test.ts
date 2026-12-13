@@ -450,8 +450,11 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     refs: Record<string, { rootChain?: Array<{ kind?: string; path: string }>; xpath?: string; name?: string }>;
   }> {
     assert.ok(cdp, "no CDP connection");
+    // Flow narrowing does not reach into the async probe below, so hold the
+    // connection in a const that is already non-null here.
+    const conn = cdp;
 
-    const opened = await dispatchRequest(cdp, { method: "open", url: `${origin}${route}` } as never, {
+    const opened = await dispatchRequest(conn, { method: "open", url: `${origin}${route}` } as never, {
       source: "cli",
     });
     assert.equal(opened.error, undefined, `open failed: ${opened.error?.message ?? ""}`);
@@ -467,7 +470,7 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
       label: "the fixture script to run",
       timeoutMs: readyBudget(20_000, "BB_FIXTURE_READY_TIMEOUT_MS"),
       probe: async () => {
-        const probe = await dispatchRequest(cdp, {
+        const probe = await dispatchRequest(conn, {
           method: "eval",
           tab,
           script: READY_PROBE,

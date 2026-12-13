@@ -157,7 +157,9 @@ describe("snapshot budget (#79 / upstream #182)", { skip: CHROME ? false : "no C
     ms: number;
   }> {
     assert.ok(cdp, "no CDP connection");
-    const opened = await dispatchRequest(cdp, { method: "open", url: `${origin}${route}` } as never, {
+    // Flow narrowing does not reach into the async probe below.
+    const conn = cdp;
+    const opened = await dispatchRequest(conn, { method: "open", url: `${origin}${route}` } as never, {
       source: "cli",
     });
     assert.equal(opened.error, undefined, `open failed: ${opened.error?.message ?? ""}`);
@@ -173,7 +175,7 @@ describe("snapshot budget (#79 / upstream #182)", { skip: CHROME ? false : "no C
       label: "the page to parse",
       timeoutMs: readyBudget(20_000, "BB_PAGE_READY_TIMEOUT_MS"),
       probe: async () => {
-        const probe = await dispatchRequest(cdp, {
+        const probe = await dispatchRequest(conn, {
           method: "eval", tab, script: `document.querySelectorAll('main > a').length`,
         } as never, { source: "cli" });
         const count = Number((probe.result as { result?: unknown } | undefined)?.result);
