@@ -193,6 +193,8 @@ bb-browser trace events --tab 8c08       # inspect the timeline
 bb-browser trace stop                    # stop recording (data kept)
 bb-browser status                        # managed browser / daemon state
 bb-browser screenshot page.png --tab 8c08      # take screenshot
+bb-browser download https://example.com/a.png ./a.png --tab 8c08  # download an image by URL
+bb-browser download @3 ./hero.png --tab 8c08   # download an image by snapshot ref
 ```
 
 ### Command surface
@@ -200,7 +202,7 @@ bb-browser screenshot page.png --tab 8c08      # take screenshot
 | Group | Commands |
 |-------|----------|
 | Navigation | `open <url> [--tab]`, `goto <url> --tab`, `back`, `forward`, `reload`, `close` |
-| Observe | `snap [-i] [-c] [-d <n>]`, `screenshot [path]`, `get text\|url\|title\|value\|html [ref]`, `eval "<js>"` |
+| Observe | `snap [-i] [-c] [-d <n>]`, `screenshot [path]`, `download <url\|ref> <path>`, `get text\|url\|title\|value\|html [ref]`, `eval "<js>"` |
 | Interact | `click`, `hover`, `fill`, `type`, `check`, `uncheck`, `select`, `upload`, `press`, `scroll` |
 | Frame / dialog | `frame <selector>`, `frame main`, `dialog accept\|dismiss ["text"]` |
 | Tabs | `tab list`, `tab new [url]`, `tab select <ref>` |
@@ -269,12 +271,12 @@ bits. To turn all of that off and attach to your own browser instead, use
 When the daemon runs with `--hub`, anyone who can reach the Hub can invoke the
 `browser` clip. Remote callers get an allowlist of commands (navigation,
 observation, interaction, tabs, site adapters, stream) — `eval`, `cookies`,
-`source`, `network`, `trace`, `console`, `errors` and `upload` are refused.
+`source`, `network`, `trace`, `console`, `errors`, `upload` and `download` are refused.
 Three environment variables adjust that policy (see [SECURITY.md](SECURITY.md)):
 
 | Variable | Default | Effect |
 |---|---|---|
-| `BB_ALLOW_SENSITIVE_REMOTE` | unset (deny) | `1` re-enables `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors` and `upload` for remote callers. They stay available to the local CLI regardless. |
+| `BB_ALLOW_SENSITIVE_REMOTE` | unset (deny) | `1` re-enables `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors`, `upload` and `download` for remote callers. They stay available to the local CLI regardless. |
 | `BB_ALLOW_PRIVATE_NETWORK_REMOTE` | unset (deny) | `1` lets remote callers navigate to loopback / RFC1918 hosts. |
 | `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) | unset | When set, the clip registers as `tokenProtected` and every remote invoke must carry this token. The Hub only forwards it — verification happens here. The clip data read/write path cannot carry the token yet (`DataCommand` has no `clip_token` field); with a token set, data commands are refused with a diagnosable error instead of being passed through. With no token set, data I/O runs ungated. |
 

@@ -5,7 +5,7 @@
  * CdpConnection + TabStateManager for per-tab state and seq tracking.
  */
 
-import { readFileSync, mkdirSync, writeFileSync, existsSync, statSync } from "node:fs";
+import { readFileSync, mkdirSync, writeFileSync, existsSync, statSync, renameSync, unlinkSync, rmdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -129,6 +129,158 @@ function ok(data?: ExtResponseData): Response {
 
 function fail(error: unknown): Response {
   return { error: { message: buildRequestError(error).message } };
+}
+
+// ---------------------------------------------------------------------------
+// Image download helpers (#107)
+// ---------------------------------------------------------------------------
+
+/** Hard ceiling for a single downloaded image (base64 travels over CDP/HTTP). */
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/** loadNetworkResource reports a generic MIME; infer from the URL when possible. */
+function imageMimeType(url: string, reported?: string): string {
+  if (reported && reported !== "application/octet-stream") return reported;
+  const ext = new URL(url).pathname.toLowerCase().split(".").pop() ?? "";
+  const byExt: Record<string, string> = {
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+    webp: "image/webp", bmp: "image/bmp", ico: "image/x-icon", svg: "image/svg+xml",
+  };
+  return byExt[ext] ?? "application/octet-stream";
+}
+
+/**
+ * Fetch image bytes from the browser context.
+ *
+ * Primary path: CDP `Network.loadNetworkResource` — uses the browser's cookie
+ * jar and is not subject to page CORS, so logged-in product images work.
+ * Fallback: in-page `fetch` (same-origin only; cross-origin fails with a
+ * readable error instead of silently writing an empty file).
+ */
+async function fetchImageBytes(
+  cdp: CdpConnection,
+  targetId: string,
+  url: string,
+): Promise<{ data: Buffer; mimeType: string }> {
+  try {
+    // loadNetworkResource requires an explicit frameId on frame targets; without
+    // it Chrome replies "Parameter frameId must be provided" and this path is
+    // never taken (the old implementation silently always fell back to fetch).
+    const tree = await cdp.sessionCommand<{ frameTree: { frame: { id: string } } }>(
+      targetId,
+      "Page.getFrameTree",
+      {},
+    );
+    const frameId = tree.frameTree?.frame?.id;
+    if (frameId) {
+      const loaded = await cdp.sessionCommand<{
+        resource: {
+          stream?: string;
+          success: boolean;
+          httpStatusCode?: number;
+          mimeType?: string;
+        };
+      }>(targetId, "Network.loadNetworkResource", {
+        frameId,
+        url,
+        options: { disableCache: false, includeCredentials: true },
+      });
+      // success/statusCode live on `resource`, not on the top-level response.
+      const resource = loaded.resource;
+      if (resource?.success && resource.stream) {
+        const status = resource.httpStatusCode ?? 200;
+        if (status < 200 || status >= 300) throw new Error(`HTTP ${status}`);
+        const handle = resource.stream;
+        const chunks: Buffer[] = [];
+        let total = 0;
+        try {
+          for (;;) {
+            const chunk = await cdp.sessionCommand<{ data: string; eof: boolean }>(
+              targetId,
+              "IO.read",
+              { handle, size: 1024 * 1024 },
+            );
+            // Each chunk is an INDEPENDENT base64 string. Concatenating the
+            // strings corrupts anything past the first 1MB (mid-stream '=').
+            const bytes = Buffer.from(chunk.data, "base64");
+            total += bytes.length;
+            if (total > MAX_IMAGE_BYTES) {
+              throw new Error(`Image too large: ${total} bytes (limit ${MAX_IMAGE_BYTES})`);
+            }
+            chunks.push(bytes);
+            if (chunk.eof) break;
+          }
+        } finally {
+          await cdp.sessionCommand(targetId, "IO.close", { handle }).catch(() => {});
+        }
+        return {
+          data: Buffer.concat(chunks, total),
+          mimeType: imageMimeType(url, resource.mimeType),
+        };
+      }
+    }
+  } catch (error) {
+    // Real failures (HTTP error / oversize) must not be masked by the
+    // CORS-limited fallback; only protocol/unavailability errors fall through.
+    if (error instanceof Error && /^(Image too large|HTTP \d)/.test(error.message)) throw error;
+  }
+
+  const expression = `(async () => {
+    const response = await fetch(${JSON.stringify(url)});
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 8192) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    }
+    return { data: btoa(binary), mimeType: response.headers.get('content-type') || 'application/octet-stream' };
+  })()`;
+  const evaluated = await cdp.sessionCommand<{
+    result: { value?: { data: string; mimeType: string } };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  }>(targetId, "Runtime.evaluate", {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  if (evaluated.exceptionDetails) {
+    const detail = evaluated.exceptionDetails.exception?.description || evaluated.exceptionDetails.text;
+    throw new Error(`fetch failed: ${detail || "unknown error"}`);
+  }
+  if (!evaluated.result?.value?.data) throw new Error("empty image body");
+  const data = Buffer.from(evaluated.result.value.data, "base64");
+  if (data.length > MAX_IMAGE_BYTES) {
+    throw new Error(`Image too large: ${data.length} bytes (limit ${MAX_IMAGE_BYTES})`);
+  }
+  return { data, mimeType: imageMimeType(url, evaluated.result.value.mimeType) };
+}
+
+/** Read `currentSrc` / `src` out of the element behind an interactive ref. */
+async function resolveImageRef(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  ref: string,
+): Promise<string> {
+  const cleanRef = ref.startsWith("@") ? ref.slice(1) : ref;
+  const backendNodeId = await parseRef(cdp, targetId, tab, cleanRef);
+  const resolved = await cdp.sessionCommand<{ object?: { objectId?: string } }>(
+    targetId,
+    "DOM.resolveNode",
+    { backendNodeId },
+  );
+  if (!resolved?.object?.objectId) throw new Error("Cannot resolve element to a DOM object");
+  const evaluated = await cdp.sessionCommand<{ result: { value?: string } }>(
+    targetId,
+    "Runtime.callFunctionOn",
+    {
+      objectId: resolved.object.objectId,
+      functionDeclaration: "function() { return this.currentSrc || this.src || ''; }",
+      returnByValue: true,
+    },
+  );
+  if (!evaluated.result?.value) throw new Error("Element has no currentSrc / src");
+  return evaluated.result.value;
 }
 
 // ---------------------------------------------------------------------------
@@ -1206,6 +1358,73 @@ export async function dispatchRequest(
         data.dataUrl = `data:image/png;base64,${result.data}`;
       }
       return ok(data);
+    }
+
+    case "download": {
+      if (!request.path) return fail("Missing output path");
+      if (!request.url && !request.ref) return fail("Missing image URL or ref");
+
+      let imageUrl: string;
+      try {
+        imageUrl = request.url ?? (await resolveImageRef(cdp, target.id, tab, request.ref!));
+        assertNavigableUrl(imageUrl, source);
+        const scheme = new URL(imageUrl).protocol;
+        if (scheme !== "http:" && scheme !== "https:") {
+          throw new Error("Only http/https image URLs are allowed");
+        }
+      } catch (error) {
+        return fail(error);
+      }
+
+      const absolutePath = path.resolve(request.path);
+      if (existsSync(absolutePath) && statSync(absolutePath).isDirectory()) {
+        return fail(`Output path is a directory: ${absolutePath}`);
+      }
+      // Refuse the whole daemon home, not just two filenames: win32 paths are
+      // case-insensitive, and a symlinked parent can spell a protected file
+      // differently while resolving to the same place. Compare realpaths of
+      // the existing ancestors on both sides.
+      const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
+      const fold = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+      const homeRoot = path.resolve(browserHome);
+      const normalizedHome = fold(existsSync(homeRoot) ? realpathSync(homeRoot) : homeRoot);
+      const parentDir = path.dirname(absolutePath);
+      const outputForCheck = existsSync(parentDir)
+        ? path.join(realpathSync(parentDir), path.basename(absolutePath))
+        : absolutePath;
+      const normalizedOutput = fold(path.resolve(outputForCheck));
+      if (
+        normalizedOutput === normalizedHome ||
+        normalizedOutput.startsWith(`${normalizedHome}${path.sep}`)
+      ) {
+        return fail(`Refusing to write inside daemon home: ${absolutePath}`);
+      }
+
+      const temporaryPath = `${absolutePath}.tmp-${process.pid}-${Date.now()}`;
+      let createdDirectory = false;
+      try {
+        const { data: buffer, mimeType } = await fetchImageBytes(cdp, target.id, imageUrl);
+        if (buffer.length > MAX_IMAGE_BYTES) {
+          throw new Error(`Image too large: ${buffer.length} bytes (limit ${MAX_IMAGE_BYTES})`);
+        }
+        const parent = path.dirname(absolutePath);
+        if (!existsSync(parent)) {
+          mkdirSync(parent, { recursive: true });
+          createdDirectory = true;
+        }
+        writeFileSync(temporaryPath, buffer);
+        renameSync(temporaryPath, absolutePath);
+        return ok({
+          downloadedImage: { path: absolutePath, bytes: buffer.length, mimeType },
+          tab: shortId,
+        });
+      } catch (error) {
+        try { unlinkSync(temporaryPath); } catch { /* best effort cleanup */ }
+        if (createdDirectory) {
+          try { rmdirSync(path.dirname(absolutePath)); } catch { /* non-empty or absent */ }
+        }
+        return fail(error);
+      }
     }
 
     // -----------------------------------------------------------------------

@@ -188,6 +188,8 @@ bb-browser trace events --tab 8c08       # 查看时间线
 bb-browser trace stop                    # 停止录制（数据保留）
 bb-browser status                        # 受管浏览器 / daemon 状态
 bb-browser screenshot page.png --tab 8c08      # 截图
+bb-browser download https://example.com/a.png ./a.png --tab 8c08  # 按 URL 下载图片
+bb-browser download @3 ./hero.png --tab 8c08   # 按快照 ref 下载图片
 ```
 
 ### 命令面
@@ -195,7 +197,7 @@ bb-browser screenshot page.png --tab 8c08      # 截图
 | 分组 | 命令 |
 |------|------|
 | 导航 | `open <url> [--tab]`、`goto <url> --tab`、`back`、`forward`、`reload`、`close` |
-| 观察 | `snap [-i] [-c] [-d <n>]`、`screenshot [path]`、`get text\|url\|title\|value\|html [ref]`、`eval "<js>"` |
+| 观察 | `snap [-i] [-c] [-d <n>]`、`screenshot [path]`、`download <url\|ref> <path>`、`get text\|url\|title\|value\|html [ref]`、`eval "<js>"` |
 | 交互 | `click`、`hover`、`fill`、`type`、`check`、`uncheck`、`select`、`upload`、`press`、`scroll` |
 | Frame / 对话框 | `frame <selector>`、`frame main`、`dialog accept\|dismiss ["text"]` |
 | Tab | `tab list`、`tab new [url]`、`tab select <ref>` |
@@ -256,12 +258,12 @@ Chrome for Testing（`~/.bb-browser/browser/`）→ 自动下载一份 Chrome fo
 daemon 以 `--hub` 启动时，任何能访问到 Hub 的调用者都可以调用 `browser` clip。
 远程调用者只能使用一组 allowlist 命令（导航、观察、交互、tab、frame、对话框、
 site adapter、stream）；`eval`、`cookies`、`source`、`network`、`trace`、
-`console`、`errors`、`upload` 会被拒绝。三个环境变量可调整该策略（见
+`console`、`errors`、`upload`、`download` 会被拒绝。三个环境变量可调整该策略（见
 [SECURITY.md](SECURITY.md)）：
 
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
-| `BB_ALLOW_SENSITIVE_REMOTE` | 未设置（拒绝） | 置 `1` 后为远程调用者重新开放 `eval`、`cookies`、`source`、`network`、`trace`、`console`、`errors`、`upload`；本地 CLI 不受影响。 |
+| `BB_ALLOW_SENSITIVE_REMOTE` | 未设置（拒绝） | 置 `1` 后为远程调用者重新开放 `eval`、`cookies`、`source`、`network`、`trace`、`console`、`errors`、`upload`、`download`；本地 CLI 不受影响。 |
 | `BB_ALLOW_PRIVATE_NETWORK_REMOTE` | 未设置（拒绝） | 置 `1` 后允许远程调用者导航到回环 / RFC1918 私网地址。 |
 | `BB_CLIP_TOKEN`（或 `PINIX_CLIP_TOKEN`） | 未设置 | 设置后 clip 以 `tokenProtected` 注册，每次远程 invoke 都必须携带该 token；Hub 只转发，校验在 daemon 侧完成。clip **data** 通道不在此列：`pinix.v2.DataCommand` 没有 `clip_token` 字段，所以设了 token 后 data 命令会被直接拒绝，而不是无门禁放行；未设 token 时 data 通道无门禁。 |
 

@@ -39,7 +39,8 @@ export type ActionType =
   | "goto"
   | "cookies"
   | "source"
-  | "upload";
+  | "upload"
+  | "download";
 
 /** 请求类型 */
 export interface Request {
@@ -420,6 +421,8 @@ export interface ResponseData {
   sourceResults?: Array<{ url: string; matches: string[] }>;
   /** 上传的文件路径列表（upload 命令返回） */
   files?: string[];
+  /** 下载的图片信息（download 命令返回） */
+  downloadedImage?: { path: string; bytes: number; mimeType: string };
   /** 滚动结果（scroll 命令返回）：是否真的发生位移 + 当前滚动偏移 */
   scrollOffset?: {
     /** 本次滚动是否产生了位移（没有可滚容器时为 false） */
