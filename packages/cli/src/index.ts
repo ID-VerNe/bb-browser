@@ -120,8 +120,8 @@ bb-browser - AI Agent 浏览器自动化工具
 Frame / 对话框：
   frame <selector>             切换到 iframe (--tab required)
   frame main                   回到主 frame (--tab required)
-  dialog accept [text]         接受原生 alert/confirm/prompt (--tab required)
-  dialog dismiss               取消原生 alert/confirm (--tab required)
+  dialog accept [text]         先 arm 再触发；已有待处理对话框时直接接受它 (--tab required)
+  dialog dismiss               先 arm 再触发；已有待处理对话框时直接取消它 (--tab required)
 
 调试：
   network requests [filter]    查看网络请求 (--tab required)

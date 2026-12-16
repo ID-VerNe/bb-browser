@@ -312,7 +312,7 @@ export const COMMANDS: CommandDef[] = [
   },
   {
     method: "dialog", group: "frame",
-    description: "Arm a handler for the next browser dialog (alert, confirm, prompt, beforeunload)",
+    description: "Arm a handler for the next browser dialog (alert, confirm, prompt, beforeunload). If a dialog is already open, handle it immediately",
     requiresTab: true,
     params: {
       dialogResponse: { type: "string", required: true, position: 0, description: "How to respond: accept or dismiss", default: "accept" },

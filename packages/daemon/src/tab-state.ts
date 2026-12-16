@@ -91,6 +91,12 @@ export class TabState {
   dialogHandler: { accept: boolean; promptText?: string } | null = null;
 
   /**
+   * 当前已弹出但未处理的对话框。没有它就只能靠 `Page.javascriptDialogOpening`
+   * 事件驱动，而事件在弹窗那一刻就已过去，之后的 `dialog` 命令无从得知。
+   */
+  pendingDialog: { type: string; message: string } | null = null;
+
+  /**
    * Active network interception rules (Fetch domain). Installed by
    * `network route` and dropped together with the tab.
    */

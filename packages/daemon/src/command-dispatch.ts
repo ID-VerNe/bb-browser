@@ -1996,11 +1996,31 @@ export async function dispatchRequest(
     // -----------------------------------------------------------------------
     case "dialog": {
       const seq = tab.recordAction({ action: 'dialog' });
+      const accept = request.dialogResponse !== "dismiss";
       tab.dialogHandler = {
-        accept: request.dialogResponse !== "dismiss",
+        accept,
         ...(request.promptText !== undefined ? { promptText: request.promptText } : {}),
       };
-      await cdp.sessionCommand(target.id, "Page.enable");
+
+      // 已经弹出的对话框：事件早就过去了，只能直接处理它。
+      // 此时绝不能再 `Page.enable`——弹窗阻塞渲染线程期间它会一直挂住。
+      const pending = tab.pendingDialog;
+      if (pending) {
+        await cdp.sessionCommand(target.id, "Page.handleJavaScriptDialog", {
+          accept,
+          ...(request.promptText !== undefined ? { promptText: request.promptText } : {}),
+        });
+        tab.pendingDialog = null;
+        return ok({
+          dialogInfo: { type: pending.type, message: pending.message, handled: true },
+          tab: shortId,
+          seq,
+        });
+      }
+
+      // 没有待处理对话框：保持 arm 语义，让处理器接住下一次弹出。
+      // `Page.enable` 只用于开启事件，失败不阻塞返回。
+      await cdp.sessionCommand(target.id, "Page.enable").catch(() => {});
       return ok({
         dialogInfo: {
           type: "armed",
