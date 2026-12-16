@@ -27,11 +27,12 @@ import {
   readFileSync,
   readdirSync,
 } from "node:fs";
+import { resolveSiteErrorHint } from "../site-errors.js";
 import { join, relative } from "node:path";
 import { homedir } from "node:os";
 import { execSync, spawn, spawnSync } from "node:child_process";
 
-const BB_DIR = join(homedir(), ".bb-browser");
+const BB_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
 const LOCAL_SITES_DIR = join(BB_DIR, "sites");
 const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
 const COMMUNITY_REPO = "https://github.com/epiral/bb-sites.git";
@@ -62,6 +63,7 @@ interface SiteMeta {
   name: string;
   description: string;
   domain: string;
+  startPath?: string;
   args: Record<string, ArgDef>;
   capabilities?: string[];
   readOnly?: boolean;
@@ -116,6 +118,7 @@ function parseSiteMeta(filePath: string, source: "local" | "community"): SiteMet
         name: metaJson.name || defaultName,
         description: metaJson.description || "",
         domain: metaJson.domain || "",
+        startPath: typeof metaJson.startPath === "string" ? metaJson.startPath : undefined,
         args: metaJson.args || {},
         capabilities: metaJson.capabilities,
         readOnly: metaJson.readOnly,
@@ -738,7 +741,11 @@ async function siteRun(
       if (existing) {
         targetId = existing.targetId;
       } else {
-        targetId = ocOpenTab(`https://${site.domain}`);
+        const startPath =
+          typeof site.startPath === "string" && site.startPath.startsWith("/") && !site.startPath.startsWith("//")
+            ? site.startPath
+            : "";
+        targetId = ocOpenTab(`https://${site.domain}${startPath}`);
         await new Promise((resolve) => setTimeout(resolve, 3000));
       }
     } else {
@@ -753,20 +760,16 @@ async function siteRun(
     const parsed = ocEvaluate(targetId, wrappedFn);
 
     if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
-      const errObj = parsed as { error: string; hint?: string };
-      const checkText = `${errObj.error} ${errObj.hint || ""}`;
-      const isAuthError = /401|403|unauthorized|forbidden|not.?logged|login.?required|sign.?in|auth/i.test(checkText);
-      const loginHint = isAuthError && site.domain
-        ? `Please log in to https://${site.domain} in your OpenClaw browser first, then retry.`
-        : undefined;
-      const hint = loginHint || errObj.hint;
+      const errObj = parsed as { error: string; hint?: string; action?: string };
+      const { hint, action } = resolveSiteErrorHint(errObj, site.domain, "your OpenClaw browser");
       const reportHint = `If this is an adapter bug, report via: gh issue create --repo epiral/bb-sites --title "[${name}] <description>" OR: bb-browser site github/issue-create epiral/bb-sites --title "[${name}] <description>"`;
 
       if (options.json) {
-        console.log(JSON.stringify({ error: { message: errObj.error }, hint, reportHint }));
+        console.log(JSON.stringify({ error: { message: errObj.error }, hint, ...(action ? { action } : {}), reportHint }));
       } else {
         console.error(`[error] site ${name}: ${errObj.error}`);
         if (hint) console.error(`  Hint: ${hint}`);
+        if (action) console.error(`  Action: ${action}`);
         console.error(`  Report: gh issue create --repo epiral/bb-sites --title "[${name}] ..."`);
         console.error(`     or: bb-browser site github/issue-create epiral/bb-sites --title "[${name}] ..."`);
       }
@@ -845,22 +848,18 @@ async function siteRun(
 
   // Check for adapter-returned error
   if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
-    const errObj = parsed as { error: string; hint?: string };
-    const checkText = `${errObj.error} ${errObj.hint || ""}`;
-    const isAuthError = /401|403|unauthorized|forbidden|not.?logged|login.?required|sign.?in|auth/i.test(checkText);
+    const errObj = parsed as { error: string; hint?: string; action?: string };
     // Try to get domain from info resp
     const domain = infoResp.result ? (infoResp.result as any)?.domain : undefined;
-    const loginHint = isAuthError && domain
-      ? `Please log in to https://${domain} in your browser first, then retry.`
-      : undefined;
-    const hint = loginHint || errObj.hint;
+    const { hint, action } = resolveSiteErrorHint(errObj, domain);
     const reportHint = `If this is an adapter bug, report via: gh issue create --repo epiral/bb-sites --title "[${name}] <description>" OR: bb-browser site github/issue-create epiral/bb-sites --title "[${name}] <description>"`;
 
     if (options.json) {
-      console.log(JSON.stringify({ error: { message: errObj.error }, hint, reportHint }));
+      console.log(JSON.stringify({ error: { message: errObj.error }, hint, ...(action ? { action } : {}), reportHint }));
     } else {
       console.error(`[error] site ${name}: ${errObj.error}`);
       if (hint) console.error(`  Hint: ${hint}`);
+      if (action) console.error(`  Action: ${action}`);
       console.error(`  Report: gh issue create --repo epiral/bb-sites --title "[${name}] ..."`);
       console.error(`     or: bb-browser site github/issue-create epiral/bb-sites --title "[${name}] ..."`);
     }

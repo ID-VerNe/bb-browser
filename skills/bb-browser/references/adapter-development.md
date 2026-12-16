@@ -73,6 +73,7 @@ async function(args) {
 | `name` | 是 | 唯一标识，格式 `platform/command` |
 | `description` | 是 | 功能描述 |
 | `domain` | 是 | 目标网站域名（用于自动 tab 匹配） |
+| `startPath` | 否 | 打开新 tab 时使用的同源起始路径（如 `/search`、`/v0/topstories.json`）；根路径会跳转到其他域名或登录页时使用，跨源值会被忽略 |
 | `args` | 是 | 参数定义，每个参数含 `required` 和 `description` |
 | `capabilities` | 否 | 能力标签数组 |
 | `readOnly` | 否 | 是否只读操作 |
