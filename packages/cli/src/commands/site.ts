@@ -21,15 +21,25 @@ import type { Request, Response } from "@bb-browser/shared";
 import { handleJqResponse, sendCommand } from "../client.js";
 import { getHistoryDomains } from "../history-sqlite.js";
 import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
-import { readFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+} from "node:fs";
 import { join, relative } from "node:path";
 import { homedir } from "node:os";
-import { execSync } from "node:child_process";
+import { execSync, spawn, spawnSync } from "node:child_process";
 
 const BB_DIR = join(homedir(), ".bb-browser");
 const LOCAL_SITES_DIR = join(BB_DIR, "sites");
 const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
 const COMMUNITY_REPO = "https://github.com/epiral/bb-sites.git";
+/** 人读提示里用的短路径（和原来一致） */
+const COMMUNITY_SITES_DISPLAY = "~/.bb-browser/bb-sites";
+
+/** detached HEAD 时无法确定要更新的分支 */
+const DETACHED_HEAD_ERROR = "Detached HEAD: 无法确定要更新的分支，请先 git checkout main";
 
 export interface SiteOptions {
   json?: boolean;
@@ -304,6 +314,183 @@ async function siteSearch(query: string, options: SiteOptions): Promise<void> {
   }
 }
 
+/** 把 git argv 拼成可读也可直接执行的一行命令 */
+function formatGitCommand(args: string[]): string {
+  return `git ${args.join(" ")}`;
+}
+
+/**
+ * `site update` 更新社区 adapter 库要执行的 git argv。
+ *
+ * 不用 `git pull --ff-only`：pull 会按 `FETCH_HEAD` 推导合并目标，该文件一旦
+ * 出现重复/多个可合并条目，git 就报 `fatal: Cannot fast-forward to multiple
+ * branches.`（#120）。显式 fetch + merge 指定 `origin/<branch>`，不依赖
+ * `FETCH_HEAD`。
+ */
+export function getSiteUpdatePullCommands(branch: string): { fetch: string[]; merge: string[] } {
+  return {
+    fetch: ["fetch", "origin", branch],
+    merge: ["merge", "--ff-only", `origin/${branch}`],
+  };
+}
+
+/** 解析 `git rev-parse --abbrev-ref HEAD` 的输出；detached（`HEAD`）或空时报错 */
+export function parseSiteUpdateBranch(stdout: string): string {
+  const branch = stdout.trim();
+  if (!branch || branch === "HEAD") {
+    throw new Error(DETACHED_HEAD_ERROR);
+  }
+  return branch;
+}
+
+/** 同步跑一条 git 命令；失败时抛出带真实 argv 的错误 */
+function runGitSync(args: string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf-8", stdio: "pipe" });
+  const command = formatGitCommand(args);
+  if (result.error) {
+    throw new Error(`${command}: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || "").trim();
+    const code = result.status ?? result.signal ?? "unknown";
+    throw new Error(detail ? `${command} 失败 (${code}): ${detail}` : `${command} 失败 (${code})`);
+  }
+  return result.stdout ?? "";
+}
+
+// ── 并发防护 ────────────────────────────────────────────────────
+//
+// 后台刷新（其它 site 子命令结束后）与前台 `site update` 可能同时操作同一个
+// `.git`，偶发 `cannot lock ref` / `index.lock` 冲突。前台对这类冲突等一会儿重试
+// 一次即可；合并目标始终用显式 `origin/<branch>`，不再依赖可能被写坏的 FETCH_HEAD。
+
+/** 前台 git 锁冲突的重试间隔 */
+export const GIT_LOCK_RETRY_DELAY_MS = 300;
+
+/** 是否是本地 git 锁冲突（并发 git 抢 ref / index.lock），值得重试一次 */
+export function isGitLockConflict(message: string): boolean {
+  return /cannot lock ref|unable to create .*\.lock|another git process seems to be running/i.test(message);
+}
+
+export interface GitRunDeps {
+  run?: (args: string[], cwd: string) => string;
+  sleep?: (ms: number) => void;
+}
+
+/** 同步 sleep（CLI 场景没有可 await 的上下文） */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** 跑一条 git 命令；本地锁冲突时等 300ms 重试一次，仍失败才抛错（错误带真实 argv） */
+export function runGitWithLockRetry(
+  args: string[],
+  cwd: string,
+  deps: GitRunDeps = {},
+): string {
+  const run = deps.run ?? runGitSync;
+  const sleep = deps.sleep ?? sleepSync;
+  try {
+    return run(args, cwd);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (!isGitLockConflict(message)) throw e;
+    sleep(GIT_LOCK_RETRY_DELAY_MS);
+    return run(args, cwd);
+  }
+}
+
+// ── 社区库更新（前台）───────────────────────────────────────────
+
+export interface CommunitySitesUpdateResult {
+  branch: string;
+  commands: { fetch: string[]; merge: string[] };
+}
+
+/**
+ * 更新社区 adapter 库：`rev-parse` → `fetch origin <branch>` → `merge --ff-only
+ * origin/<branch>`。合并目标显式指定，不依赖 `.git/FETCH_HEAD`（#120）。
+ */
+export function runCommunitySitesUpdate(
+  dir: string = COMMUNITY_SITES_DIR,
+): CommunitySitesUpdateResult {
+  const branch = parseSiteUpdateBranch(
+    runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], dir)
+  );
+  const commands = getSiteUpdatePullCommands(branch);
+  runGitWithLockRetry(commands.fetch, dir);
+  runGitWithLockRetry(commands.merge, dir);
+  return { branch, commands };
+}
+
+// ── 社区库更新（后台静默）────────────────────────────────────────
+
+/** `site update` 已经在当前进程里更新过，不需要再跑后台更新 */
+export function shouldSilentUpdate(subCommand: string | undefined): boolean {
+  return subCommand !== "update";
+}
+
+/**
+ * 后台更新的 git argv：带上显式 refspec `origin <branch>`。
+ *
+ * 即使它与前台并发、把 `FETCH_HEAD` 写坏而静默失败，也不会影响前台——前台只认
+ * `origin/<branch>`。裸 `git pull` 在并发下会 `Cannot fast-forward to multiple
+ * branches`（#120），这里不再使用。
+ */
+export function getSilentUpdatePullArgs(branch: string): string[] {
+  return ["pull", "--ff-only", "origin", branch];
+}
+
+type SpawnFn = (
+  command: string,
+  args: string[],
+  options: { cwd: string; stdio: "ignore"; detached: boolean },
+) => { unref: () => void };
+
+const defaultSpawn: SpawnFn = (command, args, options) => spawn(command, args, options);
+
+export interface SilentUpdateDeps {
+  /** 仓库目录，默认 ~/.bb-browser/bb-sites */
+  dir?: string;
+  /** 解析当前分支（本地 rev-parse，不联网）；返回 null 表示跳过 */
+  resolveBranch?: (dir: string) => string | null;
+  spawn?: SpawnFn;
+}
+
+/** 本地 rev-parse 取分支；detached HEAD 或失败返回 null */
+function resolveCommunitySitesBranch(dir: string): string | null {
+  try {
+    return parseSiteUpdateBranch(runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], dir));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 后台静默更新社区 adapter：detached 子进程跑 `git pull --ff-only origin <branch>`，
+ * 立刻 unref 返回，绝不让 CLI 等网络。返回是否真的启动了子进程。
+ */
+export function startSilentUpdate(
+  subCommand: string | undefined,
+  deps: SilentUpdateDeps = {},
+): boolean {
+  if (!shouldSilentUpdate(subCommand)) return false;
+
+  const dir = deps.dir ?? COMMUNITY_SITES_DIR;
+  if (!existsSync(join(dir, ".git"))) return false;
+
+  const branch = (deps.resolveBranch ?? resolveCommunitySitesBranch)(dir);
+  if (!branch) return false;
+
+  const child = (deps.spawn ?? defaultSpawn)("git", getSilentUpdatePullArgs(branch), {
+    cwd: dir,
+    stdio: "ignore",
+    detached: true,
+  });
+  child.unref();
+  return true;
+}
+
 function siteUpdate(options: SiteOptions = {}): void {
   mkdirSync(BB_DIR, { recursive: true });
   const updateMode = existsSync(join(COMMUNITY_SITES_DIR, ".git")) ? "pull" : "clone";
@@ -312,8 +499,10 @@ function siteUpdate(options: SiteOptions = {}): void {
     if (!options.json) {
       console.log("更新社区 site adapter 库...");
     }
+    // 默认给 main 的两条命令：detached HEAD 时 action 仍是可执行的修复步骤
+    let commands = getSiteUpdatePullCommands("main");
     try {
-      execSync("git pull --ff-only", { cwd: COMMUNITY_SITES_DIR, stdio: "pipe" });
+      commands = runCommunitySitesUpdate().commands;
       if (!options.json) {
         console.log("更新完成。");
         console.log("");
@@ -321,12 +510,16 @@ function siteUpdate(options: SiteOptions = {}): void {
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      const manualAction = "cd ~/.bb-browser/bb-sites && git pull";
+      const steps = `${formatGitCommand(commands.fetch)} && ${formatGitCommand(commands.merge)}`;
+      // detached HEAD 时先切回分支，否则 ff 只会推进游离头
+      const action = message.includes(DETACHED_HEAD_ERROR)
+        ? `cd ${COMMUNITY_SITES_DISPLAY} && git checkout main && ${steps}`
+        : `cd ${COMMUNITY_SITES_DISPLAY} && ${steps}`;
       if (options.json) {
-        exitJsonError(`更新失败: ${message}`, { action: manualAction, updateMode });
+        exitJsonError(`更新失败: ${message}`, { action, updateMode });
       }
-      console.error(`更新失败: ${e instanceof Error ? e.message : e}`);
-      console.error("  手动修复: cd ~/.bb-browser/bb-sites && git pull");
+      console.error(`更新失败: ${message}`);
+      console.error(`  手动修复: ${action}`);
       process.exit(1);
     }
   } else {
@@ -706,7 +899,7 @@ export async function siteCommand(
   bb-browser site search <query>            搜索 adapter
   bb-browser site <name> [args...]          运行 adapter（简写）
   bb-browser site run <name> [args...]      运行 adapter
-  bb-browser site update                    更新社区 adapter 库 (git clone/pull)
+  bb-browser site update                    更新社区 adapter 库 (git clone / fetch+merge)
 
 目录:
   ${LOCAL_SITES_DIR}      私有 adapter（优先）
@@ -768,19 +961,6 @@ export async function siteCommand(
       break;
   }
 
-  // 静默后台更新社区 adapter
-  silentUpdate();
-}
-
-function silentUpdate(): void {
-  const gitDir = join(COMMUNITY_SITES_DIR, ".git");
-  if (!existsSync(gitDir)) return;
-  import("node:child_process").then(({ spawn }) => {
-    const child = spawn("git", ["pull", "--ff-only"], {
-      cwd: COMMUNITY_SITES_DIR,
-      stdio: "ignore",
-      detached: true,
-    });
-    child.unref();
-  }).catch(() => {});
+  // 后台静默更新社区 adapter（`site update` 自己刚更新过，不再重复跑）
+  startSilentUpdate(subCommand);
 }
