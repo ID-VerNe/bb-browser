@@ -257,7 +257,7 @@ export const COMMANDS: CommandDef[] = [
     requiresTab: true,
     params: {
       url: { type: "string", required: false, position: 0, description: "Image URL to download (mutually exclusive with ref)" },
-      ref: { type: "string", required: false, description: "Element ref from snapshot (reads currentSrc / src)" },
+      ref: { type: "string", required: false, position: 0, description: "Element ref from snapshot (reads currentSrc / src); mutually exclusive with url" },
       path: { type: "string", required: true, position: 1, description: "Local output file path" },
       tab: { type: "string", required: true, description: "Tab short ID" },
     },

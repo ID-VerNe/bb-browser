@@ -21,6 +21,9 @@ import { dispatchRequest } from "../command-dispatch.js";
 const PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const PNG = Buffer.from(PNG_BASE64, "base64");
+// >1MB so IO.read returns multiple chunks: concatenating per-chunk base64
+// strings corrupts the second chunk (mid-stream '=' padding).
+const BIG_PNG = Buffer.alloc(1_500_000, 0xab);
 // cursor:pointer makes the <img> heuristically interactive so snapshot assigns it a ref.
 const PAGE = `<!doctype html><meta charset=utf-8><title>download fixture</title><img id="photo" src="/img.png" alt="photo" style="cursor:pointer">`;
 
@@ -63,6 +66,9 @@ describe("download command (#107)", { skip: CHROME ? false : "no Chrome on this 
       if (route === "/img.png") {
         res.writeHead(200, { "Content-Type": "image/png" });
         res.end(PNG);
+      } else if (route === "/big.png") {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        res.end(BIG_PNG);
       } else if (route === "/") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(PAGE);
@@ -157,6 +163,44 @@ describe("download command (#107)", { skip: CHROME ? false : "no Chrome on this 
     assert.deepEqual(readFileSync(output), PNG);
   });
 
+  it("downloads a multi-chunk image byte-for-byte", async (t) => {
+    if (skipIfUnavailable(t)) return;
+    assert.ok(cdp);
+    const output = path.join(tempDir, "multi-chunk.png");
+    const resp = await dispatchRequest(cdp, {
+      method: "download", tab, url: `${origin}/big.png`, path: output,
+    } as never, { source: "cli" });
+    assert.equal(resp.error, undefined, `download failed: ${resp.error?.message ?? ""}`);
+    // 1.5MB spans two IO.read chunks; string-concatenated base64 corrupts this.
+    assert.deepEqual(readFileSync(output), BIG_PNG);
+    assert.equal(resp.result?.downloadedImage?.bytes, BIG_PNG.length);
+  });
+
+  it("uses the CDP resource path (not the in-page fetch fallback)", async (t) => {
+    if (skipIfUnavailable(t)) return;
+    assert.ok(cdp);
+    const seen: string[] = [];
+    const original = cdp!.sessionCommand.bind(cdp!);
+    const spy = async (...args: unknown[]) => {
+      seen.push(String(args[1]));
+      return (original as (...a: unknown[]) => Promise<unknown>)(...args);
+    };
+    (cdp as unknown as { sessionCommand: typeof spy }).sessionCommand = spy;
+    try {
+      const output = path.join(tempDir, "primary-path.png");
+      const resp = await dispatchRequest(cdp, {
+        method: "download", tab, url: `${origin}/img.png`, path: output,
+      } as never, { source: "cli" });
+      assert.equal(resp.error, undefined, `download failed: ${resp.error?.message ?? ""}`);
+      assert.ok(seen.includes("Page.getFrameTree"), `no getFrameTree in ${seen.join(",")}`);
+      assert.ok(seen.includes("Network.loadNetworkResource"), `no loadNetworkResource in ${seen.join(",")}`);
+      assert.ok(seen.includes("IO.read"), `no IO.read in ${seen.join(",")}`);
+      assert.deepEqual(readFileSync(output), PNG);
+    } finally {
+      (cdp as any).sessionCommand = original;
+    }
+  });
+
   it("rejects a directory as output path", async (t) => {
     if (skipIfUnavailable(t)) return;
     assert.ok(cdp);
@@ -173,6 +217,6 @@ describe("download command (#107)", { skip: CHROME ? false : "no Chrome on this 
     const resp = await dispatchRequest(cdp, {
       method: "download", tab, url: `${origin}/img.png`, path: stateFile,
     } as never, { source: "cli" });
-    assert.match(resp.error?.message ?? "", /daemon state file/);
+    assert.match(resp.error?.message ?? "", /daemon home/);
   });
 });
