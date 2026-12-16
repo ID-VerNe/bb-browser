@@ -62,11 +62,13 @@ export interface ExecuteSiteAdapterOptions {
 
 const SITE_READY_TIMEOUT_MS = 15_000;
 const SITE_READY_POLL_MS = 200;
+/** Max time spent waiting on an existing matching tab before trying the next one. */
+const SITE_REUSE_READY_GRACE_MS = 1_000;
 const SITE_PAGE_PROBE_EXPRESSION =
   "({ href: location.href, ready: document.readyState })";
 
 const CONTEXT_LOST_RE =
-  /Cannot find default execution context|Execution context was destroyed|Inspected target navigated or closed|Cannot find context with specified id|No default execution context|Target closed|Session closed/i;
+  /Cannot find default execution context|Execution context was destroyed|Inspected target navigated or closed|Cannot find context with specified id|No default execution context/i;
 
 function siteReadyTimeoutMs(): number {
   const raw = process.env.BB_SITE_READY_TIMEOUT_MS;
@@ -84,6 +86,22 @@ export function isContextLostError(error: unknown): boolean {
 }
 
 /**
+ * Parse an adapter's `domain` into the base URL used both for opening tabs and
+ * for matching reusable tabs. Normalizes case and keeps an explicit port.
+ */
+function siteBaseUrl(domain: string): URL | null {
+  const trimmed = (domain || "").trim().toLowerCase();
+  if (!trimmed) return null;
+  try {
+    const base = new URL(`https://${trimmed}/`);
+    if (!base.hostname) return null;
+    return base;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolve the initial URL for a site adapter tab.
  *
  * `startPath` lets adapters whose origin root redirects elsewhere (e.g. a JSON
@@ -92,16 +110,16 @@ export function isContextLostError(error: unknown): boolean {
  * authority for where the adapter runs.
  */
 export function buildSiteStartUrl(domain: string, startPath?: string): string {
-  const base = `https://${domain}`;
-  if (!startPath) return `${base}/`;
+  const baseUrl = siteBaseUrl(domain);
+  if (!baseUrl) return `https://${domain.trim()}/`;
+  if (!startPath) return baseUrl.toString();
   try {
-    const baseUrl = new URL(`${base}/`);
     const resolved = new URL(startPath, baseUrl);
-    if (resolved.origin !== baseUrl.origin) return `${base}/`;
-    if (resolved.protocol !== "https:" && resolved.protocol !== "http:") return `${base}/`;
+    if (resolved.origin !== baseUrl.origin) return baseUrl.toString();
+    if (resolved.protocol !== "https:" && resolved.protocol !== "http:") return baseUrl.toString();
     return resolved.toString();
   } catch {
-    return `${base}/`;
+    return baseUrl.toString();
   }
 }
 
@@ -275,15 +293,28 @@ export function getAllSites(): SiteMeta[] {
 }
 
 /**
- * Check if a tab's URL hostname matches the adapter's domain
- * (exact match or subdomain).
+ * Check if a tab's URL matches the adapter's domain using the same normalized
+ * base URL that `buildSiteStartUrl()` opens (case-insensitive, port-aware).
  */
 function matchTabOrigin(tabUrl: string, domain: string): boolean {
+  const expected = siteBaseUrl(domain);
+  if (!expected) return false;
   try {
-    const tabOrigin = new URL(tabUrl).hostname;
-    return tabOrigin === domain || tabOrigin.endsWith("." + domain);
+    const tab = new URL(tabUrl);
+    if (tab.protocol !== "http:" && tab.protocol !== "https:") return false;
+    // An explicit port pins the exact authority; otherwise allow subdomains.
+    if (expected.port) return tab.host === expected.host;
+    return tab.hostname === expected.hostname || tab.hostname.endsWith("." + expected.hostname);
   } catch {
     return false;
+  }
+}
+
+async function closeTargetQuietly(cdp: CdpConnection, targetId: string): Promise<void> {
+  try {
+    await cdp.browserCommand("Target.closeTarget", { targetId });
+  } catch {
+    // Best effort: the target may already be gone.
   }
 }
 
@@ -331,14 +362,17 @@ export async function executeSiteAdapter(
     }
   }
 
-  const readyOptions = {
-    timeoutMs: options.readyTimeoutMs,
-    pollMs: options.pollMs,
-  };
+  // One readiness budget per call, shared across candidate probes and tab
+  // creation. Keeping it below the daemon's COMMAND_TIMEOUT prevents the
+  // request from timing out while we are still waiting on a page.
+  const pollMs = options.pollMs ?? SITE_READY_POLL_MS;
+  const deadline = Date.now() + (options.readyTimeoutMs ?? siteReadyTimeoutMs());
+  const remainingMs = () => Math.max(0, deadline - Date.now());
 
   // Determine target tab
   let targetId: string | undefined;
   let shortId: string | undefined;
+  let expectedDomainOnRetry: string | undefined;
 
   if (tabId !== undefined) {
     // User specified a tab — resolve it
@@ -347,7 +381,10 @@ export async function executeSiteAdapter(
     );
     targetId = target.id;
     shortId = cdp.tabManager.getTab(target.id)?.shortId;
-    const ready = await waitForSiteReady(cdp, targetId, undefined, readyOptions);
+    const ready = await waitForSiteReady(cdp, targetId, undefined, {
+      timeoutMs: remainingMs(),
+      pollMs,
+    });
     if (!ready.ready) {
       throw new Error(
         `Site tab did not become ready: ${ready.href || targetId}`,
@@ -362,12 +399,24 @@ export async function executeSiteAdapter(
       if (!matchTabOrigin(t.url, site.domain)) continue;
       const probe = await probePage(cdp, t.id);
       if (!probe || !/^https?:\/\//i.test(probe.href)) continue;
-      if (!matchTabOrigin(probe.href, site.domain)) continue;
+      if (!probe.ready || !matchTabOrigin(probe.href, site.domain)) continue;
       await cdp.attachAndEnable(t.id);
-      const ready = await waitForSiteReady(cdp, t.id, site.domain, readyOptions);
+      if (probe.ready === "complete") {
+        targetId = t.id;
+        shortId = cdp.tabManager.getTab(t.id)?.shortId;
+        expectedDomainOnRetry = site.domain;
+        break;
+      }
+      // Tab is still loading: give it a short grace so one stuck tab cannot
+      // consume the whole budget before we try the next one.
+      const ready = await waitForSiteReady(cdp, t.id, site.domain, {
+        timeoutMs: Math.min(SITE_REUSE_READY_GRACE_MS, remainingMs()),
+        pollMs,
+      });
       if (ready.ready) {
         targetId = t.id;
         shortId = cdp.tabManager.getTab(t.id)?.shortId;
+        expectedDomainOnRetry = site.domain;
         break;
       }
     }
@@ -382,8 +431,15 @@ export async function executeSiteAdapter(
       await cdp.attachAndEnable(created.targetId);
       targetId = created.targetId;
       shortId = cdp.tabManager.getTab(created.targetId)?.shortId;
-      const ready = await waitForSiteReady(cdp, targetId, site.domain, readyOptions);
+      // The created tab is dedicated to this adapter run. Accept whatever
+      // http(s) page it lands on (domain roots often redirect elsewhere) but
+      // still require it to finish loading; close it when it never does.
+      const ready = await waitForSiteReady(cdp, targetId, undefined, {
+        timeoutMs: remainingMs(),
+        pollMs,
+      });
       if (!ready.ready) {
+        await closeTargetQuietly(cdp, targetId);
         throw new Error(
           `Site page did not finish loading: ${startUrl}` +
           (ready.href ? ` (currently ${ready.href})` : ""),
@@ -397,7 +453,10 @@ export async function executeSiteAdapter(
     const target = await cdp.ensurePageTarget();
     targetId = target.id;
     shortId = cdp.tabManager.getTab(target.id)?.shortId;
-    const ready = await waitForSiteReady(cdp, targetId, undefined, readyOptions);
+    const ready = await waitForSiteReady(cdp, targetId, undefined, {
+      timeoutMs: remainingMs(),
+      pollMs,
+    });
     if (!ready.ready) {
       throw new Error(
         `Site tab did not become ready: ${ready.href || targetId}`,
@@ -419,20 +478,23 @@ export async function executeSiteAdapter(
   const script = `(async function(){${helperScript}\nreturn (${jsBody})(${argsJson});})()`;
 
   // Evaluate via CDP (awaitPromise = true). A navigation between the ready
-  // probe and Runtime.evaluate can still destroy the context; wait for the new
-  // document and retry that transient failure.
+  // probe and Runtime.evaluate can still destroy the context; for read-only
+  // adapters wait for the new document and retry that transient failure.
+  // Mutating adapters are not retried: re-running them could repeat a write.
   let result: unknown;
   for (let attempt = 0; ; attempt++) {
     try {
       result = await cdp.evaluate<unknown>(targetId, script, true);
       break;
     } catch (error) {
-      if (!isContextLostError(error) || attempt >= 2) throw error;
+      if (site.readOnly !== true || !isContextLostError(error) || attempt >= 2) {
+        throw error;
+      }
       const ready = await waitForSiteReady(
         cdp,
         targetId,
-        tabId !== undefined || !site.domain ? undefined : site.domain,
-        readyOptions,
+        expectedDomainOnRetry,
+        { timeoutMs: remainingMs(), pollMs },
       );
       if (!ready.ready) throw error;
     }

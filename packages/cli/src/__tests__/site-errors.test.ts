@@ -28,3 +28,11 @@ test("adapter hint does not need a domain", () => {
   const resolved = resolveSiteErrorHint({ error: "HTTP 403", hint: "Turnstile check" });
   assert.equal(resolved.hint, "Turnstile check");
 });
+
+test("login fallback can name the OpenClaw browser", () => {
+  const resolved = resolveSiteErrorHint({ error: "HTTP 401" }, "example.com", "your OpenClaw browser");
+  assert.equal(
+    resolved.hint,
+    "Please log in to https://example.com in your OpenClaw browser first, then retry.",
+  );
+});

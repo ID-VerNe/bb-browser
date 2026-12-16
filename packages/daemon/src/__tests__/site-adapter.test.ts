@@ -29,6 +29,7 @@ class FakeSiteCdp {
   readonly browserCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
   readonly attached: string[] = [];
   createdProbeQueue: Array<PageProbe | Error> = [];
+  createdStuck = false;
   adapterFailures: Error[] = [];
   private createdCount = 0;
 
@@ -55,7 +56,7 @@ class FakeSiteCdp {
       const id = `created-${this.createdCount}`;
       const url = String(params.url ?? "");
       this.targets.push({ id, type: "page", title: "", url });
-      this.pageStates.set(id, { href: url, ready: "complete" });
+      this.pageStates.set(id, { href: url, ready: this.createdStuck ? "loading" : "complete" });
       if (this.createdProbeQueue.length > 0) {
         this.probeQueues.set(id, [...this.createdProbeQueue]);
       }
@@ -133,6 +134,12 @@ describe("buildSiteStartUrl", () => {
     assert.equal(buildSiteStartUrl("demo.example", "https://evil.example/x"), "https://demo.example/");
     assert.equal(buildSiteStartUrl("demo.example", "//evil.example/x"), "https://demo.example/");
     assert.equal(buildSiteStartUrl("demo.example", "javascript:alert(1)"), "https://demo.example/");
+  });
+
+  it("normalizes domain case and preserves explicit ports", () => {
+    assert.equal(buildSiteStartUrl("Demo.Example"), "https://demo.example/");
+    assert.equal(buildSiteStartUrl("Demo.Example", "/search"), "https://demo.example/search");
+    assert.equal(buildSiteStartUrl("localhost:3000", "/search"), "https://localhost:3000/search");
   });
 });
 
@@ -221,9 +228,9 @@ describe("executeSiteAdapter", () => {
     }
   });
 
-  it("retries Runtime.evaluate once the navigation settles", async () => {
+  it("retries Runtime.evaluate once the navigation settles for read-only adapters", async () => {
     const { dir, filePath } = makeAdapterDir(
-      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { recovered: true }; }`,
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","readOnly":true,"args":{}}\n*/\nasync function() { return { recovered: true }; }`,
     );
     try {
       const fake = new FakeSiteCdp();
@@ -238,11 +245,168 @@ describe("executeSiteAdapter", () => {
         "demo/x",
         {},
         undefined,
-        { sites: [demoMeta(filePath, { startPath: undefined })], readyTimeoutMs: 100, pollMs: 5 },
+        {
+          sites: [demoMeta(filePath, { startPath: undefined, readOnly: true })],
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        },
       );
 
       assert.deepEqual(result.result, { recovered: true });
       assert.equal(fake.evaluatedScripts.length, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not retry a mutating adapter after losing its execution context", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { posted: true }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("ready-tab", "https://demo.example/page", {
+        href: "https://demo.example/page",
+        ready: "complete",
+      });
+      fake.adapterFailures = [new Error("Execution context was destroyed.")];
+
+      await assert.rejects(
+        executeSiteAdapter(
+          fake as unknown as CdpConnection,
+          "demo/x",
+          {},
+          undefined,
+          { sites: [demoMeta(filePath, { startPath: undefined })], readyTimeoutMs: 100, pollMs: 5 },
+        ),
+        /Execution context was destroyed/,
+      );
+      assert.equal(fake.evaluatedScripts.length, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("matches existing tabs with a case-normalized or port-pinned domain", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"Demo.Example","args":{}}\n*/\nasync function() { return { reused: true }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("ready-tab", "https://demo.example/page", {
+        href: "https://demo.example/page",
+        ready: "complete",
+      });
+      const result = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/x",
+        {},
+        undefined,
+        { sites: [demoMeta(filePath, { domain: "Demo.Example", startPath: undefined })], readyTimeoutMs: 100, pollMs: 5 },
+      );
+      assert.deepEqual(result.result, { reused: true });
+      assert.equal(fake.browserCalls.filter((c) => c.method === "Target.createTarget").length, 0);
+      assert.equal(fake.evaluatedScripts[0].targetId, "ready-tab");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const portAdapter = makeAdapterDir(
+      `/* @meta\n{"name":"port/x","domain":"localhost:3000","args":{}}\n*/\nasync function() { return { port: true }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("port-tab", "http://localhost:3000/app", {
+        href: "http://localhost:3000/app",
+        ready: "complete",
+      });
+      const result = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "port/x",
+        {},
+        undefined,
+        { sites: [demoMeta(portAdapter.filePath, { name: "port/x", domain: "localhost:3000", startPath: "/search" })], readyTimeoutMs: 100, pollMs: 5 },
+      );
+      assert.deepEqual(result.result, { port: true });
+      assert.equal(fake.browserCalls.filter((c) => c.method === "Target.createTarget").length, 0);
+      assert.equal(fake.evaluatedScripts[0].targetId, "port-tab");
+    } finally {
+      rmSync(portAdapter.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts a created tab that redirects to another ready http(s) host", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { redirected: true }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.createdProbeQueue = [
+        { href: "https://sibling.example/landing", ready: "complete" },
+      ];
+      const result = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/x",
+        {},
+        undefined,
+        { sites: [demoMeta(filePath)], readyTimeoutMs: 100, pollMs: 5 },
+      );
+      assert.deepEqual(result.result, { redirected: true });
+      assert.equal(fake.evaluatedScripts[0].targetId, "created-1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips a loading matching tab after a short grace and creates a new tab", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { fresh: true }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("stuck-tab", "https://demo.example/old", {
+        href: "https://demo.example/old",
+        ready: "loading",
+      });
+      const started = Date.now();
+      const result = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/x",
+        {},
+        undefined,
+        { sites: [demoMeta(filePath)], readyTimeoutMs: 3000, pollMs: 10 },
+      );
+      const elapsed = Date.now() - started;
+      assert.deepEqual(result.result, { fresh: true });
+      assert.equal(fake.browserCalls.filter((c) => c.method === "Target.createTarget").length, 1);
+      assert.equal(fake.evaluatedScripts[0].targetId, "created-1");
+      assert.ok(elapsed < 2000, `expected skip well before budget, took ${elapsed}ms`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes the created tab and fails when the page never finishes loading", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { never: true }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.createdStuck = true;
+      await assert.rejects(
+        executeSiteAdapter(
+          fake as unknown as CdpConnection,
+          "demo/x",
+          {},
+          undefined,
+          { sites: [demoMeta(filePath)], readyTimeoutMs: 80, pollMs: 5 },
+        ),
+        /Site page did not finish loading: https:\/\/demo\.example\/search/,
+      );
+      const closes = fake.browserCalls.filter((c) => c.method === "Target.closeTarget");
+      assert.equal(closes.length, 1);
+      assert.equal((closes[0].params as { targetId: string }).targetId, "created-1");
+      assert.equal(fake.evaluatedScripts.length, 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

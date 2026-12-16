@@ -2451,6 +2451,7 @@ export async function dispatchRequest(
       if (!site) return fail(`Site adapter "${name}" not found`);
       return ok({
         name: site.name, description: site.description, domain: site.domain,
+        startPath: site.startPath,
         args: site.args, example: site.example, readOnly: site.readOnly,
       } as ExtResponseData);
     }
