@@ -23,15 +23,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  CommunityRepoMigrationError,
   GIT_LOCK_RETRY_DELAY_MS,
+  formatSourceMigration,
   getAdapterReportHint,
-  getRemoteMigrationArgs,
+  getCommunityRepo,
   getSilentUpdatePullArgs,
   getSiteUpdatePullCommands,
   isGitLockConflict,
   migrateCommunitySitesRemote,
   normalizeGitRemoteUrl,
   parseSiteUpdateBranch,
+  planRemoteMigration,
   runCommunitySitesUpdate,
   runGitWithLockRetry,
   shouldSilentUpdate,
@@ -474,14 +477,16 @@ describe("normalizeGitRemoteUrl", () => {
   });
 });
 
-describe("getRemoteMigrationArgs", () => {
-  it("旧源 epiral/bb-sites 迁到维护 fork", () => {
-    assert.deepEqual(getRemoteMigrationArgs("https://github.com/epiral/bb-sites.git"), [
-      "remote", "set-url", "origin", MAINTAINED_REPO,
-    ]);
-    assert.deepEqual(getRemoteMigrationArgs("git@github.com:epiral/bb-sites.git"), [
-      "remote", "set-url", "origin", MAINTAINED_REPO,
-    ]);
+describe("planRemoteMigration", () => {
+  it("旧源 epiral/bb-sites（https / ssh 形式）迁到维护 fork", () => {
+    assert.deepEqual(planRemoteMigration("https://github.com/epiral/bb-sites.git"), {
+      status: "legacy",
+      args: ["remote", "set-url", "origin", MAINTAINED_REPO],
+    });
+    assert.deepEqual(planRemoteMigration("git@github.com:epiral/bb-sites.git"), {
+      status: "legacy",
+      args: ["remote", "set-url", "origin", MAINTAINED_REPO],
+    });
   });
 
   it("已经指向维护 fork（任意 URL 形式）时不动 origin", () => {
@@ -491,27 +496,67 @@ describe("getRemoteMigrationArgs", () => {
       "git@github.com:ID-VerNe/bb-sites.git",
       "ssh://git@github.com/ID-VerNe/bb-sites",
     ]) {
-      assert.equal(getRemoteMigrationArgs(url), null, url);
+      assert.deepEqual(planRemoteMigration(url), { status: "already-target", args: null }, url);
     }
   });
 
-  it("指向自己的 fork 时也归到维护 fork", () => {
-    assert.deepEqual(getRemoteMigrationArgs("git@github.com:someone/bb-sites.git"), [
-      "remote", "set-url", "origin", MAINTAINED_REPO,
-    ]);
+  it("用户自有 fork / 企业镜像 / 带端口 ssh 一律保持不动，只给提示", () => {
+    for (const url of [
+      "git@github.com:someone/bb-sites.git",
+      "https://github.com/acme/bb-sites.git",
+      "https://git.corp.example.com/mirror/bb-sites.git",
+      "ssh://git@git.corp.example.com:22/mirror/bb-sites.git",
+      "C:/mirror/bb-sites.git",
+    ]) {
+      const decision = planRemoteMigration(url);
+      assert.equal(decision.status, "other", url);
+      assert.equal(decision.args, null, url);
+      assert.match(decision.hint ?? "", /origin 不是旧上游 epiral\/bb-sites/, url);
+      assert.match(decision.hint ?? "", /保持不动/, url);
+      assert.ok((decision.hint ?? "").includes(url), url);
+    }
   });
 
   it("没有 origin 时用 remote add（不是 set-url）", () => {
-    assert.deepEqual(getRemoteMigrationArgs(""), [
-      "remote", "add", "origin", MAINTAINED_REPO,
-    ]);
+    assert.deepEqual(planRemoteMigration(""), {
+      status: "missing-origin",
+      args: ["remote", "add", "origin", MAINTAINED_REPO],
+    });
+  });
+
+  it("BB_SITES_REPO 覆盖目标地址（旧源迁到自建镜像）", () => {
+    const mirror = "https://git.corp.example.com/mirror/bb-sites.git";
+    assert.deepEqual(planRemoteMigration("https://github.com/epiral/bb-sites.git", mirror), {
+      status: "legacy",
+      args: ["remote", "set-url", "origin", mirror],
+    });
+  });
+
+  it("目标地址无法识别时不迁移", () => {
+    const decision = planRemoteMigration("https://github.com/epiral/bb-sites.git", "   ");
+    assert.equal(decision.args, null);
+    assert.match(decision.hint ?? "", /保持不动/);
+  });
+});
+
+describe("getCommunityRepo", () => {
+  it("默认维护 fork", () => {
+    assert.equal(getCommunityRepo({}), MAINTAINED_REPO);
+    assert.equal(getCommunityRepo({ BB_SITES_REPO: "  " }), MAINTAINED_REPO);
+  });
+
+  it("BB_SITES_REPO 覆盖（企业镜像 / 自建源）", () => {
+    assert.equal(
+      getCommunityRepo({ BB_SITES_REPO: " https://git.corp.example.com/mirror/bb-sites.git " }),
+      "https://git.corp.example.com/mirror/bb-sites.git",
+    );
   });
 });
 
 describe("migrateCommunitySitesRemote（argv 与错误）", () => {
   it("已经指向维护 fork 时只读一次 origin，不跑 set-url", () => {
     const calls: string[][] = [];
-    const result = migrateCommunitySitesRemote("/x", MAINTAINED_REPO, {
+    const result = migrateCommunitySitesRemote("/x", {
       run: (args) => {
         calls.push(args);
         return `${MAINTAINED_REPO}\n`;
@@ -519,13 +564,14 @@ describe("migrateCommunitySitesRemote（argv 与错误）", () => {
     });
 
     assert.equal(result.migrated, false);
+    assert.equal(result.hint, undefined);
     assert.deepEqual(result.commands, []);
     assert.deepEqual(calls, [["remote", "get-url", "origin"]]);
   });
 
-  it("需要迁移时返回执行过的 argv", () => {
+  it("旧上游 origin 迁移时返回执行过的 argv", () => {
     const calls: string[][] = [];
-    const result = migrateCommunitySitesRemote("/x", MAINTAINED_REPO, {
+    const result = migrateCommunitySitesRemote("/x", {
       run: (args) => {
         calls.push(args);
         return args[1] === "get-url" ? "https://github.com/epiral/bb-sites.git\n" : "";
@@ -541,15 +587,80 @@ describe("migrateCommunitySitesRemote（argv 与错误）", () => {
     ]);
   });
 
-  it("set-url 失败时错误里带真实 argv", () => {
+  it("非旧上游的 origin 不迁移、不报错，只返回提示", () => {
+    const calls: string[][] = [];
+    const result = migrateCommunitySitesRemote("/x", {
+      run: (args) => {
+        calls.push(args);
+        return "git@github.com:someone/bb-sites.git\n";
+      },
+    });
+
+    assert.equal(result.migrated, false);
+    assert.deepEqual(result.commands, []);
+    assert.deepEqual(calls, [["remote", "get-url", "origin"]]);
+    assert.match(result.hint ?? "", /保持不动/);
+  });
+
+  it("set-url 失败时抛 CommunityRepoMigrationError 且带真实 argv", () => {
     const run = (args: string[]): string => {
       if (args[1] === "get-url") return "https://github.com/epiral/bb-sites.git\n";
       throw new Error(`git ${args.join(" ")} 失败 (128): error: could not set 'origin'`);
     };
 
     assert.throws(
-      () => migrateCommunitySitesRemote("/x", MAINTAINED_REPO, { run }),
-      /git remote set-url origin https:\/\/github\.com\/ID-VerNe\/bb-sites\.git 失败 \(128\)/,
+      () => migrateCommunitySitesRemote("/x", { run }),
+      (e: unknown) => {
+        assert.ok(e instanceof CommunityRepoMigrationError);
+        assert.deepEqual(e.args, ["remote", "set-url", "origin", MAINTAINED_REPO]);
+        assert.match(e.message, /git remote set-url origin https:\/\/github\.com\/ID-VerNe\/bb-sites\.git 失败 \(128\)/);
+        return true;
+      },
+    );
+  });
+
+  it("没有 origin 时「手动修复」提示复用的是 remote add（不是 set-url）", () => {
+    const run = (args: string[]): string => {
+      if (args[1] === "get-url") throw new Error("error: No such remote 'origin'");
+      throw new Error(`git ${args.join(" ")} 失败 (128): fatal: not a git repository`);
+    };
+
+    assert.throws(
+      () => migrateCommunitySitesRemote("/x", { run }),
+      (e: unknown) => {
+        assert.ok(e instanceof CommunityRepoMigrationError);
+        assert.deepEqual(e.args, ["remote", "add", "origin", MAINTAINED_REPO]);
+        return true;
+      },
+    );
+  });
+});
+
+describe("formatSourceMigration", () => {
+  it("迁移成功时给出 migrated / previous", () => {
+    assert.deepEqual(
+      formatSourceMigration({
+        migrated: true,
+        previous: "https://github.com/epiral/bb-sites.git",
+        commands: [["remote", "set-url", "origin", MAINTAINED_REPO]],
+      }),
+      { migrated: true, previous: "https://github.com/epiral/bb-sites.git" },
+    );
+  });
+
+  it("保持不动时带上提示", () => {
+    assert.deepEqual(
+      formatSourceMigration({
+        migrated: false,
+        previous: "git@github.com:someone/bb-sites.git",
+        commands: [],
+        hint: "origin 不是旧上游 epiral/bb-sites（当前 git@github.com:someone/bb-sites.git），保持不动",
+      }),
+      {
+        migrated: false,
+        previous: "git@github.com:someone/bb-sites.git",
+        hint: "origin 不是旧上游 epiral/bb-sites（当前 git@github.com:someone/bb-sites.git），保持不动",
+      },
     );
   });
 });
@@ -563,6 +674,7 @@ describe("site update 源迁移集成（旧 bare → clone → 维护 fork bare�
   let forkBare = "";
   let seedDir = "";
   let cloneDir = "";
+  let ownClone = "";
 
   function git(args: string[], cwd: string): string {
     const result = runGit(args, cwd);
@@ -581,6 +693,7 @@ describe("site update 源迁移集成（旧 bare → clone → 维护 fork bare�
     forkBare = join(root, "maintained-fork.git");
     seedDir = join(root, "seed");
     cloneDir = join(root, "clone");
+    ownClone = join(root, "own-fork-clone");
 
     for (const bare of [oldBare, forkBare]) {
       git(["init", "--bare", bare], root);
@@ -605,20 +718,29 @@ describe("site update 源迁移集成（旧 bare → clone → 维护 fork bare�
     git(["push", "fork", "main"], seedDir);
 
     git(["clone", oldBare, cloneDir], root);
+
+    // 模拟「用户把自己的 fork / 企业镜像当 origin」：不是旧上游，不该被改写
+    git(["clone", oldBare, ownClone], root);
+    git(["remote", "set-url", "origin", forkBare], ownClone);
   });
 
   after(() => {
     if (root) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
-  it("旧 origin 只能拿到旧提交，迁移后能拉到维护 fork 的新提交", { skip }, () => {
+  // 真实 GitHub 地址在离线测试里 fetch 不了，所以用 legacyUrl / targetUrl 注入本地 bare：
+  // planRemoteMigration 的判定逻辑按归一化后的 host/owner/repo 比较，与真实 URL 等价。
+  it("旧上游 origin 迁移后能拉到维护 fork 的新提交", { skip }, () => {
     assert.equal(git(["remote", "get-url", "origin"], cloneDir), oldBare);
 
     // 迁移前：旧源上没有 fork fix，ff 只能停在 v0
     runCommunitySitesUpdate(cloneDir);
     assert.equal(readFileSync(join(cloneDir, "sites.txt"), "utf8").trim(), "v0");
 
-    const migration = migrateCommunitySitesRemote(cloneDir, forkBare);
+    const migration = migrateCommunitySitesRemote(cloneDir, {
+      legacyUrl: oldBare,
+      targetUrl: forkBare,
+    });
     assert.equal(migration.migrated, true);
     assert.deepEqual(migration.commands, [["remote", "set-url", "origin", forkBare]]);
     assert.equal(git(["remote", "get-url", "origin"], cloneDir), forkBare);
@@ -630,9 +752,26 @@ describe("site update 源迁移集成（旧 bare → clone → 维护 fork bare�
 
   it("已经迁移过时再调用不会改 origin（不会反复 set-url）", { skip }, () => {
     const before = git(["remote", "get-url", "origin"], cloneDir);
-    const migration = migrateCommunitySitesRemote(cloneDir, forkBare);
+    const migration = migrateCommunitySitesRemote(cloneDir, {
+      legacyUrl: oldBare,
+      targetUrl: forkBare,
+    });
     assert.equal(migration.migrated, false);
     assert.deepEqual(migration.commands, []);
     assert.equal(git(["remote", "get-url", "origin"], cloneDir), before);
+  });
+
+  it("非旧上游的 origin 保持不动，更新仍走它自己的源", { skip }, () => {
+    const before = git(["remote", "get-url", "origin"], ownClone);
+    const migration = migrateCommunitySitesRemote(ownClone, { targetUrl: MAINTAINED_REPO });
+
+    assert.equal(migration.migrated, false);
+    assert.deepEqual(migration.commands, []);
+    assert.match(migration.hint ?? "", /保持不动/);
+    assert.equal(git(["remote", "get-url", "origin"], ownClone), before);
+
+    const updated = runCommunitySitesUpdate(ownClone);
+    assert.equal(updated.branch, "main");
+    assert.equal(readFileSync(join(ownClone, "sites.txt"), "utf8").trim(), "v-fork");
   });
 });
