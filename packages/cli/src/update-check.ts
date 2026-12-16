@@ -1,12 +1,15 @@
 /**
  * Update awareness for the globally installed CLI (#38).
  *
- * Publishing is already automatic; this module only tells a user that the
- * registry has a newer build. It never installs anything: global install
- * permissions, npm/pnpm layout and supply-chain consent all belong to the
- * user.
+ * Publishing is already automatic; this module tells a user that the registry
+ * has a newer build and, when the caller supplies `onNewer`, triggers the
+ * background self-update (see auto-update.ts) for npm-global installs. The
+ * registry check itself is cached for 24h and never blocks a command: TTY
+ * invocations refresh in-process after the command starts, while --json /
+ * non-TTY invocations spawn a detached refresh worker.
  */
 
+import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
@@ -15,6 +18,11 @@ const REGISTRY_URL = "https://registry.npmjs.org/@id-verne%2Fbb-browser";
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 1500;
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
+export const UPDATE_CHECK_COMMAND = "__update-check";
+
+function defaultCachePath(): string {
+  return join(homedir(), ".bb-browser", "update-check.json");
+}
 
 interface CachedUpdate {
   checkedAt: number;
@@ -35,6 +43,15 @@ export interface CheckForUpdateOptions {
   /** --json / --jq output must stay byte-for-byte machine readable. */
   json?: boolean;
   warn?: (message: string) => void;
+  /**
+   * Called when the registry has a newer version. Returning true means the
+   * caller took care of it (e.g. scheduled a background auto-update), which
+   * suppresses the manual upgrade hint. Runs even under --json / non-TTY so
+   * agent-driven invocations still update; it must never write to stdout.
+   */
+  onNewer?: (latest: string) => boolean;
+  /** Injectable detached-worker launcher; defaults to re-spawning this CLI. */
+  spawnRefresh?: () => boolean;
 }
 
 /** Compare timestamp versions field by field. Invalid input means "unknown" (0). */
@@ -117,6 +134,44 @@ function writeCache(cachePath: string, value: CachedUpdate): void {
   }
 }
 
+function spawnRefreshWorker(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const child = spawn(process.execPath, [entry, UPDATE_CHECK_COMMAND], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.on("error", () => {});
+    if (!child.pid) return false;
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface RunUpdateCheckWorkerOptions {
+  cachePath?: string;
+  now?: () => number;
+  fetchLatest?: () => Promise<string | null>;
+}
+
+/** Detached worker for --json / non-TTY invocations: refresh the cache only. */
+export async function runUpdateCheckWorker(
+  options: RunUpdateCheckWorkerOptions = {},
+): Promise<void> {
+  const cachePath = options.cachePath ?? defaultCachePath();
+  let latest: string | null = null;
+  try {
+    latest = await (options.fetchLatest ?? fetchLatestVersion)();
+  } catch {
+    latest = null;
+  }
+  writeCache(cachePath, { checkedAt: (options.now ?? Date.now)(), latest });
+}
+
 /**
  * Warn once a day at most. A stale entry is refreshed in the background and
  * only reported on the next invocation — the network never blocks a command.
@@ -129,9 +184,11 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
     now = Date.now,
     warn = (message) => console.error(message),
   } = options;
-  if (!isTTY || json) return;
+  // Output gates apply to the hint only. The registry refresh and auto-update
+  // trigger must still run for --json / non-TTY (the common agent path).
+  const canPrint = isTTY && !json;
 
-  const cachePath = options.cachePath ?? join(homedir(), ".bb-browser", "update-check.json");
+  const cachePath = options.cachePath ?? defaultCachePath();
   const fetchLatest = options.fetchLatest ?? fetchLatestVersion;
   const cached = readCache(cachePath);
   const age = cached ? now() - cached.checkedAt : Number.POSITIVE_INFINITY;
@@ -144,10 +201,17 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
 
   if (cached && age < CACHE_TTL_MS) {
     if (cached.latest && compareVersions(currentVersion, cached.latest) < 0) {
-      warn(
-        `bb-browser ${cached.latest} 可用（当前 ${currentVersion}）。` +
-        "升级：npm install -g @id-verne/bb-browser",
-      );
+      notifyNewer(cached.latest);
+    }
+    return;
+  }
+
+  if (!isTTY || json) {
+    // No TTY / machine-readable output: never keep the command alive for the
+    // registry. A detached worker refreshes the cache; the next invocation
+    // sees the fresh version and triggers the background update.
+    if (options.onNewer) {
+      (options.spawnRefresh ?? spawnRefreshWorker)();
     }
     return;
   }
@@ -156,8 +220,29 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
   // be retried on every invocation instead of once a day.
   void Promise.resolve()
     .then(fetchLatest)
-    .then((latest) => writeCache(cachePath, { checkedAt: now(), latest }))
+    .then((latest) => {
+      writeCache(cachePath, { checkedAt: now(), latest });
+      // Stale refreshes only trigger the auto-update; the visible hint waits
+      // for the next invocation (the current command's output may be done).
+      if (latest && compareVersions(currentVersion, latest) < 0) {
+        try { options.onNewer?.(latest); } catch {}
+      }
+    })
     .catch(() => writeCache(cachePath, { checkedAt: now(), latest: null }));
+
+  function notifyNewer(latest: string): void {
+    let handled = false;
+    try {
+      handled = options.onNewer?.(latest) === true;
+    } catch {
+      handled = false;
+    }
+    if (handled || !canPrint) return;
+    warn(
+      `bb-browser ${latest} 可用（当前 ${currentVersion}）。` +
+      "升级：npm install -g @id-verne/bb-browser",
+    );
+  }
 }
 
 /** Map CLI flags to the check's gates; kept separate so the wiring is testable. */

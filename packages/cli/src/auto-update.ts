@@ -1,0 +1,447 @@
+/**
+ * Background self-update for npm-global installs.
+ *
+ * When the CLI detects a newer published version it spawns a detached worker
+ * (`<cli> __auto-update <version> <npmPrefix>`) that runs `npm install -g`
+ * against the same global prefix. The foreground command is never blocked and
+ * never waits for npm; failures are throttled by a state file so offline or
+ * permission-denied machines are not retried on every invocation.
+ *
+ * Only genuine npm-global installs are updated:
+ *   - package root must live at `<prefix>/node_modules/@id-verne/bb-browser`
+ *   - the path must not be a symlink (npm link / pnpm / yarn global are skipped)
+ *   - `<prefix>/bb-browser(.cmd)` must exist, which rules out project-local
+ *     `node_modules` copies.
+ * Dev/source checkouts and linked installs fall back to the manual upgrade hint.
+ */
+
+import { spawn, spawnSync } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { compareVersions } from "./update-check.js";
+
+export const AUTO_UPDATE_COMMAND = "__auto-update";
+export const UPDATE_PACKAGE_NAME = "@id-verne/bb-browser";
+
+const VERSION_RE = /^\d+\.\d+\.\d+$/;
+const RETRY_MS = 24 * 60 * 60 * 1000;
+const LOCK_STALE_MS = 10 * 60 * 1000;
+const INSTALL_TIMEOUT_MS = 3 * 60 * 1000;
+
+export interface NpmGlobalInstall {
+  kind: "npm-global";
+  packageRoot: string;
+  npmPrefix: string;
+}
+
+export interface OtherInstall {
+  kind: "linked" | "source" | "local" | "other" | "unknown";
+  packageRoot: string;
+  npmPrefix?: string;
+}
+
+export type InstallInfo = NpmGlobalInstall | OtherInstall;
+
+export interface AutoUpdateState {
+  attemptedAt: number;
+  version: string;
+  status: "started" | "success" | "failed";
+  finishedAt?: number;
+  message?: string;
+}
+
+function samePath(a: string, b: string): boolean {
+  return process.platform === "win32"
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b;
+}
+
+/** Package root of the running CLI (the `dist/` directory's parent). */
+export function currentPackageRoot(): string {
+  return resolve(dirname(fileURLToPath(import.meta.url)), "..");
+}
+
+/**
+ * Classify how this CLI is installed. Only a real npm-global install is safe
+ * to replace through `npm install -g --prefix <npmPrefix>`.
+ */
+export function detectNpmGlobalInstall(
+  packageRoot: string = currentPackageRoot(),
+): InstallInfo {
+  const normalizedRoot = resolve(packageRoot);
+
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(normalizedRoot);
+  } catch {
+    return { kind: "unknown", packageRoot: normalizedRoot };
+  }
+  if (!samePath(realRoot, normalizedRoot)) {
+    return { kind: "linked", packageRoot: normalizedRoot };
+  }
+
+  const marker = `${sep}node_modules${sep}`;
+  const markerIndex = normalizedRoot.lastIndexOf(marker);
+  if (markerIndex < 0) {
+    return { kind: "source", packageRoot: normalizedRoot };
+  }
+
+  const suffix = normalizedRoot
+    .slice(markerIndex + marker.length)
+    .split(sep)
+    .join("/");
+  if (suffix !== "@id-verne/bb-browser" && suffix !== "bb-browser") {
+    return { kind: "other", packageRoot: normalizedRoot };
+  }
+
+  const npmPrefix = normalizedRoot.slice(0, markerIndex);
+  if (!npmPrefix) return { kind: "other", packageRoot: normalizedRoot };
+
+  const hasShim =
+    existsSync(join(npmPrefix, "bb-browser")) ||
+    existsSync(join(npmPrefix, "bb-browser.cmd")) ||
+    existsSync(join(npmPrefix, "bb-browser.exe"));
+  if (!hasShim) {
+    return { kind: "local", packageRoot: normalizedRoot, npmPrefix };
+  }
+
+  return { kind: "npm-global", packageRoot: normalizedRoot, npmPrefix };
+}
+
+export function isAutoUpdateDisabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = env.BB_BROWSER_NO_AUTO_UPDATE;
+  if (raw && !["0", "false", "no", "off"].includes(raw.trim().toLowerCase())) {
+    return true;
+  }
+  // CI runners should not mutate a global npm prefix mid-job.
+  return Boolean(env.CI && env.CI.trim().toLowerCase() !== "false");
+}
+
+function defaultStatePath(): string {
+  return join(homedir(), ".bb-browser", "auto-update.json");
+}
+
+function defaultLockPath(): string {
+  return join(homedir(), ".bb-browser", "auto-update.lock");
+}
+
+function defaultLogPath(): string {
+  return join(homedir(), ".bb-browser", "auto-update.log");
+}
+
+function readState(statePath: string): AutoUpdateState | null {
+  try {
+    const parsed = JSON.parse(readFileSync(statePath, "utf8")) as Partial<AutoUpdateState>;
+    if (
+      !parsed ||
+      typeof parsed.attemptedAt !== "number" ||
+      !Number.isFinite(parsed.attemptedAt) ||
+      typeof parsed.version !== "string" ||
+      !VERSION_RE.test(parsed.version) ||
+      !(
+        parsed.status === "started" ||
+        parsed.status === "success" ||
+        parsed.status === "failed"
+      )
+    ) {
+      return null;
+    }
+    return {
+      attemptedAt: parsed.attemptedAt,
+      version: parsed.version,
+      status: parsed.status,
+      ...(typeof parsed.finishedAt === "number" && Number.isFinite(parsed.finishedAt)
+        ? { finishedAt: parsed.finishedAt }
+        : {}),
+      ...(typeof parsed.message === "string" ? { message: parsed.message } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeState(statePath: string, state: AutoUpdateState): void {
+  const tmp = `${statePath}.${process.pid}.tmp`;
+  try {
+    mkdirSync(dirname(statePath), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(state), "utf8");
+    renameSync(tmp, statePath);
+  } catch {
+    // A read-only home must not break the command.
+  } finally {
+    try { unlinkSync(tmp); } catch {}
+  }
+}
+
+function appendLog(logPath: string, line: string): void {
+  try {
+    mkdirSync(dirname(logPath), { recursive: true });
+    const existing = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+    // Keep the log bounded; only the tail is useful for diagnosing failures.
+    const next = `${existing}${line}\n`;
+    writeFileSync(logPath, next.length > 16_000 ? next.slice(-16_000) : next, "utf8");
+  } catch {
+    // Logging is best-effort.
+  }
+}
+
+function truncateTail(text: string, max: number): string {
+  return text.length > max ? `…${text.slice(text.length - max)}` : text;
+}
+
+function releaseLock(lockPath: string): void {
+  try { unlinkSync(lockPath); } catch {}
+}
+
+function acquireLock(lockPath: string, now: number): "acquired" | "busy" | "error" {
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true });
+  } catch {
+    return "error";
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, at: now }), "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      return "acquired";
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return "error";
+      try {
+        const stat = statSync(lockPath);
+        if (now - stat.mtimeMs > LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock vanished or is unreadable; report busy and let the next command retry.
+      }
+      return "busy";
+    }
+  }
+  return "busy";
+}
+
+function spawnUpdateWorker(version: string, install: NpmGlobalInstall): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const child = spawn(
+    process.execPath,
+    [entry, AUTO_UPDATE_COMMAND, version, install.npmPrefix],
+    {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    },
+  );
+  child.on("error", () => {});
+  if (!child.pid) return false;
+  child.unref();
+  return true;
+}
+
+export interface MaybeAutoUpdateOptions {
+  currentVersion: string;
+  latest: string;
+  now?: () => number;
+  statePath?: string;
+  lockPath?: string;
+  retryMs?: number;
+  detectInstall?: () => InstallInfo;
+  spawnWorker?: (version: string, install: NpmGlobalInstall) => boolean;
+}
+
+/**
+ * Schedule a background update if `latest` is newer and this is a global npm
+ * install. Returns true when the update is handled (scheduled, already tried,
+ * or another process holds the lock) so the caller suppresses the manual hint.
+ */
+export function maybeAutoUpdate(options: MaybeAutoUpdateOptions): boolean {
+  const { currentVersion, latest } = options;
+  if (!VERSION_RE.test(currentVersion) || !VERSION_RE.test(latest)) return false;
+  if (compareVersions(currentVersion, latest) >= 0) return false;
+
+  const install = (options.detectInstall ?? detectNpmGlobalInstall)();
+  if (install.kind !== "npm-global") return false;
+
+  const now = (options.now ?? Date.now)();
+  const statePath = options.statePath ?? defaultStatePath();
+  const lockPath = options.lockPath ?? defaultLockPath();
+  const retryMs = options.retryMs ?? RETRY_MS;
+
+  const state = readState(statePath);
+  if (state && state.version === latest) {
+    // A future timestamp means clock skew; treat it like a recent attempt so
+    // every command does not try to spawn npm again.
+    if (state.attemptedAt > now) return true;
+    if (now - state.attemptedAt < retryMs) {
+      // A failed attempt falls back to the manual hint until the retry window
+      // expires; a started/successful one is already handled.
+      return state.status !== "failed";
+    }
+  }
+
+  const lock = acquireLock(lockPath, now);
+  if (lock === "busy") return true;
+  if (lock === "error") return false;
+
+  writeState(statePath, { attemptedAt: now, version: latest, status: "started" });
+
+  let started = false;
+  try {
+    started = (options.spawnWorker ?? spawnUpdateWorker)(latest, install) === true;
+  } catch {
+    started = false;
+  }
+
+  if (!started) {
+    try { unlinkSync(statePath); } catch {}
+    releaseLock(lockPath);
+    return false;
+  }
+  return true;
+}
+
+export function buildNpmInstallArgs(version: string, npmPrefix: string): string[] {
+  return [
+    "install",
+    "-g",
+    "--prefix",
+    npmPrefix,
+    `${UPDATE_PACKAGE_NAME}@${version}`,
+    "--no-audit",
+    "--no-fund",
+    "--loglevel=error",
+  ];
+}
+
+function resolveNpmCommand(): { command: string; prefixArgs: string[]; shell: boolean } {
+  const nodeDir = dirname(process.execPath);
+  const candidates = [
+    join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
+    join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return { command: process.execPath, prefixArgs: [candidate], shell: false };
+    }
+  }
+  return process.platform === "win32"
+    ? { command: "npm.cmd", prefixArgs: [], shell: true }
+    : { command: "npm", prefixArgs: [], shell: false };
+}
+
+function defaultRunInstall(
+  version: string,
+  npmPrefix: string,
+): { status: number | null; output: string } {
+  const npm = resolveNpmCommand();
+  const result = spawnSync(
+    npm.command,
+    [...npm.prefixArgs, ...buildNpmInstallArgs(version, npmPrefix)],
+    {
+      encoding: "utf8",
+      timeout: INSTALL_TIMEOUT_MS,
+      killSignal: "SIGTERM",
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+      shell: npm.shell,
+      env: {
+        ...process.env,
+        NO_UPDATE_NOTIFIER: "1",
+        npm_config_update_notifier: "false",
+        npm_config_fund: "false",
+        npm_config_audit: "false",
+      },
+    },
+  );
+  const output = [
+    result.stdout,
+    result.stderr,
+    result.error ? String(result.error) : "",
+  ]
+    .filter((part): part is string => Boolean(part && part.trim()))
+    .join("\n");
+  return { status: result.error ? 1 : result.status, output };
+}
+
+export interface RunAutoUpdateWorkerOptions {
+  version: string;
+  npmPrefix: string;
+  statePath?: string;
+  lockPath?: string;
+  logPath?: string;
+  now?: () => number;
+  runInstall?: (
+    version: string,
+    npmPrefix: string,
+  ) => { status: number | null; output: string };
+}
+
+/** Worker entry point; runs `npm install -g` and records the outcome. */
+export function runAutoUpdateWorker(options: RunAutoUpdateWorkerOptions): boolean {
+  const statePath = options.statePath ?? defaultStatePath();
+  const lockPath = options.lockPath ?? defaultLockPath();
+  const logPath = options.logPath ?? defaultLogPath();
+  const now = options.now ?? Date.now;
+  const { version, npmPrefix } = options;
+
+  let ok = false;
+  try {
+    let result: { status: number | null; output: string };
+    if (!VERSION_RE.test(version) || !npmPrefix) {
+      result = { status: 1, output: "invalid auto-update arguments" };
+    } else {
+      try {
+        result = (options.runInstall ?? defaultRunInstall)(version, npmPrefix);
+      } catch (error) {
+        result = {
+          status: 1,
+          output: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+
+    ok = result.status === 0;
+    const finishedAt = now();
+    const previous = readState(statePath);
+    const attemptedAt =
+      previous && previous.version === version && previous.status === "started"
+        ? previous.attemptedAt
+        : finishedAt;
+    writeState(statePath, {
+      attemptedAt,
+      version,
+      status: ok ? "success" : "failed",
+      finishedAt,
+      ...(ok ? {} : { message: truncateTail(result.output, 2000) }),
+    });
+    appendLog(
+      logPath,
+      `[${new Date(finishedAt).toISOString()}] auto-update ${version}: ${ok ? "success" : "failed"}` +
+        (ok ? "" : `\n${truncateTail(result.output, 4000)}`),
+    );
+  } finally {
+    releaseLock(lockPath);
+  }
+  return ok;
+}

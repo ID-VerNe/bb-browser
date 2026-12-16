@@ -14,6 +14,7 @@ import {
   checkForUpdate,
   compareVersions,
   parseLatestVersion,
+  runUpdateCheckWorker,
   updateCheckFlags,
   type CheckForUpdateOptions,
 } from "../update-check.js";
@@ -299,5 +300,144 @@ describe("checkForUpdate with a stale cache", () => {
     await flush();
 
     assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).checkedAt, NOW + 1000);
+  });
+});
+
+describe("auto-update handoff", () => {
+  it("calls onNewer for a fresh newer cache even under --json / non-TTY, silently", () => {
+    for (const flags of [{ json: true, isTTY: true }, { json: false, isTTY: false }]) {
+      const { cachePath } = freshCache();
+      writeCache(cachePath, NOW - 1000, "2026.1207.15345");
+      const seen: string[] = [];
+      const opts = baseOptions({
+        cachePath,
+        ...flags,
+        fetchLatest: async () => null,
+        onNewer: (latest) => { seen.push(latest); return true; },
+      });
+
+      checkForUpdate(opts);
+
+      assert.deepEqual(seen, ["2026.1207.15345"]);
+      assert.deepEqual(opts.warnings, []);
+    }
+  });
+
+  it("suppresses the manual hint when the auto-updater handles the newer version", () => {
+    const { cachePath } = freshCache();
+    writeCache(cachePath, NOW - 1000, "2026.1207.15345");
+    const opts = baseOptions({
+      cachePath,
+      onNewer: () => true,
+    });
+
+    checkForUpdate(opts);
+    assert.deepEqual(opts.warnings, []);
+  });
+
+  it("keeps the manual hint when the auto-updater cannot handle the install", () => {
+    const { cachePath } = freshCache();
+    writeCache(cachePath, NOW - 1000, "2026.1207.15345");
+    const opts = baseOptions({
+      cachePath,
+      onNewer: () => false,
+    });
+
+    checkForUpdate(opts);
+    assert.equal(opts.warnings.length, 1);
+    assert.match(opts.warnings[0], /npm install -g @id-verne\/bb-browser/);
+  });
+
+  it("delegates stale non-TTY / --json refreshes to the detached worker without waiting", async () => {
+    for (const flags of [{ json: true, isTTY: true }, { json: false, isTTY: false }]) {
+      const { cachePath } = freshCache();
+      writeCache(cachePath, NOW - 25 * 60 * 60 * 1000, "2026.1201.1");
+      let fetched = 0;
+      let spawned = 0;
+      const opts = baseOptions({
+        cachePath,
+        ...flags,
+        fetchLatest: async () => { fetched++; return "2026.1207.15345"; },
+        onNewer: () => true,
+        spawnRefresh: () => { spawned++; return true; },
+      });
+
+      checkForUpdate(opts);
+      await flush();
+
+      assert.equal(spawned, 1, "detached refresh must be requested");
+      assert.equal(fetched, 0, "the foreground process must not touch the network");
+      assert.equal(
+        JSON.parse(readFileSync(cachePath, "utf8")).latest,
+        "2026.1201.1",
+        "cache stays untouched until the worker writes it",
+      );
+    }
+  });
+
+  it("does not spawn the refresh worker when auto-update is off (no onNewer)", async () => {
+    const { cachePath } = freshCache();
+    writeCache(cachePath, NOW - 25 * 60 * 60 * 1000, "2026.1201.1");
+    let spawned = 0;
+    let fetched = 0;
+    const opts = baseOptions({
+      cachePath,
+      isTTY: false,
+      fetchLatest: async () => { fetched++; return "2026.1207.15345"; },
+      spawnRefresh: () => { spawned++; return true; },
+    });
+
+    checkForUpdate(opts);
+    await flush();
+
+    assert.equal(spawned, 0);
+    assert.equal(fetched, 0);
+  });
+
+  it("triggers onNewer after a stale TTY background refresh", async () => {
+    const { cachePath } = freshCache();
+    writeCache(cachePath, NOW - 25 * 60 * 60 * 1000, "2026.1201.1");
+    const seen: string[] = [];
+    const opts = baseOptions({
+      cachePath,
+      fetchLatest: async () => "2026.1207.15345",
+      onNewer: (latest) => { seen.push(latest); return true; },
+    });
+
+    checkForUpdate(opts);
+    assert.deepEqual(seen, []);
+    await flush();
+
+    assert.deepEqual(seen, ["2026.1207.15345"]);
+    assert.equal(JSON.parse(readFileSync(cachePath, "utf8")).latest, "2026.1207.15345");
+    assert.deepEqual(opts.warnings, []);
+  });
+});
+
+describe("runUpdateCheckWorker", () => {
+  it("writes the fetched latest version to the cache", async () => {
+    const { cachePath } = freshCache();
+    await runUpdateCheckWorker({
+      cachePath,
+      now: () => NOW,
+      fetchLatest: async () => "2026.1207.15345",
+    });
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), {
+      checkedAt: NOW,
+      latest: "2026.1207.15345",
+    });
+  });
+
+  it("records a failed worker refresh as a 24h null window", async () => {
+    const { cachePath } = freshCache();
+    await runUpdateCheckWorker({
+      cachePath,
+      now: () => NOW,
+      fetchLatest: async () => { throw new Error("ENOTFOUND"); },
+    });
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), {
+      checkedAt: NOW,
+      latest: null,
+    });
   });
 });

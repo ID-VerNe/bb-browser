@@ -72,6 +72,16 @@ Consequences, by design:
   `$PINIX_HOME/data/<clip>`. A data request for a clip this daemon does not serve
   is refused instead of being mapped to a sibling directory.
 
+- **CLI auto-update is an opt-out update channel.** A CLI installed with
+  `npm install -g` fetches `dist-tags.latest` from the npm registry once a day
+  and, when newer, runs `npm install -g --prefix <same global prefix>
+  @id-verne/bb-browser@<version>` in the background (only for a real
+  npm-global layout; symlinked/source/pnpm installs are skipped). Anyone who
+  can publish to the npm package or tamper with the registry response controls
+  the code that gets installed. Disable it with `--no-auto-update`,
+  `BB_BROWSER_NO_AUTO_UPDATE=1`, or by using a source/linked install. CI
+  environments disable it automatically.
+
 ### Out of scope
 
 - Anything that requires an attacker to already control the local user account.

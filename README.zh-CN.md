@@ -76,6 +76,15 @@ git clone https://github.com/ID-VerNe/bb-browser && cd bb-browser
 pnpm install && pnpm build && npm link
 ```
 
+**自动更新：** 通过 `npm install -g` 安装的 CLI 每天最多检查一次 npm registry
+（`dist-tags.latest`，24h 缓存，后台进行，不阻塞命令）。发现新版本后会在后台
+自动执行 `npm install -g --prefix <当前全局前缀> @id-verne/bb-browser@<版本>`，
+无需手动升级；更新结果写入 `~/.bb-browser/auto-update.json` 和
+`~/.bb-browser/auto-update.log`。源码构建 / `npm link` / pnpm 等非 npm 全局安装
+不会自动更新，仍会打印手动升级提示。可用 `--no-auto-update` 或环境变量
+`BB_BROWSER_NO_AUTO_UPDATE=1` 关闭（CI 环境默认关闭）。已运行的 daemon 不会
+被自动重启，升级后首次连接若协议不匹配会提示 `bb-browser daemon stop`。
+
 ### 使用
 
 ```bash
