@@ -27,7 +27,7 @@ import path from "node:path";
 import { CdpConnection } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 import { dispatchRequest } from "../command-dispatch.js";
-import { readyBudget, waitForReady } from "./helpers/browser-ready.js";
+import { PAGE_PARSE_READY, stageWaitOptions, waitForReady } from "./helpers/browser-ready.js";
 
 const CHROME = (() => {
   const fromEnv = process.env.BB_BROWSER_CHROME;
@@ -171,9 +171,7 @@ describe("snapshot budget (#79 / upstream #182)", { skip: CHROME ? false : "no C
     // Stage-aware poll (#96): a cold Chrome start used to surface as
     // "page never parsed", indistinguishable from a real parse regression.
     await waitForReady({
-      stage: "page parse",
-      label: "the page to parse",
-      timeoutMs: readyBudget(20_000, "BB_PAGE_READY_TIMEOUT_MS"),
+      ...stageWaitOptions(PAGE_PARSE_READY),
       probe: async () => {
         const probe = await dispatchRequest(conn, {
           method: "eval", tab, script: `document.querySelectorAll('main > a').length`,

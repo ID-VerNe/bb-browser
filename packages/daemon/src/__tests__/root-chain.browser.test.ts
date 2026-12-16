@@ -51,7 +51,7 @@ import path from "node:path";
 import { CdpConnection } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 import { dispatchRequest } from "../command-dispatch.js";
-import { readyBudget, waitForReady } from "./helpers/browser-ready.js";
+import { FIXTURE_SCRIPT_READY, stageWaitOptions, waitForReady } from "./helpers/browser-ready.js";
 
 /**
  * `top` holds a shadow tree, a same-origin frame, a frame with a shadow root
@@ -466,9 +466,7 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     // deadline used to fail with "fixture script never ran", which read the
     // same as a traversal regression.
     await waitForReady({
-      stage: "fixture script",
-      label: "the fixture script to run",
-      timeoutMs: readyBudget(20_000, "BB_FIXTURE_READY_TIMEOUT_MS"),
+      ...stageWaitOptions(FIXTURE_SCRIPT_READY),
       probe: async () => {
         const probe = await dispatchRequest(conn, {
           method: "eval",
