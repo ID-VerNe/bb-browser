@@ -1652,6 +1652,25 @@ window.buildDomTree = (
 
   // Reset visited nodes for new DOM tree build
   visitedNodes = null;
+
+  // Scoped snapshot (#116): with `rootSelector` the tree is built only from the
+  // subtrees rooted at the elements the CSS selector matches, so callers get
+  // CSS semantics and a scope, not the whole page.
+  if (typeof args.rootSelector === 'string' && args.rootSelector.trim()) {
+    // An invalid selector throws here; the daemon surfaces that as the command
+    // error instead of silently falling back to the full page.
+    const matches = Array.from(document.querySelectorAll(args.rootSelector));
+    const rootIds = [];
+    for (const match of matches) {
+      // Nested matches dedupe through visitedNodes: a matched element inside an
+      // already-built subtree returns null and is not reported twice.
+      const id = buildDomTree(match);
+      if (id) rootIds.push(id);
+    }
+    DOM_CACHE.clearCache();
+    return { rootId: rootIds[0] ?? null, rootIds, matched: matches.length, map: DOM_HASH_MAP };
+  }
+
   const rootId = buildDomTree(document.body);
 
   // Clear the cache before starting

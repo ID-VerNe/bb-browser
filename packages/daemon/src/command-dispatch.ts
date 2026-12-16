@@ -97,7 +97,15 @@ interface RawDomElementNode {
 type RawDomTreeNode = RawDomTextNode | RawDomElementNode;
 
 interface BuildDomTreeResult {
-  rootId: string;
+  /** Unscoped tree root, or the first scoped root; null/absent when nothing matched. */
+  rootId?: string | null;
+  /**
+   * Roots of the subtrees built for a scoped snapshot (`snap -s`), in page order.
+   * Only the page can know them: scoping is done there with `querySelectorAll`.
+   */
+  rootIds?: string[];
+  /** How many elements the scoped CSS selector matched, before visibility filters. */
+  matched?: number;
   map: Record<string, RawDomTreeNode>;
 }
 
@@ -317,10 +325,10 @@ function loadBuildDomTreeScript(): string {
 
 export function convertBuildDomTreeResult(
   result: BuildDomTreeResult,
-  options: { interactiveOnly: boolean; compact: boolean; maxDepth?: number; selector?: string },
+  options: { interactiveOnly: boolean; compact: boolean; maxDepth?: number },
 ): SnapshotData {
-  const { interactiveOnly, compact, maxDepth, selector } = options;
-  const { rootId, map } = result;
+  const { interactiveOnly, compact, maxDepth } = options;
+  const { map } = result;
   const refs: Record<string, RefInfo> = {};
   const lines: string[] = [];
 
@@ -370,12 +378,11 @@ export function convertBuildDomTreeResult(
   const truncateText = (text: string, length = 50): string =>
     text.length <= length ? text : `${text.slice(0, length - 3)}...`;
 
-  const selectorText = selector?.trim().toLowerCase();
-  const matchesSelector = (node: RawDomElementNode, role: string, name?: string): boolean => {
-    if (!selectorText) return true;
-    const haystack = [node.tagName, role, name, node.xpath || "", ...Object.values(node.attributes || {})].join(" ").toLowerCase();
-    return haystack.includes(selectorText);
-  };
+  // Scoped snapshots carry every subtree the page built for the selector; older
+  // results only carry one root. Scoping is decided in the page — filtering here
+  // by matching the selector string against node ids was neither CSS semantics
+  // nor a scope, and let siblings into the output (#116).
+  const rootIds = result.rootIds?.length ? result.rootIds : result.rootId ? [result.rootId] : [];
 
   if (interactiveOnly) {
     const interactiveNodes = Object.entries(map)
@@ -387,7 +394,6 @@ export function convertBuildDomTreeResult(
       const refId = String(node.highlightIndex);
       const role = getRole(node);
       const name = getName(node);
-      if (!matchesSelector(node, role, name)) continue;
       let line = `${role} [ref=${refId}]`;
       if (name) line += ` ${JSON.stringify(truncateText(name))}`;
       lines.push(line);
@@ -417,10 +423,6 @@ export function convertBuildDomTreeResult(
     const el = node as RawDomElementNode;
     const role = getRole(el);
     const name = getName(el);
-    if (!matchesSelector(el, role, name)) {
-      for (const childId of el.children || []) walk(childId, depth + 1);
-      return;
-    }
 
     const indent = "  ".repeat(depth);
     const refId = el.highlightIndex !== undefined && el.highlightIndex !== null ? String(el.highlightIndex) : null;
@@ -443,7 +445,7 @@ export function convertBuildDomTreeResult(
     for (const childId of el.children || []) walk(childId, depth + 1);
   };
 
-  walk(rootId, 0);
+  for (const rootId of rootIds) walk(rootId, 0);
   return { snapshot: lines.join("\n"), refs };
 }
 
@@ -463,7 +465,8 @@ async function buildSnapshot(
   request: Request,
 ): Promise<SnapshotData> {
   const script = loadBuildDomTreeScript();
-  const buildArgs = {
+  const rootSelector = request.selector?.trim() || undefined;
+  const buildArgs: Record<string, unknown> = {
     showHighlightElements: true,
     focusHighlightIndex: -1,
     viewportExpansion: -1,
@@ -475,10 +478,25 @@ async function buildSnapshot(
     // refs do not depend on them.
     highlightOverlays: false,
   };
+  // Scope is resolved in the page with querySelectorAll: only CSS semantics can
+  // tell which subtree belongs to the selector (#116).
+  if (rootSelector) buildArgs.rootSelector = rootSelector;
   const expression = `(() => { ${script}; const fn = globalThis.buildDomTree ?? (typeof window !== 'undefined' ? window.buildDomTree : undefined); if (typeof fn !== 'function') { throw new Error('buildDomTree is not available after script injection'); } return fn(${JSON.stringify(buildArgs)}); })()`;
   const value = await cdp.evaluate<BuildDomTreeResult | null>(targetId, expression, true);
 
-  if (!value || !value.map || !value.rootId) {
+  const rootIds = value?.rootIds?.length ? value.rootIds : value?.rootId ? [value.rootId] : [];
+  if (!value || !value.map || rootIds.length === 0) {
+    if (rootSelector && value?.matched === 0) {
+      // Falling back to the whole page here is exactly the bug in #116: the
+      // caller asked for a scope, so report the miss instead of ignoring it.
+      throw new Error(`Selector matched no elements: ${rootSelector}`);
+    }
+    if (rootSelector && (value?.matched ?? 0) > 0) {
+      // The selector did match, but every match was filtered out while building
+      // (invisible / zero-size). That is an empty scope, not a miss.
+      tab.refs = {};
+      return { snapshot: "", refs: {} };
+    }
     const title = await cdp.evaluate<string>(targetId, "document.title", true);
     const pageUrl = await cdp.evaluate<string>(targetId, "location.href", true);
     tab.refs = {};
@@ -489,7 +507,6 @@ async function buildSnapshot(
     interactiveOnly: !!request.interactive,
     compact: !!request.compact,
     maxDepth: request.maxDepth,
-    selector: request.selector,
   });
   tab.refs = snapshot.refs || {};
   return snapshot;
@@ -1352,7 +1369,14 @@ export async function dispatchRequest(
     // Snapshot / observation
     // -----------------------------------------------------------------------
     case "snap": {
-      const snapshotData = await buildSnapshot(cdp, target.id, tab, request);
+      let snapshotData: SnapshotData;
+      try {
+        snapshotData = await buildSnapshot(cdp, target.id, tab, request);
+      } catch (error) {
+        // Includes "Selector matched no elements: <sel>" and an unparsable
+        // selector, both of which must not fall back to the whole page.
+        return fail(error);
+      }
       return ok({
         title: target.title,
         url: target.url,
