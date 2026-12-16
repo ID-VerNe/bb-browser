@@ -18,6 +18,7 @@ import { backCommand, forwardCommand, reloadCommand } from "./commands/nav.js";
 import { checkCommand, uncheckCommand } from "./commands/check.js";
 import { selectCommand } from "./commands/select.js";
 import { uploadCommand } from "./commands/upload.js";
+import { downloadCommand } from "./commands/download.js";
 import { evalCommand } from "./commands/eval.js";
 import { tabCommand } from "./commands/tab.js";
 import { frameCommand, frameMainCommand } from "./commands/frame.js";
@@ -43,7 +44,7 @@ import { normalizeCommand } from "./command-alias.js";
 
 // Commands that require --tab
 const TAB_REQUIRED_COMMANDS = new Set([
-  "snap", "screenshot", "get",
+  "snap", "screenshot", "get", "download",
   "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
   "press", "scroll", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
@@ -93,6 +94,7 @@ bb-browser - AI Agent 浏览器自动化工具
 页面信息：
   get text|url|title|value|html [ref]  获取页面内容 (--tab required)
   screenshot [path]            截图 (--tab required)
+  download <url|ref> <path>    下载页面图片到本地 (--tab required)
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
 
 标签页：
@@ -524,6 +526,21 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           tabId: globalTabId,
           selector: parsed.flags.selector,
+        });
+        break;
+      }
+
+      case "download": {
+        const source = parsed.args[0];
+        const outputPath = parsed.args[1];
+        if (!source || !outputPath) {
+          console.error("错误：缺少图片 URL/ref 或输出路径");
+          console.error("用法：bb-browser download <url|ref> <path> --tab <tabId>");
+          process.exitCode = 1; return;
+        }
+        await downloadCommand(source, outputPath, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
         });
         break;
       }

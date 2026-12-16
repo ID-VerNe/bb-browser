@@ -251,6 +251,17 @@ export const COMMANDS: CommandDef[] = [
       tab: { type: "string", required: true, description: "Tab short ID" },
     },
   },
+  {
+    method: "download", group: "observe",
+    description: "Download a page image (by URL or element ref) to a local file",
+    requiresTab: true,
+    params: {
+      url: { type: "string", required: false, position: 0, description: "Image URL to download (mutually exclusive with ref)" },
+      ref: { type: "string", required: false, description: "Element ref from snapshot (reads currentSrc / src)" },
+      path: { type: "string", required: true, position: 1, description: "Local output file path" },
+      tab: { type: "string", required: true, description: "Tab short ID" },
+    },
+  },
 
   // ---------------------------------------------------------------------------
   // Tab

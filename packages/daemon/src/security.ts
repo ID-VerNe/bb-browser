@@ -82,6 +82,7 @@ export const REMOTE_ALLOWED_COMMANDS = [
  * - `console`   page console output, often carries tokens
  * - `errors`    page JS errors, including stack traces and captured values
  * - `upload`    reads an arbitrary local file and hands it to the page
+ * - `download`  writes an arbitrary local file with bytes fetched from the browser
  */
 export const REMOTE_SENSITIVE_COMMANDS = [
   "eval",
@@ -92,6 +93,7 @@ export const REMOTE_SENSITIVE_COMMANDS = [
   "console",
   "errors",
   "upload",
+  "download",
 ] as const;
 
 const REMOTE_ALLOWED = new Set<string>(REMOTE_ALLOWED_COMMANDS);
