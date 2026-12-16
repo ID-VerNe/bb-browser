@@ -1,6 +1,6 @@
 # Privacy Policy — bb-browser
 
-**Last updated:** 2026-12-13
+**Last updated:** 2026-12-16
 
 ## What bb-browser does
 
@@ -17,8 +17,16 @@ All communication stays **local on your machine** in local mode:
 AI Agent ↔ CLI ↔ daemon (127.0.0.1:19824) ↔ Chrome (CDP)
 ```
 
-**No data is sent to any external server.** There is no telemetry, no analytics, no
-cloud service.
+**No browsing data is sent to any external server.** There is no telemetry, no
+analytics, no cloud service. The only outbound request is the CLI's daily npm
+registry version check described below.
+
+The CLI itself (not the daemon) contacts `registry.npmjs.org` at most once a day
+to read `dist-tags.latest` for `@id-verne/bb-browser`; this is an ordinary HTTPS
+request with no cookies, identifiers, or browsing data attached. For npm-global
+installs it may then run `npm install -g --prefix <global prefix>` in the
+background to install the newer version (opt out with `--no-auto-update` or
+`BB_BROWSER_NO_AUTO_UPDATE=1`; disabled by default in CI).
 
 ## What data is held in memory
 
@@ -60,12 +68,15 @@ the next section.
 | **Hub clip data** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/<clip>/...` | Hub clip write commands persist clip assets/data | Retained until you delete it |
 | **Daemon state file** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/daemon.json`, mode `0600`; holds PID, host, port, bearer token, CDP host/port | Daemon starts | Removed on graceful shutdown (SIGINT, SIGTERM, or `POST /shutdown`) |
 | **Chrome discovery files** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/browser/version`, `/browser/cdp-port` | Chrome launch and CDP discovery | Kept across launches for discovery; not auto-cleaned on stop |
+| **Update-check cache** | `~/.bb-browser/update-check.json` | CLI update check; holds `checkedAt` and the latest registry version | Overwritten on each refresh; kept as a 24h throttle |
+| **Auto-update state/log** | `~/.bb-browser/auto-update.json`, `~/.bb-browser/auto-update.lock`, `~/.bb-browser/auto-update.log` | Automatic background npm update of a global install: attempt timestamp, target version, npm output tail | State/log kept (log capped); lock removed when the worker finishes, stale locks reclaimed after 10 minutes |
 
 ## What data is NOT collected
 
 - No personally identifiable information
 - No browsing history is recorded or persisted
-- No data is transmitted to external servers in local mode
+- No browsing data is transmitted to external servers in local mode (only the
+  daily npm registry version check)
 - No analytics or telemetry
 - No cookies or credentials are persisted to a separate store; the `cookies`
   command reads them in memory for the selected tab and does not write them to disk
@@ -94,8 +105,10 @@ clip over the Hub connection. In that mode:
 ## Third parties
 
 In local mode the daemon communicates exclusively with a Chrome instance on
-localhost. In Hub mode the Hub relays invokes and clip data to authorized callers;
-see SECURITY.md for what that exposes and how to lock it down.
+localhost; the CLI only contacts `registry.npmjs.org` for its own version check
+(and npm contacts the registry when applying an auto-update). In Hub mode the Hub
+relays invokes and clip data to authorized callers; see SECURITY.md for what that
+exposes and how to lock it down.
 
 ## Open source
 

@@ -79,6 +79,18 @@ git clone https://github.com/ID-VerNe/bb-browser && cd bb-browser
 pnpm install && pnpm build && npm link
 ```
 
+**Auto-update:** a CLI installed with `npm install -g` checks the npm registry at
+most once a day (`dist-tags.latest`, 24h cache, in the background, never blocking
+the command). When a newer version exists it runs
+`npm install -g --prefix <current global prefix> @id-verne/bb-browser@<version>`
+in a detached worker, so no manual upgrade is needed. Outcomes are recorded in
+`~/.bb-browser/auto-update.json` and `~/.bb-browser/auto-update.log`. Source
+checkouts, `npm link`, and pnpm/other global layouts are not auto-updated and
+keep printing the manual upgrade hint. Disable with `--no-auto-update` or
+`BB_BROWSER_NO_AUTO_UPDATE=1` (CI environments disable it by default). A running
+daemon is not restarted automatically; if its protocol no longer matches, the
+CLI prints a `bb-browser daemon stop` hint on first reuse.
+
 ### Use
 
 ```bash

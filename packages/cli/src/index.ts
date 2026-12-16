@@ -33,7 +33,18 @@ import { siteCommand } from "./commands/site.js";
 import { shutdownCommand, startCommand, statusCommand } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { setJqExpression } from "./client.js";
-import { checkForUpdate, updateCheckFlags } from "./update-check.js";
+import {
+  checkForUpdate,
+  runUpdateCheckWorker,
+  UPDATE_CHECK_COMMAND,
+  updateCheckFlags,
+} from "./update-check.js";
+import {
+  AUTO_UPDATE_COMMAND,
+  isAutoUpdateDisabled,
+  maybeAutoUpdate,
+  runAutoUpdateWorker,
+} from "./auto-update.js";
 import { parseTimeoutMs } from "./timeout.js";
 
 declare const __BB_BROWSER_VERSION__: string;
@@ -150,6 +161,7 @@ Frame / 对话框：
   --timeout <ms>       --wait-for 的超时，默认 5000，上限 2147483647
   --help, -h           显示帮助信息
   --version, -v        显示版本号
+  --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
 `.trim();
 
 interface ParsedArgs {
@@ -176,6 +188,8 @@ interface ParsedArgs {
     /** Raw --timeout value; parsed once, before any daemon work (#42). */
     timeoutRaw?: string;
     args?: string;
+    /** --no-auto-update: disable background self-update for this invocation. */
+    noAutoUpdate?: boolean;
   };
 }
 
@@ -229,6 +243,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       result.flags.help = true;
     } else if (arg === "--version" || arg === "-v") {
       result.flags.version = true;
+    } else if (arg === "--no-auto-update") {
+      result.flags.noAutoUpdate = true;
     } else if (arg === "--interactive" || arg === "-i") {
       result.flags.interactive = true;
     } else if (arg === "--compact" || arg === "-c") {
@@ -348,6 +364,23 @@ function requireTab(command: string, globalTabId: string | undefined): string {
 
 async function main(): Promise<void> {
   const parsed = parseArgs(process.argv);
+
+  // Detached background workers spawned by checkForUpdate()/maybeAutoUpdate().
+  // Must run before version/help handling and must not trigger another check.
+  if (parsed.command === UPDATE_CHECK_COMMAND) {
+    await runUpdateCheckWorker();
+    return;
+  }
+  if (parsed.command === AUTO_UPDATE_COMMAND) {
+    process.exitCode = runAutoUpdateWorker({
+      version: parsed.args[0] ?? "",
+      npmPrefix: parsed.args[1] ?? "",
+    })
+      ? 0
+      : 1;
+    return;
+  }
+
   setJqExpression(parsed.flags.jq);
   setProtocolWarningSuppressed(parsed.flags.json);
 
@@ -378,10 +411,20 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Behind a 24h cache, background refresh and TTY/--json gates (#38).
+  // Behind a 24h cache, background refresh and TTY/--json output gates (#38).
+  // npm-global installs self-update in a detached worker; --json output stays
+  // clean and the foreground command never waits for npm.
+  const autoUpdateAllowed =
+    !parsed.flags.noAutoUpdate && !isAutoUpdateDisabled();
   checkForUpdate({
     currentVersion: VERSION,
     ...updateCheckFlags(parsed.flags, process.stderr.isTTY),
+    ...(autoUpdateAllowed
+      ? {
+          onNewer: (latest: string) =>
+            maybeAutoUpdate({ currentVersion: VERSION, latest }),
+        }
+      : {}),
   });
 
   // Enforce --tab for commands that require it
