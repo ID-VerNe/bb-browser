@@ -56,6 +56,7 @@ the next section.
 | Artifact | Path | Written when | Retention / cleanup |
 |----------|------|--------------|----------------------|
 | **Screenshot PNG** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/browser/screenshots/<timestamp>.png` | Each `screenshot` command; the command returns a `pinix://` URI to the file | Retained until you delete it; not removed when the tab closes or the daemon stops |
+| **Downloaded image** | The path you pass to `bb-browser download <url\|ref> <path> --tab <id>` (resolved to an absolute path by the CLI) | Each `download` command; bytes are written atomically to exactly that path | Retained until you delete it; the daemon never cleans it up |
 | **Hub clip data** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/<clip>/...` | Hub clip write commands persist clip assets/data | Retained until you delete it |
 | **Daemon state file** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/daemon.json`, mode `0600`; holds PID, host, port, bearer token, CDP host/port | Daemon starts | Removed on graceful shutdown (SIGINT, SIGTERM, or `POST /shutdown`) |
 | **Chrome discovery files** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/browser/version`, `/browser/cdp-port` | Chrome launch and CDP discovery | Kept across launches for discovery; not auto-cleaned on stop |
@@ -77,7 +78,7 @@ clip over the Hub connection. In that mode:
 - A remote caller only gets an **allowlist** of commands (navigation, observation
   that does not run attacker-supplied code, interaction, tab/frame/dialog, site
   adapters, stream). Sensitive commands — `eval`, `cookies`, `source`, `network`,
-  `trace`, `console`, `errors`, `upload` — are refused by default.
+  `trace`, `console`, `errors`, `upload`, `download` — are refused by default.
 - Remote callers may only navigate to `http:`, `https:`, and `about:blank` URLs,
   and are kept off loopback and private networks; `file://` stays local-only.
 - If `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) is set, every remote command invoke

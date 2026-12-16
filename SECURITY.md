@@ -31,10 +31,10 @@ Consequences, by design:
 - A remote (Hub) caller only gets an **allowlist** of commands: navigation,
   observation that does not run attacker-supplied code, interaction, tab/frame/
   dialog, site adapters and the stream commands. Everything else is refused,
-  including `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors`
-  and `upload`, because they read local state or local files. The list lives in
-  `packages/daemon/src/security.ts`; a test fails if a new command is not
-  classified, so nothing becomes remotely reachable by accident.
+  including `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors`,
+  `upload` and `download`, because they read or write local state and files.
+  The list lives in `packages/daemon/src/security.ts`; a test fails if a new
+  command is not classified, so nothing becomes remotely reachable by accident.
   `BB_ALLOW_SENSITIVE_REMOTE=1` restores the full command surface.
 - A remote caller may only navigate to `http:`, `https:` and `about:blank`.
   `javascript:`, `data:`, `vbscript:`, `view-source:`, `blob:`, `chrome:`,

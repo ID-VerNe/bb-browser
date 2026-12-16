@@ -75,6 +75,16 @@ bb-browser fill @11 "password123" --tab 8c08
 bb-browser click @12 --tab 8c08
 ```
 
+## 用 Ref 下载图片
+
+`<img>` 元素拿到 ref 后可直接下载原图（读取 `currentSrc` / `src`）：
+
+```bash
+bb-browser download <img-ref> ./photo.png --tab 8c08
+```
+
+输出路径由你指定；单图上限 10MB，Hub 远程调用默认拒绝。
+
 ## Ref 生命周期
 
 **重要**：页面变化后 ref 会失效！
