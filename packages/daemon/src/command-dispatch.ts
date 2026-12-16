@@ -5,7 +5,7 @@
  * CdpConnection + TabStateManager for per-tab state and seq tracking.
  */
 
-import { readFileSync, mkdirSync, writeFileSync, existsSync, statSync, renameSync, unlinkSync, rmdirSync } from "node:fs";
+import { readFileSync, mkdirSync, writeFileSync, existsSync, statSync, renameSync, unlinkSync, rmdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -1381,12 +1381,18 @@ export async function dispatchRequest(
         return fail(`Output path is a directory: ${absolutePath}`);
       }
       // Refuse the whole daemon home, not just two filenames: win32 paths are
-      // case-insensitive and a symlinked parent could otherwise spell a protected
-      // file differently while resolving to the same place.
+      // case-insensitive, and a symlinked parent can spell a protected file
+      // differently while resolving to the same place. Compare realpaths of
+      // the existing ancestors on both sides.
       const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
       const fold = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
-      const normalizedHome = fold(path.resolve(browserHome));
-      const normalizedOutput = fold(absolutePath);
+      const homeRoot = path.resolve(browserHome);
+      const normalizedHome = fold(existsSync(homeRoot) ? realpathSync(homeRoot) : homeRoot);
+      const parentDir = path.dirname(absolutePath);
+      const outputForCheck = existsSync(parentDir)
+        ? path.join(realpathSync(parentDir), path.basename(absolutePath))
+        : absolutePath;
+      const normalizedOutput = fold(path.resolve(outputForCheck));
       if (
         normalizedOutput === normalizedHome ||
         normalizedOutput.startsWith(`${normalizedHome}${path.sep}`)
