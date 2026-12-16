@@ -18,13 +18,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildNpmInstallArgs,
+  describeInstallFailure,
   detectNpmGlobalInstall,
   isAutoUpdateDisabled,
+  isRetryableSilentFailure,
   maybeAutoUpdate,
   resolveNpmCommand,
   runAutoUpdateWorker,
+  runInstallWithRetry,
+  SILENT_RETRY_WINDOW_MS,
   UPDATE_PACKAGE_NAME,
   type InstallInfo,
+  type InstallResult,
   type NpmGlobalInstall,
 } from "../auto-update.js";
 
@@ -566,6 +571,220 @@ describe("runAutoUpdateWorker", () => {
     const state = readJson(statePath);
     assert.equal(state.attemptedAt, NOW - 5000);
     assert.equal(state.status, "success");
+  });
+
+  it("records non-empty diagnostics when npm fails without output", () => {
+    const dir = tempDir();
+    const statePath = join(dir, "state.json");
+    const lockPath = join(dir, "update.lock");
+    const logPath = join(dir, "update.log");
+    writeFileSync(lockPath, "{}");
+
+    const ok = runAutoUpdateWorker({
+      version: "2026.1216.43747",
+      npmPrefix: dir,
+      statePath,
+      lockPath,
+      logPath,
+      now: () => NOW,
+      runInstall: () => ({
+        status: 1,
+        output: "",
+        durationMs: 250,
+        command: "node npm-cli.js",
+      }),
+    });
+
+    assert.equal(ok, false);
+    const state = readJson(statePath);
+    assert.equal(state.status, "failed");
+    assert.match(String(state.message), /exited with code 1 after 250ms/);
+    assert.match(String(state.message), /\(npm produced no output\)/);
+    assert.match(readFileSync(logPath, "utf8"), /exited with code 1 after 250ms/);
+    assert.throws(() => readFileSync(lockPath));
+  });
+});
+
+describe("describeInstallFailure", () => {
+  it("explains an empty-output non-zero exit with code, duration and command", () => {
+    const text = describeInstallFailure({
+      status: 1,
+      output: "",
+      durationMs: 250,
+      command: "C:////Program Files////nodejs////node.exe npm-cli.js",
+    });
+    assert.match(text, /exited with code 1 after 250ms/);
+    assert.match(text, /\(npm produced no output\)/);
+    assert.match(text, /command: .*node\.exe npm-cli\.js/);
+  });
+
+  it("records kill signal when status is null", () => {
+    const text = describeInstallFailure({
+      status: null,
+      output: "",
+      signal: "SIGTERM",
+      durationMs: 40,
+    });
+    assert.match(text, /killed by signal SIGTERM after 40ms/);
+    assert.match(text, /\(npm produced no output\)/);
+  });
+
+  it("labels timeouts and keeps npm output", () => {
+    const text = describeInstallFailure({
+      status: null,
+      signal: "SIGTERM",
+      output: "idealTree progress",
+      timedOut: true,
+      errorCode: "ETIMEDOUT",
+      durationMs: 180000,
+    });
+    assert.match(text, /timed out after 180000ms/);
+    assert.match(text, /idealTree progress/);
+  });
+
+  it("surfaces spawn errors and ENOENT codes", () => {
+    const text = describeInstallFailure({
+      status: null,
+      output: "",
+      errorCode: "ENOENT",
+    });
+    assert.match(text, /failed to run/);
+    assert.match(text, /\(ENOENT\)/);
+  });
+
+  it("preserves npm error output verbatim", () => {
+    const text = describeInstallFailure({
+      status: 243,
+      output: "npm ERR! code EACCES",
+    });
+    assert.match(text, /exited with code 243/);
+    assert.match(text, /npm ERR! code EACCES/);
+  });
+
+  it("formats each attempt when a silent failure was retried", () => {
+    const text = describeInstallFailure({
+      status: 1,
+      output: "",
+      attempts: [
+        { status: 1, output: "", durationMs: 90 },
+        { status: 2, output: "", durationMs: 110 },
+      ],
+    });
+    assert.match(text, /attempt 1\/2: npm install exited with code 1 after 90ms/);
+    assert.match(text, /attempt 2\/2: npm install exited with code 2 after 110ms/);
+  });
+});
+
+describe("runInstallWithRetry", () => {
+  it("retries a silent early failure once and keeps the eventual success", () => {
+    const sleeps: number[] = [];
+    const results: InstallResult[] = [
+      { status: 1, output: "", durationMs: 50 },
+      { status: 0, output: "", durationMs: 400 },
+    ];
+    let calls = 0;
+    const result = runInstallWithRetry(() => results[calls++], {
+      sleep: (ms) => sleeps.push(ms),
+    });
+    assert.equal(calls, 2);
+    assert.equal(result.status, 0);
+    assert.deepEqual(sleeps, [300]);
+  });
+
+  it("keeps both attempts when the retry also fails silently", () => {
+    const results: InstallResult[] = [
+      { status: 1, output: "", durationMs: 50 },
+      { status: 1, output: "", durationMs: 80 },
+    ];
+    let calls = 0;
+    const result = runInstallWithRetry(() => results[calls++], {
+      sleep: () => {},
+    });
+    assert.equal(calls, 2);
+    assert.equal(result.status, 1);
+    assert.equal(result.attempts?.length, 2);
+    const text = describeInstallFailure(result);
+    assert.match(text, /attempt 1\/2/);
+    assert.match(text, /attempt 2\/2/);
+    assert.match(text, /exited with code 1 after 50ms/);
+    assert.match(text, /exited with code 1 after 80ms/);
+  });
+
+  it("does not retry failures that produced output", () => {
+    let calls = 0;
+    runInstallWithRetry(
+      () => {
+        calls++;
+        return { status: 1, output: "npm ERR! code E404", durationMs: 100 };
+      },
+      { sleep: () => {} },
+    );
+    assert.equal(calls, 1);
+  });
+
+  it("does not retry slow silent failures", () => {
+    let calls = 0;
+    const result = runInstallWithRetry(
+      () => {
+        calls++;
+        return {
+          status: 1,
+          output: "",
+          durationMs: SILENT_RETRY_WINDOW_MS,
+        };
+      },
+      { sleep: () => {} },
+    );
+    assert.equal(calls, 1);
+    assert.equal(result.attempts, undefined);
+  });
+
+  it("does not retry timeouts even when output is empty and duration is short", () => {
+    let calls = 0;
+    runInstallWithRetry(
+      () => {
+        calls++;
+        return {
+          status: null,
+          output: "",
+          timedOut: true,
+          durationMs: 10,
+        };
+      },
+      { sleep: () => {} },
+    );
+    assert.equal(calls, 1);
+  });
+
+  it("does not retry a success", () => {
+    let calls = 0;
+    runInstallWithRetry(
+      () => {
+        calls++;
+        return { status: 0, output: "", durationMs: 10 };
+      },
+      { sleep: () => {} },
+    );
+    assert.equal(calls, 1);
+  });
+
+  it("classifies silent early non-zero exits as retryable", () => {
+    assert.equal(
+      isRetryableSilentFailure({ status: 1, output: "  ", durationMs: 100 }),
+      true,
+    );
+    assert.equal(
+      isRetryableSilentFailure({ status: 1, output: "boom", durationMs: 100 }),
+      false,
+    );
+    assert.equal(
+      isRetryableSilentFailure({ status: 1, output: "", durationMs: 2500 }),
+      false,
+    );
+    assert.equal(
+      isRetryableSilentFailure({ status: 1, output: "" }),
+      false,
+    );
   });
 });
 

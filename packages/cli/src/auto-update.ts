@@ -42,6 +42,19 @@ const LOCK_STALE_MS = 10 * 60 * 1000;
 const INSTALL_TIMEOUT_MS = 3 * 60 * 1000;
 const STARTED_STALE_MS = INSTALL_TIMEOUT_MS + LOCK_STALE_MS;
 
+export interface InstallResult {
+  status: number | null;
+  output: string;
+  signal?: string | null;
+  errorCode?: string;
+  timedOut?: boolean;
+  durationMs?: number;
+  /** Command that was launched (for diagnostics). */
+  command?: string;
+  /** Present when a silent early failure was retried. */
+  attempts?: InstallResult[];
+}
+
 export interface NpmGlobalInstall {
   kind: "npm-global";
   packageRoot: string;
@@ -404,10 +417,88 @@ export function resolveNpmCommand(
   return null;
 }
 
+/** A failure shorter than this with no output means npm never really started. */
+export const SILENT_RETRY_WINDOW_MS = 2000;
+const SILENT_RETRY_DELAY_MS = 300;
+
+/**
+ * Turn an install failure into a non-empty diagnostic. An empty `message` in
+ * `auto-update.json` leaves users (and us) with nothing to debug, so exit code,
+ * signal, timeout and spawn error code are always surfaced.
+ */
+export function describeInstallFailure(result: InstallResult): string {
+  if (result.attempts && result.attempts.length > 0) {
+    return result.attempts
+      .map(
+        (attempt, index) =>
+          `attempt ${index + 1}/${result.attempts!.length}: ${describeInstallFailure(attempt)}`,
+      )
+      .join("\n");
+  }
+
+  const parts: string[] = [];
+  if (result.timedOut) {
+    parts.push(
+      `timed out after ${result.durationMs ?? INSTALL_TIMEOUT_MS}ms`,
+    );
+  } else if (result.status !== null) {
+    parts.push(`exited with code ${result.status}`);
+    if (result.signal) parts.push(`(signal ${result.signal})`);
+  } else if (result.signal) {
+    parts.push(`killed by signal ${result.signal}`);
+  } else {
+    parts.push("failed to run");
+  }
+  if (!result.timedOut && typeof result.durationMs === "number") {
+    parts.push(`after ${result.durationMs}ms`);
+  }
+  if (result.errorCode && !result.timedOut) {
+    parts.push(`(${result.errorCode})`);
+  }
+
+  let text = `npm install ${parts.join(" ")}`;
+  if (result.command) text += `\ncommand: ${result.command}`;
+  const output = result.output.trim();
+  text += `\n${output || "(npm produced no output)"}`;
+  return text;
+}
+
+/**
+ * Only silent early failures are retried: npm printed nothing and exited in
+ * under SILENT_RETRY_WINDOW_MS. Anything that produced output or ran longer
+ * may have mutated the prefix, so it is reported as-is.
+ */
+export function isRetryableSilentFailure(result: InstallResult): boolean {
+  if (result.status === 0) return false;
+  if (result.timedOut) return false;
+  if (result.output.trim()) return false;
+  return (
+    typeof result.durationMs === "number" &&
+    result.durationMs < SILENT_RETRY_WINDOW_MS
+  );
+}
+
+function defaultSleep(ms: number): void {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(cell, 0, 0, ms);
+}
+
+export function runInstallWithRetry(
+  runOnce: () => InstallResult,
+  options: { sleep?: (ms: number) => void; retryDelayMs?: number } = {},
+): InstallResult {
+  const first = runOnce();
+  if (!isRetryableSilentFailure(first)) return first;
+  (options.sleep ?? defaultSleep)(options.retryDelayMs ?? SILENT_RETRY_DELAY_MS);
+  const second = runOnce();
+  if (second.status === 0) return second;
+  return { ...second, attempts: [first, second] };
+}
+
 function defaultRunInstall(
   version: string,
   npmPrefix: string,
-): { status: number | null; output: string } {
+): InstallResult {
   const npm = resolveNpmCommand();
   if (!npm) {
     return {
@@ -415,32 +506,46 @@ function defaultRunInstall(
       output: "cannot locate npm-cli.js next to the node executable",
     };
   }
-  const result = spawnSync(
-    npm.command,
-    [...npm.prefixArgs, ...buildNpmInstallArgs(version, npmPrefix)],
-    {
-      encoding: "utf8",
-      timeout: INSTALL_TIMEOUT_MS,
-      killSignal: "SIGTERM",
-      maxBuffer: 4 * 1024 * 1024,
-      windowsHide: true,
-      env: {
-        ...process.env,
-        NO_UPDATE_NOTIFIER: "1",
-        npm_config_update_notifier: "false",
-        npm_config_fund: "false",
-        npm_config_audit: "false",
+  const command = [npm.command, ...npm.prefixArgs].join(" ");
+  return runInstallWithRetry(() => {
+    const startedAt = Date.now();
+    const result = spawnSync(
+      npm.command,
+      [...npm.prefixArgs, ...buildNpmInstallArgs(version, npmPrefix)],
+      {
+        encoding: "utf8",
+        timeout: INSTALL_TIMEOUT_MS,
+        killSignal: "SIGTERM",
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          NO_UPDATE_NOTIFIER: "1",
+          npm_config_update_notifier: "false",
+          npm_config_fund: "false",
+          npm_config_audit: "false",
+        },
       },
-    },
-  );
-  const output = [
-    result.stdout,
-    result.stderr,
-    result.error ? String(result.error) : "",
-  ]
-    .filter((part): part is string => Boolean(part && part.trim()))
-    .join("\n");
-  return { status: result.error ? 1 : result.status, output };
+    );
+    const output = [
+      result.stdout,
+      result.stderr,
+      result.error ? String(result.error) : "",
+    ]
+      .filter((part): part is string => Boolean(part && part.trim()))
+      .join("\n");
+    const errorCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+    const timedOut = errorCode === "ETIMEDOUT";
+    return {
+      status: timedOut ? null : result.error ? 1 : result.status,
+      signal: result.signal,
+      output,
+      durationMs: Date.now() - startedAt,
+      command,
+      ...(errorCode ? { errorCode } : {}),
+      ...(timedOut ? { timedOut: true } : {}),
+    };
+  });
 }
 
 export interface RunAutoUpdateWorkerOptions {
@@ -450,10 +555,7 @@ export interface RunAutoUpdateWorkerOptions {
   lockPath?: string;
   logPath?: string;
   now?: () => number;
-  runInstall?: (
-    version: string,
-    npmPrefix: string,
-  ) => { status: number | null; output: string };
+  runInstall?: (version: string, npmPrefix: string) => InstallResult;
 }
 
 /** Worker entry point; runs `npm install -g` and records the outcome. */
@@ -466,12 +568,16 @@ export function runAutoUpdateWorker(options: RunAutoUpdateWorkerOptions): boolea
 
   let ok = false;
   try {
-    let result: { status: number | null; output: string };
+    let result: InstallResult;
+    let validationError = false;
     if (!VERSION_RE.test(version) || !npmPrefix) {
       result = { status: 1, output: "invalid auto-update arguments" };
+      validationError = true;
     } else {
       try {
-        result = (options.runInstall ?? defaultRunInstall)(version, npmPrefix);
+        result = (
+          options.runInstall ?? defaultRunInstall
+        )(version, npmPrefix);
       } catch (error) {
         result = {
           status: 1,
@@ -481,6 +587,9 @@ export function runAutoUpdateWorker(options: RunAutoUpdateWorkerOptions): boolea
     }
 
     ok = result.status === 0;
+    const detail = validationError
+      ? result.output
+      : describeInstallFailure(result);
     const finishedAt = now();
     const previous = readState(statePath);
     const attemptedAt =
@@ -492,12 +601,12 @@ export function runAutoUpdateWorker(options: RunAutoUpdateWorkerOptions): boolea
       version,
       status: ok ? "success" : "failed",
       finishedAt,
-      ...(ok ? {} : { message: truncateTail(result.output, 2000) }),
+      ...(ok ? {} : { message: truncateTail(detail, 2000) }),
     });
     appendLog(
       logPath,
       `[${new Date(finishedAt).toISOString()}] auto-update ${version}: ${ok ? "success" : "failed"}` +
-        (ok ? "" : `\n${truncateTail(result.output, 4000)}`),
+        (ok ? "" : `\n${truncateTail(detail, 4000)}`),
     );
   } finally {
     releaseLock(lockPath);
