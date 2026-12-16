@@ -29,7 +29,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compareVersions } from "./update-check.js";
 
@@ -40,6 +40,7 @@ const VERSION_RE = /^\d+\.\d+\.\d+$/;
 const RETRY_MS = 24 * 60 * 60 * 1000;
 const LOCK_STALE_MS = 10 * 60 * 1000;
 const INSTALL_TIMEOUT_MS = 3 * 60 * 1000;
+const STARTED_STALE_MS = INSTALL_TIMEOUT_MS + LOCK_STALE_MS;
 
 export interface NpmGlobalInstall {
   kind: "npm-global";
@@ -63,8 +64,8 @@ export interface AutoUpdateState {
   message?: string;
 }
 
-function samePath(a: string, b: string): boolean {
-  return process.platform === "win32"
+function samePath(a: string, b: string, platform: NodeJS.Platform): boolean {
+  return platform === "win32"
     ? a.toLowerCase() === b.toLowerCase()
     : a === b;
 }
@@ -74,26 +75,45 @@ export function currentPackageRoot(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), "..");
 }
 
+export interface DetectInstallOptions {
+  platform?: NodeJS.Platform;
+  realpath?: (path: string) => string;
+  exists?: (path: string) => boolean;
+}
+
 /**
  * Classify how this CLI is installed. Only a real npm-global install is safe
  * to replace through `npm install -g --prefix <npmPrefix>`.
+ *
+ * Layouts recognised:
+ *   Windows: `<prefix>\node_modules\@id-verne\bb-browser`, shim `<prefix>\bb-browser{.cmd,.exe}`
+ *   POSIX:   `<prefix>/lib/node_modules/@id-verne/bb-browser`, shim `<prefix>/bin/bb-browser`
  */
 export function detectNpmGlobalInstall(
   packageRoot: string = currentPackageRoot(),
+  options: DetectInstallOptions = {},
 ): InstallInfo {
-  const normalizedRoot = resolve(packageRoot);
+  const platform = options.platform ?? process.platform;
+  const exists = options.exists ?? existsSync;
+  const realpath = options.realpath ?? realpathSync;
+  const native = platform === process.platform;
+  const normalizedRoot = native
+    ? resolve(packageRoot)
+    : platform === "win32"
+      ? packageRoot.replace(/\\+$/, "")
+      : packageRoot.replace(/\/+$/, "");
 
   let realRoot: string;
   try {
-    realRoot = realpathSync(normalizedRoot);
+    realRoot = realpath(normalizedRoot);
   } catch {
     return { kind: "unknown", packageRoot: normalizedRoot };
   }
-  if (!samePath(realRoot, normalizedRoot)) {
+  if (!samePath(realRoot, normalizedRoot, platform)) {
     return { kind: "linked", packageRoot: normalizedRoot };
   }
 
-  const marker = `${sep}node_modules${sep}`;
+  const marker = platform === "win32" ? "\\node_modules\\" : "/node_modules/";
   const markerIndex = normalizedRoot.lastIndexOf(marker);
   if (markerIndex < 0) {
     return { kind: "source", packageRoot: normalizedRoot };
@@ -101,20 +121,40 @@ export function detectNpmGlobalInstall(
 
   const suffix = normalizedRoot
     .slice(markerIndex + marker.length)
-    .split(sep)
-    .join("/");
+    .replace(/\\/g, "/");
   if (suffix !== "@id-verne/bb-browser" && suffix !== "bb-browser") {
     return { kind: "other", packageRoot: normalizedRoot };
   }
 
-  const npmPrefix = normalizedRoot.slice(0, markerIndex);
-  if (!npmPrefix) return { kind: "other", packageRoot: normalizedRoot };
+  const base = normalizedRoot.slice(0, markerIndex);
+  if (!base) return { kind: "other", packageRoot: normalizedRoot };
 
-  const hasShim =
-    existsSync(join(npmPrefix, "bb-browser")) ||
-    existsSync(join(npmPrefix, "bb-browser.cmd")) ||
-    existsSync(join(npmPrefix, "bb-browser.exe"));
-  if (!hasShim) {
+  let npmPrefix: string;
+  let shimPaths: string[];
+  if (platform === "win32") {
+    // A drive root (`C:`) needs its trailing separator or path joins become
+    // drive-relative.
+    npmPrefix = /^[A-Za-z]:$/.test(base) ? `${base}\\` : base;
+    const prefixWithSep = npmPrefix.endsWith("\\") ? npmPrefix : `${npmPrefix}\\`;
+    shimPaths = ["bb-browser", "bb-browser.cmd", "bb-browser.exe"].map(
+      (name) => `${prefixWithSep}${name}`,
+    );
+  } else {
+    // Standard POSIX global layout: <prefix>/lib/node_modules and
+    // <prefix>/bin/<bin>. A bare `<project>/node_modules` is not global.
+    if (base !== "/lib" && !base.endsWith("/lib")) {
+      return { kind: "local", packageRoot: normalizedRoot };
+    }
+    npmPrefix = base === "/lib" ? "/" : base.slice(0, -4);
+    if (!npmPrefix) return { kind: "other", packageRoot: normalizedRoot };
+    shimPaths = [
+      npmPrefix.endsWith("/")
+        ? `${npmPrefix}bin/bb-browser`
+        : `${npmPrefix}/bin/bb-browser`,
+    ];
+  }
+
+  if (!shimPaths.some((shim) => exists(shim))) {
     return { kind: "local", packageRoot: normalizedRoot, npmPrefix };
   }
 
@@ -293,10 +333,14 @@ export function maybeAutoUpdate(options: MaybeAutoUpdateOptions): boolean {
     // A future timestamp means clock skew; treat it like a recent attempt so
     // every command does not try to spawn npm again.
     if (state.attemptedAt > now) return true;
-    if (now - state.attemptedAt < retryMs) {
-      // A failed attempt falls back to the manual hint until the retry window
-      // expires; a started/successful one is already handled.
-      return state.status !== "failed";
+    const elapsed = now - state.attemptedAt;
+    if (elapsed < retryMs) {
+      // A failed attempt falls back to the manual hint until cooldown ends.
+      if (state.status === "failed") return false;
+      // Success or an in-flight attempt (younger than install timeout + lock
+      // stale) is handled. An older `started` means the worker died before
+      // recording an outcome: fall through and retry.
+      if (state.status === "success" || elapsed < STARTED_STALE_MS) return true;
     }
   }
 
@@ -334,20 +378,30 @@ export function buildNpmInstallArgs(version: string, npmPrefix: string): string[
   ];
 }
 
-function resolveNpmCommand(): { command: string; prefixArgs: string[]; shell: boolean } {
-  const nodeDir = dirname(process.execPath);
+export interface NpmCommand {
+  command: string;
+  prefixArgs: string[];
+}
+
+/**
+ * Locate npm's CLI script next to the running node executable. We never invoke
+ * `npm.cmd` through a shell: an untrusted prefix path with spaces or shell
+ * metacharacters would break quoting.
+ */
+export function resolveNpmCommand(
+  nodeDir: string = dirname(process.execPath),
+  exists: (path: string) => boolean = existsSync,
+): NpmCommand | null {
   const candidates = [
     join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
     join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
   ];
   for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return { command: process.execPath, prefixArgs: [candidate], shell: false };
+    if (exists(candidate)) {
+      return { command: process.execPath, prefixArgs: [candidate] };
     }
   }
-  return process.platform === "win32"
-    ? { command: "npm.cmd", prefixArgs: [], shell: true }
-    : { command: "npm", prefixArgs: [], shell: false };
+  return null;
 }
 
 function defaultRunInstall(
@@ -355,6 +409,12 @@ function defaultRunInstall(
   npmPrefix: string,
 ): { status: number | null; output: string } {
   const npm = resolveNpmCommand();
+  if (!npm) {
+    return {
+      status: 1,
+      output: "cannot locate npm-cli.js next to the node executable",
+    };
+  }
   const result = spawnSync(
     npm.command,
     [...npm.prefixArgs, ...buildNpmInstallArgs(version, npmPrefix)],
@@ -364,7 +424,6 @@ function defaultRunInstall(
       killSignal: "SIGTERM",
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
-      shell: npm.shell,
       env: {
         ...process.env,
         NO_UPDATE_NOTIFIER: "1",

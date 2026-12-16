@@ -69,7 +69,7 @@ the next section.
 | **Daemon state file** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/daemon.json`, mode `0600`; holds PID, host, port, bearer token, CDP host/port | Daemon starts | Removed on graceful shutdown (SIGINT, SIGTERM, or `POST /shutdown`) |
 | **Chrome discovery files** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/browser/version`, `/browser/cdp-port` | Chrome launch and CDP discovery | Kept across launches for discovery; not auto-cleaned on stop |
 | **Update-check cache** | `~/.bb-browser/update-check.json` | CLI update check; holds `checkedAt` and the latest registry version | Overwritten on each refresh; kept as a 24h throttle |
-| **Auto-update state/log** | `~/.bb-browser/auto-update.json`, `~/.bb-browser/auto-update.lock`, `~/.bb-browser/auto-update.log` | Automatic background npm update of a global install: attempt timestamp, target version, npm output tail | State/log kept (log capped); lock removed when the worker finishes |
+| **Auto-update state/log** | `~/.bb-browser/auto-update.json`, `~/.bb-browser/auto-update.lock`, `~/.bb-browser/auto-update.log` | Automatic background npm update of a global install: attempt timestamp, target version, npm output tail | State/log kept (log capped); lock removed when the worker finishes, stale locks reclaimed after 10 minutes |
 
 ## What data is NOT collected
 

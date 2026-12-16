@@ -21,6 +21,7 @@ import {
   detectNpmGlobalInstall,
   isAutoUpdateDisabled,
   maybeAutoUpdate,
+  resolveNpmCommand,
   runAutoUpdateWorker,
   UPDATE_PACKAGE_NAME,
   type InstallInfo,
@@ -54,13 +55,19 @@ afterEach(() => {
 });
 
 describe("detectNpmGlobalInstall", () => {
-  it("accepts a real npm-global layout with the bin shim present", () => {
+  it("accepts a real native npm-global layout with the bin shim present", () => {
     const prefix = tempDir();
-    const root = join(prefix, "node_modules", "@id-verne", "bb-browser");
-    mkdirSync(root, { recursive: true });
+    const isWindows = process.platform === "win32";
+    const root = isWindows
+      ? join(prefix, "node_modules", "@id-verne", "bb-browser")
+      : join(prefix, "lib", "node_modules", "@id-verne", "bb-browser");
     mkdirSync(join(root, "dist"), { recursive: true });
-    writeFileSync(join(prefix, "bb-browser.cmd"), "@echo off\r\n");
-    writeFileSync(join(prefix, "bb-browser"), "#!/bin/sh\n");
+    if (isWindows) {
+      writeFileSync(join(prefix, "bb-browser.cmd"), "@echo off\r\n");
+    } else {
+      mkdirSync(join(prefix, "bin"), { recursive: true });
+      writeFileSync(join(prefix, "bin", "bb-browser"), "#!/bin/sh\n");
+    }
 
     const info = detectNpmGlobalInstall(root);
     assert.equal(info.kind, "npm-global");
@@ -68,12 +75,80 @@ describe("detectNpmGlobalInstall", () => {
     assert.equal(info.packageRoot, root);
   });
 
-  it("rejects a project-local node_modules copy (no shim at prefix)", () => {
-    const project = tempDir();
-    const root = join(project, "node_modules", "@id-verne", "bb-browser");
-    mkdirSync(root, { recursive: true });
+  it("accepts a Windows layout with the bin shim present", () => {
+    const root = "C:\\Users\\Alice\\AppData\\Roaming\\npm\\node_modules\\@id-verne\\bb-browser";
+    const seen: string[] = [];
+    const info = detectNpmGlobalInstall(root, {
+      platform: "win32",
+      realpath: (path) => path,
+      exists: (path) => {
+        seen.push(path);
+        return path === "C:\\Users\\Alice\\AppData\\Roaming\\npm\\bb-browser.cmd";
+      },
+    });
+    assert.equal(info.kind, "npm-global");
+    assert.equal(info.npmPrefix, "C:\\Users\\Alice\\AppData\\Roaming\\npm");
+    assert.ok(seen.includes("C:\\Users\\Alice\\AppData\\Roaming\\npm\\bb-browser.cmd"));
+  });
 
-    assert.equal(detectNpmGlobalInstall(root).kind, "local");
+  it("keeps the trailing separator for a Windows drive-root prefix", () => {
+    const info = detectNpmGlobalInstall("C:\\node_modules\\@id-verne\\bb-browser", {
+      platform: "win32",
+      realpath: (path) => path,
+      exists: (path) => path === "C:\\bb-browser.cmd",
+    });
+    assert.equal(info.kind, "npm-global");
+    assert.equal(info.npmPrefix, "C:\\");
+  });
+
+  it("accepts a POSIX layout under <prefix>/lib and <prefix>/bin", () => {
+    const root = "/usr/local/lib/node_modules/@id-verne/bb-browser";
+    const seen: string[] = [];
+    const info = detectNpmGlobalInstall(root, {
+      platform: "linux",
+      realpath: (path) => path,
+      exists: (path) => {
+        seen.push(path);
+        return path === "/usr/local/bin/bb-browser";
+      },
+    });
+    assert.equal(info.kind, "npm-global");
+    assert.equal(info.npmPrefix, "/usr/local");
+    assert.ok(seen.includes("/usr/local/bin/bb-browser"));
+    assert.ok(!seen.includes("/usr/local/lib/bb-browser"));
+  });
+
+  it("accepts a POSIX root prefix (/lib/node_modules with /bin shim)", () => {
+    const info = detectNpmGlobalInstall("/lib/node_modules/@id-verne/bb-browser", {
+      platform: "linux",
+      realpath: (path) => path,
+      exists: (path) => path === "/bin/bb-browser",
+    });
+    assert.equal(info.kind, "npm-global");
+    assert.equal(info.npmPrefix, "/");
+  });
+
+  it("rejects a project-local node_modules copy (no shim at prefix)", () => {
+    for (const root of [
+      "C:\\work\\proj\\node_modules\\@id-verne\\bb-browser",
+      "/home/alice/project/node_modules/@id-verne/bb-browser",
+    ]) {
+      const info = detectNpmGlobalInstall(root, {
+        platform: root.startsWith("/") ? "linux" : "win32",
+        realpath: (path) => path,
+        exists: () => false,
+      });
+      assert.equal(info.kind, "local", root);
+    }
+  });
+
+  it("rejects a POSIX install whose shim is missing", () => {
+    const info = detectNpmGlobalInstall("/opt/node/lib/node_modules/@id-verne/bb-browser", {
+      platform: "darwin",
+      realpath: (path) => path,
+      exists: () => false,
+    });
+    assert.equal(info.kind, "local");
   });
 
   it("rejects a source checkout outside node_modules", () => {
@@ -108,6 +183,30 @@ describe("detectNpmGlobalInstall", () => {
   });
 });
 
+describe("resolveNpmCommand", () => {
+  it("prefers node_modules/npm next to the node executable", () => {
+    const nodeDir = join(tempDir(), "nodejs");
+    const expected = join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js");
+    assert.deepEqual(
+      resolveNpmCommand(nodeDir, (path) => path === expected),
+      { command: process.execPath, prefixArgs: [expected] },
+    );
+  });
+
+  it("falls back to ../lib/node_modules/npm", () => {
+    const nodeDir = join(tempDir(), "bin");
+    const expected = join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js");
+    assert.deepEqual(
+      resolveNpmCommand(nodeDir, (path) => path === expected),
+      { command: process.execPath, prefixArgs: [expected] },
+    );
+  });
+
+  it("returns null instead of falling back to a shell .cmd invocation", () => {
+    assert.equal(resolveNpmCommand("C:\\nowhere", () => false), null);
+  });
+});
+
 describe("isAutoUpdateDisabled", () => {
   for (const [value, expected] of [
     [undefined, false],
@@ -126,6 +225,12 @@ describe("isAutoUpdateDisabled", () => {
       );
     });
   }
+  it("also disables under CI unless CI=false", () => {
+    assert.equal(isAutoUpdateDisabled({ CI: "true" }), true);
+    assert.equal(isAutoUpdateDisabled({ CI: "1" }), true);
+    assert.equal(isAutoUpdateDisabled({ CI: "false" }), false);
+    assert.equal(isAutoUpdateDisabled({ CI: "true", BB_BROWSER_NO_AUTO_UPDATE: "0" }), true);
+  });
 });
 
 describe("maybeAutoUpdate", () => {
@@ -178,6 +283,31 @@ describe("maybeAutoUpdate", () => {
       false,
     );
     assert.equal(spawned, 0);
+  });
+
+  it("retries when a started state is older than install timeout + lock stale", () => {
+    const dir = tempDir();
+    const statePath = join(dir, "state.json");
+    const staleAt = NOW - (13 * 60 * 1000 + 1);
+    writeFileSync(statePath, JSON.stringify({
+      attemptedAt: staleAt,
+      version: "2026.1216.43747",
+      status: "started",
+    }));
+    let spawned = 0;
+    assert.equal(
+      maybeAutoUpdate({
+        currentVersion: "2026.1202.102454",
+        latest: "2026.1216.43747",
+        now: () => NOW,
+        statePath,
+        lockPath: join(dir, "update.lock"),
+        detectInstall: (): InstallInfo => npmGlobalInstall(),
+        spawnWorker: () => { spawned++; return true; },
+      }),
+      true,
+    );
+    assert.equal(spawned, 1);
   });
 
   it("does not spawn again for the same version inside the retry window", () => {
