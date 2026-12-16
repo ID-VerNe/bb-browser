@@ -39,7 +39,7 @@ bb-browser site stackoverflow/search "async"     # search SO questions
 **50+ platforms, ~150 commands** — the exact list and counts change as
 adapters are added; run `bb-browser site list` for the current surface (measured
 50 platforms / 145 commands on 2026-12-08 via `bb-browser site list --json`). All
-using your real browser's login state. [Community adapters →](https://github.com/epiral/bb-sites)
+using your real browser's login state. [Community adapters →](https://github.com/ID-VerNe/bb-sites)
 
 ## The idea
 
@@ -126,7 +126,7 @@ bb-browser click 3
 
 ## Community site adapters
 
-Community-driven via [bb-sites](https://github.com/epiral/bb-sites). One JS file per
+Community-driven via [bb-sites](https://github.com/ID-VerNe/bb-sites). One JS file per
 command; run `bb-browser site list` for the current, authoritative list. The table
 below is an illustrative sample, not a full inventory.
 

@@ -21,7 +21,7 @@ bb-browser site <name> [args...]
 # 运行 adapter（完整写法）
 bb-browser site run <name> [args...]
 
-# 更新社区 adapter 库（从 github.com/epiral/bb-sites 拉取）
+# 更新社区 adapter 库（从 github.com/ID-VerNe/bb-sites 拉取）
 bb-browser site update
 
 # 查看 adapter 开发指南
@@ -37,7 +37,7 @@ bb-browser guide
 bb-browser site reddit/thread https://www.reddit.com/r/LocalLLaMA/comments/...
 
 # 命名参数（--flag value 格式）
-bb-browser site github/pr-create epiral/bb-sites --title "feat: ..." --head "user:branch"
+bb-browser site github/pr-create ID-VerNe/bb-sites --title "feat: ..." --head "user:branch"
 
 # 混合使用
 bb-browser site twitter/search "AI agent" --count 20
@@ -259,4 +259,4 @@ bb-browser site twitter/search "AI" --json
 ## 更多信息
 
 - 创建自定义 adapter：参见 [adapter-development.md](adapter-development.md)
-- 社区 adapter 仓库：https://github.com/epiral/bb-sites
+- 社区 adapter 仓库：https://github.com/ID-VerNe/bb-sites

@@ -289,19 +289,19 @@ bb-browser site platform/command "test query"
 
 ```bash
 # 方式 A：使用 gh CLI
-git clone https://github.com/epiral/bb-sites && cd bb-sites
+git clone https://github.com/ID-VerNe/bb-sites && cd bb-sites
 git checkout -b feat-platform
 # 添加 adapter 文件
 git push -u origin feat-platform
-gh pr create --repo epiral/bb-sites
+gh pr create --repo ID-VerNe/bb-sites
 
 # 方式 B：使用 bb-browser 自身
-bb-browser site github/fork epiral/bb-sites
+bb-browser site github/fork ID-VerNe/bb-sites
 git clone https://github.com/YOUR_USER/bb-sites && cd bb-sites
 git checkout -b feat-platform
 # 添加 adapter 文件
 git push -u origin feat-platform
-bb-browser site github/pr-create epiral/bb-sites --title "feat(platform): add adapters" --head "YOUR_USER:feat-platform"
+bb-browser site github/pr-create ID-VerNe/bb-sites --title "feat(platform): add adapters" --head "YOUR_USER:feat-platform"
 ```
 
 ## 错误处理规范
@@ -327,8 +327,8 @@ return {error: 'Rate limited', hint: 'Try again in 60 seconds'};
 
 ```bash
 # 通过 gh CLI
-gh issue create --repo epiral/bb-sites --title "[adapter-name] 描述"
+gh issue create --repo ID-VerNe/bb-sites --title "[adapter-name] 描述"
 
 # 通过 bb-browser
-bb-browser site github/issue-create epiral/bb-sites --title "[adapter-name] 描述"
+bb-browser site github/issue-create ID-VerNe/bb-sites --title "[adapter-name] 描述"
 ```

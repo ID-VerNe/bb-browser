@@ -838,7 +838,7 @@ async function main(): Promise<void> {
           console.error("需要先安装并登录 GitHub CLI: https://cli.github.com");
           process.exitCode = 1; return;
         }
-        const repos = ["ID-VerNe/bb-browser", "epiral/bb-sites"];
+        const repos = ["ID-VerNe/bb-browser", "ID-VerNe/bb-sites"];
         for (const repo of repos) {
           try {
             execSync(`gh api user/starred/${repo} -X PUT`, { stdio: "pipe" });
@@ -870,7 +870,7 @@ async function main(): Promise<void> {
    bb-browser site platform/command "test query" --json
 
 5. CONTRIBUTE
-   Full guide: https://github.com/epiral/bb-sites/blob/main/SKILL.md`);
+   Full guide: https://github.com/ID-VerNe/bb-sites/blob/main/SKILL.md`);
         break;
       }
 
