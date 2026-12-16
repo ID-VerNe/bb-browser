@@ -37,7 +37,7 @@ bb-browser site stackoverflow/search "async"     # 搜 StackOverflow
 
 **50+ 平台、约 150 条命令** —— 具体列表与数量随 adapter 增减，以 `bb-browser site list`
 当前输出为准（2026-12-08 实测：50 平台 / 145 命令，来源 `bb-browser site list --json`）。
-全部用你真实浏览器的登录态。[社区 adapter →](https://github.com/epiral/bb-sites)
+全部用你真实浏览器的登录态。[社区 adapter →](https://github.com/ID-VerNe/bb-sites)
 
 ## 核心理念
 
@@ -119,7 +119,7 @@ bb-browser click 3
 
 ## 社区 site adapter
 
-社区驱动，通过 [bb-sites](https://github.com/epiral/bb-sites) 维护。每个命令一个 JS
+社区驱动，通过 [bb-sites](https://github.com/ID-VerNe/bb-sites) 维护。每个命令一个 JS
 文件；以 `bb-browser site list` 为当前权威列表。下表为示例分类，不是全量清单。
 
 | 类别 | 平台 | 命令 |

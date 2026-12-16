@@ -35,9 +35,17 @@ import { execSync, spawn, spawnSync } from "node:child_process";
 const BB_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
 const LOCAL_SITES_DIR = join(BB_DIR, "sites");
 const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
-const COMMUNITY_REPO = "https://github.com/epiral/bb-sites.git";
+/** 维护中的社区 adapter 库；上游 `epiral/bb-sites` 已停更（#136） */
+const COMMUNITY_REPO = "https://github.com/ID-VerNe/bb-sites.git";
+/** 提示 / issue 命令里用的 owner/repo 短路径 */
+const COMMUNITY_REPO_SLUG = "ID-VerNe/bb-sites";
 /** 人读提示里用的短路径（和原来一致） */
 const COMMUNITY_SITES_DISPLAY = "~/.bb-browser/bb-sites";
+
+/** adapter 报错时给出的 issue 提交方式（指向维护 fork，#136） */
+export function getAdapterReportHint(name: string): string {
+  return `If this is an adapter bug, report via: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[${name}] <description>" OR: bb-browser site github/issue-create ${COMMUNITY_REPO_SLUG} --title "[${name}] <description>"`;
+}
 
 /** detached HEAD 时无法确定要更新的分支 */
 const DETACHED_HEAD_ERROR = "Detached HEAD: 无法确定要更新的分支，请先 git checkout main";
@@ -403,6 +411,112 @@ export function runGitWithLockRetry(
   }
 }
 
+// ── 社区库源迁移（#136）─────────────────────────────────────────
+//
+// 早期 `site update` 的源是已停更的 `epiral/bb-sites`，用户本机
+// `~/.bb-browser/bb-sites` 的 origin 仍指向它，fetch 永远拿不到维护 fork 的修复。
+// update 前先把 origin 对齐到 COMMUNITY_REPO。比较时把 SSH / HTTPS 归一化到同一
+// 个 `host/owner/repo`，否则每次 update 都会白跑一次 set-url。
+
+/** 本地路径 / 裸仓库归一化（去掉 `.git` 与尾斜杠，统一小写与分隔符） */
+function normalizeLocalPath(path: string): string | null {
+  let clean = path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  clean = clean.replace(/\.git$/i, "").replace(/\/+$/, "");
+  return clean ? `local:${clean.toLowerCase()}` : null;
+}
+
+/** forge 远程归一化成 `host/owner/repo`（剥 userinfo、端口保留在 host 里） */
+function normalizeForgeUrl(remote: string): string | null {
+  const at = remote.indexOf("@");
+  const withoutUser = at >= 0 ? remote.slice(at + 1) : remote;
+  const slash = withoutUser.indexOf("/");
+  if (slash <= 0) return null;
+  const host = withoutUser.slice(0, slash).trim().toLowerCase();
+  let repoPath = withoutUser.slice(slash + 1).replace(/^\/+/, "").replace(/\/+$/, "");
+  repoPath = repoPath.replace(/\.git$/i, "").replace(/\/+$/, "");
+  if (!host || !repoPath) return null;
+  return `${host}/${repoPath.toLowerCase()}`;
+}
+
+/**
+ * git remote 地址归一化，用于判断「是否已经指向维护 fork」。
+ *
+ * - `https://github.com/ID-VerNe/bb-sites.git`、`git@github.com:ID-VerNe/bb-sites`、
+ *   `ssh://git@github.com/ID-VerNe/bb-sites` 都归一化成 `github.com/id-verne/bb-sites`；
+ * - 本地路径 / `file://` 裸仓库归一化成 `local:<path>`（测试用的临时仓库就是这种）；
+ * - 空串或无法识别返回 null。
+ */
+export function normalizeGitRemoteUrl(url: string): string | null {
+  const raw = url.trim();
+  if (!raw) return null;
+
+  const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    const rest = raw.slice(schemeMatch[0].length);
+    return scheme === "file" ? normalizeLocalPath(rest) : normalizeForgeUrl(rest);
+  }
+
+  // scp 风格：`git@github.com:owner/repo.git`（单字母 host 视为 Windows 盘符）
+  const scp = raw.match(/^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/);
+  if (scp && !/^[A-Za-z]$/.test(scp[1])) {
+    return normalizeForgeUrl(`${scp[1]}/${scp[2]}`);
+  }
+
+  return normalizeLocalPath(raw);
+}
+
+/**
+ * `site update` 对齐 origin 要跑的 git argv；null 表示已经指向维护 fork，不用动。
+ *
+ * 没有 origin（不是 clone 出来的库）时用 `remote add`，其余一律 `remote set-url`。
+ */
+export function getRemoteMigrationArgs(
+  currentRemoteUrl: string,
+  targetUrl: string = COMMUNITY_REPO,
+): string[] | null {
+  const target = normalizeGitRemoteUrl(targetUrl);
+  if (!target) return null;
+  if (normalizeGitRemoteUrl(currentRemoteUrl) === target) return null;
+  if (!currentRemoteUrl.trim()) {
+    return ["remote", "add", "origin", targetUrl];
+  }
+  return ["remote", "set-url", "origin", targetUrl];
+}
+
+export interface RemoteMigrationResult {
+  /** 是否真的改了 origin */
+  migrated: boolean;
+  /** 迁移前的 origin（读不到时为 null） */
+  previous: string | null;
+  /** 执行过的 git argv（失败时错误里也有真实 argv） */
+  commands: string[][];
+}
+
+/**
+ * 把社区库的 `origin` 迁到维护 fork。已经指向维护 fork（含 SSH 形式）时不做任何事。
+ */
+export function migrateCommunitySitesRemote(
+  dir: string,
+  targetUrl: string = COMMUNITY_REPO,
+  deps: GitRunDeps = {},
+): RemoteMigrationResult {
+  const run = deps.run ?? runGitSync;
+
+  let previous: string | null = null;
+  try {
+    previous = run(["remote", "get-url", "origin"], dir).trim();
+  } catch {
+    // 读不到 origin（目录损坏 / 不是 clone）：按「没有 origin」处理，走 add 并让错误带 argv
+    previous = null;
+  }
+
+  const args = getRemoteMigrationArgs(previous ?? "", targetUrl);
+  if (!args) return { migrated: false, previous, commands: [] };
+  runGitWithLockRetry(args, dir, deps);
+  return { migrated: true, previous, commands: [args] };
+}
+
 // ── 社区库更新（前台）───────────────────────────────────────────
 
 export interface CommunitySitesUpdateResult {
@@ -501,6 +615,22 @@ function siteUpdate(options: SiteOptions = {}): void {
   if (updateMode === "pull") {
     if (!options.json) {
       console.log("更新社区 site adapter 库...");
+    }
+    // 老用户的 origin 仍指向已停更的 epiral/bb-sites，先迁到维护 fork 再更新（#136）
+    try {
+      const migration = migrateCommunitySitesRemote(COMMUNITY_SITES_DIR);
+      if (migration.migrated && !options.json) {
+        console.log(`  源已切换: ${migration.previous || "(无 origin)"} → ${COMMUNITY_REPO}`);
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      const action = `cd ${COMMUNITY_SITES_DISPLAY} && git remote set-url origin ${COMMUNITY_REPO}`;
+      if (options.json) {
+        exitJsonError(`切换社区库源失败: ${message}`, { action, updateMode });
+      }
+      console.error(`切换社区库源失败: ${message}`);
+      console.error(`  手动修复: ${action}`);
+      process.exit(1);
     }
     // 默认给 main 的两条命令：detached HEAD 时 action 仍是可执行的修复步骤
     let commands = getSiteUpdatePullCommands("main");
@@ -762,7 +892,7 @@ async function siteRun(
     if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
       const errObj = parsed as { error: string; hint?: string; action?: string };
       const { hint, action } = resolveSiteErrorHint(errObj, site.domain, "your OpenClaw browser");
-      const reportHint = `If this is an adapter bug, report via: gh issue create --repo epiral/bb-sites --title "[${name}] <description>" OR: bb-browser site github/issue-create epiral/bb-sites --title "[${name}] <description>"`;
+      const reportHint = getAdapterReportHint(name);
 
       if (options.json) {
         console.log(JSON.stringify({ error: { message: errObj.error }, hint, ...(action ? { action } : {}), reportHint }));
@@ -770,8 +900,8 @@ async function siteRun(
         console.error(`[error] site ${name}: ${errObj.error}`);
         if (hint) console.error(`  Hint: ${hint}`);
         if (action) console.error(`  Action: ${action}`);
-        console.error(`  Report: gh issue create --repo epiral/bb-sites --title "[${name}] ..."`);
-        console.error(`     or: bb-browser site github/issue-create epiral/bb-sites --title "[${name}] ..."`);
+        console.error(`  Report: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
+        console.error(`     or: bb-browser site github/issue-create ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
       }
       process.exit(1);
     }
@@ -852,7 +982,7 @@ async function siteRun(
     // Try to get domain from info resp
     const domain = infoResp.result ? (infoResp.result as any)?.domain : undefined;
     const { hint, action } = resolveSiteErrorHint(errObj, domain);
-    const reportHint = `If this is an adapter bug, report via: gh issue create --repo epiral/bb-sites --title "[${name}] <description>" OR: bb-browser site github/issue-create epiral/bb-sites --title "[${name}] <description>"`;
+    const reportHint = getAdapterReportHint(name);
 
     if (options.json) {
       console.log(JSON.stringify({ error: { message: errObj.error }, hint, ...(action ? { action } : {}), reportHint }));
@@ -860,8 +990,8 @@ async function siteRun(
       console.error(`[error] site ${name}: ${errObj.error}`);
       if (hint) console.error(`  Hint: ${hint}`);
       if (action) console.error(`  Action: ${action}`);
-      console.error(`  Report: gh issue create --repo epiral/bb-sites --title "[${name}] ..."`);
-      console.error(`     or: bb-browser site github/issue-create epiral/bb-sites --title "[${name}] ..."`);
+      console.error(`  Report: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
+      console.error(`     or: bb-browser site github/issue-create ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
     }
     process.exit(1);
   }
@@ -912,8 +1042,8 @@ export async function siteCommand(
   bb-browser site search reddit
 
 创建新 adapter: bb-browser guide
-报告问题: gh issue create --repo epiral/bb-sites --title "[adapter-name] 描述"
-贡献社区: https://github.com/epiral/bb-sites`);
+报告问题: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[adapter-name] 描述"
+贡献社区: https://github.com/${COMMUNITY_REPO_SLUG}`);
     return;
   }
 
