@@ -21,6 +21,37 @@ export function resolveOpenTabOption(tab: string): string {
   return tab;
 }
 
+/** scheme 分隔符：`xxx:` */
+const SCHEME_PATTERN = /^([A-Za-z][A-Za-z0-9+.-]*):/;
+/** `host:port` —— 冒号后是纯数字端口，不是 scheme */
+const HOST_PORT_PATTERN = /^[A-Za-z0-9._-]+:\d+(?:[/?#]|$)/;
+/** 已知 scheme：这些原样交给 daemon，不再补协议 */
+const KNOWN_SCHEMES = new Set(["http:", "https:", "file:", "about:"]);
+
+/**
+ * 归一化 `open` 的 URL：只给「看起来像主机」的输入补 `https://`。
+ *
+ * - 无 scheme（`example.com`、`localhost`）→ 补 `https://`；
+ * - 已知 scheme（`http:` / `https:` / `file:` / `about:`，大小写不敏感）→ 原样；
+ * - `host:port`（`localhost:3000`、`127.0.0.1:8799`）→ 是主机加端口而非 scheme，补 `https://`；
+ * - 其他未知 scheme（`javascript:`、`mailto:`）→ 原样，交给 daemon 的
+ *   `assertNavigableUrl` 明确拒绝，避免留下一个只会超时的错误页标签。
+ */
+export function normalizeOpenUrl(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return trimmed;
+
+  const match = SCHEME_PATTERN.exec(trimmed);
+  // 没有 scheme：当作主机补 https
+  if (!match) return `https://${trimmed}`;
+
+  const scheme = `${match[1].toLowerCase()}:`;
+  if (KNOWN_SCHEMES.has(scheme)) return trimmed;
+  // `host:port` 只有在冒号前不是已知 scheme 时才当主机，顺序不能反
+  if (HOST_PORT_PATTERN.test(trimmed)) return `https://${trimmed}`;
+  return trimmed;
+}
+
 export async function openCommand(
   url: string,
   options: OpenOptions = {}
@@ -34,10 +65,7 @@ export async function openCommand(
   await ensureDaemonRunning();
 
   // 补全 URL 协议
-  let normalizedUrl = url;
-  if (!url.startsWith("http://") && !url.startsWith("https://")) {
-    normalizedUrl = "https://" + url;
-  }
+  const normalizedUrl = normalizeOpenUrl(url);
 
   // 构造请求
   const request: Request = {
