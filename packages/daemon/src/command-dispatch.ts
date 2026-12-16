@@ -1038,12 +1038,34 @@ function keyEventDetails(key: string): { code: string; windowsVirtualKeyCode: nu
   return { code: key, windowsVirtualKeyCode: 0 };
 }
 
-async function getAttributeValue(
+export async function getAttributeValue(
   cdp: CdpConnection,
   targetId: string,
   backendNodeId: number,
   attribute: string,
 ): Promise<string> {
+  if (attribute === "html") {
+    const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+      targetId,
+      "DOM.resolveNode",
+      { backendNodeId },
+    );
+    const call = await cdp.sessionCommand<{ result: { value?: string | null } }>(
+      targetId,
+      "Runtime.callFunctionOn",
+      {
+        objectId: resolved.object.objectId,
+        // `html` is not an attribute name — read the serialized element instead.
+        functionDeclaration: `function() { return typeof this.outerHTML === 'string' ? this.outerHTML : null; }`,
+        returnByValue: true,
+      },
+    );
+    const html = call.result?.value;
+    // Text nodes and other non-Element objects have no outerHTML; an empty
+    // string would be indistinguishable from "the element is empty".
+    if (typeof html !== "string") throw new Error("Element has no HTML");
+    return html;
+  }
   if (attribute === "text") {
     const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
       targetId,
@@ -1753,12 +1775,13 @@ export async function dispatchRequest(
         });
       }
       if (!request.ref) return fail("Missing ref parameter");
-      const value = await getAttributeValue(
-        cdp,
-        target.id,
-        await parseRef(cdp, target.id, tab, request.ref),
-        request.attribute,
-      );
+      const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
+      let value: string;
+      try {
+        value = await getAttributeValue(cdp, target.id, backendNodeId, request.attribute);
+      } catch (error) {
+        return fail(error);
+      }
       return ok({ value, tab: shortId });
     }
 
