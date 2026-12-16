@@ -22,26 +22,21 @@ import { handleJqResponse, sendCommand } from "../client.js";
 import { getHistoryDomains } from "../history-sqlite.js";
 import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
 import {
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
   readdirSync,
-  statSync,
-  unlinkSync,
-  writeSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { homedir } from "node:os";
-import { execSync, spawnSync } from "node:child_process";
+import { execSync, spawn, spawnSync } from "node:child_process";
 
 const BB_DIR = join(homedir(), ".bb-browser");
 const LOCAL_SITES_DIR = join(BB_DIR, "sites");
 const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
 const COMMUNITY_REPO = "https://github.com/epiral/bb-sites.git";
-/** 社区库更新锁：前后台 git 更新都必须先拿到它 */
-const UPDATE_LOCK_PATH = join(BB_DIR, "bb-sites.update.lock");
+/** 人读提示里用的短路径（和原来一致） */
+const COMMUNITY_SITES_DISPLAY = "~/.bb-browser/bb-sites";
 
 /** detached HEAD 时无法确定要更新的分支 */
 const DETACHED_HEAD_ERROR = "Detached HEAD: 无法确定要更新的分支，请先 git checkout main";
@@ -363,162 +358,49 @@ function runGitSync(args: string[], cwd: string): string {
   return result.stdout ?? "";
 }
 
-// ── 跨进程更新锁 ────────────────────────────────────────────────
+// ── 并发防护 ────────────────────────────────────────────────────
 //
-// 前台 `site update` 与其它 `site` 子命令结束后的后台更新都会 fetch 同一个仓库。
-// 两个 git 进程并发 fetch 会让 `.git/FETCH_HEAD` 出现重复条目，`git pull` 随即报
-// `Cannot fast-forward to multiple branches`（#120 的间歇根因），所以整个更新段用
-// 一个锁文件串行化：前台拿不到锁直接报错，后台拿不到锁静默跳过。
+// 后台刷新（其它 site 子命令结束后）与前台 `site update` 可能同时操作同一个
+// `.git`，偶发 `cannot lock ref` / `index.lock` 冲突。前台对这类冲突等一会儿重试
+// 一次即可；合并目标始终用显式 `origin/<branch>`，不再依赖可能被写坏的 FETCH_HEAD。
 
-/** 陈旧锁判定阈值：持有者 mtime 超过 5 分钟视为残留 */
-export const STALE_SITE_UPDATE_LOCK_MS = 5 * 60 * 1000;
+/** 前台 git 锁冲突的重试间隔 */
+export const GIT_LOCK_RETRY_DELAY_MS = 300;
 
-export interface SiteUpdateLock {
-  pid: number;
-  createdAt: number;
+/** 是否是本地 git 锁冲突（并发 git 抢 ref / index.lock），值得重试一次 */
+export function isGitLockConflict(message: string): boolean {
+  return /cannot lock ref|unable to create .*\.lock|another git process seems to be running/i.test(message);
 }
 
-/** 解析锁文件内容；格式不对返回 null */
-export function parseSiteUpdateLock(content: string): SiteUpdateLock | null {
-  try {
-    const parsed = JSON.parse(content) as Partial<SiteUpdateLock>;
-    if (typeof parsed.pid !== "number" || !Number.isFinite(parsed.pid)) return null;
-    return {
-      pid: parsed.pid,
-      createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
-    };
-  } catch {
-    return null;
-  }
+export interface GitRunDeps {
+  run?: (args: string[], cwd: string) => string;
+  sleep?: (ms: number) => void;
 }
 
-/** 进程是否还活着（EPERM 表示存在但无权限，按活着算） */
-export function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+/** 同步 sleep（CLI 场景没有可 await 的上下文） */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** 跑一条 git 命令；本地锁冲突时等 300ms 重试一次，仍失败才抛错（错误带真实 argv） */
+export function runGitWithLockRetry(
+  args: string[],
+  cwd: string,
+  deps: GitRunDeps = {},
+): string {
+  const run = deps.run ?? runGitSync;
+  const sleep = deps.sleep ?? sleepSync;
   try {
-    process.kill(pid, 0);
-    return true;
+    return run(args, cwd);
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
+    const message = e instanceof Error ? e.message : String(e);
+    if (!isGitLockConflict(message)) throw e;
+    sleep(GIT_LOCK_RETRY_DELAY_MS);
+    return run(args, cwd);
   }
 }
 
-/** 锁是否已陈旧：mtime 超过 5 分钟，或持有者进程已不存在 */
-export function isSiteUpdateLockStale(
-  lock: SiteUpdateLock | null,
-  mtimeMs: number,
-  nowMs: number,
-  isAlive: (pid: number) => boolean = isProcessAlive,
-): boolean {
-  if (!mtimeMs || nowMs - mtimeMs > STALE_SITE_UPDATE_LOCK_MS) return true;
-  if (lock && !isAlive(lock.pid)) return true;
-  return false;
-}
-
-export interface SiteUpdateLockDeps {
-  pid?: number;
-  now?: () => number;
-  isAlive?: (pid: number) => boolean;
-}
-
-export type AcquireSiteUpdateLockResult =
-  | { ok: true; lockPath: string; release: () => void }
-  | { ok: false; reason: string; pid?: number };
-
-/** 读锁文件内容 + mtime；读不到返回 null */
-function readSiteUpdateLock(lockPath: string): { lock: SiteUpdateLock | null; mtimeMs: number } | null {
-  try {
-    const content = readFileSync(lockPath, "utf-8");
-    return { lock: parseSiteUpdateLock(content), mtimeMs: statSync(lockPath).mtimeMs };
-  } catch {
-    return null;
-  }
-}
-
-/** 删锁；已经不存在就当作成功 */
-export function releaseSiteUpdateLock(lockPath: string): void {
-  try {
-    unlinkSync(lockPath);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-      // 删不掉不算致命错误：下次会被 mtime/pid 判成陈旧锁
-    }
-  }
-}
-
-/**
- * 取更新锁（`openSync(..., "wx")` 原子创建）。
- *
- * 已被占用且不陈旧时返回 `ok: false`；陈旧锁（持有者 pid 不存在或 mtime > 5 分钟）
- * 会先删掉再重试一次，删不掉就报告失败——绝不动别人的活锁。
- */
-export function acquireSiteUpdateLock(
-  lockPath: string,
-  deps: SiteUpdateLockDeps = {},
-): AcquireSiteUpdateLockResult {
-  const pid = deps.pid ?? process.pid;
-  const now = deps.now ?? Date.now;
-  const isAlive = deps.isAlive ?? isProcessAlive;
-  const release = (): void => releaseSiteUpdateLock(lockPath);
-
-  const create = (): boolean => {
-    try {
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeSync(fd, JSON.stringify({ pid, createdAt: now() }));
-      } finally {
-        closeSync(fd);
-      }
-      return true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
-      throw e;
-    }
-  };
-
-  mkdirSync(dirname(lockPath), { recursive: true });
-  if (create()) return { ok: true, lockPath, release };
-
-  const holder = readSiteUpdateLock(lockPath);
-  const holderLock = holder?.lock ?? null;
-  if (!isSiteUpdateLockStale(holderLock, holder?.mtimeMs ?? 0, now(), isAlive)) {
-    return {
-      ok: false,
-      reason: holderLock
-        ? `另一个 site update 正在运行（pid ${holderLock.pid}），请稍后重试`
-        : "另一个 site update 正在运行，请稍后重试",
-      pid: holderLock?.pid,
-    };
-  }
-
-  try {
-    unlinkSync(lockPath);
-  } catch (e) {
-    const err = e as NodeJS.ErrnoException;
-    if (err.code !== "ENOENT") {
-      return {
-        ok: false,
-        reason: `无法清理陈旧的更新锁 ${lockPath}: ${err.message}`,
-        pid: holderLock?.pid,
-      };
-    }
-  }
-
-  if (create()) return { ok: true, lockPath, release };
-  return { ok: false, reason: `另一个 site update 正在运行（锁竞争 ${lockPath}），请稍后重试` };
-}
-
-// ── 社区库更新（前后台共用）─────────────────────────────────────
-
-export interface CommunitySitesUpdateOptions {
-  /** 后台静默：拿不到锁直接跳过，不打扰用户 */
-  silent?: boolean;
-  /** 仓库目录，默认 ~/.bb-browser/bb-sites */
-  dir?: string;
-  /** 锁文件路径，默认 ~/.bb-browser/bb-sites.update.lock */
-  lockPath?: string;
-  deps?: SiteUpdateLockDeps;
-}
+// ── 社区库更新（前台）───────────────────────────────────────────
 
 export interface CommunitySitesUpdateResult {
   branch: string;
@@ -527,36 +409,86 @@ export interface CommunitySitesUpdateResult {
 
 /**
  * 更新社区 adapter 库：`rev-parse` → `fetch origin <branch>` → `merge --ff-only
- * origin/<branch>`，全程持锁。
- *
- * 返回 null 表示静默模式拿不到锁（跳过）；非静默模式拿不到锁时抛错。
+ * origin/<branch>`。合并目标显式指定，不依赖 `.git/FETCH_HEAD`（#120）。
  */
 export function runCommunitySitesUpdate(
-  options: CommunitySitesUpdateOptions = {},
-): CommunitySitesUpdateResult | null {
-  const dir = options.dir ?? COMMUNITY_SITES_DIR;
-  const lock = acquireSiteUpdateLock(options.lockPath ?? UPDATE_LOCK_PATH, options.deps);
-  if (!lock.ok) {
-    if (options.silent) return null;
-    throw new Error(lock.reason);
-  }
-
-  try {
-    const branch = parseSiteUpdateBranch(
-      runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], dir)
-    );
-    const commands = getSiteUpdatePullCommands(branch);
-    runGitSync(commands.fetch, dir);
-    runGitSync(commands.merge, dir);
-    return { branch, commands };
-  } finally {
-    lock.release();
-  }
+  dir: string = COMMUNITY_SITES_DIR,
+): CommunitySitesUpdateResult {
+  const branch = parseSiteUpdateBranch(
+    runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], dir)
+  );
+  const commands = getSiteUpdatePullCommands(branch);
+  runGitWithLockRetry(commands.fetch, dir);
+  runGitWithLockRetry(commands.merge, dir);
+  return { branch, commands };
 }
+
+// ── 社区库更新（后台静默）────────────────────────────────────────
 
 /** `site update` 已经在当前进程里更新过，不需要再跑后台更新 */
 export function shouldSilentUpdate(subCommand: string | undefined): boolean {
   return subCommand !== "update";
+}
+
+/**
+ * 后台更新的 git argv：带上显式 refspec `origin <branch>`。
+ *
+ * 即使它与前台并发、把 `FETCH_HEAD` 写坏而静默失败，也不会影响前台——前台只认
+ * `origin/<branch>`。裸 `git pull` 在并发下会 `Cannot fast-forward to multiple
+ * branches`（#120），这里不再使用。
+ */
+export function getSilentUpdatePullArgs(branch: string): string[] {
+  return ["pull", "--ff-only", "origin", branch];
+}
+
+type SpawnFn = (
+  command: string,
+  args: string[],
+  options: { cwd: string; stdio: "ignore"; detached: boolean },
+) => { unref: () => void };
+
+const defaultSpawn: SpawnFn = (command, args, options) => spawn(command, args, options);
+
+export interface SilentUpdateDeps {
+  /** 仓库目录，默认 ~/.bb-browser/bb-sites */
+  dir?: string;
+  /** 解析当前分支（本地 rev-parse，不联网）；返回 null 表示跳过 */
+  resolveBranch?: (dir: string) => string | null;
+  spawn?: SpawnFn;
+}
+
+/** 本地 rev-parse 取分支；detached HEAD 或失败返回 null */
+function resolveCommunitySitesBranch(dir: string): string | null {
+  try {
+    return parseSiteUpdateBranch(runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], dir));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 后台静默更新社区 adapter：detached 子进程跑 `git pull --ff-only origin <branch>`，
+ * 立刻 unref 返回，绝不让 CLI 等网络。返回是否真的启动了子进程。
+ */
+export function startSilentUpdate(
+  subCommand: string | undefined,
+  deps: SilentUpdateDeps = {},
+): boolean {
+  if (!shouldSilentUpdate(subCommand)) return false;
+
+  const dir = deps.dir ?? COMMUNITY_SITES_DIR;
+  if (!existsSync(join(dir, ".git"))) return false;
+
+  const branch = (deps.resolveBranch ?? resolveCommunitySitesBranch)(dir);
+  if (!branch) return false;
+
+  const child = (deps.spawn ?? defaultSpawn)("git", getSilentUpdatePullArgs(branch), {
+    cwd: dir,
+    stdio: "ignore",
+    detached: true,
+  });
+  child.unref();
+  return true;
 }
 
 function siteUpdate(options: SiteOptions = {}): void {
@@ -570,11 +502,7 @@ function siteUpdate(options: SiteOptions = {}): void {
     // 默认给 main 的两条命令：detached HEAD 时 action 仍是可执行的修复步骤
     let commands = getSiteUpdatePullCommands("main");
     try {
-      const result = runCommunitySitesUpdate();
-      if (!result) {
-        throw new Error("另一个 site update 正在运行，请稍后重试");
-      }
-      commands = result.commands;
+      commands = runCommunitySitesUpdate().commands;
       if (!options.json) {
         console.log("更新完成。");
         console.log("");
@@ -582,12 +510,16 @@ function siteUpdate(options: SiteOptions = {}): void {
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      const manualAction = `${formatGitCommand(commands.fetch)} && ${formatGitCommand(commands.merge)}`;
+      const steps = `${formatGitCommand(commands.fetch)} && ${formatGitCommand(commands.merge)}`;
+      // detached HEAD 时先切回分支，否则 ff 只会推进游离头
+      const action = message.includes(DETACHED_HEAD_ERROR)
+        ? `cd ${COMMUNITY_SITES_DISPLAY} && git checkout main && ${steps}`
+        : `cd ${COMMUNITY_SITES_DISPLAY} && ${steps}`;
       if (options.json) {
-        exitJsonError(`更新失败: ${message}`, { action: manualAction, updateMode });
+        exitJsonError(`更新失败: ${message}`, { action, updateMode });
       }
       console.error(`更新失败: ${message}`);
-      console.error(`  手动修复: cd ~/.bb-browser/bb-sites && ${manualAction}`);
+      console.error(`  手动修复: ${action}`);
       process.exit(1);
     }
   } else {
@@ -1029,19 +961,6 @@ export async function siteCommand(
       break;
   }
 
-  // 静默后台更新社区 adapter（`site update` 自己刚更新过，不再重复跑）
-  if (shouldSilentUpdate(subCommand)) {
-    silentUpdate();
-  }
-}
-
-function silentUpdate(): void {
-  const gitDir = join(COMMUNITY_SITES_DIR, ".git");
-  if (!existsSync(gitDir)) return;
-  try {
-    // 拿不到锁（别人正在更新）或 git 失败都静默跳过：不影响当前命令
-    runCommunitySitesUpdate({ silent: true });
-  } catch {
-    // 后台更新失败不影响用户当前操作
-  }
+  // 后台静默更新社区 adapter（`site update` 自己刚更新过，不再重复跑）
+  startSilentUpdate(subCommand);
 }

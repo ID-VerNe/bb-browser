@@ -4,34 +4,34 @@
  * 回归背景（#120）：之前用 `git pull --ff-only`，pull 会按 `FETCH_HEAD` 推导合并
  * 目标；该文件出现重复/多个可合并条目时，git 报
  * `fatal: Cannot fast-forward to multiple branches.`（本机 12 次中 4 次 rc=128）。
- * 现在固定走显式 `git fetch origin <branch>` + `git merge --ff-only origin/<branch>`，
- * 并用跨进程锁把前后台的 git 更新串行化（并发 fetch 才是 FETCH_HEAD 重复的来源）。
+ * FETCH_HEAD 重复的来源是「后台静默更新与前台更新并发 fetch」，所以：
+ * - 前台固定走显式 `fetch origin <branch>` + `merge --ff-only origin/<branch>`；
+ * - 后台恢复 detached、非阻塞，但改用 `pull --ff-only origin <branch>`（显式 refspec）；
+ * - 前台遇到并发造成的本地锁冲突时等 300ms 重试一次。
  */
-import { after, afterEach, before, describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  acquireSiteUpdateLock,
+  GIT_LOCK_RETRY_DELAY_MS,
+  getSilentUpdatePullArgs,
   getSiteUpdatePullCommands,
-  isSiteUpdateLockStale,
+  isGitLockConflict,
   parseSiteUpdateBranch,
-  parseSiteUpdateLock,
-  releaseSiteUpdateLock,
   runCommunitySitesUpdate,
+  runGitWithLockRetry,
   shouldSilentUpdate,
-  STALE_SITE_UPDATE_LOCK_MS,
+  startSilentUpdate,
 } from "../commands/site.js";
 
 const DETACHED_HEAD_PATTERN = /Detached HEAD: 无法确定要更新的分支，请先 git checkout main/;
@@ -74,7 +74,18 @@ describe("parseSiteUpdateBranch", () => {
   });
 });
 
-// ---- 子命令与后台更新 ----
+// ---- 后台静默更新 ----
+
+describe("getSilentUpdatePullArgs", () => {
+  it("用显式 refspec，即使并发写坏 FETCH_HEAD 也不影响前台", () => {
+    assert.deepEqual(getSilentUpdatePullArgs("main"), ["pull", "--ff-only", "origin", "main"]);
+    assert.deepEqual(getSilentUpdatePullArgs("dev"), ["pull", "--ff-only", "origin", "dev"]);
+  });
+
+  it("不再是裸 git pull", () => {
+    assert.notDeepEqual(getSilentUpdatePullArgs("main"), ["pull", "--ff-only"]);
+  });
+});
 
 describe("shouldSilentUpdate", () => {
   it("site update 自己刚更新过，不再触发后台更新", () => {
@@ -88,122 +99,158 @@ describe("shouldSilentUpdate", () => {
   });
 });
 
-// ---- 跨进程更新锁 ----
+describe("startSilentUpdate（dispatch 接入点）", () => {
+  const dirs: string[] = [];
 
-const lockDirs: string[] = [];
+  function repoDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), "bb-site-silent-"));
+    dirs.push(dir);
+    mkdirSync(join(dir, ".git"));
+    return dir;
+  }
 
-function tempLockPath(): string {
-  const dir = mkdtempSync(join(tmpdir(), "bb-site-lock-"));
-  lockDirs.push(dir);
-  return join(dir, "bb-sites.update.lock");
-}
+  after(() => {
+    while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  });
 
-afterEach(() => {
-  while (lockDirs.length) rmSync(lockDirs.pop()!, { recursive: true, force: true });
-});
-
-describe("parseSiteUpdateLock", () => {
-  it("解析 pid 与创建时间", () => {
-    assert.deepEqual(parseSiteUpdateLock('{"pid":123,"createdAt":456}'), {
-      pid: 123,
-      createdAt: 456,
+  it("subCommand=update 时不 spawn", () => {
+    let spawned = 0;
+    const started = startSilentUpdate("update", {
+      dir: repoDir(),
+      resolveBranch: () => "main",
+      spawn: () => {
+        spawned++;
+        return { unref: () => {} };
+      },
     });
+    assert.equal(started, false);
+    assert.equal(spawned, 0);
   });
 
-  it("缺 createdAt 时补 0，pid 非法时返回 null", () => {
-    assert.deepEqual(parseSiteUpdateLock('{"pid":7}'), { pid: 7, createdAt: 0 });
-    assert.equal(parseSiteUpdateLock('{"createdAt":1}'), null);
-    assert.equal(parseSiteUpdateLock("not json"), null);
-    assert.equal(parseSiteUpdateLock(""), null);
-  });
-});
+  it("其它子命令 spawn 一次 detached 的 git pull origin <branch> 并立刻 unref", () => {
+    const calls: Array<{ command: string; args: string[]; options: unknown }> = [];
+    let unrefed = 0;
+    const dir = repoDir();
 
-describe("isSiteUpdateLockStale", () => {
-  const now = 1_800_000_000_000;
-
-  it("mtime 超过 5 分钟算陈旧", () => {
-    const lock = { pid: 1, createdAt: now };
-    assert.equal(isSiteUpdateLockStale(lock, now - STALE_SITE_UPDATE_LOCK_MS - 1, now, () => true), true);
-    assert.equal(isSiteUpdateLockStale(lock, now - 1000, now, () => true), false);
-  });
-
-  it("持有者进程已不存在算陈旧", () => {
-    assert.equal(isSiteUpdateLockStale({ pid: 4242, createdAt: now }, now, now, () => false), true);
-    assert.equal(isSiteUpdateLockStale({ pid: 4242, createdAt: now }, now, now, () => true), false);
-  });
-
-  it("mtime 未知（读不到锁文件）算陈旧", () => {
-    assert.equal(isSiteUpdateLockStale(null, 0, now, () => true), true);
-  });
-
-  it("内容坏但 mtime 新鲜时不算陈旧（可能正在写）", () => {
-    assert.equal(isSiteUpdateLockStale(null, now - 1000, now, () => true), false);
-  });
-});
-
-describe("acquireSiteUpdateLock", () => {
-  it("空闲时原子创建锁并写入 pid，release 后删除", () => {
-    const lockPath = tempLockPath();
-    const result = acquireSiteUpdateLock(lockPath, { pid: 4321, now: () => 999 });
-    assert.equal(result.ok, true);
-    assert.deepEqual(JSON.parse(readFileSync(lockPath, "utf8")), { pid: 4321, createdAt: 999 });
-    if (result.ok) result.release();
-    assert.equal(existsSync(lockPath), false);
-  });
-
-  it("被活锁占用时报错，且不动别人的锁", () => {
-    const lockPath = tempLockPath();
-    const first = acquireSiteUpdateLock(lockPath, { pid: 1111, now: () => 1 });
-    assert.equal(first.ok, true);
-
-    const second = acquireSiteUpdateLock(lockPath, { pid: 2222, isAlive: () => true });
-    assert.equal(second.ok, false);
-    assert.match(second.ok === false ? second.reason : "", /另一个 site update 正在运行（pid 1111）/);
-    assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).pid, 1111);
-
-    if (first.ok) first.release();
-  });
-
-  it("持有者 pid 不存在的陈旧锁会被接管", () => {
-    const lockPath = tempLockPath();
-    writeFileSync(lockPath, JSON.stringify({ pid: 999999, createdAt: 1 }));
-
-    const result = acquireSiteUpdateLock(lockPath, {
-      pid: 3333,
-      isAlive: (pid) => pid === 3333,
+    const started = startSilentUpdate("list", {
+      dir,
+      resolveBranch: () => "main",
+      spawn: (command, args, options) => {
+        calls.push({ command, args, options });
+        return { unref: () => { unrefed++; } };
+      },
     });
-    assert.equal(result.ok, true);
-    assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).pid, 3333);
-    if (result.ok) result.release();
+
+    assert.equal(started, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].command, "git");
+    assert.deepEqual(calls[0].args, ["pull", "--ff-only", "origin", "main"]);
+    assert.deepEqual(calls[0].options, { cwd: dir, stdio: "ignore", detached: true });
+    assert.equal(unrefed, 1);
   });
 
-  it("mtime 超过 5 分钟的陈旧锁会被接管", () => {
-    const lockPath = tempLockPath();
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: 1 }));
-    const old = new Date(Date.now() - STALE_SITE_UPDATE_LOCK_MS - 60_000);
-    utimesSync(lockPath, old, old);
-
-    const result = acquireSiteUpdateLock(lockPath, { pid: 4444, isAlive: () => true });
-    assert.equal(result.ok, true);
-    assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).pid, 4444);
-    if (result.ok) result.release();
+  it("没有 .git 时不 spawn（还没 clone 过）", () => {
+    let spawned = 0;
+    const started = startSilentUpdate("list", {
+      dir: mkdtempSync(join(tmpdir(), "bb-site-silent-nogit-")),
+      resolveBranch: () => "main",
+      spawn: () => {
+        spawned++;
+        return { unref: () => {} };
+      },
+    });
+    assert.equal(started, false);
+    assert.equal(spawned, 0);
   });
 
-  it("坏内容但 mtime 新鲜时按冲突处理，不删锁", () => {
-    const lockPath = tempLockPath();
-    writeFileSync(lockPath, "{");
+  it("detached HEAD（分支解析失败）时静默跳过", () => {
+    let spawned = 0;
+    const started = startSilentUpdate("list", {
+      dir: repoDir(),
+      resolveBranch: () => null,
+      spawn: () => {
+        spawned++;
+        return { unref: () => {} };
+      },
+    });
+    assert.equal(started, false);
+    assert.equal(spawned, 0);
+  });
+});
 
-    const result = acquireSiteUpdateLock(lockPath, { pid: 5555 });
-    assert.equal(result.ok, false);
-    assert.equal(readFileSync(lockPath, "utf8"), "{");
+// ---- 前台锁冲突重试 ----
+
+describe("isGitLockConflict", () => {
+  it("识别并发 git 的本地锁冲突", () => {
+    assert.equal(
+      isGitLockConflict("git fetch origin main 失败 (1): error: cannot lock ref 'refs/remotes/origin/main': Unable to create '.../main.lock': File exists."),
+      true,
+    );
+    assert.equal(
+      isGitLockConflict("error: Unable to create 'C:/x/.git/index.lock': File exists."),
+      true,
+    );
+    assert.equal(
+      isGitLockConflict("Another git process seems to be running in this repository"),
+      true,
+    );
   });
 
-  it("release 可重复调用（锁已不存在不报错）", () => {
-    const lockPath = tempLockPath();
-    const result = acquireSiteUpdateLock(lockPath, { pid: 6666 });
-    if (result.ok) result.release();
-    releaseSiteUpdateLock(lockPath);
-    assert.equal(existsSync(lockPath), false);
+  it("网络 / 仓库错误不重试", () => {
+    assert.equal(
+      isGitLockConflict("git fetch origin main 失败 (128): fatal: 'https://x' does not appear to be a git repository"),
+      false,
+    );
+    assert.equal(isGitLockConflict("Detached HEAD: 无法确定要更新的分支，请先 git checkout main"), false);
+  });
+});
+
+describe("runGitWithLockRetry", () => {
+  it("锁冲突等 300ms 重试一次后成功", () => {
+    const sleeps: number[] = [];
+    let calls = 0;
+    const result = runGitWithLockRetry(["fetch", "origin", "main"], "/x", {
+      run: () => {
+        calls++;
+        if (calls === 1) throw new Error("fatal: Unable to create '.../index.lock': File exists.");
+        return "ok";
+      },
+      sleep: (ms) => sleeps.push(ms),
+    });
+
+    assert.equal(result, "ok");
+    assert.equal(calls, 2);
+    assert.deepEqual(sleeps, [GIT_LOCK_RETRY_DELAY_MS]);
+  });
+
+  it("非锁冲突原样抛出，不重试", () => {
+    let calls = 0;
+    assert.throws(
+      () => runGitWithLockRetry(["fetch", "origin", "main"], "/x", {
+        run: () => {
+          calls++;
+          throw new Error("git fetch origin main 失败 (128): fatal: not a git repository");
+        },
+        sleep: () => {},
+      }),
+      /git fetch origin main 失败 \(128\)/,
+    );
+    assert.equal(calls, 1);
+  });
+
+  it("重试仍失败时抛出第二次的错误（调用两次即止）", () => {
+    let calls = 0;
+    assert.throws(
+      () => runGitWithLockRetry(["merge", "--ff-only", "origin/main"], "/x", {
+        run: () => {
+          calls++;
+          throw new Error("error: cannot lock ref 'x'");
+        },
+        sleep: () => {},
+      }),
+      /cannot lock ref/,
+    );
+    assert.equal(calls, 2);
   });
 });
 
@@ -217,6 +264,12 @@ const GIT_IDENTITY = [
 
 function runGit(args: string[], cwd: string) {
   return spawnSync("git", args, { cwd, encoding: "utf8" });
+}
+
+/** 起一个子进程，延迟一会儿删掉某个目录/文件（模拟「并发 git 释放了锁」） */
+function removeLater(path: string, delayMs = 50): void {
+  const code = `setTimeout(() => require("node:fs").rmSync(${JSON.stringify(path)}, { force: true }), ${delayMs});`;
+  spawn(process.execPath, ["-e", code], { stdio: "ignore", detached: true }).unref();
 }
 
 describe("site update 集成（临时 bare repo + clone）", () => {
@@ -306,29 +359,53 @@ describe("site update 集成（临时 bare repo + clone）", () => {
     assert.throws(() => parseSiteUpdateBranch(branchOutput), DETACHED_HEAD_PATTERN);
   });
 
-  it("runCommunitySitesUpdate 走同一套 fetch+merge，结束后释放锁", { skip }, () => {
-    const lockPath = join(root, "runner.lock");
-    const result = runCommunitySitesUpdate({ dir: cloneDir, lockPath });
-
-    assert.equal(result?.branch, "main");
-    assert.deepEqual(result?.commands, {
+  it("runCommunitySitesUpdate 走同一套 fetch+merge", { skip }, () => {
+    const result = runCommunitySitesUpdate(cloneDir);
+    assert.equal(result.branch, "main");
+    assert.deepEqual(result.commands, {
       fetch: ["fetch", "origin", "main"],
       merge: ["merge", "--ff-only", "origin/main"],
     });
-    assert.equal(existsSync(lockPath), false);
   });
 
-  it("锁被占用时前台抛错、后台静默跳过", { skip }, () => {
-    const lockPath = join(root, "busy.lock");
-    const held = acquireSiteUpdateLock(lockPath, { pid: process.pid });
-    assert.equal(held.ok, true);
+  // 关键回归：后台 `git pull` 并发持有 ref 锁时，前台 fetch 仍能完成（#120）
+  it("并发 ref 锁被释放后，前台 fetch 重试成功（不出现 Cannot fast-forward）", { skip }, () => {
+    commitUpstream(101);
+    const refLock = join(cloneDir, ".git", "refs", "remotes", "origin", "main.lock");
+    mkdirSync(join(cloneDir, ".git", "refs", "remotes", "origin"), { recursive: true });
+    writeFileSync(refLock, "held by a concurrent git pull");
+    removeLater(refLock, 50);
 
-    assert.equal(runCommunitySitesUpdate({ silent: true, dir: cloneDir, lockPath }), null);
-    assert.throws(
-      () => runCommunitySitesUpdate({ dir: cloneDir, lockPath }),
-      /另一个 site update 正在运行（pid \d+）/,
-    );
+    const result = runCommunitySitesUpdate(cloneDir);
+    assert.equal(result.branch, "main");
+    assert.equal(readFileSync(join(cloneDir, "sites.txt"), "utf8").trim(), "v101");
+  });
 
-    if (held.ok) held.release();
+  // 同一场景作用在 merge 上：并发 pull 持有 index.lock
+  it("并发 index.lock 被释放后，前台 merge 重试成功", { skip }, () => {
+    commitUpstream(102);
+    const indexLock = join(cloneDir, ".git", "index.lock");
+    writeFileSync(indexLock, "held by a concurrent git pull");
+    removeLater(indexLock, 50);
+
+    const result = runCommunitySitesUpdate(cloneDir);
+    assert.equal(result.branch, "main");
+    assert.equal(readFileSync(join(cloneDir, "sites.txt"), "utf8").trim(), "v102");
+  });
+
+  it("锁一直不释放时报错且带真实 argv", { skip }, () => {
+    commitUpstream(103);
+    const refLock = join(cloneDir, ".git", "refs", "remotes", "origin", "main.lock");
+    mkdirSync(join(cloneDir, ".git", "refs", "remotes", "origin"), { recursive: true });
+    writeFileSync(refLock, "stuck");
+
+    try {
+      assert.throws(
+        () => runCommunitySitesUpdate(cloneDir),
+        /git fetch origin main 失败/,
+      );
+    } finally {
+      rmSync(refLock, { force: true });
+    }
   });
 });
