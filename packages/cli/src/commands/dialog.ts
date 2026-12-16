@@ -36,11 +36,16 @@ export async function dialogCommand(
   } else {
     if (response.result) {
       const dialogInfo = response.result?.dialogInfo;
-      if (dialogInfo) {
+      if (!dialogInfo) {
+        console.log("对话框已处理");
+      } else if (dialogInfo.handled === true) {
         const action = subCommand === "accept" ? "已接受" : "已拒绝";
         console.log(`${action}对话框（${dialogInfo.type}）: "${dialogInfo.message}"`);
       } else {
-        console.log("对话框已处理");
+        // armed：只是装上了处理器，对话框还没发生，不能说成"已接受"
+        console.log(
+          `已装配对话框处理器（${subCommand}），将在下一次对话框弹出时自动处理`
+        );
       }
     } else {
       console.error(`错误: ${response.error?.message}`);
