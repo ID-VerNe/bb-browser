@@ -24,12 +24,15 @@ import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
 import { readFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import { homedir } from "node:os";
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 
 const BB_DIR = join(homedir(), ".bb-browser");
 const LOCAL_SITES_DIR = join(BB_DIR, "sites");
 const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
 const COMMUNITY_REPO = "https://github.com/epiral/bb-sites.git";
+
+/** detached HEAD 时无法确定要更新的分支 */
+const DETACHED_HEAD_ERROR = "Detached HEAD: 无法确定要更新的分支，请先 git checkout main";
 
 export interface SiteOptions {
   json?: boolean;
@@ -304,6 +307,50 @@ async function siteSearch(query: string, options: SiteOptions): Promise<void> {
   }
 }
 
+/** 把 git argv 拼成可读也可直接执行的一行命令 */
+function formatGitCommand(args: string[]): string {
+  return `git ${args.join(" ")}`;
+}
+
+/**
+ * `site update` 更新社区 adapter 库要执行的 git argv。
+ *
+ * 不用 `git pull --ff-only`：pull 会按 `FETCH_HEAD` 推导合并目标，该文件一旦
+ * 出现重复/多个可合并条目，git 就报 `fatal: Cannot fast-forward to multiple
+ * branches.`（#120）。显式 fetch + merge 指定 `origin/<branch>`，不依赖
+ * `FETCH_HEAD`。
+ */
+export function getSiteUpdatePullCommands(branch: string): { fetch: string[]; merge: string[] } {
+  return {
+    fetch: ["fetch", "origin", branch],
+    merge: ["merge", "--ff-only", `origin/${branch}`],
+  };
+}
+
+/** 解析 `git rev-parse --abbrev-ref HEAD` 的输出；detached（`HEAD`）或空时报错 */
+export function parseSiteUpdateBranch(stdout: string): string {
+  const branch = stdout.trim();
+  if (!branch || branch === "HEAD") {
+    throw new Error(DETACHED_HEAD_ERROR);
+  }
+  return branch;
+}
+
+/** 同步跑一条 git 命令；失败时抛出带真实 argv 的错误 */
+function runGitSync(args: string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf-8", stdio: "pipe" });
+  const command = formatGitCommand(args);
+  if (result.error) {
+    throw new Error(`${command}: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || "").trim();
+    const code = result.status ?? result.signal ?? "unknown";
+    throw new Error(detail ? `${command} 失败 (${code}): ${detail}` : `${command} 失败 (${code})`);
+  }
+  return result.stdout ?? "";
+}
+
 function siteUpdate(options: SiteOptions = {}): void {
   mkdirSync(BB_DIR, { recursive: true });
   const updateMode = existsSync(join(COMMUNITY_SITES_DIR, ".git")) ? "pull" : "clone";
@@ -312,8 +359,15 @@ function siteUpdate(options: SiteOptions = {}): void {
     if (!options.json) {
       console.log("更新社区 site adapter 库...");
     }
+    // 默认给 main 的两条命令：detached HEAD 时 action 仍是可执行的修复步骤
+    let commands = getSiteUpdatePullCommands("main");
     try {
-      execSync("git pull --ff-only", { cwd: COMMUNITY_SITES_DIR, stdio: "pipe" });
+      const branch = parseSiteUpdateBranch(
+        runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], COMMUNITY_SITES_DIR)
+      );
+      commands = getSiteUpdatePullCommands(branch);
+      runGitSync(commands.fetch, COMMUNITY_SITES_DIR);
+      runGitSync(commands.merge, COMMUNITY_SITES_DIR);
       if (!options.json) {
         console.log("更新完成。");
         console.log("");
@@ -321,12 +375,12 @@ function siteUpdate(options: SiteOptions = {}): void {
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      const manualAction = "cd ~/.bb-browser/bb-sites && git pull";
+      const manualAction = `${formatGitCommand(commands.fetch)} && ${formatGitCommand(commands.merge)}`;
       if (options.json) {
         exitJsonError(`更新失败: ${message}`, { action: manualAction, updateMode });
       }
-      console.error(`更新失败: ${e instanceof Error ? e.message : e}`);
-      console.error("  手动修复: cd ~/.bb-browser/bb-sites && git pull");
+      console.error(`更新失败: ${message}`);
+      console.error(`  手动修复: cd ~/.bb-browser/bb-sites && ${manualAction}`);
       process.exit(1);
     }
   } else {
