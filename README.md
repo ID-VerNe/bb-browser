@@ -193,8 +193,8 @@ bb-browser fill @5 "hello" --tab 8c08  # fill input
 bb-browser upload @5 "./file.png" --tab 8c08   # upload file
 bb-browser frame "#iframe-id" --tab 8c08  # switch into an iframe
 bb-browser frame main --tab 8c08          # back to the main frame
-bb-browser dialog accept --tab 8c08       # accept a native alert/confirm
-bb-browser dialog accept "text" --tab 8c08 # accept a prompt with text
+bb-browser dialog accept --tab 8c08       # arm a handler for the next native dialog
+bb-browser dialog accept "text" --tab 8c08 # arm a handler that accepts a prompt with text
 bb-browser press Enter --tab 8c08        # send a key
 bb-browser press Control+a --wait-for "document.readyState==='complete'" --timeout 5000 --tab 8c08
 bb-browser eval "document.title" --tab 8c08    # run JS
@@ -227,6 +227,10 @@ interact, frame/dialog and debug commands above — **except `trace`**, whose `-
 is optional. It is **not** required for `open`, `tab`, the `site` group, `daemon`,
 `guide`, `star` or `status`. `eval` takes either `--tab <id>` or `--domain <host>`.
 All commands support `--json` output and `--jq <expr>` for inline filtering.
+
+`dialog` is arm-first: run it before triggering the dialog, and the armed handler
+answers the next one. If a dialog is already open when the command runs, that
+pending dialog is handled right away instead of waiting for another one.
 
 ```bash
 bb-browser site xueqiu/hot-stock 5 --jq '.items[] | {name, changePercent}'

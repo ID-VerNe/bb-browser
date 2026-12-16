@@ -10,7 +10,7 @@
 import { request as httpRequest } from "node:http";
 import WebSocket from "ws";
 import { COMMAND_TIMEOUT } from "@bb-browser/shared";
-import { TabStateManager } from "./tab-state.js";
+import { TabStateManager, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
 
 // ---------------------------------------------------------------------------
@@ -279,6 +279,17 @@ function normalizeHeaders(headers: unknown): Record<string, string> | undefined 
   return Object.fromEntries(
     Object.entries(headers as Record<string, unknown>).map(([key, value]) => [key, String(value)]),
   );
+}
+
+/**
+ * 记录刚弹出的对话框。无论是否已 arm 都要记：`Page.javascriptDialogOpening`
+ * 事件一闪而过，之后才执行的 `dialog` 命令只能靠这份快照知道页面被什么卡住。
+ */
+function recordDialogOpening(tab: TabState, params: JsonObject): void {
+  tab.pendingDialog = {
+    type: String(params.type ?? "alert"),
+    message: String(params.message ?? ""),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,14 +1083,24 @@ export class CdpConnection {
 
     // Dialog handling
     if (method === "Page.javascriptDialogOpening") {
+      recordDialogOpening(tab, params);
       if (tab.dialogHandler) {
+        // 处理失败会抛出，pendingDialog 保持不变，后续 `dialog` 命令还能重试。
         await this.sessionCommand(targetId, "Page.handleJavaScriptDialog", {
           accept: tab.dialogHandler.accept,
           ...(tab.dialogHandler.promptText !== undefined
             ? { promptText: tab.dialogHandler.promptText }
             : {}),
         });
+        tab.pendingDialog = null;
       }
+      return;
+    }
+
+    // Chrome 在对话框关闭（无论是被处理还是被页面自己关掉）后发这个事件，
+    // 是 pendingDialog 的权威清除点。
+    if (method === "Page.javascriptDialogClosed") {
+      tab.pendingDialog = null;
       return;
     }
 
