@@ -190,6 +190,15 @@ bb-browser screenshot --tab <id>             # 截图（自动保存）
 bb-browser screenshot path.png --tab <id>    # 截图到指定路径
 ```
 
+### 下载图片
+
+```bash
+bb-browser download https://example.com/photo.jpg ./photo.jpg --tab <id>  # 按 URL 下载
+bb-browser download @3 ./hero.png --tab <id>                             # 按快照 ref 下载原图
+```
+
+单图上限 10MB；输出路径由你指定（相对路径按当前工作目录解析）。该命令对 Hub 远程调用默认拒绝，只能用本地 CLI。
+
 ### 等待页面加载
 
 CLI **没有 `wait` 命令**。需要等页面/元素就绪时，用 shell `sleep` 加 `snap` 轮询：
