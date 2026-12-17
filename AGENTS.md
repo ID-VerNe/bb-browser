@@ -1,5 +1,12 @@
 # bb-browser Agent 开发规范
 
+## 维护仓库边界（强制）
+
+- **只维护 fork `ID-VerNe/bb-browser`**；上游 `epiral/bb-browser` 已停更，不再接收任何提交、PR 或 issue。
+- 所有 issue、分支、PR、评审、合并都在 fork 内完成：issue 开在 `ID-VerNe/bb-browser`，PR 的 base 是 `ID-VerNe/bb-browser:main`；**禁止**向 `epiral/bb-browser` 开 issue/PR 或 push。
+- 社区 site adapter 库同样是 fork **`ID-VerNe/bb-sites`**（不是 `epiral/bb-sites`）：adapter 修复/新增一律在 `ID-VerNe/bb-sites` 开 PR 并合并。CLI 的 `site update` / 错误报告提示已指向该 fork（`COMMUNITY_REPO`），不要改回上游。
+- `gh` 在 worktree 中可能默认解析到 upstream（例如评论落到 `epiral/...`）：每条 `gh` 命令都显式带 `--repo ID-VerNe/bb-browser` 或 `--repo ID-VerNe/bb-sites`。
+
 ## 架构
 
 ```
@@ -210,10 +217,10 @@ daemon 启动 streamer 时自动请求，不需要用户配置。
 2. **Worktree**：从 `origin/main` 开独立 worktree，分支名 `fix/<issue>-slug`（文档类用 `docs/<issue>-slug`）；主仓库工作区不动。
 3. **Plan 评论**：先在 issue 下贴实施计划（逐条改法、取证命令、中英对照表、范围外、验收计划），再动手改代码。
 4. **实现**：只改本分支；不改运行时行为、不新增依赖（除非 issue 明确要求）。
-5. **PR**：push 到 fork 后 `gh pr create --base main`；PR body 写清逐项处理表、实测证据（命令 + 输出摘要 + 测量日期）、未做项及原因；用 `Refs #<issue>`，合并时再关 issue。
+5. **PR**：push 到 fork 后 `gh pr create --repo ID-VerNe/bb-browser --base main`（base 必须是 fork，禁止对上游开 PR）；PR body 写清逐项处理表、实测证据（命令 + 输出摘要 + 测量日期）、未做项及原因；用 `Refs #<issue>`，合并时再关 issue。社区 adapter 改动则向 `ID-VerNe/bb-sites` 提 PR 并合并。
 6. **独立评审**：PR 由其他 agent / 人独立评审，逐条核对验收标准。
-7. **冲突检查**：合并前 rebase 解决与 main 的冲突，CI 绿。
-8. **合并**：评审通过、冲突清零后合并。
+7. **冲突检查**：合并前 rebase 解决与 fork `main` 的冲突，CI 绿。
+8. **合并**：评审通过、冲突清零后在 fork 内合并（上游无合并权限，也不应向上游提交）。
 
 ## 代码规范
 
@@ -231,4 +238,4 @@ pnpm test
 ## 参考
 
 - [bb-viewer issue #5](https://github.com/epiral/bb-viewer/issues/5) — Stream 生命周期设计
-- [issue #224](https://github.com/epiral/bb-browser/issues/224) — daemon 生命周期（已修复）
+- [issue #224](https://github.com/ID-VerNe/bb-browser/issues/224) — daemon 生命周期（已修复）
