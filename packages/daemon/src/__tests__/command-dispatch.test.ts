@@ -1235,6 +1235,118 @@ describe("dispatchRequest screenshot", () => {
     });
   });
 
+  it("rejects a full-page capture taller than Chrome's 16384px limit before capturing (#157)", async () => {
+    const cdp = fakeConnection();
+    cdp.layoutMetrics = {
+      cssContentSize: { width: 762, height: 20000 },
+      cssLayoutViewport: { clientWidth: 762, clientHeight: 900 },
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        fullPage: true,
+      } satisfies Request);
+
+      const message = response.error?.message ?? "";
+      assert.equal(response.result, undefined);
+      assert.match(message, /762x20000/);
+      assert.match(message, /16384/);
+      assert.match(message, /screenshot --full/);
+      assert.match(message, /in parts/i);
+      assert.equal(cdp.screenshotCalls.length, 0);
+    });
+  });
+
+  it("rejects a full-page capture wider than the limit before a hidden-tab retry (#157)", async () => {
+    const cdp = fakeConnection();
+    cdp.visibilityState = "hidden";
+    cdp.layoutMetrics = {
+      cssContentSize: { width: 20000, height: 1200 },
+      cssLayoutViewport: { clientWidth: 762, clientHeight: 900 },
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        fullPage: true,
+      } satisfies Request);
+
+      const message = response.error?.message ?? "";
+      assert.match(message, /20000x1200/);
+      assert.match(message, /16384/);
+      assert.match(message, /--full/);
+      assert.equal(cdp.screenshotCalls.length, 0);
+    });
+  });
+
+  it("still captures a full page within the dimension limit", async () => {
+    const cdp = fakeConnection();
+    cdp.layoutMetrics = {
+      cssContentSize: { width: 1280, height: 3000 },
+      cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 },
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        fullPage: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(cdp.screenshotCalls.length, 1);
+      assert.deepEqual(cdp.screenshotCalls[0], {
+        format: "png",
+        fromSurface: true,
+        captureBeyondViewport: true,
+        clip: { x: 0, y: 0, width: 1280, height: 3000, scale: 1 },
+      });
+    });
+  });
+
+  it("maps Chrome's generic capture failure to an actionable error with clip context (#157)", async () => {
+    const cdp = fakeConnection();
+    cdp.layoutMetrics = {
+      cssContentSize: { width: 1280, height: 3000 },
+      cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 },
+    };
+    cdp.screenshotHandler = () =>
+      Promise.reject(new Error("Page.captureScreenshot: Unable to capture screenshot"));
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        fullPage: true,
+      } satisfies Request);
+
+      const message = response.error?.message ?? "";
+      assert.match(message, /1280x3000/);
+      assert.match(message, /16384/);
+      assert.match(message, /Unable to capture screenshot/);
+      assert.match(message, /--full/);
+      assert.match(message, /in parts/i);
+      assert.equal(cdp.screenshotCalls.length, 1);
+    });
+  });
+
+  it("maps a hidden tab's generic Chrome capture failure without retrying (#157)", async () => {
+    const cdp = fakeConnection();
+    cdp.visibilityState = "hidden";
+    cdp.screenshotHandler = () =>
+      Promise.reject(new Error("Unable to capture screenshot"));
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+      } satisfies Request);
+
+      const message = response.error?.message ?? "";
+      assert.match(message, /Unable to capture screenshot/);
+      assert.match(message, /16384/);
+      assert.equal(cdp.screenshotCalls.length, 1);
+    });
+  });
+
   it("propagates a hidden tab capture failure without retrying", async () => {
     const cdp = fakeConnection();
     cdp.visibilityState = "hidden";
