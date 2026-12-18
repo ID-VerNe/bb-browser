@@ -30,8 +30,9 @@ import { traceCommand } from "./commands/trace.js";
 import { cookiesCommand } from "./commands/cookies.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
-import { shutdownCommand, startCommand, statusCommand } from "./commands/daemon.js";
+import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
+import { getCommandHelp } from "./command-help.js";
 import { setJqExpression } from "./client.js";
 import {
   checkForUpdate,
@@ -104,7 +105,7 @@ bb-browser - AI Agent 浏览器自动化工具
 
 页面信息：
   get text|url|title|value|html [ref]  获取页面内容 (--tab required)
-  screenshot [path]            截图 (--tab required)
+  screenshot [path] [--full]   截图 (--tab required；支持 --wait-for/--wait-network-idle)
   download <url|ref> <path>    下载页面图片到本地 (--tab required)
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
 
@@ -138,7 +139,8 @@ Frame / 对话框：
   trace body <requestId>       获取某个请求的 response body
   trace stop                   停止录制（数据保留）
   trace status                 查看录制状态
-  daemon [start|status|stop]   管理 daemon
+  daemon [start|status|stop|shutdown]  管理 daemon
+  daemon --foreground|run [daemon opts] 前台运行 daemon（沙箱/Job Object/进程管理器）
 
 选项：
   --json               以 JSON 格式输出
@@ -157,15 +159,19 @@ Frame / 对话框：
   --exclude-static     排除静态资源（trace events/network requests）
   --limit <n>          限制返回条数
   --request-id <id>    请求 ID（trace body）
-  --wait-for <js>      press 前轮询布尔表达式（异步下拉选项就绪等）
-  --timeout <ms>       --wait-for 的超时，默认 5000，上限 2147483647
-  --help, -h           显示帮助信息
+  --wait-for <js>      press/screenshot 前轮询布尔表达式（异步内容就绪等）
+  --timeout <ms>       --wait-for/--wait-network-idle 的超时，默认 5000，上限 2147483647
+  --full               screenshot 截取整页
+  --wait-network-idle  screenshot 前等待网络空闲（连续 500ms 无在途请求）
+  --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
   --version, -v        显示版本号
   --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
 `.trim();
 
 interface ParsedArgs {
   command: string | null;
+  /** Absolute index in process.argv of the token that became `command`. */
+  commandIndex?: number;
   args: string[];
   flags: {
     json: boolean;
@@ -183,10 +189,14 @@ interface ParsedArgs {
     cdpHost?: string;
     since?: string;
     domain?: string;
-    /** Boolean JS expression polled by `press` before sending the key. */
+    /** Boolean JS expression polled before pressing / taking a screenshot. */
     waitFor?: string;
     /** Raw --timeout value; parsed once, before any daemon work (#42). */
     timeoutRaw?: string;
+    /** Capture the full scrollable page (screenshot). */
+    full?: boolean;
+    /** Wait for network idle before taking a screenshot. */
+    waitNetworkIdle?: boolean;
     args?: string;
     /** --no-auto-update: disable background self-update for this invocation. */
     noAutoUpdate?: boolean;
@@ -209,7 +219,8 @@ function parseArgs(argv: string[]): ParsedArgs {
   };
 
   let skipNext = false;
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
     if (skipNext) {
       skipNext = false;
       continue;
@@ -289,6 +300,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       if (nextIdx < args.length) {
         result.flags.timeoutRaw = args[nextIdx];
       }
+    } else if (arg === "--full") {
+      result.flags.full = true;
+    } else if (arg === "--wait-network-idle") {
+      result.flags.waitNetworkIdle = true;
     } else if (arg === "--args") {
       skipNext = true;
       const nextIdx = args.indexOf(arg) + 1;
@@ -335,6 +350,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       }
     } else if (result.command === null) {
       result.command = normalizeCommand(arg);
+      // `args` is process.argv.slice(2); keep the real argv position so the
+      // daemon passthrough can slice after the actual command even when global
+      // flags precede it (`bb-browser --json daemon status`).
+      result.commandIndex = i + 2;
     } else {
       result.args.push(arg);
     }
@@ -406,8 +425,8 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (parsed.flags.help && parsed.command !== "daemon") {
-    console.log(HELP_TEXT);
+  if (parsed.flags.help) {
+    console.log(getCommandHelp(parsed.command) ?? HELP_TEXT);
     return;
   }
 
@@ -624,24 +643,26 @@ async function main(): Promise<void> {
       }
 
       case "daemon": {
-        const daemonSubcommand = parsed.args[0];
-        if (daemonSubcommand === "status") {
+        const argvAfterDaemon = parsed.commandIndex !== undefined
+          ? process.argv.slice(parsed.commandIndex + 1)
+          : process.argv.slice(3);
+        const action = resolveDaemonCli(argvAfterDaemon, parsed.args);
+        if (action.kind === "status") {
           await statusCommand({ json: parsed.flags.json });
           break;
         }
-        if (daemonSubcommand === "stop" || daemonSubcommand === "shutdown") {
+        if (action.kind === "stop") {
           await shutdownCommand({ json: parsed.flags.json });
           break;
         }
-        if (daemonSubcommand === "start") {
+        if (action.kind === "start") {
           await startCommand({ json: parsed.flags.json });
           break;
         }
 
         const daemonPath = getDaemonPath();
-        const daemonArgs = process.argv.slice(3);
         const { spawn } = await import("node:child_process");
-        const child = spawn(process.execPath, [daemonPath, ...daemonArgs], {
+        const child = spawn(process.execPath, [daemonPath, ...action.args], {
           stdio: "inherit",
         });
         child.on("exit", (code, signal) => {
@@ -676,7 +697,19 @@ async function main(): Promise<void> {
 
       case "screenshot": {
         const outputPath = parsed.args[0];
-        await screenshotCommand(outputPath, { json: parsed.flags.json, tabId: globalTabId });
+        // Same rule as press: strict parse + range check before screenshotCommand()
+        // can call ensureDaemon() / spawn Chrome.
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await screenshotCommand(outputPath, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          full: parsed.flags.full,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
+        });
         break;
       }
 
@@ -686,9 +719,9 @@ async function main(): Promise<void> {
           console.error("用法：bb-browser press <key> --tab <tabId>");
           process.exitCode = 1; return;
         }
-        // Only `press` accepts --timeout. Strict parse + range check (#42 /
-        // #31) must run before pressCommand(), which calls ensureDaemon() and
-        // may spawn Chrome on first use.
+        // `press` / `screenshot` accept --timeout. Strict parse + range check
+        // (#42 / #31) must run before the command can call ensureDaemon() and
+        // spawn Chrome on first use.
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
           : parseTimeoutMs(parsed.flags.timeoutRaw);

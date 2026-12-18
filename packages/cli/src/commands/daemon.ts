@@ -5,6 +5,58 @@ export interface DaemonOptions {
   json?: boolean;
 }
 
+export type DaemonCliAction =
+  | { kind: "status" }
+  | { kind: "stop" }
+  | { kind: "start" }
+  | { kind: "run"; args: string[] };
+
+const CLI_ONLY_BOOLEAN_FLAGS = new Set(["--json", "--no-auto-update", "--openclaw"]);
+
+/** Remove CLI-only global flags so the daemon's strict parser never sees them. */
+function stripCliOnlyFlags(argv: readonly string[]): string[] {
+  const forwarded: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (CLI_ONLY_BOOLEAN_FLAGS.has(arg) || arg.startsWith("--jq=")) continue;
+    if (arg === "--jq") {
+      i += 1;
+      continue;
+    }
+    forwarded.push(arg);
+  }
+  return forwarded;
+}
+
+/**
+ * Map the args after `daemon` to a CLI action.
+ *
+ * `--foreground` is the explicit spelling of the long-standing bare
+ * `bb-browser daemon` foreground behavior (#145); `run` is an alias. Both are
+ * CLI markers and must not be forwarded to the daemon process, whose own
+ * parseArgs would reject unknown options.
+ *
+ * `positionalArgs` comes from the CLI parser, so subcommands are still
+ * recognized when global flags precede or sit between them
+ * (`bb-browser --json daemon status`, `daemon --port 19824 status`).
+ */
+export function resolveDaemonCli(
+  argvAfterDaemon: readonly string[],
+  positionalArgs: readonly string[] = argvAfterDaemon,
+): DaemonCliAction {
+  const subcommand = positionalArgs[0];
+  if (subcommand === "status") return { kind: "status" };
+  if (subcommand === "stop" || subcommand === "shutdown") return { kind: "stop" };
+  if (subcommand === "start") return { kind: "start" };
+
+  const forwarded = stripCliOnlyFlags(argvAfterDaemon).filter((arg) => arg !== "--foreground");
+  if (subcommand === "run") {
+    const runIndex = forwarded.indexOf("run");
+    if (runIndex >= 0) forwarded.splice(runIndex, 1);
+  }
+  return { kind: "run", args: forwarded };
+}
+
 export async function statusCommand(
   options: DaemonOptions = {}
 ): Promise<void> {
@@ -15,7 +67,7 @@ export async function statusCommand(
       console.log(JSON.stringify({ running: false }));
     } else {
       console.log("Daemon not running");
-      console.log("\n\u{1F4A1} 启动: bb-browser daemon start");
+      console.log("\n\u{1F4A1} 启动: bb-browser daemon start（或前台运行: bb-browser daemon --foreground）");
     }
     return;
   }

@@ -197,22 +197,25 @@ bb-browser trace events --tab 8c08       # 查看时间线
 bb-browser trace stop                    # 停止录制（数据保留）
 bb-browser status                        # 受管浏览器 / daemon 状态
 bb-browser screenshot page.png --tab 8c08      # 截图
+bb-browser screenshot full.png --full --wait-for "document.querySelector('#app')" --wait-network-idle --timeout 10000 --tab 8c08  # 等待内容/网络就绪后整页截图
 bb-browser download https://example.com/a.png ./a.png --tab 8c08  # 按 URL 下载图片
 bb-browser download @3 ./hero.png --tab 8c08   # 按快照 ref 下载图片
 ```
+
+`bb-browser <command> --help` 可只查看该命令的参数与选项。
 
 ### 命令面
 
 | 分组 | 命令 |
 |------|------|
 | 导航 | `open <url> [--tab]`、`goto <url> --tab`、`back`、`forward`、`reload`、`close` |
-| 观察 | `snap [-i] [-c] [-d <n>]`、`screenshot [path]`、`download <url\|ref> <path>`、`get text\|url\|title\|value\|html [ref]`、`eval "<js>"` |
+| 观察 | `snap [-i] [-c] [-d <n>]`、`screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`download <url\|ref> <path>`、`get text\|url\|title\|value\|html [ref]`、`eval "<js>"` |
 | 交互 | `click`、`hover`、`fill`、`type`、`check`、`uncheck`、`select`、`upload`、`press`、`scroll` |
 | Frame / 对话框 | `frame <selector>`、`frame main`、`dialog accept\|dismiss ["text"]` |
 | Tab | `tab list`、`tab new [url]`、`tab select <ref>` |
 | Site | `site list`、`site search <query>`、`site info <name>`、`site recommend`、`site update`、`site <name> [args]` |
 | 调试 | `network`、`console`、`errors`、`trace start\|events\|body\|stop\|status`、`cookies`、`source grep` |
-| 进程 | `daemon start\|status\|stop`、`status`、`guide`、`star` |
+| 进程 | `daemon start\|status\|stop\|shutdown`、`daemon --foreground\|run [daemon opts]`、`status`、`guide`、`star` |
 
 上述导航、观察、交互、Frame/对话框、调试命令需要带 `--tab <id>`（`open` 输出的
 tabId），**`trace` 除外**（其 `--tab` 可选）。`open`、`tab`、`site` 组、`daemon`、
@@ -234,6 +237,15 @@ Daemon 默认绑定 `127.0.0.1:19824`，可通过 `--host` 自定义监听地址
 ```bash
 bb-browser daemon --host 127.0.0.1    # 仅 IPv4（解决 macOS IPv6 问题）
 bb-browser daemon --host 0.0.0.0      # 监听所有网卡（用于 Tailscale / ZeroTier 跨机器访问）
+```
+
+如果 shell 或沙箱在命令退出时清理后台子进程（例如 Windows 带
+`KILL_ON_JOB_CLOSE` 的 Job Object），请在长生命周期终端或进程管理器里前台运行
+daemon：
+
+```bash
+bb-browser daemon --foreground --host 127.0.0.1   # 日志直接输出到当前终端
+bb-browser daemon run --host 127.0.0.1            # 等价写法
 ```
 
 ### 连接另一台机器上的 Chrome（WSL2 / 容器 / 远程）

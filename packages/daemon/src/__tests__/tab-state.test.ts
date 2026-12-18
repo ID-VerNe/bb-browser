@@ -165,6 +165,62 @@ describe("TabState", () => {
       const tab = makeTab(mgr);
       tab.updateNetworkFailure("unknown", "reason");
     });
+
+    it("tracks pending requests until loadingFinished or failure", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+      addNetworkRequest(tab, { requestId: "r1" });
+      addNetworkRequest(tab, { requestId: "r2" });
+      assert.equal(tab.getPendingRequestCount(), 2);
+
+      // Headers arriving is not completion: the body may still be streaming.
+      tab.updateNetworkResponse("r1", { status: 200 });
+      assert.equal(tab.getPendingRequestCount(), 2);
+
+      tab.finishNetworkRequest("r1");
+      assert.equal(tab.getPendingRequestCount(), 1);
+
+      tab.updateNetworkFailure("r2", "net::ERR_ABORTED");
+      assert.equal(tab.getPendingRequestCount(), 0);
+    });
+
+    it("excludes long-lived stream transports from the pending count", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+      addNetworkRequest(tab, { requestId: "ws", type: "WebSocket" });
+      addNetworkRequest(tab, { requestId: "es", type: "EventSource" });
+      addNetworkRequest(tab, { requestId: "media", type: "Media" });
+      addNetworkRequest(tab, { requestId: "xhr", type: "XHR" });
+      assert.equal(tab.getPendingRequestCount(), 1);
+    });
+
+    it("clears pending state on session replacement without dropping history", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+      addNetworkRequest(tab, { requestId: "r1" });
+      addNetworkRequest(tab, { requestId: "r2" });
+      assert.equal(tab.getPendingRequestCount(), 2);
+
+      tab.clearPendingNetworkRequests();
+      assert.equal(tab.getPendingRequestCount(), 0);
+      assert.equal(tab.getNetworkRequests().items.length, 2);
+    });
+
+    it("clears pending state on clearNetwork and eviction", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+      addNetworkRequest(tab, { requestId: "r1" });
+      tab.clearNetwork();
+      assert.equal(tab.getPendingRequestCount(), 0);
+
+      // Capacity is 500; the evicted oldest request must leave the pending set.
+      for (let i = 0; i < 500; i += 1) {
+        addNetworkRequest(tab, { requestId: `r-${i}` });
+      }
+      assert.equal(tab.getPendingRequestCount(), 500);
+      addNetworkRequest(tab, { requestId: "r-new" });
+      assert.equal(tab.getPendingRequestCount(), 500);
+    });
   });
 
   describe("console events", () => {

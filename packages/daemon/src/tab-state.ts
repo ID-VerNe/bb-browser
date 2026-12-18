@@ -78,6 +78,9 @@ export class TabState {
   /** Lookup in-flight network requests by requestId for response/failure updates. */
   private networkByRequestId = new Map<string, SeqNetworkRequest>();
 
+  /** Request ids that have not received Network.loadingFinished / loadingFailed yet. */
+  private pendingNetwork = new Set<string>();
+
   /** seq of the last user-initiated action on this tab. */
   lastActionSeq = 0;
 
@@ -159,8 +162,10 @@ export class TabState {
     const evicted = this.networkRequests.push(entry);
     if (evicted) {
       this.networkByRequestId.delete(evicted.requestId);
+      this.pendingNetwork.delete(evicted.requestId);
     }
     this.networkByRequestId.set(requestId, entry);
+    this.pendingNetwork.add(requestId);
   }
 
   updateNetworkResponse(
@@ -182,9 +187,42 @@ export class TabState {
 
   updateNetworkFailure(requestId: string, reason: string): void {
     const existing = this.networkByRequestId.get(requestId);
+    this.pendingNetwork.delete(requestId);
     if (!existing) return;
     existing.failed = true;
     existing.failureReason = reason;
+  }
+
+  /** Mark a request as fully loaded (Network.loadingFinished). */
+  finishNetworkRequest(requestId: string): void {
+    this.pendingNetwork.delete(requestId);
+  }
+
+  /**
+   * Drop in-flight bookkeeping when the CDP session that owned those requests
+   * is replaced (detach/reattach). Their loadingFinished events can only arrive
+   * on the dead session, so keeping them would count them as pending forever.
+   */
+  clearPendingNetworkRequests(): void {
+    this.pendingNetwork.clear();
+  }
+
+  /**
+   * Number of network requests that have started but not finished yet.
+   *
+   * Long-lived stream transports (WebSocket / EventSource / Media) never emit
+   * loadingFinished while open, so counting them would make network-idle
+   * waits on pages with such streams always time out.
+   */
+  getPendingRequestCount(): number {
+    let count = 0;
+    for (const requestId of this.pendingNetwork) {
+      const entry = this.networkByRequestId.get(requestId);
+      if (!entry) continue;
+      if (entry.type === "WebSocket" || entry.type === "EventSource" || entry.type === "Media") continue;
+      count += 1;
+    }
+    return count;
   }
 
   // --------------- Console events ---------------
@@ -323,6 +361,7 @@ export class TabState {
   clearNetwork(): void {
     this.networkRequests.clear();
     this.networkByRequestId.clear();
+    this.pendingNetwork.clear();
   }
 
   clearConsole(): void {

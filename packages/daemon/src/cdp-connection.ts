@@ -896,6 +896,9 @@ export class CdpConnection {
           // one — CDP domains (Network, Runtime, etc.) must be re-enabled.
           const existingTab = this.tabManager.getTab(targetId);
           if (existingTab) {
+            // A new session replaces the old one; requests still marked
+            // in-flight from it will never emit loadingFinished here.
+            existingTab.clearPendingNetworkRequests();
             this.sessionCommand(targetId, "Page.enable").catch(() => {});
             this.sessionCommand(targetId, "Runtime.enable").catch(() => {});
             this.sessionCommand(targetId, "Network.enable").catch(() => {});
@@ -1179,6 +1182,12 @@ export class CdpConnection {
       return;
     }
 
+    if (method === "Network.loadingFinished") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
+      if (requestId) tab.finishNetworkRequest(requestId);
+      return;
+    }
+
     // Console events
     if (method === "Runtime.consoleAPICalled") {
       const type = String(params.type ?? "log");
@@ -1294,11 +1303,17 @@ export class CdpConnection {
       "Target.attachToTarget",
       { targetId, flatten: true },
     );
+    const hadTab = this.tabManager.getTab(targetId) !== undefined;
     this.sessions.set(targetId, result.sessionId);
     this.attachedTargets.set(result.sessionId, targetId);
 
     // Register in tab state manager
-    this.tabManager.addTab(targetId);
+    const tab = this.tabManager.addTab(targetId);
+    if (hadTab) {
+      // Re-attaching after a same-tab navigation detach: old-session requests
+      // can no longer finish on this session.
+      tab.clearPendingNetworkRequests();
+    }
 
     // Enable domains
     await this.sessionCommand(targetId, "Page.enable").catch(() => {});
@@ -1485,7 +1500,12 @@ export class CdpConnection {
     }
 
     if (typeof tabRef === "string" && !target) {
-      throw new Error(`Tab not found: ${tabRef}`);
+      throw new Error(
+        `Tab not found: ${tabRef}\n` +
+          "Run 'bb-browser tab list' to see current tabs. " +
+          "If the tab list changed, the daemon may have restarted (on Windows, sandboxed shells can kill background daemons); " +
+          "run 'bb-browser daemon --foreground' in a separate shell to keep it alive.",
+      );
     }
 
     target ??= targets[0];

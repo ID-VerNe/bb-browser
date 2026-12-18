@@ -87,13 +87,15 @@ bb-browser daemon start --hub https://hub.pinixai.com --hub-token xxx
 | 组 | 命令 |
 |----|------|
 | 导航 | `open <url> [--tab]`, `goto <url> --tab`, `back --tab`, `forward --tab`, `reload --tab`, `close --tab` |
-| 观察 | `snap [-i] [-c] [-d <n>] --tab`, `screenshot [path] --tab`, `download <url\|ref> <path> --tab`, `get text\|url\|title\|value\|html [ref] --tab`, `eval <js>` (`--tab` 或 `--domain`) |
-| 交互 | `click/hover/fill/type/press/scroll/check/uncheck/select/upload --tab`；`press --wait-for <js> --timeout <ms>` |
+| 观察 | `snap [-i] [-c] [-d <n>] --tab`, `screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>] --tab`, `download <url\|ref> <path> --tab`, `get text\|url\|title\|value\|html [ref] --tab`, `eval <js>` (`--tab` 或 `--domain`) |
+| 交互 | `click/hover/fill/type/press/scroll/check/uncheck/select/upload --tab`；`press --wait-for <js> --timeout <ms>` / `screenshot --wait-for/--wait-network-idle` |
 | Frame / 对话框 | `frame <selector> --tab`, `frame main --tab`, `dialog accept\|dismiss ["text"] --tab` |
 | Tab | `tab list`, `tab new [url]`, `tab select <ref>` |
 | Site | `site list`, `site search <query>`, `site info <name>`, `site recommend`, `site update`, `site run <name>`, `site <name> [args]` |
 | 调试 | `network/console/errors/cookies/source --tab`；`trace start\|events\|body\|stop\|status`（`--tab` 可选） |
-| 进程 / 杂项 | `daemon start\|status\|stop`, `status`, `guide`, `star` |
+| 进程 / 杂项 | `daemon start\|status\|stop\|shutdown`, `daemon --foreground\|run [daemon opts]`, `status`, `guide`, `star` |
+
+`bb-browser <command> --help` 输出单命令帮助（`packages/cli/src/command-help.ts`），不再打印全局长帮助；新增命令时同步补 `COMMAND_HELP` 条目。
 
 ### Debug 命令参数约定
 

@@ -129,6 +129,8 @@ export interface Request {
   query?: string;
   /** 是否包含 base64 数据（screenshot 命令使用） */
   includeBase64?: boolean;
+  /** 是否截取整页（screenshot 命令使用） */
+  fullPage?: boolean;
   /** 排除静态资源（trace events / network requests 使用） */
   excludeStatic?: boolean;
   /** 本地文件物理绝对路径列表（upload 操作时使用，支持数组、逗号分隔字符串或单个路径） */
@@ -346,6 +348,8 @@ export interface ResponseData {
   path?: string;
   /** 截图 data URL（screenshot 操作返回） */
   dataUrl?: string;
+  /** 是否为整页截图（screenshot 操作返回；供 --full 检测旧 daemon） */
+  fullPage?: boolean;
   /** eval 执行结果 */
   result?: unknown;
   /** 标签页列表（tab_list 命令返回） */
@@ -403,6 +407,8 @@ export interface ResponseData {
   };
   /** 网络请求列表（network requests 命令返回） */
   networkRequests?: NetworkRequestInfo[];
+  /** 尚未完成的网络请求数（network requests 返回，供 --wait-network-idle 使用） */
+  pendingRequests?: number;
   /** 网络路由规则数量（network route/unroute 命令返回） */
   routeCount?: number;
   /** 控制台消息列表（console 命令返回） */

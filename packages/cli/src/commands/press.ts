@@ -7,6 +7,7 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
+import { waitForPredicate } from "../wait-for.js";
 
 export interface PressOptions {
   json?: boolean;
@@ -19,7 +20,6 @@ export interface PressOptions {
   ensure?: () => Promise<void>;
 }
 
-const POLL_INTERVAL_MS = 100;
 const DEFAULT_WAIT_TIMEOUT_MS = 5000;
 
 /**
@@ -31,57 +31,6 @@ const DEFAULT_WAIT_TIMEOUT_MS = 5000;
  * cannot drift apart (#42 review).
  */
 const MAX_TIMER_MS = MAX_TIMEOUT_MS;
-
-/**
- * Poll a page predicate through the existing `eval` command.
- *
- * React-Select's Enter handler bails out when `focusedOption` is still unset,
- * which is the normal state immediately after filling a query into an async
- * combobox. No protocol change is needed: `eval` already runs with
- * awaitPromise enabled on the daemon side, so the expression may be async.
- */
-async function waitForPredicate(
-  expression: string,
-  timeoutMs: number,
-  tabId: PressOptions["tabId"],
-  send: (request: Request) => Promise<Response>,
-): Promise<void> {
-  // Wrap in an async IIFE so a promise expression is awaited rather than
-  // coerced to a truthy Promise object.
-  const script = `(async () => !!(await (${expression})))()`;
-  const deadline = Date.now() + timeoutMs;
-  const timeoutError = () => new Error(`Timed out after ${timeoutMs}ms waiting for: ${expression}`);
-
-  for (;;) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw timeoutError();
-
-    // The eval request has the daemon's own 30s budget, so awaiting it
-    // directly would let a hung page overrun --timeout. Race it against what
-    // is left of the wall-clock budget instead.
-    const request = send({ method: "eval", script, tabId });
-    // The losing promise must not surface as an unhandled rejection when the
-    // timeout wins; its result is irrelevant by then.
-    request.catch(() => {});
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const response = await Promise.race([
-      request,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(timeoutError()), remaining);
-      }),
-    ]).finally(() => clearTimeout(timer));
-
-    if (response.error) throw new Error(`--wait-for failed: ${response.error.message}`);
-    if (response.result?.result === true) {
-      // The predicate may have resolved at the very edge of the budget; do not
-      // send the key after the caller's wall-clock allowance has expired.
-      if (Date.now() >= deadline) throw timeoutError();
-      return;
-    }
-    if (Date.now() >= deadline) throw timeoutError();
-    await new Promise(resolve => setTimeout(resolve, Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - Date.now()))));
-  }
-}
 
 function parseKey(keyString: string): { key: string; modifiers: string[] } {
   const parts = keyString.split("+");
