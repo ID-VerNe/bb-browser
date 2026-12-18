@@ -199,6 +199,15 @@ export class TabState {
   }
 
   /**
+   * Drop in-flight bookkeeping when the CDP session that owned those requests
+   * is replaced (detach/reattach). Their loadingFinished events can only arrive
+   * on the dead session, so keeping them would count them as pending forever.
+   */
+  clearPendingNetworkRequests(): void {
+    this.pendingNetwork.clear();
+  }
+
+  /**
    * Number of network requests that have started but not finished yet.
    *
    * Long-lived stream transports (WebSocket / EventSource / Media) never emit

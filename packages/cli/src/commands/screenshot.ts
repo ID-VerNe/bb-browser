@@ -86,6 +86,15 @@ export async function screenshotCommand(
 
   const response: Response = await send(request);
 
+  if (options.full && response.result && response.result.fullPage !== true) {
+    // Old daemons ignore unknown request fields and would silently return a
+    // viewport-only capture for --full. Fail loudly and point at the restart.
+    throw new Error(
+      "Daemon does not support full-page screenshots (--full). " +
+      "Restart it after updating: bb-browser daemon stop",
+    );
+  }
+
   if (response.result && (response.result?.dataUrl || response.result?.path)) {
     const dataUrl = response.result.dataUrl as string | undefined;
 

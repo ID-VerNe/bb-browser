@@ -1073,6 +1073,7 @@ describe("dispatchRequest screenshot", () => {
 
       assert.equal(response.error, undefined);
       assert.equal(response.result?.dataUrl, "data:image/png;base64,Zm9v");
+      assert.equal(response.result?.fullPage, false);
       assert.ok(existsSync(path.join(home, "data", "browser", "screenshots")));
 
       const capture = cdp.commands.find((cmd) => cmd.method === "Page.captureScreenshot");
@@ -1099,6 +1100,7 @@ describe("dispatchRequest screenshot", () => {
       } satisfies Request);
 
       assert.equal(response.error, undefined);
+      assert.equal(response.result?.fullPage, true);
       const metrics = cdp.commands.find((cmd) => cmd.method === "Page.getLayoutMetrics");
       assert.ok(metrics, "full-page capture must read layout metrics");
       const capture = cdp.commands.find((cmd) => cmd.method === "Page.captureScreenshot");

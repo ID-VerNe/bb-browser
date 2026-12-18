@@ -170,6 +170,8 @@ Frame / 对话框：
 
 interface ParsedArgs {
   command: string | null;
+  /** Absolute index in process.argv of the token that became `command`. */
+  commandIndex?: number;
   args: string[];
   flags: {
     json: boolean;
@@ -217,7 +219,8 @@ function parseArgs(argv: string[]): ParsedArgs {
   };
 
   let skipNext = false;
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
     if (skipNext) {
       skipNext = false;
       continue;
@@ -347,6 +350,10 @@ function parseArgs(argv: string[]): ParsedArgs {
       }
     } else if (result.command === null) {
       result.command = normalizeCommand(arg);
+      // `args` is process.argv.slice(2); keep the real argv position so the
+      // daemon passthrough can slice after the actual command even when global
+      // flags precede it (`bb-browser --json daemon status`).
+      result.commandIndex = i + 2;
     } else {
       result.args.push(arg);
     }
@@ -636,7 +643,10 @@ async function main(): Promise<void> {
       }
 
       case "daemon": {
-        const action = resolveDaemonCli(process.argv.slice(3));
+        const argvAfterDaemon = parsed.commandIndex !== undefined
+          ? process.argv.slice(parsed.commandIndex + 1)
+          : process.argv.slice(3);
+        const action = resolveDaemonCli(argvAfterDaemon, parsed.args);
         if (action.kind === "status") {
           await statusCommand({ json: parsed.flags.json });
           break;
@@ -709,9 +719,9 @@ async function main(): Promise<void> {
           console.error("用法：bb-browser press <key> --tab <tabId>");
           process.exitCode = 1; return;
         }
-        // Only `press` accepts --timeout. Strict parse + range check (#42 /
-        // #31) must run before pressCommand(), which calls ensureDaemon() and
-        // may spawn Chrome on first use.
+        // `press` / `screenshot` accept --timeout. Strict parse + range check
+        // (#42 / #31) must run before the command can call ensureDaemon() and
+        // spawn Chrome on first use.
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
           : parseTimeoutMs(parsed.flags.timeoutRaw);

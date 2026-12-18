@@ -1415,6 +1415,7 @@ export async function dispatchRequest(
       writeFileSync(path.join(dataDir, filename), Buffer.from(result.data, "base64"));
       const data: Record<string, unknown> = {
         path: `pinix://browser/screenshots/${filename}`,
+        fullPage: Boolean(request.fullPage),
         tab: shortId,
       };
       if (request.includeBase64) {

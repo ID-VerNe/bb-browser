@@ -76,15 +76,32 @@ export interface NetworkIdleWaitOptions {
   pollMs?: number;
 }
 
-/** Fallback in-flight check for daemons that predate `pendingRequests`. */
+/**
+ * Fallback in-flight check for daemons that predate `pendingRequests`.
+ *
+ * CDP reuses a requestId across redirects and emits one request entry per hop,
+ * so the ring buffer can hold both an obsolete hop and the current one. Only
+ * the latest entry per requestId reflects the live state (same map semantics
+ * as TabState.networkByRequestId) — counting every entry would leave a stale
+ * hop without a status and make the idle wait time out forever.
+ */
 export function countInFlightRequests(requests: readonly NetworkRequestInfo[]): number {
-  return requests.filter((request) =>
-    request.status === undefined &&
-    !request.failed &&
-    request.type !== "WebSocket" &&
-    request.type !== "EventSource" &&
-    request.type !== "Media"
-  ).length;
+  const latest = new Map<string, NetworkRequestInfo>();
+  for (const request of requests) latest.set(request.requestId, request);
+
+  let count = 0;
+  for (const request of latest.values()) {
+    if (
+      request.status === undefined &&
+      !request.failed &&
+      request.type !== "WebSocket" &&
+      request.type !== "EventSource" &&
+      request.type !== "Media"
+    ) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 /**

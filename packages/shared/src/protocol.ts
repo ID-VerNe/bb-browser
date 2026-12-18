@@ -348,6 +348,8 @@ export interface ResponseData {
   path?: string;
   /** 截图 data URL（screenshot 操作返回） */
   dataUrl?: string;
+  /** 是否为整页截图（screenshot 操作返回；供 --full 检测旧 daemon） */
+  fullPage?: boolean;
   /** eval 执行结果 */
   result?: unknown;
   /** 标签页列表（tab_list 命令返回） */

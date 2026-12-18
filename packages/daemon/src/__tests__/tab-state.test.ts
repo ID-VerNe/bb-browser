@@ -194,6 +194,18 @@ describe("TabState", () => {
       assert.equal(tab.getPendingRequestCount(), 1);
     });
 
+    it("clears pending state on session replacement without dropping history", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+      addNetworkRequest(tab, { requestId: "r1" });
+      addNetworkRequest(tab, { requestId: "r2" });
+      assert.equal(tab.getPendingRequestCount(), 2);
+
+      tab.clearPendingNetworkRequests();
+      assert.equal(tab.getPendingRequestCount(), 0);
+      assert.equal(tab.getNetworkRequests().items.length, 2);
+    });
+
     it("clears pending state on clearNetwork and eviction", () => {
       const mgr = makeManager();
       const tab = makeTab(mgr);

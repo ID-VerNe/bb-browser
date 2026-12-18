@@ -6,12 +6,12 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
 import { screenshotCommand } from "../commands/screenshot.js";
-import { waitForNetworkIdle } from "../wait-for.js";
+import { countInFlightRequests, waitForNetworkIdle } from "../wait-for.js";
 
 const noEnsure = async () => {};
 
@@ -20,6 +20,7 @@ function screenshotResponse(): Response {
     result: {
       dataUrl: "data:image/png;base64,Zm9v",
       path: "pinix://browser/screenshots/test.png",
+      fullPage: true,
     },
   };
 }
@@ -124,6 +125,34 @@ describe("screenshot command", () => {
     assert.equal(requests[0].fullPage, undefined);
     assert.equal(requests[0].includeBase64, true);
     assert.equal(requests[1].fullPage, true);
+  });
+
+  it("fails loudly when --full reaches an old daemon that ignores fullPage", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      return {
+        result: {
+          dataUrl: "data:image/png;base64,Zm9v",
+          path: "pinix://browser/screenshots/old.png",
+        },
+      };
+    };
+
+    await withTempOutput(async (outputPath) => {
+      await assert.rejects(
+        screenshotCommand(outputPath, {
+          tabId: "ab12",
+          full: true,
+          json: true,
+          ensure: noEnsure,
+          send,
+        }),
+        /Daemon does not support full-page screenshots \(--full\)/,
+      );
+      assert.equal(existsSync(outputPath), false, "must not save a viewport-only image");
+    });
+    assert.equal(requests[0].fullPage, true);
   });
 
   it("rejects an invalid timeout before ensuring the daemon", async () => {
@@ -305,6 +334,43 @@ describe("screenshot command", () => {
       await clock.advance(500);
       assert.equal(done, true);
     });
+  });
+
+  it("dedupes legacy redirect entries by requestId, keeping the latest hop", () => {
+    const base = { url: "https://example.com/a", method: "GET", type: "XHR", timestamp: 1 };
+    const requests = [
+      // Previous redirect hop: responseReceived never fired for it, so the
+      // stale array entry still has no status.
+      { ...base, requestId: "r1" },
+      // Current hop for the same requestId already got its headers.
+      { ...base, requestId: "r1", status: 200 },
+      // A genuinely pending request.
+      { ...base, requestId: "r2" },
+    ];
+    assert.equal(countInFlightRequests(requests), 1);
+
+    // If the last hop for an id is still pending, it counts once (not twice).
+    assert.equal(
+      countInFlightRequests([
+        { ...base, requestId: "r1", status: 302 },
+        { ...base, requestId: "r1" },
+      ]),
+      1,
+    );
+  });
+
+  it("ignores legacy entries whose latest hop failed or is a long-lived stream", () => {
+    const base = { url: "https://example.com/a", method: "GET", type: "XHR", timestamp: 1 };
+    assert.equal(
+      countInFlightRequests([
+        { ...base, requestId: "r1" },
+        { ...base, requestId: "r1", failed: true },
+        { ...base, requestId: "ws", type: "WebSocket" },
+        { ...base, requestId: "es", type: "EventSource" },
+        { ...base, requestId: "m", type: "Media" },
+      ]),
+      0,
+    );
   });
 
   it("counts unresponded legacy requests as in-flight until they finish", async () => {

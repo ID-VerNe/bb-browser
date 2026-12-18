@@ -1,5 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { resolveDaemonCli } from "../commands/daemon.js";
 
 describe("resolveDaemonCli", () => {
@@ -39,5 +43,65 @@ describe("resolveDaemonCli", () => {
       resolveDaemonCli(["--host", "127.0.0.1"]),
       { kind: "run", args: ["--host", "127.0.0.1"] },
     );
+  });
+
+  it("still recognizes subcommands when global flags are present", () => {
+    // Positional list comes from the CLI parser, which already skipped the
+    // global flags and their values.
+    assert.deepEqual(resolveDaemonCli(["--json", "status"], ["status"]), { kind: "status" });
+    assert.deepEqual(
+      resolveDaemonCli(["--port", "19824", "status"], ["status"]),
+      { kind: "status" },
+    );
+    assert.deepEqual(resolveDaemonCli(["--json", "stop"], ["stop"]), { kind: "stop" });
+    assert.deepEqual(resolveDaemonCli(["--json", "run"], ["run"]), { kind: "run", args: [] });
+  });
+
+  it("strips CLI-only flags before forwarding daemon options", () => {
+    assert.deepEqual(
+      resolveDaemonCli(["--json", "--host", "127.0.0.1"], ["127.0.0.1"]),
+      { kind: "run", args: ["--host", "127.0.0.1"] },
+    );
+    assert.deepEqual(
+      resolveDaemonCli(["--json", "--jq", ".status", "run", "--cdp-port", "19222"], ["run", "19222"]),
+      { kind: "run", args: ["--cdp-port", "19222"] },
+    );
+    assert.deepEqual(
+      resolveDaemonCli(["--no-auto-update", "--foreground", "--port", "19977"], []),
+      { kind: "run", args: ["--port", "19977"] },
+    );
+  });
+});
+
+describe("daemon CLI integration", () => {
+  it("keeps status a read-only subcommand when global flags precede or follow it", (t) => {
+    const entry = path.resolve(import.meta.dirname, "../../dist/index.js");
+    if (!existsSync(entry)) {
+      t.skip("build the CLI to run this end-to-end daemon dispatch check");
+      return;
+    }
+    const home = mkdtempSync(path.join(tmpdir(), "bb-daemon-cli-test-"));
+    try {
+      const env = { ...process.env, BB_BROWSER_HOME: home, BB_BROWSER_NO_AUTO_UPDATE: "1" };
+      for (const argv of [
+        ["--no-auto-update", "--json", "daemon", "status"],
+        ["daemon", "--no-auto-update", "--json", "status"],
+      ]) {
+        const result = spawnSync(process.execPath, [entry, ...argv], {
+          encoding: "utf8",
+          timeout: 30000,
+          env,
+        });
+        assert.equal(result.status, 0, `${argv.join(" ")} failed:\n${result.stderr}`);
+        assert.equal(
+          JSON.parse(result.stdout.trim()).running,
+          false,
+          `${argv.join(" ")} should run daemon status, not launch a foreground daemon`,
+        );
+        assert.equal(existsSync(path.join(home, "daemon.json")), false);
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

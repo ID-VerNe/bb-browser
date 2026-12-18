@@ -896,6 +896,9 @@ export class CdpConnection {
           // one — CDP domains (Network, Runtime, etc.) must be re-enabled.
           const existingTab = this.tabManager.getTab(targetId);
           if (existingTab) {
+            // A new session replaces the old one; requests still marked
+            // in-flight from it will never emit loadingFinished here.
+            existingTab.clearPendingNetworkRequests();
             this.sessionCommand(targetId, "Page.enable").catch(() => {});
             this.sessionCommand(targetId, "Runtime.enable").catch(() => {});
             this.sessionCommand(targetId, "Network.enable").catch(() => {});
@@ -1300,11 +1303,17 @@ export class CdpConnection {
       "Target.attachToTarget",
       { targetId, flatten: true },
     );
+    const hadTab = this.tabManager.getTab(targetId) !== undefined;
     this.sessions.set(targetId, result.sessionId);
     this.attachedTargets.set(result.sessionId, targetId);
 
     // Register in tab state manager
-    this.tabManager.addTab(targetId);
+    const tab = this.tabManager.addTab(targetId);
+    if (hadTab) {
+      // Re-attaching after a same-tab navigation detach: old-session requests
+      // can no longer finish on this session.
+      tab.clearPendingNetworkRequests();
+    }
 
     // Enable domains
     await this.sessionCommand(targetId, "Page.enable").catch(() => {});
