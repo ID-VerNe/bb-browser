@@ -349,6 +349,13 @@ export class CdpConnection {
   private sessions = new Map<string, string>();
   /** sessionId -> targetId */
   private attachedTargets = new Map<string, string>();
+  /**
+   * targetId -> in-flight attach+enable. `sessions` is populated as soon as the
+   * attach response (or Target.attachedToTarget event) arrives, before the
+   * domains are enabled; concurrent callers must await this promise instead of
+   * treating an existing session as ready (#150).
+   */
+  private attaching = new Map<string, Promise<string>>();
 
   readonly host: string;
   readonly port: number;
@@ -565,6 +572,7 @@ export class CdpConnection {
     // connection's bookkeeping.
     this.sessions.clear();
     this.attachedTargets.clear();
+    this.attaching.clear();
     this.currentTargetId = undefined;
 
     try {
@@ -1293,12 +1301,28 @@ export class CdpConnection {
 
   /** Attach to a target and enable required CDP domains. */
   async attachAndEnable(targetId: string): Promise<string> {
+    // A concurrent caller (e.g. Target.targetCreated auto-attach racing with
+    // open's explicit ensurePageTarget) may already be enabling domains. Wait
+    // for it: returning while Network.enable is still in flight lets the
+    // caller navigate before requests are observable (#150).
+    const inflight = this.attaching.get(targetId);
+    if (inflight) return inflight;
     if (this.sessions.has(targetId)) {
       // Already attached — register tab state if not present
       this.tabManager.addTab(targetId);
       return this.sessions.get(targetId)!;
     }
 
+    const pending = this.attachAndEnableNow(targetId).finally(() => {
+      if (this.attaching.get(targetId) === pending) {
+        this.attaching.delete(targetId);
+      }
+    });
+    this.attaching.set(targetId, pending);
+    return pending;
+  }
+
+  private async attachAndEnableNow(targetId: string): Promise<string> {
     const result = await this.browserCommand<{ sessionId: string }>(
       "Target.attachToTarget",
       { targetId, flatten: true },

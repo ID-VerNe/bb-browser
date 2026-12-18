@@ -1296,12 +1296,20 @@ export async function dispatchRequest(
       }
       const seq = tab.recordAction({ action: 'open', url: request.url });
       if (tabRef === undefined) {
-        // No specific tab requested — open in new tab
+        // No specific tab requested — open in new tab.
+        //
+        // Create the tab blank first, attach and enable Network (and the other
+        // domains) via ensurePageTarget(), and only then navigate. Passing the
+        // URL to Target.createTarget starts the load before Network.enable is
+        // sent, so every initial-load request (document, inline fetch/XHR)
+        // happens before the daemon is listening and is lost from `network` /
+        // `pendingRequests` (#150).
         const created = await cdp.browserCommand<{ targetId: string }>(
           "Target.createTarget",
-          { url: request.url, background: true },
+          { url: "about:blank", background: true },
         );
         const newTarget = await cdp.ensurePageTarget(created.targetId);
+        await cdp.pageCommand(newTarget.id, "Page.navigate", { url: request.url });
         const newTab = cdp.tabManager.getTab(newTarget.id);
         return ok({
           url: request.url,

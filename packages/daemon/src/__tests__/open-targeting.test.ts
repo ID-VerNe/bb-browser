@@ -144,7 +144,17 @@ describe("dispatchRequest open tab targeting", () => {
     assert.deepEqual(fake.browserCommands, [
       {
         method: "Target.createTarget",
-        params: { url: "https://new.example", background: true },
+        params: { url: "about:blank", background: true },
+      },
+    ]);
+    // #150: the requested URL must be navigated only after ensurePageTarget
+    // has attached and enabled the domains, never inside Target.createTarget.
+    assert.deepEqual(fake.ensureCalls, [undefined, fake.createdTargetId]);
+    assert.deepEqual(fake.pageCommands, [
+      {
+        targetId: fake.createdTargetId,
+        method: "Page.navigate",
+        params: { url: "https://new.example" },
       },
     ]);
 
