@@ -1,0 +1,367 @@
+/**
+ * Concurrent flat-session CDP commands share one socket dispatcher (#155).
+ *
+ * `sendSessionCommand()` used to attach a `message` listener per in-flight
+ * command and JSON.parse every frame once per waiter. With more than 10
+ * concurrent commands Node emitted MaxListenersExceededWarning and a missed
+ * cleanup leaked a listener. The connection now parses each frame once in its
+ * single `message` listener and routes by id/sessionId/socket.
+ *
+ * Drives a local fake browser over real sockets.
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { CdpConnection } from "../cdp-connection.js";
+import { TabStateManager } from "../tab-state.js";
+
+const { WebSocketServer } = createRequire(import.meta.url)("ws") as any;
+
+const TARGET_ID = "target-concurrent";
+// Below the Linux ephemeral range 32768–60999; see cdp-session-disconnect.
+// Band registered in port-range-guard.test.ts PORT_BANDS.
+const PORT = 19000 + (process.pid % 100);
+
+interface FakeCdp {
+  port: number;
+  attachCount: number;
+  /** Every command message received, in arrival order. */
+  received: any[];
+  /** Messages whose method was in `holdMethods` and await a manual reply. */
+  held: any[];
+  holdMethods: Set<string>;
+  /** Push an unsolicited CDP message to the connected client(s). */
+  emit(message: Record<string, unknown>): void;
+  close(): Promise<void>;
+}
+
+async function startFakeCdp(port: number): Promise<FakeCdp> {
+  const sockets = new Set<any>();
+  const held: any[] = [];
+  const received: any[] = [];
+  const holdMethods = new Set<string>();
+
+  const state: FakeCdp = {
+    port,
+    attachCount: 0,
+    received,
+    held,
+    holdMethods,
+    emit(message: Record<string, unknown>) {
+      for (const socket of sockets) socket.send(JSON.stringify(message));
+    },
+    async close() {
+      for (const socket of sockets) socket.terminate();
+      sockets.clear();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    },
+  };
+
+  const httpServer = createServer((req, res) => {
+    if (req.url === "/json/version") {
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      res.end(
+        JSON.stringify({
+          Browser: "FakeChrome/0.0",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const wss = new WebSocketServer({ server: httpServer });
+
+  wss.on("connection", (socket: any) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    socket.on("message", (raw: any) => {
+      const message = JSON.parse(String(raw));
+      received.push(message);
+      if (holdMethods.has(message.method)) {
+        held.push(message);
+        return;
+      }
+      const reply = (result: Record<string, unknown>): void => {
+        socket.send(JSON.stringify({ id: message.id, sessionId: message.sessionId, result }));
+      };
+      switch (message.method) {
+        case "Target.getTargets":
+          // No pre-existing targets: the test attaches explicitly below.
+          reply({ targetInfos: [] });
+          break;
+        case "Target.attachToTarget": {
+          state.attachCount += 1;
+          const sessionId = `session-${message.params?.targetId ?? TARGET_ID}-${state.attachCount}`;
+          socket.send(
+            JSON.stringify({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId,
+                targetInfo: {
+                  targetId: message.params?.targetId ?? TARGET_ID,
+                  type: "page",
+                  title: "",
+                  url: "about:blank",
+                },
+                waitingForDebugger: false,
+              },
+            }),
+          );
+          reply({ sessionId });
+          break;
+        }
+        default:
+          reply({});
+          break;
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    httpServer.on("error", reject);
+    httpServer.listen(port, "127.0.0.1", () => resolve());
+  });
+  return state;
+}
+
+async function until(predicate: () => boolean, label: string, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+/** Fail the test instead of hanging if a promise never settles. */
+function bounded<T>(promise: Promise<T>, label: string, timeoutMs = 1500): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), timeoutMs);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function makeConnection(port: number, commandTimeoutMs?: number): CdpConnection {
+  return new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+    autoReconnect: false,
+    reconnectDelaysMs: [10000],
+    ...(commandTimeoutMs !== undefined ? { commandTimeoutMs } : {}),
+  });
+}
+
+function clientSocket(cdp: CdpConnection): any {
+  return (cdp as any).socket;
+}
+
+describe("CdpConnection session-command dispatcher", () => {
+  it("resolves 25 concurrent session commands without adding listeners or warnings", async () => {
+    const fake = await startFakeCdp(PORT);
+    const cdp = makeConnection(PORT);
+    const warnings: string[] = [];
+    const onWarning = (warning: { name?: string }): void => {
+      warnings.push(warning.name ?? "");
+    };
+    process.on("warning", onWarning);
+    try {
+      await cdp.connect();
+      const socket = clientSocket(cdp);
+      await cdp.attachAndEnable(TARGET_ID);
+      const baseline = socket.listenerCount("message");
+      assert.equal(baseline, 1, "one shared message listener on the socket");
+      fake.holdMethods.add("Runtime.evaluate");
+
+      const pending = Array.from({ length: 25 }, (_, index) =>
+        cdp.sessionCommand<{ type: string; value: number }>(TARGET_ID, "Runtime.evaluate", {
+          expression: String(index),
+        }),
+      );
+      await until(() => fake.held.length === 25, "all 25 commands to arrive");
+      assert.equal(cdp.inFlightSessionCommands, 25);
+      assert.equal(
+        socket.listenerCount("message"),
+        baseline,
+        "in-flight commands must not add socket listeners",
+      );
+
+      // Reply in reverse order so misrouted ids/sessions show up.
+      for (let i = fake.held.length - 1; i >= 0; i -= 1) {
+        const message = fake.held[i];
+        const value = Number(message.params.expression) * 10;
+        fake.emit({
+          id: message.id,
+          sessionId: message.sessionId,
+          result: { type: "number", value },
+        });
+      }
+
+      const results = await bounded(
+        Promise.all(pending),
+        "all 25 concurrent session commands",
+      );
+      results.forEach((result, index) => {
+        assert.deepEqual(result, { type: "number", value: index * 10 });
+      });
+      assert.equal(cdp.inFlightSessionCommands, 0);
+
+      // Let process.emitWarning deliver anything queued during the burst.
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(
+        warnings.includes("MaxListenersExceededWarning"),
+        false,
+        `unexpected warnings: ${warnings.join(", ")}`,
+      );
+      assert.equal(socket.listenerCount("message"), baseline);
+    } finally {
+      process.off("warning", onWarning);
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("rejects with '<method>: <error message>' on error replies, including unknown-session replies without sessionId", async () => {
+    const fake = await startFakeCdp(PORT + 1);
+    const cdp = makeConnection(PORT + 1);
+    try {
+      await cdp.connect();
+      await cdp.attachAndEnable(TARGET_ID);
+      fake.holdMethods.add("Runtime.evaluate");
+
+      const failed = cdp
+        .sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1" })
+        .then(() => "resolved", (error: Error) => error.message);
+      await until(() => fake.held.length === 1, "the first command to arrive");
+      const first = fake.held[0];
+      fake.emit({
+        id: first.id,
+        sessionId: first.sessionId,
+        error: { code: -32000, message: "boom" },
+      });
+      assert.equal(await bounded(failed, "error reply rejection"), "Runtime.evaluate: boom");
+      assert.equal(cdp.inFlightSessionCommands, 0);
+
+      // Chrome omits sessionId on error replies for an unknown session
+      // (e.g. after Target.detachedFromTarget); the id still routes it.
+      const unknown = cdp
+        .sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "2" })
+        .then(() => "resolved", (error: Error) => error.message);
+      await until(() => fake.held.length === 2, "the second command to arrive");
+      const second = fake.held[1];
+      fake.emit({
+        id: second.id,
+        error: { code: -32001, message: "Session with given id not found." },
+      });
+      assert.equal(
+        await bounded(unknown, "unknown-session reply rejection"),
+        "Runtime.evaluate: Session with given id not found.",
+      );
+      assert.equal(cdp.inFlightSessionCommands, 0);
+      assert.equal(clientSocket(cdp).listenerCount("message"), 1);
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("ignores a response with a mismatched sessionId and settles on the matching reply", async () => {
+    const fake = await startFakeCdp(PORT + 2);
+    const cdp = makeConnection(PORT + 2);
+    try {
+      await cdp.connect();
+      await cdp.attachAndEnable(TARGET_ID);
+      fake.holdMethods.add("Runtime.evaluate");
+
+      let settled = false;
+      const outcome = cdp
+        .sessionCommand<{ type: string; value: number }>(TARGET_ID, "Runtime.evaluate", {
+          expression: "7",
+        })
+        .then(
+          (value) => {
+            settled = true;
+            return { ok: true as const, value };
+          },
+          (error: Error) => {
+            settled = true;
+            return { ok: false as const, error: error.message };
+          },
+        );
+      await until(() => fake.held.length === 1, "the command to arrive");
+      const message = fake.held[0];
+
+      fake.emit({
+        id: message.id,
+        sessionId: "some-other-session",
+        result: { type: "number", value: 999 },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(settled, false, "a mismatched sessionId must not settle the waiter");
+      assert.equal(cdp.inFlightSessionCommands, 1);
+
+      fake.emit({
+        id: message.id,
+        sessionId: message.sessionId,
+        result: { type: "number", value: 7 },
+      });
+      assert.deepEqual(await bounded(outcome, "matching session reply"), {
+        ok: true,
+        value: { type: "number", value: 7 },
+      });
+      assert.equal(cdp.inFlightSessionCommands, 0);
+      assert.equal(clientSocket(cdp).listenerCount("message"), 1);
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("rejects on timeout, cleans up the waiter, and ignores a late reply", async () => {
+    const port = PORT + 3;
+    const fake = await startFakeCdp(port);
+    const cdp = makeConnection(port, 100);
+    try {
+      await cdp.connect();
+      const socket = clientSocket(cdp);
+      await cdp.attachAndEnable(TARGET_ID);
+      fake.holdMethods.add("Runtime.evaluate");
+
+      const outcome = cdp
+        .sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1" })
+        .then(() => "resolved", (error: Error) => error.message);
+      const started = Date.now();
+      const message = await bounded(outcome, "timeout rejection", 1000);
+      assert.equal(message, "Runtime.evaluate: timed out after 100ms");
+      assert.ok(Date.now() - started < 1000, "timeout must honor the configured budget");
+      assert.equal(cdp.inFlightSessionCommands, 0);
+      assert.equal(socket.listenerCount("message"), 1);
+
+      // A reply after the timeout must not throw or resurrect the entry.
+      const held = fake.held[0];
+      fake.emit({
+        id: held.id,
+        sessionId: held.sessionId,
+        result: { type: "number", value: 1 },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(cdp.inFlightSessionCommands, 0);
+      assert.equal(socket.listenerCount("message"), 1);
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+});

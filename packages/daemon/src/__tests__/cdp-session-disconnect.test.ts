@@ -165,7 +165,7 @@ function makeConnection(port: number): CdpConnection {
 }
 
 describe("CdpConnection session-command teardown", () => {
-  it("rejects an in-flight session command and removes its listener when the socket closes", async () => {
+  it("rejects an in-flight session command when the socket closes without adding a listener", async () => {
     const port = PORT;
     const fake = await startFakeCdp(port);
     const cdp = makeConnection(port);
@@ -173,27 +173,28 @@ describe("CdpConnection session-command teardown", () => {
       await cdp.connect();
       const socket = clientSocket(cdp);
       const baseline = socket.listenerCount("message");
+      assert.equal(baseline, 1, "one shared message listener on the socket");
       fake.holdMethods.add("Runtime.evaluate");
 
       const outcome = cdp
         .sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1+1" })
         .then(() => "resolved", (error: Error) => String(error.message));
       await until(
-        () => socket.listenerCount("message") === baseline + 1,
-        "the command listener to be attached",
+        () => cdp.inFlightSessionCommands === 1,
+        "the session command to be registered",
       );
-      assert.equal(cdp.inFlightSessionCommands, 1);
+      assert.equal(
+        socket.listenerCount("message"),
+        baseline,
+        "a session command must not add a socket listener",
+      );
 
       fake.killSockets();
       const started = Date.now();
       const message = await bounded(outcome, "session command rejection");
       assert.match(message, /closed/i, `unexpected outcome: ${message}`);
       assert.ok(Date.now() - started < 1000, "the promise must settle immediately on close");
-      assert.equal(
-        socket.listenerCount("message"),
-        baseline,
-        "the per-command listener must not survive the close",
-      );
+      assert.equal(socket.listenerCount("message"), baseline);
       assert.equal(cdp.inFlightSessionCommands, 0, "no session command may remain registered");
     } finally {
       cdp.disconnect();
@@ -215,9 +216,10 @@ describe("CdpConnection session-command teardown", () => {
         .sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1+1" })
         .then(() => "resolved", (error: Error) => String(error.message));
       await until(
-        () => socket.listenerCount("message") === baseline + 1,
-        "the command listener to be attached",
+        () => cdp.inFlightSessionCommands === 1,
+        "the session command to be registered",
       );
+      assert.equal(socket.listenerCount("message"), baseline);
 
       cdp.disconnect();
       const message = await bounded(outcome, "session command rejection on disconnect");
@@ -274,7 +276,7 @@ describe("CdpConnection session-command teardown", () => {
         "normal session command",
       );
       assert.deepEqual(result, { type: "number", value: 2 });
-      assert.equal(socket.listenerCount("message"), baseline, "reply must remove the listener");
+      assert.equal(socket.listenerCount("message"), baseline, "single shared listener remains");
       assert.equal(cdp.inFlightSessionCommands, 0);
       assert.equal(cdp.inFlightCommands, 0);
       assert.equal(cdp.connected, true);
@@ -299,10 +301,10 @@ describe("CdpConnection session-command teardown", () => {
         .sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1+1" })
         .then(() => "resolved", (error: Error) => String(error.message));
       await until(
-        () => socket.listenerCount("message") === baseline + 1,
-        "the command listener to be attached",
+        () => cdp.inFlightSessionCommands === 1,
+        "the session command to be registered",
       );
-      assert.equal(cdp.inFlightSessionCommands, 1);
+      assert.equal(socket.listenerCount("message"), baseline);
 
       const started = Date.now();
       fake.emit({ method: "Target.targetDestroyed", params: { targetId: TARGET_ID } });
@@ -342,15 +344,16 @@ describe("CdpConnection session-command teardown", () => {
           expression: "2+2",
         });
       await until(
-        () => socket.listenerCount("message") === baseline + 2,
-        "both command listeners to be attached",
+        () => cdp.inFlightSessionCommands === 2,
+        "both session commands to be registered",
       );
+      assert.equal(socket.listenerCount("message"), baseline);
       assert.equal(cdp.inFlightSessionCommands, 2);
 
       fake.emit({ method: "Target.detachedFromTarget", params: { sessionId: sessionA, targetId: TARGET_ID } });
       const messageA = await bounded(outcomeA, "detached session rejection");
       assert.match(messageA, /Runtime\.evaluate: Session closed/);
-      assert.equal(socket.listenerCount("message"), baseline + 1);
+      assert.equal(socket.listenerCount("message"), baseline);
       assert.equal(cdp.inFlightSessionCommands, 1);
 
       // The other session's pending command still resolves when its reply arrives.

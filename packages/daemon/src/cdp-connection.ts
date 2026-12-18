@@ -30,8 +30,9 @@ interface PendingSessionCommand {
   socket: WebSocket;
   sessionId: string;
   method: string;
+  resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
-  /** Remove the listener, cancel the timer, drop the registry entry. */
+  /** Cancel the timeout timer and drop the registry entry. */
   cleanup: () => void;
 }
 
@@ -338,6 +339,11 @@ export interface CdpConnectionOptions {
    * handshake fail without waiting five real seconds.
    */
   connectAttemptTimeoutMs?: number;
+  /**
+   * Reply budget for one flat-session command. Defaults to COMMAND_TIMEOUT;
+   * injectable so tests can exercise the timeout without waiting 30s.
+   */
+  commandTimeoutMs?: number;
 }
 
 export class CdpConnection {
@@ -399,6 +405,8 @@ export class CdpConnection {
 
   /** Bound on one transport step; see CONNECT_ATTEMPT_TIMEOUT_MS. */
   private readonly connectAttemptTimeoutMs: number;
+  /** Reply budget for one flat-session command. */
+  private readonly commandTimeoutMs: number;
 
   constructor(
     host: string,
@@ -414,6 +422,7 @@ export class CdpConnection {
     this.autoReconnect = options.autoReconnect ?? true;
     this.reconnectDelays = options.reconnectDelaysMs ?? CDP_RECONNECT_DELAYS_MS;
     this.connectAttemptTimeoutMs = options.connectAttemptTimeoutMs ?? CONNECT_ATTEMPT_TIMEOUT_MS;
+    this.commandTimeoutMs = options.commandTimeoutMs ?? COMMAND_TIMEOUT;
   }
 
   get connected(): boolean {
@@ -483,9 +492,8 @@ export class CdpConnection {
   }
 
   /**
-   * Session commands whose response has not arrived (and whose per-command
-   * message listener is still attached). Diagnostics only; must be zero after
-   * a response, a timeout, a socket close, or an explicit disconnect.
+   * Session commands whose response has not arrived. Diagnostics only; must be
+   * zero after a response, a timeout, a socket close, or an explicit disconnect.
    */
   get inFlightSessionCommands(): number {
     return this.sessionPending.size;
@@ -584,8 +592,8 @@ export class CdpConnection {
 
   /**
    * Settle every session command sent on `socket` (all of them when no socket
-   * is given). Each entry's cleanup removes its own message listener and timer,
-   * so a dead socket never accumulates listeners across reconnects.
+   * is given). Each entry's cleanup cancels its timer and drops its registry
+   * entry, so a dead socket never accumulates waiters across reconnects.
    */
   private rejectSessionCommands(socket?: WebSocket): void {
     const entries = [...this.sessionPending.values()].filter(
@@ -768,6 +776,9 @@ export class CdpConnection {
       if (this.socket === ws) {
         this.teardownSocket();
       } else {
+        // Stale attempt: teardownSocket() must not touch the newer connection,
+        // but session waiters bound to this dead socket still need settling.
+        this.rejectSessionCommands(ws);
         try {
           ws.close();
         } catch {}
@@ -887,23 +898,22 @@ export class CdpConnection {
   // ---------------------------------------------------------------------------
 
   private setupListeners(ws: WebSocket): void {
+    // The only `message` listener on the socket: parses each frame once and
+    // routes it to a browser-level waiter, a flat-session waiter, or an event
+    // handler. Per-command listeners on the shared socket hit Node's
+    // MaxListenersExceededWarning and re-parsed every frame per command (#155).
     ws.on("message", (raw) => {
-      const message = JSON.parse(raw.toString()) as JsonObject;
+      let message: JsonObject;
+      try {
+        message = JSON.parse(raw.toString()) as JsonObject;
+      } catch {
+        return;
+      }
+      if (!message || typeof message !== "object") return;
 
-      // Response to a browser-level command
+      // Response to a browser-level or session-level command
       if (typeof message.id === "number") {
-        const p = this.pending.get(message.id);
-        if (!p) return;
-        this.pending.delete(message.id);
-        if (message.error) {
-          p.reject(
-            new Error(
-              `${p.method}: ${(message.error as JsonObject).message ?? "Unknown CDP error"}`,
-            ),
-          );
-        } else {
-          p.resolve(message.result);
-        }
+        this.handleCommandResponse(ws, message);
         return;
       }
 
@@ -1023,8 +1033,12 @@ export class CdpConnection {
       // A socket that has already been replaced (reconnect raced the close) must
       // not tear down the newer connection's state or schedule another retry.
       // teardownSocket() nulls this.socket before closing, so the close it causes
-      // also lands here and is ignored.
-      if (ws !== this.socket) return;
+      // also lands here and is ignored. Waiters bound to the dead socket can
+      // never be answered, so settle them before returning.
+      if (ws !== this.socket) {
+        this.rejectSessionCommands(ws);
+        return;
+      }
 
       this.lastError = "CDP WebSocket closed unexpectedly";
       this.teardownSocket();
@@ -1042,6 +1056,50 @@ export class CdpConnection {
     });
 
     ws.on("error", () => {});
+  }
+
+  /**
+   * Route one CDP response frame (numeric `id`) to its waiter.
+   *
+   * Browser-level commands live in `pending`; flat-session commands live in
+   * `sessionPending`. Session waiters are bound to the socket that sent the
+   * command, and only accept a reply whose `sessionId` is absent or matches.
+   * Chrome omits `sessionId` on error replies for an unknown session (e.g.
+   * after Target.detachedFromTarget); ids are unique per connection, so such
+   * an error still belongs to that command.
+   */
+  private handleCommandResponse(ws: WebSocket, message: JsonObject): void {
+    const id = message.id as number;
+    const p = this.pending.get(id);
+    if (p) {
+      this.pending.delete(id);
+      if (message.error) {
+        p.reject(
+          new Error(
+            `${p.method}: ${(message.error as JsonObject).message ?? "Unknown CDP error"}`,
+          ),
+        );
+      } else {
+        p.resolve(message.result);
+      }
+      return;
+    }
+
+    const entry = this.sessionPending.get(id);
+    if (!entry) return;
+    if (entry.socket !== ws) return;
+    if (message.sessionId !== undefined && message.sessionId !== entry.sessionId) return;
+
+    entry.cleanup();
+    if (message.error) {
+      entry.reject(
+        new Error(
+          `${entry.method}: ${(message.error as JsonObject).message ?? "Unknown CDP error"}`,
+        ),
+      );
+    } else {
+      entry.resolve(message.result);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1639,44 +1697,28 @@ export class CdpConnection {
     return new Promise<T>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = () => {
-        socket.off("message", check);
         if (timer) clearTimeout(timer);
         timer = undefined;
         this.sessionPending.delete(id);
       };
-      const check = (raw: WebSocket.RawData) => {
-        let msg: JsonObject;
-        try {
-          msg = JSON.parse(raw.toString()) as JsonObject;
-        } catch {
-          return;
-        }
-        if (msg.id !== id) return;
-        // Chrome omits sessionId on error replies for an unknown session
-        // (e.g. after Target.detachedFromTarget). Ids are unique per
-        // connection, so such an error still belongs to this command.
-        if (msg.sessionId !== undefined && msg.sessionId !== sessionId) return;
-        cleanup();
-        if (msg.error) {
-          reject(
-            new Error(
-              `${method}: ${(msg.error as JsonObject).message ?? "Unknown CDP error"}`,
-            ),
-          );
-        } else {
-          resolve(msg.result as T);
-        }
-      };
 
-      this.sessionPending.set(id, { socket, sessionId, method, reject, cleanup });
-      socket.on("message", check);
+      // The connection's single `message` listener routes the reply here by
+      // id (and sessionId/socket); no per-command socket listener is attached.
+      this.sessionPending.set(id, {
+        socket,
+        sessionId,
+        method,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        cleanup,
+      });
       // An abnormal socket that never emits close still gets a bounded wait.
       // The timer is cleared on every other settling path and unref'd so a
       // daemon shutdown is not held open by a command budget.
       timer = setTimeout(() => {
         cleanup();
-        reject(new Error(`${method}: timed out after ${COMMAND_TIMEOUT}ms`));
-      }, COMMAND_TIMEOUT);
+        reject(new Error(`${method}: timed out after ${this.commandTimeoutMs}ms`));
+      }, this.commandTimeoutMs);
       timer.unref?.();
 
       try {
