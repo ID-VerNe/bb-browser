@@ -20,6 +20,25 @@ import { isPortConflict, selectDaemonPort, type PortSelection } from "./port-sel
 
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
+/**
+ * Maximum accepted request body for `POST /command` (1 MiB). Bounds how much a
+ * single request can make the daemon buffer; raise this (or make it
+ * configurable) if a command legitimately needs to send larger payloads.
+ */
+export const MAX_COMMAND_BODY_BYTES = 1 * 1024 * 1024;
+
+/** Rejection for a request body that crossed MAX_COMMAND_BODY_BYTES mid-stream. */
+class BodyTooLargeError extends Error {
+  constructor(limit: number) {
+    super(`Request body too large (limit ${limit} bytes)`);
+    this.name = "BodyTooLargeError";
+  }
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /** True when the Origin header points at the local machine. */
 /**
  * Only a page served from the daemon's own host may talk to it from a browser.
@@ -212,10 +231,41 @@ export class HttpServer {
   // ---------------------------------------------------------------------------
 
   private async handleCommand(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    try {
-      const body = await this.readBody(req);
-      const request = JSON.parse(body) as Request;
+    // Reject an oversized declared body before reading a single byte.
+    if (this.declaredContentLength(req) > MAX_COMMAND_BODY_BYTES) {
+      this.rejectBodyTooLarge(req, res);
+      return;
+    }
 
+    let body: string;
+    try {
+      body = await this.readBody(req);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        this.rejectBodyTooLarge(req, res);
+        return;
+      }
+      this.sendJson(res, 400, {
+        error: {
+          message: error instanceof Error ? error.message : "Invalid request",
+        },
+      });
+      return;
+    }
+
+    let request: unknown;
+    try {
+      request = JSON.parse(body);
+    } catch {
+      this.sendJson(res, 400, { error: { message: "Invalid JSON" } });
+      return;
+    }
+    if (!isJsonObject(request)) {
+      this.sendJson(res, 400, { error: { message: "Request body must be a JSON object" } });
+      return;
+    }
+
+    try {
       // Wait for CDP to be ready (two-phase startup). A reconnect only gets a
       // short grace window — see CdpConnection.waitForCommandWindow.
       if (!this.cdp.connected) {
@@ -238,7 +288,7 @@ export class HttpServer {
         setTimeout(() => reject(new Error("Command timeout")), COMMAND_TIMEOUT),
       );
       const response = await Promise.race([
-        dispatchRequest(this.cdp, request, { source: "cli" }),
+        dispatchRequest(this.cdp, request as unknown as Request, { source: "cli" }),
         timeout,
       ]);
       this.sendJson(res, 200, response);
@@ -307,16 +357,72 @@ export class HttpServer {
   // Utility
   // ---------------------------------------------------------------------------
 
+  /** Declared Content-Length in bytes, or 0 when absent/unparseable. */
+  private declaredContentLength(req: IncomingMessage): number {
+    const raw = req.headers["content-length"];
+    if (typeof raw !== "string") return 0;
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return 0;
+    return Number(trimmed);
+  }
+
+  private rejectBodyTooLarge(req: IncomingMessage, res: ServerResponse): void {
+    if (res.headersSent || res.writableEnded) return;
+    const body = JSON.stringify({
+      error: { message: `Request body too large (limit ${MAX_COMMAND_BODY_BYTES} bytes)` },
+    });
+    res.writeHead(413, {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(body),
+      Connection: "close",
+    });
+    res.end(body);
+    // Discard the rest without buffering it. Draining avoids resetting a client
+    // that is still writing before it reads the 413; Connection: close lets
+    // Node tear the socket down once the response is flushed.
+    req.resume();
+  }
+
   private readBody(req: IncomingMessage): Promise<string> {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
-      req.on("error", reject);
+      let total = 0;
+      let settled = false;
+
+      const onData = (chunk: Buffer) => {
+        if (settled) return;
+        total += chunk.length;
+        if (total > MAX_COMMAND_BODY_BYTES) {
+          settled = true;
+          chunks.length = 0;
+          req.off("data", onData);
+          req.off("end", onEnd);
+          reject(new BodyTooLargeError(MAX_COMMAND_BODY_BYTES));
+          return;
+        }
+        chunks.push(chunk);
+      };
+      const onEnd = () => {
+        if (settled) return;
+        settled = true;
+        resolve(Buffer.concat(chunks).toString("utf-8"));
+      };
+      // Kept attached after settling so a late socket error never becomes an
+      // unhandled 'error' event.
+      const onError = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      };
+
+      req.on("data", onData);
+      req.on("end", onEnd);
+      req.on("error", onError);
     });
   }
 
   private sendJson(res: ServerResponse, status: number, data: unknown): void {
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
     const body = JSON.stringify(data);
     res.writeHead(status, {
       "Content-Type": "application/json",
