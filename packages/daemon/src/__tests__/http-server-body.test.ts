@@ -111,10 +111,12 @@ function getStatus(port: number): Promise<HttpResult> {
 }
 
 /**
- * Sends headers declaring an oversized Content-Length but no body, so the
- * rejection must come from the header precheck before any body is read.
+ * Sends a real oversized body with Content-Length, exercising the header
+ * precheck path. The body is fully sent (4 MiB) so a regression that closes
+ * the socket before draining shows up as ECONNRESET instead of 413.
  */
-function postDeclaredOversized(port: number, declaredLength: number): Promise<HttpResult> {
+function postDeclaredOversized(port: number): Promise<HttpResult> {
+  const body = Buffer.alloc(4 * 1024 * 1024, 0x78);
   return new Promise((resolve, reject) => {
     const req = request(
       {
@@ -124,29 +126,25 @@ function postDeclaredOversized(port: number, declaredLength: number): Promise<Ht
         path: "/command",
         headers: {
           "Content-Type": "application/json",
-          "Content-Length": String(declaredLength),
+          "Content-Length": String(body.length),
         },
       },
       (res) => {
-        readResponse(res).then((result) => {
-          req.destroy();
-          resolve(result);
-        }, reject);
+        readResponse(res).then(resolve, reject);
       },
     );
     req.on("error", reject);
-    req.flushHeaders();
+    req.end(body);
   });
 }
 
 /**
- * Streams more than the cap with chunked transfer encoding (no Content-Length),
- * bypassing the header precheck so the streaming accumulation limit must stop
- * it. Any client-side reset after the response is delivered is ignored.
+ * Streams 4 MiB with chunked transfer encoding (no Content-Length), bypassing
+ * the header precheck so the streaming accumulation limit must stop buffering
+ * while still draining enough to deliver the 413.
  */
 function postChunkedOversized(port: number): Promise<HttpResult> {
   return new Promise((resolve, reject) => {
-    let gotResponse = false;
     const req = request(
       {
         host: "127.0.0.1",
@@ -156,22 +154,25 @@ function postChunkedOversized(port: number): Promise<HttpResult> {
         headers: { "Content-Type": "application/json" },
       },
       (res) => {
-        gotResponse = true;
-        readResponse(res).then((result) => {
-          req.destroy();
-          resolve(result);
-        }, reject);
+        readResponse(res).then(resolve, reject);
       },
     );
-    req.on("error", (error) => {
-      if (!gotResponse) reject(error);
-    });
+    req.on("error", reject);
 
     const chunk = Buffer.alloc(64 * 1024, 0x20);
-    const count = Math.ceil(MAX_COMMAND_BODY_BYTES / chunk.length) + 2;
+    const count = 64; // 4 MiB
     for (let i = 0; i < count; i++) req.write(chunk);
     req.end();
   });
+}
+
+/** A perfectly JSON-valid body padded to exactly `length` bytes. */
+function paddedObjectBody(length: number): string {
+  const prefix = '{"method":"tab_list","pad":"';
+  const suffix = '"}';
+  const padLength = length - prefix.length - suffix.length;
+  assert.ok(padLength >= 0);
+  return `${prefix}${"a".repeat(padLength)}${suffix}`;
 }
 
 const EXPECTED_LIMIT_MESSAGE = `Request body too large (limit ${MAX_COMMAND_BODY_BYTES} bytes)`;
@@ -222,10 +223,9 @@ describe("POST /command body validation", () => {
 });
 
 describe("POST /command body size limit", () => {
-  it("rejects an oversized Content-Length with 413 and keeps serving", async () => {
+  it("rejects a real 4 MiB Content-Length body with 413 (no ECONNRESET) and keeps serving", async () => {
     await withServer(unavailableCdp(), async (port) => {
-      const declaredLength = MAX_COMMAND_BODY_BYTES + 15 * 1024 * 1024; // 16 MiB
-      const res = await postDeclaredOversized(port, declaredLength);
+      const res = await postDeclaredOversized(port);
       assert.equal(res.status, 413);
       assert.equal(res.body?.error?.message, EXPECTED_LIMIT_MESSAGE);
 
@@ -234,7 +234,7 @@ describe("POST /command body size limit", () => {
     });
   });
 
-  it("rejects a chunked body exceeding the limit without Content-Length", async () => {
+  it("rejects a real 4 MiB chunked body exceeding the limit without Content-Length", async () => {
     await withServer(unavailableCdp(), async (port) => {
       const res = await postChunkedOversized(port);
       assert.equal(res.status, 413);
@@ -242,6 +242,20 @@ describe("POST /command body size limit", () => {
 
       const status = await getStatus(port);
       assert.equal(status.status, 200, "server must stay alive after rejecting a chunked large body");
+    });
+  });
+
+  it("accepts a body exactly at the limit and rejects limit+1", async () => {
+    await withServer(unavailableCdp(), async (port) => {
+      const atLimit = paddedObjectBody(MAX_COMMAND_BODY_BYTES);
+      assert.equal(Buffer.byteLength(atLimit), MAX_COMMAND_BODY_BYTES);
+      const okRes = await postRaw(port, atLimit);
+      assert.equal(okRes.status, 503, "exactly-at-limit body passes size/JSON checks");
+
+      const oneOver = paddedObjectBody(MAX_COMMAND_BODY_BYTES + 1);
+      const overRes = await postRaw(port, oneOver);
+      assert.equal(overRes.status, 413);
+      assert.equal(overRes.body?.error?.message, EXPECTED_LIMIT_MESSAGE);
     });
   });
 });

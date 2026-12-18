@@ -27,6 +27,17 @@ const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
  */
 export const MAX_COMMAND_BODY_BYTES = 1 * 1024 * 1024;
 
+/**
+ * How much past the limit an over-sized request may be drained (without
+ * buffering) so the client can finish its upload and actually read the 413.
+ * Closing a socket with unread body bytes in the kernel makes TCP send RST,
+ * which surfaces on the client as ECONNRESET instead of a 413.
+ */
+const MAX_OVERSIZE_DRAIN_BYTES = 32 * 1024 * 1024;
+
+/** Upper bound on how long an over-sized request may keep draining. */
+const OVERSIZE_DRAIN_TIMEOUT_MS = 10_000;
+
 /** Rejection for a request body that crossed MAX_COMMAND_BODY_BYTES mid-stream. */
 class BodyTooLargeError extends Error {
   constructor(limit: number) {
@@ -231,9 +242,12 @@ export class HttpServer {
   // ---------------------------------------------------------------------------
 
   private async handleCommand(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    // Reject an oversized declared body before reading a single byte.
+    // Declared oversized: discard the upload without buffering, then answer
+    // 413 once the client has finished sending. Replying and closing while
+    // bytes are still in flight sends RST on Windows/Node 22 and the client
+    // sees ECONNRESET instead of the 413.
     if (this.declaredContentLength(req) > MAX_COMMAND_BODY_BYTES) {
-      this.rejectBodyTooLarge(req, res);
+      await this.drainOversizeAndReject(req, res);
       return;
     }
 
@@ -242,7 +256,8 @@ export class HttpServer {
       body = await this.readBody(req);
     } catch (error) {
       if (error instanceof BodyTooLargeError) {
-        this.rejectBodyTooLarge(req, res);
+        // readBody already drained the request before rejecting.
+        this.sendBodyTooLarge(res);
         return;
       }
       this.sendJson(res, 400, {
@@ -366,8 +381,9 @@ export class HttpServer {
     return Number(trimmed);
   }
 
-  private rejectBodyTooLarge(req: IncomingMessage, res: ServerResponse): void {
-    if (res.headersSent || res.writableEnded) return;
+  /** Send the 413 response; safe to call only once. */
+  private sendBodyTooLarge(res: ServerResponse): void {
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
     const body = JSON.stringify({
       error: { message: `Request body too large (limit ${MAX_COMMAND_BODY_BYTES} bytes)` },
     });
@@ -377,27 +393,76 @@ export class HttpServer {
       Connection: "close",
     });
     res.end(body);
-    // Discard the rest without buffering it. Draining avoids resetting a client
-    // that is still writing before it reads the 413; Connection: close lets
-    // Node tear the socket down once the response is flushed.
-    req.resume();
+  }
+
+  /**
+   * Drain an over-sized upload (dropping the bytes) and then send 413. Bounded
+   * by both extra bytes and wall clock so a hostile or stalled upload cannot
+   * keep the connection open indefinitely.
+   */
+  private drainOversizeAndReject(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let drained = 0;
+
+      const finish = (answered: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("close", onClose);
+        req.off("error", onError);
+        if (answered) {
+          this.sendBodyTooLarge(res);
+        } else if (!res.destroyed) {
+          // Peer stalled or exceeded the drain budget: drop the socket rather
+          // than buffering forever.
+          res.destroy();
+        }
+        resolve();
+      };
+      const onData = (chunk: Buffer) => {
+        drained += chunk.length;
+        if (drained > MAX_OVERSIZE_DRAIN_BYTES) finish(false);
+      };
+      const onEnd = () => finish(true);
+      // Request closed without a clean end: client is gone, nothing to answer.
+      const onClose = () => finish(false);
+      const onError = () => finish(false);
+      const timer = setTimeout(() => finish(false), OVERSIZE_DRAIN_TIMEOUT_MS);
+      timer.unref?.();
+
+      req.on("data", onData);
+      req.on("end", onEnd);
+      req.on("close", onClose);
+      req.on("error", onError);
+      req.resume();
+      if (req.readableEnded) finish(true);
+    });
   }
 
   private readBody(req: IncomingMessage): Promise<string> {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       let total = 0;
+      let tooLarge = false;
       let settled = false;
 
       const onData = (chunk: Buffer) => {
         if (settled) return;
         total += chunk.length;
         if (total > MAX_COMMAND_BODY_BYTES) {
-          settled = true;
+          // Discard the body without buffering, but keep reading until the
+          // request ends so the 413 can be delivered without a TCP reset.
+          tooLarge = true;
           chunks.length = 0;
-          req.off("data", onData);
-          req.off("end", onEnd);
-          reject(new BodyTooLargeError(MAX_COMMAND_BODY_BYTES));
+          if (total > MAX_COMMAND_BODY_BYTES + MAX_OVERSIZE_DRAIN_BYTES) {
+            settled = true;
+            cleanup();
+            req.destroy();
+            reject(new BodyTooLargeError(MAX_COMMAND_BODY_BYTES));
+          }
           return;
         }
         chunks.push(chunk);
@@ -405,14 +470,25 @@ export class HttpServer {
       const onEnd = () => {
         if (settled) return;
         settled = true;
-        resolve(Buffer.concat(chunks).toString("utf-8"));
+        cleanup();
+        if (tooLarge) {
+          reject(new BodyTooLargeError(MAX_COMMAND_BODY_BYTES));
+        } else {
+          resolve(Buffer.concat(chunks).toString("utf-8"));
+        }
       };
       // Kept attached after settling so a late socket error never becomes an
-      // unhandled 'error' event.
+      // unhandled 'error' event; removed only when we destroy the request.
       const onError = (error: Error) => {
         if (settled) return;
         settled = true;
+        cleanup();
         reject(error);
+      };
+      const cleanup = () => {
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onError);
       };
 
       req.on("data", onData);
