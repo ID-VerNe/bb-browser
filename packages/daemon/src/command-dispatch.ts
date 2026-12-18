@@ -467,6 +467,50 @@ const CLEANUP_HIGHLIGHTS_SCRIPT = `(() => {
 const SCREENSHOT_HIDDEN_RETRY_DELAY_MS = 250;
 
 /**
+ * Chrome's per-dimension ceiling for `Page.captureScreenshot` output, in CSS
+ * pixels (empirically 16384px; issue #157). Chrome does not expose this as a
+ * CDP constant and fails with a bare "Unable to capture screenshot": headed
+ * off-screen Chrome rejects fast, while headless Chrome may hang until the 30s
+ * command timeout. Reject oversized full-page clips ourselves before capture.
+ */
+const MAX_SCREENSHOT_DIMENSION = 16384;
+
+interface ScreenshotClipSize {
+  width: number;
+  height: number;
+}
+
+/** Error for a full-page clip whose width or height exceeds Chrome's ceiling. */
+function screenshotTooLargeError(clip: ScreenshotClipSize): string {
+  return (
+    `Full-page screenshot is ${clip.width}x${clip.height}px, which exceeds Chrome's maximum ` +
+    `screenshot dimension of ${MAX_SCREENSHOT_DIMENSION}px per side. Reduce the viewport ` +
+    `size or zoom out so the page fits within ${MAX_SCREENSHOT_DIMENSION}px, or capture the ` +
+    `page in parts (viewport screenshots without --full); screenshot --full cannot capture ` +
+    `this page as a single image.`
+  );
+}
+
+/**
+ * Turn Chrome's opaque `Unable to capture screenshot` failure into an
+ * actionable error carrying the clip dimensions (when known) and the limit.
+ * Every other error is returned untouched so existing propagation semantics
+ * (e.g. #149/#161 hidden-tab failures) stay unchanged.
+ */
+function mapScreenshotCaptureError(error: unknown, clip?: ScreenshotClipSize): unknown {
+  const original = buildRequestError(error);
+  if (!/Unable to capture screenshot/i.test(original.message)) return error;
+  const size = clip
+    ? `a ${clip.width}x${clip.height}px clip (Chrome's limit is ${MAX_SCREENSHOT_DIMENSION}px per side)`
+    : `Chrome's ${MAX_SCREENSHOT_DIMENSION}px per-dimension limit`;
+  return new Error(
+    `Screenshot capture failed for ${size}: ${original.message}. Try reloading the tab, ` +
+      `reducing the viewport size or zooming out, or capturing the page in parts ` +
+      `(omit --full for a viewport screenshot).`,
+  );
+}
+
+/**
  * Capture a screenshot on a tab Chromium reports as hidden.
  *
  * Off-screen/headed Chrome stops producing compositor frames for background
@@ -1444,6 +1488,7 @@ export async function dispatchRequest(
         .evaluate<string>(target.id, CLEANUP_HIGHLIGHTS_SCRIPT, true)
         .catch(() => undefined);
       const captureParams: Record<string, unknown> = { format: "png", fromSurface: true };
+      let clipSize: ScreenshotClipSize | undefined;
       if (request.fullPage) {
         const metrics = await cdp.sessionCommand<{
           cssContentSize?: { width: number; height: number };
@@ -1456,18 +1501,32 @@ export async function dispatchRequest(
         if (content || viewport) {
           const width = Math.max(1, Math.ceil(Math.max(content?.width ?? 0, viewport?.clientWidth ?? 0)));
           const height = Math.max(1, Math.ceil(Math.max(content?.height ?? 0, viewport?.clientHeight ?? 0)));
+          // Check before Page.captureScreenshot: an oversized clip would only
+          // yield Chrome's bare generic error (or a 30s hang), on both headed
+          // and headless Chrome, and must never enter the hidden-tab retry.
+          if (width > MAX_SCREENSHOT_DIMENSION || height > MAX_SCREENSHOT_DIMENSION) {
+            return fail(screenshotTooLargeError({ width, height }));
+          }
           captureParams.captureBeyondViewport = true;
           captureParams.clip = { x: 0, y: 0, width, height, scale: 1 };
+          clipSize = { width, height };
         }
       }
-      const result =
-        visibilityState === "hidden"
-          ? await captureHiddenTabScreenshot(cdp, target.id, captureParams)
-          : await cdp.sessionCommand<{ data: string }>(
-              target.id,
-              "Page.captureScreenshot",
-              captureParams,
-            );
+      let result: { data: string };
+      try {
+        result =
+          visibilityState === "hidden"
+            ? await captureHiddenTabScreenshot(cdp, target.id, captureParams)
+            : await cdp.sessionCommand<{ data: string }>(
+                target.id,
+                "Page.captureScreenshot",
+                captureParams,
+              );
+      } catch (error) {
+        const mapped = mapScreenshotCaptureError(error, clipSize);
+        if (mapped === error) throw error;
+        return fail(mapped);
+      }
       const dataDir = path.join(process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"), "data", "browser", "screenshots");
       mkdirSync(dataDir, { recursive: true });
       const filename = `${Date.now()}.png`;
