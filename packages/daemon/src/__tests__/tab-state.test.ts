@@ -206,20 +206,100 @@ describe("TabState", () => {
       assert.equal(tab.getNetworkRequests().items.length, 2);
     });
 
-    it("clears pending state on clearNetwork and eviction", () => {
+    it("clears pending state on clearNetwork and resets network bookkeeping", () => {
       const mgr = makeManager();
       const tab = makeTab(mgr);
       addNetworkRequest(tab, { requestId: "r1" });
+      addNetworkRequest(tab, { requestId: "r2" });
+      assert.equal(tab.getPendingRequestCount(), 2);
+
       tab.clearNetwork();
       assert.equal(tab.getPendingRequestCount(), 0);
+      assert.equal(tab.networkRequests.size, 0);
+      assert.equal((tab as any).networkByRequestId.size, 0);
+      assert.equal((tab as any).pendingNetwork.size, 0);
+    });
+  });
 
-      // Capacity is 500; the evicted oldest request must leave the pending set.
-      for (let i = 0; i < 500; i += 1) {
-        addNetworkRequest(tab, { requestId: `r-${i}` });
+  describe("pending accounting decoupled from ring eviction", () => {
+    it("keeps accurate pending count when in-flight requests exceed ring capacity", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+      const total = 510;
+      for (let i = 0; i < total; i += 1) {
+        addNetworkRequest(tab, { requestId: `r-${i}`, url: `https://example.com/${i}` });
       }
+
+      // Ring stays bounded, but pending bookkeeping is not tied to it.
+      assert.equal(tab.networkRequests.size, 500);
+      assert.equal((tab as any).networkByRequestId.size, 500);
+      assert.equal((tab as any).networkByRequestId.has("r-0"), false);
+      assert.equal((tab as any).pendingNetwork.has("r-0"), true);
+      assert.equal(tab.getPendingRequestCount(), total);
+
+      // Finishing/failing already-evicted requests still decrements the count.
+      tab.finishNetworkRequest("r-0");
+      assert.equal(tab.getPendingRequestCount(), total - 1);
+      tab.finishNetworkRequest("r-9");
+      assert.equal(tab.getPendingRequestCount(), total - 2);
+      tab.updateNetworkFailure("r-10", "net::ERR_ABORTED");
+      assert.equal(tab.getPendingRequestCount(), total - 3);
+
+      // Re-finishing an already finished request is idempotent.
+      tab.finishNetworkRequest("r-0");
+      assert.equal(tab.getPendingRequestCount(), total - 3);
+
+      // Retained entries still accept response updates; evicted ones are a no-op.
+      tab.updateNetworkResponse("r-500", { status: 200 });
+      const retained = tab.getNetworkRequests({ filter: "example.com/500" }).items;
+      assert.equal(retained.length, 1);
+      assert.equal(retained[0].status, 200);
+      tab.updateNetworkResponse("r-0", { status: 404 });
+      assert.equal(tab.getNetworkRequests({ filter: "example.com/0" }).items.length, 0);
+    });
+
+    it("preserves the newest redirected hop when the old hop is evicted", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+      addNetworkRequest(tab, { requestId: "r1", url: "https://example.com/A", type: "XHR" });
+      addNetworkRequest(tab, { requestId: "r1", url: "https://example.com/B", type: "Document" });
+      assert.equal(tab.getPendingRequestCount(), 1);
+
+      // Push enough distinct requests to evict hop A from the 500-entry ring.
+      for (let i = 0; i < 499; i += 1) {
+        addNetworkRequest(tab, { requestId: `other-${i}`, url: `https://example.com/o/${i}` });
+      }
+      assert.equal(tab.networkRequests.size, 500);
+      assert.equal((tab as any).networkByRequestId.get("r1")?.url, "https://example.com/B");
+
+      tab.updateNetworkResponse("r1", { status: 201 });
+      const r1Entries = tab.getNetworkRequests().items.filter((i) => i.requestId === "r1");
+      assert.equal(r1Entries.length, 1);
+      assert.equal(r1Entries[0].url, "https://example.com/B");
+      assert.equal(r1Entries[0].status, 201);
+
+      // r1 is counted once, plus 499 other distinct in-flight requests.
       assert.equal(tab.getPendingRequestCount(), 500);
-      addNetworkRequest(tab, { requestId: "r-new" });
-      assert.equal(tab.getPendingRequestCount(), 500);
+      tab.finishNetworkRequest("r1");
+      assert.equal(tab.getPendingRequestCount(), 499);
+    });
+
+    it("excludes stream transports by their latest pending type", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+      addNetworkRequest(tab, { requestId: "ws", type: "WebSocket" });
+      addNetworkRequest(tab, { requestId: "es", type: "EventSource" });
+      addNetworkRequest(tab, { requestId: "media", type: "Media" });
+      addNetworkRequest(tab, { requestId: "r1", type: "XHR" });
+      assert.equal(tab.getPendingRequestCount(), 1);
+
+      // A redirect reusing requestId replaces the pending type (still one entry).
+      addNetworkRequest(tab, { requestId: "r1", type: "WebSocket" });
+      assert.equal((tab as any).pendingNetwork.size, 4);
+      assert.equal(tab.getPendingRequestCount(), 0);
+
+      tab.finishNetworkRequest("r1");
+      assert.equal((tab as any).pendingNetwork.size, 3);
     });
   });
 
