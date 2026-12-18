@@ -30,17 +30,26 @@ interface FakeCdp {
   attachCount: number;
   /** Methods the fake browser deliberately never answers. */
   holdMethods: Set<string>;
+  /** Every command message received, in arrival order. */
+  received: any[];
+  /** Push an unsolicited CDP event to the connected client(s). */
+  emit(message: Record<string, unknown>): void;
   killSockets(): void;
   close(): Promise<void>;
 }
 
-async function startFakeCdp(port: number): Promise<FakeCdp> {
+async function startFakeCdp(port: number, targets: string[] = [TARGET_ID]): Promise<FakeCdp> {
   const sockets = new Set<any>();
   const holdMethods = new Set<string>();
+  const received: any[] = [];
   const state = {
     port,
     attachCount: 0,
     holdMethods,
+    received,
+    emit(message: Record<string, unknown>) {
+      for (const socket of sockets) socket.send(JSON.stringify(message));
+    },
     killSockets() {
       for (const socket of sockets) socket.terminate();
       sockets.clear();
@@ -74,6 +83,7 @@ async function startFakeCdp(port: number): Promise<FakeCdp> {
     socket.on("error", () => {});
     socket.on("message", (raw: any) => {
       const message = JSON.parse(String(raw));
+      received.push(message);
       if (holdMethods.has(message.method)) return;
       const reply = (result: Record<string, unknown>): void => {
         socket.send(JSON.stringify({ id: message.id, sessionId: message.sessionId, result }));
@@ -83,11 +93,18 @@ async function startFakeCdp(port: number): Promise<FakeCdp> {
           reply({});
           break;
         case "Target.getTargets":
-          reply({ targetInfos: [{ targetId: TARGET_ID, type: "page", title: TARGET_ID, url: "about:blank" }] });
+          reply({
+            targetInfos: targets.map((targetId) => ({
+              targetId,
+              type: "page",
+              title: targetId,
+              url: "about:blank",
+            })),
+          });
           break;
         case "Target.attachToTarget":
           state.attachCount += 1;
-          reply({ sessionId: `session-${TARGET_ID}-${state.attachCount}` });
+          reply({ sessionId: `session-${message.params?.targetId ?? TARGET_ID}-${state.attachCount}` });
           break;
         case "Runtime.evaluate":
           reply({ type: "number", value: 2 });
@@ -261,6 +278,100 @@ describe("CdpConnection session-command teardown", () => {
       assert.equal(cdp.inFlightSessionCommands, 0);
       assert.equal(cdp.inFlightCommands, 0);
       assert.equal(cdp.connected, true);
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("rejects an in-flight session command when the target is destroyed (#151)", async () => {
+    const port = PORT + 4;
+    const fake = await startFakeCdp(port);
+    const cdp = makeConnection(port);
+    try {
+      await cdp.connect();
+      const socket = clientSocket(cdp);
+      const baseline = socket.listenerCount("message");
+      await cdp.attachAndEnable(TARGET_ID);
+      fake.holdMethods.add("Runtime.evaluate");
+
+      const outcome = cdp
+        .sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1+1" })
+        .then(() => "resolved", (error: Error) => String(error.message));
+      await until(
+        () => socket.listenerCount("message") === baseline + 1,
+        "the command listener to be attached",
+      );
+      assert.equal(cdp.inFlightSessionCommands, 1);
+
+      const started = Date.now();
+      fake.emit({ method: "Target.targetDestroyed", params: { targetId: TARGET_ID } });
+      const message = await bounded(outcome, "session command rejection on target destroyed");
+      assert.match(message, /Runtime\.evaluate: Target closed/);
+      assert.ok(Date.now() - started < 1000, "the promise must settle immediately");
+      assert.equal(socket.listenerCount("message"), baseline);
+      assert.equal(cdp.inFlightSessionCommands, 0);
+      assert.equal(cdp.hasSession(TARGET_ID), false);
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("rejects only commands of the detached session, leaving other sessions pending (#151)", async () => {
+    const port = PORT + 5;
+    const targetB = "target-b";
+    const fake = await startFakeCdp(port, [TARGET_ID, targetB]);
+    const cdp = makeConnection(port);
+    try {
+      await cdp.connect();
+      const socket = clientSocket(cdp);
+      const baseline = socket.listenerCount("message");
+      await cdp.attachAndEnable(TARGET_ID);
+      await cdp.attachAndEnable(targetB);
+      const sessionA = (cdp as any).sessions.get(TARGET_ID) as string;
+      const sessionB = (cdp as any).sessions.get(targetB) as string;
+      assert.ok(sessionA && sessionB && sessionA !== sessionB);
+      fake.holdMethods.add("Runtime.evaluate");
+
+      const outcomeA = cdp
+        .sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1+1" })
+        .then(() => "resolved", (error: Error) => String(error.message));
+      const outcomeB = cdp
+        .sessionCommand<{ type: string; value: number }>(targetB, "Runtime.evaluate", {
+          expression: "2+2",
+        });
+      await until(
+        () => socket.listenerCount("message") === baseline + 2,
+        "both command listeners to be attached",
+      );
+      assert.equal(cdp.inFlightSessionCommands, 2);
+
+      fake.emit({ method: "Target.detachedFromTarget", params: { sessionId: sessionA, targetId: TARGET_ID } });
+      const messageA = await bounded(outcomeA, "detached session rejection");
+      assert.match(messageA, /Runtime\.evaluate: Session closed/);
+      assert.equal(socket.listenerCount("message"), baseline + 1);
+      assert.equal(cdp.inFlightSessionCommands, 1);
+
+      // The other session's pending command still resolves when its reply arrives.
+      await until(
+        () => fake.received.some(
+          (message) => message.sessionId === sessionB && message.method === "Runtime.evaluate",
+        ),
+        "the second session command to reach the browser",
+      );
+      const pendingB = fake.received.find(
+        (message) => message.sessionId === sessionB && message.method === "Runtime.evaluate",
+      );
+      assert.ok(pendingB, "second session command must have been sent");
+      fake.emit({
+        id: pendingB.id,
+        sessionId: sessionB,
+        result: { type: "number", value: 4 },
+      });
+      assert.deepEqual(await bounded(outcomeB, "other session reply"), { type: "number", value: 4 });
+      assert.equal(socket.listenerCount("message"), baseline);
+      assert.equal(cdp.inFlightSessionCommands, 0);
     } finally {
       cdp.disconnect();
       await fake.close();

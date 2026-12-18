@@ -28,6 +28,8 @@ interface PendingCommand {
 /** One in-flight session command, bound to the socket that sent it. */
 interface PendingSessionCommand {
   socket: WebSocket;
+  sessionId: string;
+  method: string;
   reject: (reason?: unknown) => void;
   /** Remove the listener, cancel the timer, drop the registry entry. */
   cleanup: () => void;
@@ -597,6 +599,22 @@ export class CdpConnection {
   }
 
   /**
+   * Settle only the commands sent on one flat CDP session (a closed tab or a
+   * session replaced during cross-origin navigation). Chrome drops those
+   * replies silently, so without this they hang until COMMAND_TIMEOUT.
+   */
+  private rejectSessionCommandsForSession(sessionId: string, message: string): void {
+    const entries = [...this.sessionPending.values()].filter(
+      (entry) => entry.sessionId === sessionId,
+    );
+    if (entries.length === 0) return;
+    for (const entry of entries) {
+      entry.cleanup();
+      entry.reject(new Error(`${entry.method}: ${message}`));
+    }
+  }
+
+  /**
    * One connect attempt, bounded end to end.
    *
    * The individual transport steps have their own timeouts, but the discovery
@@ -936,12 +954,17 @@ export class CdpConnection {
           if (targetId) {
             this.sessions.delete(targetId);
             this.attachedTargets.delete(sessionId);
-            // Do NOT call tabManager.removeTab() here — detach can happen
-            // during same-tab navigation (cross-origin). The tab target still
-            // exists; only Target.targetDestroyed should remove tab state.
-            // Session maps are cleaned so the old sessionId won't route events,
-            // but the tab's event buffers (network, console, etc.) are preserved.
           }
+          // Do NOT call tabManager.removeTab() here — detach can happen
+          // during same-tab navigation (cross-origin). The tab target still
+          // exists; only Target.targetDestroyed should remove tab state.
+          // Session maps are cleaned so the old sessionId won't route events,
+          // but the tab's event buffers (network, console, etc.) are preserved.
+          //
+          // Chrome does not answer commands left in flight on a detached
+          // session. Settle them now instead of letting callers sit until
+          // COMMAND_TIMEOUT (#151).
+          this.rejectSessionCommandsForSession(sessionId, `Session closed: ${sessionId}`);
         }
         return;
       }
@@ -976,6 +999,8 @@ export class CdpConnection {
           if (sessionId) {
             this.sessions.delete(targetId);
             this.attachedTargets.delete(sessionId);
+            // No reply will ever arrive for commands sent to the closed tab.
+            this.rejectSessionCommandsForSession(sessionId, `Target closed: ${targetId}`);
           }
           this.tabManager.removeTab(targetId);
           if (this.currentTargetId === targetId) {
@@ -1643,7 +1668,7 @@ export class CdpConnection {
         }
       };
 
-      this.sessionPending.set(id, { socket, reject, cleanup });
+      this.sessionPending.set(id, { socket, sessionId, method, reject, cleanup });
       socket.on("message", check);
       // An abnormal socket that never emits close still gets a bounded wait.
       // The timer is cleared on every other settling path and unref'd so a
