@@ -184,6 +184,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
           flags[spec.field] = true;
         } else if (inline === "true" || inline === "false") {
           flags[spec.field] = inline === "true";
+        } else if (result.command === "site") {
+          // site 把 adapter 自定义参数（含 --flag=value 形式）原样透传；不要在
+          // 这里替 adapter 校验同名布尔选项。
+          result.args.push(arg);
         } else {
           throw new Error(
             `Invalid boolean value for ${name}: ${JSON.stringify(inline)} (expected true or false)`,

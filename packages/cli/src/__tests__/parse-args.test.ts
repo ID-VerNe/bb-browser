@@ -232,6 +232,10 @@ describe("parseArgs (#158)", () => {
     assert.equal(global.flags.status, "FAIL");
     assert.equal(global.flags.id, "42");
     assert.deepEqual(global.args, ["isagentos/tasks"]);
+
+    // --flag=value 同名布尔选项对 site 只是 adapter 参数，不按全局布尔校验。
+    const passthrough = parse("site", "some/adapter", "--full=all", "--json=1");
+    assert.deepEqual(passthrough.args, ["some/adapter", "--full=all", "--json=1"]);
   });
 });
 
