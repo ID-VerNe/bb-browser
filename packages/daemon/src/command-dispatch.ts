@@ -2072,8 +2072,15 @@ export async function dispatchRequest(
     // Dialog
     // -----------------------------------------------------------------------
     case "dialog": {
+      // 严格校验：未知值/拼写错误绝不能落到 accept（armed 会静默接管下一次弹窗）。
+      const dialogAction = request.dialogResponse;
+      if (dialogAction !== "accept" && dialogAction !== "dismiss") {
+        return fail(
+          `Invalid dialog action: ${JSON.stringify(dialogAction)}. Use "accept" or "dismiss".`,
+        );
+      }
       const seq = tab.recordAction({ action: 'dialog' });
-      const accept = request.dialogResponse !== "dismiss";
+      const accept = dialogAction === "accept";
       tab.dialogHandler = {
         accept,
         ...(request.promptText !== undefined ? { promptText: request.promptText } : {}),
@@ -2101,7 +2108,7 @@ export async function dispatchRequest(
       return ok({
         dialogInfo: {
           type: "armed",
-          message: `Dialog handler armed: ${request.dialogResponse ?? "accept"}`,
+          message: `Dialog handler armed: ${dialogAction}`,
           handled: false,
         },
         tab: shortId,

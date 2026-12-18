@@ -163,6 +163,86 @@ describe("dialog dispatch without a pending dialog", () => {
     assert.equal(res.result?.dialogInfo?.handled, false);
     assert.deepEqual(tab.dialogHandler, { accept: false });
   });
+
+  it("arms dismiss and enables the Page domain", async () => {
+    const calls: RecordedCall[] = [];
+    const cdp = createMockCdp(tabManager, calls);
+
+    const res = await dispatchRequest(cdp, {
+      method: "dialog",
+      dialogResponse: "dismiss",
+      tabId: "target-1234",
+    });
+
+    assert.ifError(res.error);
+    assert.deepEqual(res.result?.dialogInfo, {
+      type: "armed",
+      message: "Dialog handler armed: dismiss",
+      handled: false,
+    });
+    assert.deepEqual(tab.dialogHandler, { accept: false });
+    assert.equal(calls.some((c) => c.method === "Page.enable"), true);
+  });
+});
+
+describe("dialog dispatch rejects invalid dialog actions (#159)", () => {
+  let tabManager: TabStateManager;
+  let tab: TabState;
+
+  beforeEach(() => {
+    tabManager = new TabStateManager();
+    tab = tabManager.addTab("target-1234");
+  });
+
+  const invalidValues: Array<[string, unknown]> = [
+    ["unknown word", "weird"],
+    ["empty string", ""],
+    ["wrong case", "Accept"],
+    ["padded string", " dismiss "],
+    ["non-string number", 123],
+    ["missing value", undefined],
+  ];
+
+  for (const [label, value] of invalidValues) {
+    it(`rejects ${label} without side effects`, async () => {
+      const calls: RecordedCall[] = [];
+      const cdp = createMockCdp(tabManager, calls);
+      const seqBefore = tab.lastActionSeq;
+
+      const res = await dispatchRequest(cdp, {
+        method: "dialog",
+        dialogResponse: value as never,
+        tabId: "target-1234",
+      });
+
+      assert.ok(res.error, "invalid dialog action must return an error");
+      assert.match(res.error?.message ?? "", /Invalid dialog action: .*Use "accept" or "dismiss"\./);
+      assert.equal(res.result, undefined);
+      assert.equal(tab.dialogHandler, null);
+      assert.equal(tab.lastActionSeq, seqBefore);
+      assert.equal(calls.length, 0, "no CDP calls may be made for invalid input");
+    });
+  }
+
+  it("leaves a pending dialog untouched and makes no CDP calls", async () => {
+    tab.pendingDialog = { type: "confirm", message: "sure?" };
+    const calls: RecordedCall[] = [];
+    const cdp = createMockCdp(tabManager, calls);
+    const seqBefore = tab.lastActionSeq;
+
+    const res = await dispatchRequest(cdp, {
+      method: "dialog",
+      dialogResponse: "dismiss-all" as never,
+      tabId: "target-1234",
+    });
+
+    assert.ok(res.error);
+    assert.equal(res.result, undefined);
+    assert.deepEqual(tab.pendingDialog, { type: "confirm", message: "sure?" });
+    assert.equal(tab.dialogHandler, null);
+    assert.equal(tab.lastActionSeq, seqBefore);
+    assert.equal(calls.length, 0);
+  });
 });
 
 describe("Page dialog events update pendingDialog", () => {
