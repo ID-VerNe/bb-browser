@@ -16,6 +16,7 @@ import path from "node:path";
 import { CdpConnection } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 import { dispatchRequest } from "../command-dispatch.js";
+import { browserConnectTimeoutMs } from "./helpers/browser-ready.js";
 
 // 1x1 transparent PNG.
 const PNG_BASE64 =
@@ -103,7 +104,9 @@ describe("download command (#107)", { skip: CHROME ? false : "no Chrome on this 
       await killChrome(child);
       return;
     }
-    cdp = new CdpConnection("127.0.0.1", port, new TabStateManager());
+    cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      connectAttemptTimeoutMs: browserConnectTimeoutMs(),
+    });
     await cdp.connect();
 
     const opened = await dispatchRequest(cdp, { method: "open", url: origin } as never, { source: "cli" });
