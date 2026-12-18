@@ -26,6 +26,8 @@ class FakeCdp {
   ensureCalls: Array<string | number | undefined> = [];
   pageCommands: Array<{ targetId: string; method: string; params: Record<string, unknown> }> = [];
   browserCommands: Array<{ method: string; params: Record<string, unknown> }> = [];
+  /** Ordered cross-method log, so tests can assert create → attach → navigate. */
+  timeline: string[] = [];
   evaluateCalls: Array<{ targetId: string; expression: string }> = [];
 
   constructor() {
@@ -34,6 +36,7 @@ class FakeCdp {
 
   async ensurePageTarget(tabRef?: string | number): Promise<CdpTargetInfo> {
     this.ensureCalls.push(tabRef);
+    this.timeline.push(`ensure:${String(tabRef)}`);
     let target: CdpTargetInfo | undefined;
 
     if (typeof tabRef === "string") {
@@ -62,11 +65,13 @@ class FakeCdp {
     params: Record<string, unknown> = {},
   ): Promise<T> {
     this.pageCommands.push({ targetId, method, params });
+    this.timeline.push(`page:${method}:${targetId}`);
     return {} as T;
   }
 
   async browserCommand<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     this.browserCommands.push({ method, params });
+    this.timeline.push(`browser:${method}`);
     if (method === "Target.createTarget") {
       this.targets.push(this.createdTarget);
       return { targetId: this.createdTarget.id } as T;
@@ -144,9 +149,28 @@ describe("dispatchRequest open tab targeting", () => {
     assert.deepEqual(fake.browserCommands, [
       {
         method: "Target.createTarget",
-        params: { url: "https://new.example", background: true },
+        params: { url: "about:blank", background: true },
       },
     ]);
+    // #150: the requested URL must be navigated only after ensurePageTarget
+    // has attached and enabled the domains, never inside Target.createTarget.
+    assert.deepEqual(fake.ensureCalls, [undefined, fake.createdTargetId]);
+    assert.deepEqual(fake.pageCommands, [
+      {
+        targetId: fake.createdTargetId,
+        method: "Page.navigate",
+        params: { url: "https://new.example" },
+      },
+    ]);
+    const createAt = fake.timeline.indexOf("browser:Target.createTarget");
+    const ensureAt = fake.timeline.indexOf(`ensure:${fake.createdTargetId}`);
+    const navigateAt = fake.timeline.indexOf(`page:Page.navigate:${fake.createdTargetId}`);
+    assert.ok(createAt >= 0, "createTarget must be sent");
+    assert.ok(ensureAt > createAt, "the created tab must be ensured after createTarget");
+    assert.ok(
+      navigateAt > ensureAt,
+      "Page.navigate must be sent only after ensurePageTarget attached the created tab",
+    );
 
     const byShortId = await dispatchRequest(cdp, {
       method: "eval",
