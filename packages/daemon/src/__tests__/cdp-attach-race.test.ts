@@ -49,7 +49,10 @@ async function startFakeCdp(port: number): Promise<FakeCdp> {
 
   const httpServer = createServer((req, res) => {
     if (req.url === "/json/version") {
-      res.writeHead(200, { "Content-Type": "application/json" });
+      // Connection: close so Node's keep-alive global agent (Node 19+) does not
+      // pool a socket that this short-lived fake server closes on shutdown;
+      // reusing it on the next listen of the same host:port gives ECONNRESET.
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
       res.end(
         JSON.stringify({
           Browser: "FakeChrome/0.0",
@@ -230,8 +233,9 @@ describe("CdpConnection attach deduplication", () => {
   });
 
   it("fails promptly instead of self-waiting when the session detaches mid-enable (#150)", async () => {
-    const fake = await startFakeCdp(PORT);
-    const cdp = makeConnection(PORT);
+    const port = PORT + 1;
+    const fake = await startFakeCdp(port);
+    const cdp = makeConnection(port);
     try {
       await cdp.connect();
       fake.holdMethods.add("Page.enable");
