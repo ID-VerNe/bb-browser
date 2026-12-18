@@ -78,8 +78,14 @@ export class TabState {
   /** Lookup in-flight network requests by requestId for response/failure updates. */
   private networkByRequestId = new Map<string, SeqNetworkRequest>();
 
-  /** Request ids that have not received Network.loadingFinished / loadingFailed yet. */
-  private pendingNetwork = new Set<string>();
+  /**
+   * In-flight requests (requestId -> resource type) that have not received
+   * Network.loadingFinished / loadingFailed yet. Kept independent of the
+   * bounded networkRequests ring so evicting an old entry never drops pending
+   * bookkeeping. One entry per requestId also dedupes redirect hops that reuse
+   * the same requestId.
+   */
+  private pendingNetwork = new Map<string, string>();
 
   /** seq of the last user-initiated action on this tab. */
   lastActionSeq = 0;
@@ -161,11 +167,14 @@ export class TabState {
     const entry: SeqNetworkRequest = { ...info, requestId, seq };
     const evicted = this.networkRequests.push(entry);
     if (evicted) {
-      this.networkByRequestId.delete(evicted.requestId);
-      this.pendingNetwork.delete(evicted.requestId);
+      // Only drop the lookup when it still points at this exact entry; a
+      // redirect may have reused requestId and mapped a newer hop already.
+      if (this.networkByRequestId.get(evicted.requestId) === evicted) {
+        this.networkByRequestId.delete(evicted.requestId);
+      }
     }
     this.networkByRequestId.set(requestId, entry);
-    this.pendingNetwork.add(requestId);
+    this.pendingNetwork.set(requestId, info.type);
   }
 
   updateNetworkResponse(
@@ -216,10 +225,8 @@ export class TabState {
    */
   getPendingRequestCount(): number {
     let count = 0;
-    for (const requestId of this.pendingNetwork) {
-      const entry = this.networkByRequestId.get(requestId);
-      if (!entry) continue;
-      if (entry.type === "WebSocket" || entry.type === "EventSource" || entry.type === "Media") continue;
+    for (const type of this.pendingNetwork.values()) {
+      if (type === "WebSocket" || type === "EventSource" || type === "Media") continue;
       count += 1;
     }
     return count;
