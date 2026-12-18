@@ -1,6 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { TabState, TabStateManager } from "../tab-state.js";
+import type { TraceEntry } from "@bb-browser/shared";
+import {
+  MAX_TRACE_TIMELINE_ENTRIES,
+  TabState,
+  TabStateManager,
+} from "../tab-state.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -527,6 +532,197 @@ describe("TabState", () => {
       assert.equal(items[0].message, "err-7");
       assert.equal(items[1].message, "err-8");
       assert.equal(items[2].message, "err-9");
+    });
+  });
+
+  // --------------- Trace timeline bounding ---------------
+
+  describe("trace timeline", () => {
+    function makeTraceRequest(seq: number, ts: number): TraceEntry {
+      return {
+        seq,
+        ts,
+        tab: "1234",
+        type: "request",
+        requestId: `req-${seq}`,
+        method: "GET",
+        url: `https://example.com/${seq}`,
+        resourceType: "XHR",
+      };
+    }
+
+    function makeTraceAction(seq: number, ts: number): TraceEntry {
+      return {
+        seq,
+        ts,
+        tab: "1234",
+        type: "action",
+        source: "command",
+        action: "click",
+      };
+    }
+
+    it("traceStart creates an empty timeline and traceStop preserves data", () => {
+      const mgr = makeManager();
+      mgr.addTab("ABCDEFGH1234");
+      const session = mgr.traceStart();
+      assert.deepEqual(session.timeline, []);
+
+      mgr.tracePush(makeTraceRequest(mgr.nextSeq(), Date.now()));
+      mgr.tracePush(makeTraceRequest(mgr.nextSeq(), Date.now()));
+      assert.equal(session.timeline.length, 2);
+
+      mgr.traceStop();
+      assert.equal(mgr.traceSession, session);
+      assert.equal(session.active, false);
+      assert.equal(session.timeline.length, 2);
+    });
+
+    it("caps tracePush timeline at MAX and retains the newest tail in order", () => {
+      const mgr = makeManager();
+      mgr.traceStart();
+      const total = MAX_TRACE_TIMELINE_ENTRIES + 2500;
+      let firstSeq = -1;
+      for (let i = 1; i <= total; i++) {
+        const seq = mgr.nextSeq();
+        if (i === 1) firstSeq = seq;
+        mgr.tracePush(makeTraceRequest(seq, 1000 + i));
+      }
+
+      const timeline = mgr.traceSession!.timeline;
+      assert.ok(timeline.length > 0, "timeline should retain recent entries");
+      assert.ok(
+        timeline.length <= MAX_TRACE_TIMELINE_ENTRIES,
+        `timeline length ${timeline.length} exceeds cap ${MAX_TRACE_TIMELINE_ENTRIES}`,
+      );
+
+      const first = timeline[0];
+      const last = timeline[timeline.length - 1];
+      assert.ok(first.seq > firstSeq, "oldest entries should have been dropped");
+      assert.equal(last.seq, firstSeq + total - 1, "newest entry should be retained");
+      assert.equal(first.seq, last.seq - timeline.length + 1);
+      for (let i = 1; i < timeline.length; i++) {
+        assert.equal(timeline[i].seq, timeline[i - 1].seq + 1);
+      }
+    });
+
+    it("keeps exactly MAX at the boundary and never exceeds MAX past it", () => {
+      const mgr = makeManager();
+      mgr.traceStart();
+      const timeline = mgr.traceSession!.timeline;
+
+      for (let i = 1; i <= MAX_TRACE_TIMELINE_ENTRIES; i++) {
+        mgr.tracePush(makeTraceRequest(i, i));
+      }
+      assert.equal(timeline.length, MAX_TRACE_TIMELINE_ENTRIES);
+      assert.equal(timeline[0].seq, 1);
+      assert.equal(timeline[timeline.length - 1].seq, MAX_TRACE_TIMELINE_ENTRIES);
+
+      mgr.tracePush(makeTraceRequest(MAX_TRACE_TIMELINE_ENTRIES + 1, MAX_TRACE_TIMELINE_ENTRIES + 1));
+      assert.ok(timeline.length <= MAX_TRACE_TIMELINE_ENTRIES);
+      assert.ok(timeline.length > 0);
+      assert.ok(timeline[0].seq > 1, "oldest entries trimmed on overflow");
+      assert.equal(timeline[timeline.length - 1].seq, MAX_TRACE_TIMELINE_ENTRIES + 1);
+
+      // Repeated pushes never grow past the cap.
+      for (let i = 0; i < 5000; i++) {
+        mgr.tracePush(makeTraceRequest(MAX_TRACE_TIMELINE_ENTRIES + 2 + i, i));
+      }
+      assert.ok(timeline.length <= MAX_TRACE_TIMELINE_ENTRIES);
+      assert.equal(timeline[timeline.length - 1].seq, MAX_TRACE_TIMELINE_ENTRIES + 5001);
+    });
+
+    it("recordAction appends through the bounded timeline path", () => {
+      const mgr = makeManager();
+      const tab = mgr.addTab("ABCDEFGH1234");
+      const session = mgr.traceStart("ABCDEFGH1234");
+      const total = MAX_TRACE_TIMELINE_ENTRIES + 2500;
+
+      let firstActionSeq = -1;
+      for (let i = 0; i < total; i++) {
+        const seq = tab.recordAction({ action: "click", ref: i });
+        if (i === 0) firstActionSeq = seq;
+      }
+
+      const timeline = session.timeline;
+      assert.ok(timeline.length > 0);
+      assert.ok(timeline.length <= MAX_TRACE_TIMELINE_ENTRIES);
+      const last = timeline[timeline.length - 1];
+      assert.equal(last.type, "action");
+      assert.equal(last.seq, firstActionSeq + total - 1);
+      assert.ok(timeline[0].seq > firstActionSeq, "oldest actions dropped");
+      for (let i = 1; i < timeline.length; i++) {
+        assert.equal(timeline[i].seq, timeline[i - 1].seq + 1);
+      }
+    });
+
+    it("recordAction keeps its active/traced/detail guard while tracePush appends whenever a session exists", () => {
+      const mgr = makeManager();
+      const tab = mgr.addTab("ABCDEFGH1234");
+      const session = mgr.traceStart("ABCDEFGH1234");
+
+      // No detail -> no timeline entry.
+      tab.recordAction();
+      assert.equal(session.timeline.length, 0);
+
+      // Untraced tab -> no timeline entry.
+      const other = mgr.addTab("ZZZZZZZZ9999");
+      other.recordAction({ action: "click" });
+      assert.equal(session.timeline.length, 0);
+
+      // Active traced tab with detail -> recorded.
+      tab.recordAction({ action: "click" });
+      assert.equal(session.timeline.length, 1);
+
+      // Inactive trace -> recordAction stays guarded.
+      mgr.traceStop();
+      tab.recordAction({ action: "click" });
+      assert.equal(session.timeline.length, 1);
+
+      // tracePush still appends whenever a session exists (including stopped).
+      mgr.tracePush(makeTraceRequest(mgr.nextSeq(), Date.now()));
+      assert.equal(session.timeline.length, 2);
+
+      // No session at all -> no-op.
+      const mgr2 = makeManager();
+      mgr2.tracePush(makeTraceRequest(1, Date.now()));
+      assert.equal(mgr2.traceSession, null);
+    });
+
+    it("inferTriggerSeq finds a recent retained action", () => {
+      const mgr = makeManager();
+      mgr.traceStart();
+      const base = 1_000_000;
+      const action = makeTraceAction(mgr.nextSeq(), base);
+      mgr.tracePush(action);
+      for (let i = 0; i < 5; i++) {
+        mgr.tracePush(makeTraceRequest(mgr.nextSeq(), base + i + 1));
+      }
+      assert.equal(mgr.inferTriggerSeq(base + 100), action.seq);
+      assert.equal(mgr.inferTriggerSeq(base + 5000), undefined);
+    });
+
+    it("inferTriggerSeq ignores actions trimmed out by the cap", () => {
+      const mgr = makeManager();
+      const session = mgr.traceStart();
+      const base = 1_000_000;
+      const agedOutAction = makeTraceAction(mgr.nextSeq(), base);
+      mgr.tracePush(agedOutAction);
+      assert.equal(mgr.inferTriggerSeq(base + 500), agedOutAction.seq);
+
+      // Fill past the cap: the old action falls off the front.
+      const total = MAX_TRACE_TIMELINE_ENTRIES + 1000;
+      for (let i = 0; i < total; i++) {
+        mgr.tracePush(makeTraceRequest(mgr.nextSeq(), base + 600 + i));
+      }
+      assert.ok(session.timeline.length <= MAX_TRACE_TIMELINE_ENTRIES);
+      assert.ok(session.timeline.every((e) => e.type !== "action"));
+      assert.equal(mgr.inferTriggerSeq(base + 500), undefined);
+
+      // A newer action appended after trimming is still discoverable.
+      const recentAction = makeTraceAction(mgr.nextSeq(), base + 20_000);
+      mgr.tracePush(recentAction);
+      assert.equal(mgr.inferTriggerSeq(base + 20_500), recentAction.seq);
     });
   });
 });

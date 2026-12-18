@@ -26,6 +26,22 @@ import type { NetworkRoute } from "./network-routes.js";
 // Trace session — lives on TabStateManager, spans multiple tabs
 // ---------------------------------------------------------------------------
 
+/**
+ * Hard cap on TraceSession.timeline entries.
+ *
+ * The timeline is an append-only event log spanning all traced tabs; without
+ * a cap a long trace grows without bound (memory leak) and `trace events`
+ * copies the whole array on every query. Keep the most recent entries so
+ * recent activity is preserved while memory stays bounded.
+ */
+export const MAX_TRACE_TIMELINE_ENTRIES = 10_000;
+
+/**
+ * Number of oldest entries dropped per trim. Trimming in chunks keeps the
+ * amortized cost of appending low (no O(n) shift on every entry past the cap).
+ */
+const TRACE_TIMELINE_TRIM_CHUNK = Math.max(1, Math.floor(MAX_TRACE_TIMELINE_ENTRIES / 10));
+
 export interface TraceSession {
   /** Whether recording is active */
   active: boolean;
@@ -148,7 +164,7 @@ export class TabState {
         direction: detail.direction,
         url: detail.url,
       };
-      session.timeline.push(entry);
+      this.manager.tracePush(entry);
     }
 
     return seq;
@@ -483,9 +499,18 @@ export class TabStateManager {
     }
   }
 
-  /** Push a trace entry (used by cdp-connection for network/navigation events). */
+  /** Push a trace entry (used by cdp-connection for network/navigation events).
+   *  Bounded to MAX_TRACE_TIMELINE_ENTRIES: trims the oldest entries from the
+   *  front so the newest tail is retained. */
   tracePush(entry: TraceEntry): void {
-    this.traceSession?.timeline.push(entry);
+    const session = this.traceSession;
+    if (!session) return;
+    const timeline = session.timeline;
+    timeline.push(entry);
+    if (timeline.length > MAX_TRACE_TIMELINE_ENTRIES) {
+      const excess = timeline.length - MAX_TRACE_TIMELINE_ENTRIES;
+      timeline.splice(0, Math.max(excess, TRACE_TIMELINE_TRIM_CHUNK));
+    }
   }
 
   /** Check if a target is being traced. */
