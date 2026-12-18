@@ -22,21 +22,30 @@ const { WebSocketServer } = createRequire(import.meta.url)("ws") as any;
 
 const TARGET_ID = "target-race";
 // Below the Linux ephemeral range 32768–60999; see cdp-session-disconnect.
-const PORT = 18700 + (process.pid % 150);
+// Band registered in port-range-guard.test.ts PORT_BANDS.
+const PORT = 18800 + (process.pid % 100);
+
+interface HeldCommand {
+  message: Record<string, any>;
+  socket: any;
+}
 
 interface FakeCdp {
   port: number;
   attachCount: number;
-  held: Array<Record<string, any>>;
+  held: HeldCommand[];
   holdMethods: Set<string>;
   release(method: string): void;
+  /** Emit Target.detachedFromTarget and treat that session as unknown. */
+  detach(sessionId: string): void;
   close(): Promise<void>;
 }
 
 async function startFakeCdp(port: number): Promise<FakeCdp> {
   const sockets = new Set<any>();
-  const held: Array<Record<string, any>> = [];
+  const held: HeldCommand[] = [];
   const holdMethods = new Set<string>();
+  const detachedSessions = new Set<string>();
 
   const httpServer = createServer((req, res) => {
     if (req.url === "/json/version") {
@@ -60,14 +69,22 @@ async function startFakeCdp(port: number): Promise<FakeCdp> {
     holdMethods,
     release(method: string) {
       for (let i = held.length - 1; i >= 0; i -= 1) {
-        const message = held[i];
-        if (message.method !== method) continue;
-        held.splice(i, 1);
-        sockets.forEach((socket) => {
-          socket.send(
-            JSON.stringify({ id: message.id, sessionId: message.sessionId, result: {} }),
-          );
-        });
+        if (held[i].message.method !== method) continue;
+        const { message, socket } = held.splice(i, 1)[0];
+        socket.send(
+          JSON.stringify({ id: message.id, sessionId: message.sessionId, result: {} }),
+        );
+      }
+    },
+    detach(sessionId: string) {
+      detachedSessions.add(sessionId);
+      for (const socket of sockets) {
+        socket.send(
+          JSON.stringify({
+            method: "Target.detachedFromTarget",
+            params: { sessionId },
+          }),
+        );
       }
     },
     async close() {
@@ -84,8 +101,19 @@ async function startFakeCdp(port: number): Promise<FakeCdp> {
     socket.on("error", () => {});
     socket.on("message", (raw: any) => {
       const message = JSON.parse(String(raw));
+      if (message.sessionId && detachedSessions.has(message.sessionId)) {
+        // Like Chrome: an unknown session gets an error reply WITHOUT a
+        // sessionId field.
+        socket.send(
+          JSON.stringify({
+            id: message.id,
+            error: { code: -32001, message: "Session with given id not found." },
+          }),
+        );
+        return;
+      }
       if (holdMethods.has(message.method)) {
-        held.push(message);
+        held.push({ message, socket });
         return;
       }
       const reply = (result: Record<string, unknown>): void => {
@@ -154,20 +182,24 @@ function bounded<T>(promise: Promise<T>, label: string, timeoutMs = 1500): Promi
   });
 }
 
+function makeConnection(port: number): CdpConnection {
+  return new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+    autoReconnect: false,
+    reconnectDelaysMs: [10000],
+  });
+}
+
 describe("CdpConnection attach deduplication", () => {
   it("makes a concurrent caller wait until domains are enabled (#150)", async () => {
     const fake = await startFakeCdp(PORT);
-    const cdp = new CdpConnection("127.0.0.1", PORT, new TabStateManager(), undefined, {
-      autoReconnect: false,
-      reconnectDelaysMs: [10000],
-    });
+    const cdp = makeConnection(PORT);
     try {
       await cdp.connect();
       fake.holdMethods.add("Network.enable");
 
       const first = cdp.attachAndEnable(TARGET_ID);
       await until(
-        () => fake.held.some((message) => message.method === "Network.enable"),
+        () => fake.held.some((entry) => entry.message.method === "Network.enable"),
         "Network.enable to be requested",
       );
 
@@ -191,6 +223,50 @@ describe("CdpConnection attach deduplication", () => {
       );
       assert.equal(sessionA, sessionB);
       assert.equal(fake.attachCount, 1);
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("fails promptly instead of self-waiting when the session detaches mid-enable (#150)", async () => {
+    const fake = await startFakeCdp(PORT);
+    const cdp = makeConnection(PORT);
+    try {
+      await cdp.connect();
+      fake.holdMethods.add("Page.enable");
+
+      const attach = cdp.attachAndEnable(TARGET_ID);
+      await until(
+        () => fake.held.some((entry) => entry.message.method === "Page.enable"),
+        "Page.enable to be requested",
+      );
+
+      // Detach while the first enable is in flight: the event handler clears
+      // sessions[targetId]. The next enable must NOT bounce back into this
+      // in-flight attachAndEnable and wait on itself.
+      fake.holdMethods.delete("Page.enable");
+      fake.detach(`session-${TARGET_ID}-1`);
+      fake.release("Page.enable");
+
+      const outcome = await bounded(
+        attach.then(
+          () => "resolved",
+          (error: Error) => `rejected: ${error.message}`,
+        ),
+        "attachAndEnable to settle after detach",
+      );
+      assert.match(outcome, /^rejected: Session detached while attaching/);
+      assert.equal(
+        (cdp as any).attaching.size,
+        0,
+        "the failed attach must not stay in the attaching map",
+      );
+
+      // A later attach for the same target must not be wedged behind the
+      // failed one.
+      const session = await bounded(cdp.attachAndEnable(TARGET_ID), "fresh attach after detach");
+      assert.equal(session, `session-${TARGET_ID}-2`);
     } finally {
       cdp.disconnect();
       await fake.close();

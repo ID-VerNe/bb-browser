@@ -1057,16 +1057,18 @@ export class CdpConnection {
    * Runs under the same per-tab lock as `route`/`unroute` so it cannot race with
    * a concurrent `unroute` into "Fetch on, zero rules".
    */
-  private reapplyNetworkRoutes(targetId: string): void {
+  private reapplyNetworkRoutes(targetId: string, sessionId?: string): void {
     const tab = this.tabManager.getTab(targetId);
     if (!tab) return;
+    // When called from attachAndEnableNow, stay on the explicit session so a
+    // detach mid-attach cannot bounce back into the in-flight attach promise.
+    const send = sessionId
+      ? (method: string, params: JsonObject) => this.sendSessionCommand(sessionId, method, params)
+      : (method: string, params: JsonObject) => this.sessionCommand(targetId, method, params);
     void withRouteLock(tab, async () => {
       // A brand-new session never has Fetch enabled.
       tab.fetchEnabled = false;
-      const applied = await syncFetchInterception(
-        (method, params) => this.sessionCommand(targetId, method, params),
-        tab,
-      );
+      const applied = await syncFetchInterception(send, tab);
       if (applied.error) tab.fetchEnabled = false;
     });
   }
@@ -1328,8 +1330,9 @@ export class CdpConnection {
       { targetId, flatten: true },
     );
     const hadTab = this.tabManager.getTab(targetId) !== undefined;
-    this.sessions.set(targetId, result.sessionId);
-    this.attachedTargets.set(result.sessionId, targetId);
+    const sessionId = result.sessionId;
+    this.sessions.set(targetId, sessionId);
+    this.attachedTargets.set(sessionId, targetId);
 
     // Register in tab state manager
     const tab = this.tabManager.addTab(targetId);
@@ -1339,15 +1342,24 @@ export class CdpConnection {
       tab.clearPendingNetworkRequests();
     }
 
-    // Enable domains
-    await this.sessionCommand(targetId, "Page.enable").catch(() => {});
-    await this.sessionCommand(targetId, "Runtime.enable").catch(() => {});
-    await this.sessionCommand(targetId, "Network.enable").catch(() => {});
-    await this.sessionCommand(targetId, "DOM.enable").catch(() => {});
-    await this.sessionCommand(targetId, "Accessibility.enable").catch(() => {});
+    const isCurrent = () =>
+      this.attachedTargets.get(sessionId) === targetId &&
+      this.sessions.get(targetId) === sessionId;
+
+    // Enable on the explicit session id: if a detach clears
+    // `sessions[targetId]` during these awaits, sessionCommand() would fall
+    // back into attachAndEnable() and wait on this very in-flight promise.
+    await this.sendSessionCommand(sessionId, "Page.enable").catch(() => {});
+    await this.sendSessionCommand(sessionId, "Runtime.enable").catch(() => {});
+    await this.sendSessionCommand(sessionId, "Network.enable").catch(() => {});
+    await this.sendSessionCommand(sessionId, "DOM.enable").catch(() => {});
+    await this.sendSessionCommand(sessionId, "Accessibility.enable").catch(() => {});
+    if (!isCurrent()) {
+      throw new Error(`Session detached while attaching: ${sessionId}`);
+    }
 
     // Re-attaching creates a new session — restore any `network route` rules
-    this.reapplyNetworkRoutes(targetId);
+    this.reapplyNetworkRoutes(targetId, sessionId);
 
     // Stealth: only apply to headless Chrome.
     // Full Chrome (headed or --headless=new with system Chrome) should NOT have
@@ -1373,7 +1385,7 @@ export class CdpConnection {
         const majorVersion = fullVersion.split(".")[0];
 
         const cleanUA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${fullVersion} Safari/537.36`;
-        await this.sessionCommand(targetId, "Emulation.setUserAgentOverride", {
+        await this.sendSessionCommand(sessionId, "Emulation.setUserAgentOverride", {
           userAgent: cleanUA,
           acceptLanguage: "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
           platform: "MacIntel",
@@ -1398,7 +1410,7 @@ export class CdpConnection {
           },
         }).catch(() => {});
 
-        await this.sessionCommand(targetId, "Emulation.setDeviceMetricsOverride", {
+        await this.sendSessionCommand(sessionId, "Emulation.setDeviceMetricsOverride", {
           width: 1920,
           height: 1080,
           deviceScaleFactor: 1,
@@ -1407,14 +1419,18 @@ export class CdpConnection {
           screenHeight: 1080,
         }).catch(() => {});
 
-        await this.sessionCommand(targetId, "Page.addScriptToEvaluateOnNewDocument", {
+        await this.sendSessionCommand(sessionId, "Page.addScriptToEvaluateOnNewDocument", {
           source: STEALTH_SCRIPT,
         }).catch(() => {});
-        await this.evaluate(targetId, STEALTH_SCRIPT, false).catch(() => {});
+        await this.sendSessionCommand(sessionId, "Runtime.evaluate", {
+          expression: STEALTH_SCRIPT,
+          awaitPromise: true,
+          returnByValue: false,
+        }).catch(() => {});
       }
     }
 
-    return result.sessionId;
+    return sessionId;
   }
 
   // ---------------------------------------------------------------------------
@@ -1571,12 +1587,27 @@ export class CdpConnection {
     if (!this.socket) throw new Error("CDP not connected");
     const sessionId =
       this.sessions.get(targetId) ?? (await this.attachAndEnable(targetId));
-    // Attach can await; take the socket that will actually carry this command.
+    return this.sendSessionCommand<T>(sessionId, method, params);
+  }
+
+  /**
+   * Send a command on an explicit flat session id without sessionCommand()'s
+   * attach fallback. attachAndEnableNow() uses this while its own promise is
+   * registered in `attaching`: if Target.detachedFromTarget clears
+   * `sessions[targetId]` mid-enable, falling back to attachAndEnable() would
+   * await the in-flight promise from inside itself (#150).
+   */
+  private sendSessionCommand<T = unknown>(
+    sessionId: string,
+    method: string,
+    params: JsonObject = {},
+  ): Promise<T> {
+    // An attach can await; take the socket that will actually carry this command.
     // Responses and teardown are then matched against that instance, not
     // whatever `this.socket` happens to be when the reply arrives.
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      throw new Error("CDP connection closed");
+      return Promise.reject(new Error("CDP connection closed"));
     }
     const id = this.nextId++;
     const payload = JSON.stringify({ id, method, params, sessionId });
@@ -1595,7 +1626,11 @@ export class CdpConnection {
         } catch {
           return;
         }
-        if (msg.id !== id || msg.sessionId !== sessionId) return;
+        if (msg.id !== id) return;
+        // Chrome omits sessionId on error replies for an unknown session
+        // (e.g. after Target.detachedFromTarget). Ids are unique per
+        // connection, so such an error still belongs to this command.
+        if (msg.sessionId !== undefined && msg.sessionId !== sessionId) return;
         cleanup();
         if (msg.error) {
           reject(
