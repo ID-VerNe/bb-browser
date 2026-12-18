@@ -27,7 +27,12 @@ import path from "node:path";
 import { CdpConnection } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 import { dispatchRequest } from "../command-dispatch.js";
-import { PAGE_PARSE_READY, stageWaitOptions, waitForReady } from "./helpers/browser-ready.js";
+import {
+  PAGE_PARSE_READY,
+  browserConnectTimeoutMs,
+  stageWaitOptions,
+  waitForReady,
+} from "./helpers/browser-ready.js";
 
 const CHROME = (() => {
   const fromEnv = process.env.BB_BROWSER_CHROME;
@@ -132,7 +137,9 @@ describe("snapshot budget (#79 / upstream #182)", { skip: CHROME ? false : "no C
       await killChrome(child);
       return;
     }
-    cdp = new CdpConnection("127.0.0.1", port, new TabStateManager());
+    cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      connectAttemptTimeoutMs: browserConnectTimeoutMs(),
+    });
     await cdp.connect();
   });
 

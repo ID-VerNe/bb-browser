@@ -51,7 +51,12 @@ import path from "node:path";
 import { CdpConnection } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 import { dispatchRequest } from "../command-dispatch.js";
-import { FIXTURE_SCRIPT_READY, stageWaitOptions, waitForReady } from "./helpers/browser-ready.js";
+import {
+  FIXTURE_SCRIPT_READY,
+  browserConnectTimeoutMs,
+  stageWaitOptions,
+  waitForReady,
+} from "./helpers/browser-ready.js";
 
 /**
  * `top` holds a shadow tree, a same-origin frame, a frame with a shadow root
@@ -423,7 +428,9 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
 
     child = launch.child;
     tempDirs.push(launch.profileDir);
-    cdp = new CdpConnection("127.0.0.1", launch.port, new TabStateManager());
+    cdp = new CdpConnection("127.0.0.1", launch.port, new TabStateManager(), undefined, {
+      connectAttemptTimeoutMs: browserConnectTimeoutMs(),
+    });
     await cdp.connect();
   });
 

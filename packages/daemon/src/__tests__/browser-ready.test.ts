@@ -10,15 +10,35 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  BROWSER_CONNECT_TIMEOUT_ENV,
+  DEFAULT_BROWSER_CONNECT_TIMEOUT_MS,
   FIXTURE_SCRIPT_READY,
   MIN_BROWSER_READY_MS,
   PAGE_PARSE_READY,
+  browserConnectTimeoutMs,
   readyBudget,
   stageWaitOptions,
   waitForReady,
   type ProbeOutcome,
   type ReadyStage,
 } from "./helpers/browser-ready.js";
+
+describe("browserConnectTimeoutMs", () => {
+  it("uses the cold-start connect default when no override is set", () => {
+    assert.equal(browserConnectTimeoutMs({}), DEFAULT_BROWSER_CONNECT_TIMEOUT_MS);
+  });
+
+  it("lets CI raise the connect budget, and ignores junk", () => {
+    assert.equal(browserConnectTimeoutMs({ [BROWSER_CONNECT_TIMEOUT_ENV]: "60000" }), 60_000);
+    for (const junk of ["", "0", "-5", "12s", "NaN", "  "]) {
+      assert.equal(
+        browserConnectTimeoutMs({ [BROWSER_CONNECT_TIMEOUT_ENV]: junk }),
+        DEFAULT_BROWSER_CONNECT_TIMEOUT_MS,
+        `junk ${JSON.stringify(junk)} must not shorten or break the connect budget`,
+      );
+    }
+  });
+});
 
 describe("readyBudget", () => {
   it("uses the cold-start floor when no override is set", () => {

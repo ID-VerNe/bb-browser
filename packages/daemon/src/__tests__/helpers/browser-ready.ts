@@ -51,6 +51,38 @@ export interface WaitForReadyOptions<T> {
 /** Floor for any browser-ready budget: a cold Chrome start is not a regression. */
 export const MIN_BROWSER_READY_MS = 20_000;
 
+/**
+ * Default CDP connect budget for the real-browser suites.
+ *
+ * CdpConnection's production default is 5 s per attempt, which is right for a
+ * running daemon but too tight for a cold Chrome on a loaded CI runner: the
+ * DevTools HTTP endpoint can still stall after `DevToolsActivePort` is already
+ * written. That timeout fails the suite's `before` hook and cancels every test
+ * in it even though the browser comes up moments later.
+ */
+export const DEFAULT_BROWSER_CONNECT_TIMEOUT_MS = 30_000;
+
+/** Environment knob that adjusts the browser suites' CDP connect budget. */
+export const BROWSER_CONNECT_TIMEOUT_ENV = "BB_CDP_CONNECT_TIMEOUT_MS";
+
+function positiveIntEnv(env: Record<string, string | undefined>, key: string): number | null {
+  const raw = env[key];
+  if (raw === undefined || !/^\d+$/.test(raw.trim())) return null;
+  const parsed = Number(raw.trim());
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * CDP connect budget for the browser suites: 30 s by default, overridable
+ * with `BB_CDP_CONNECT_TIMEOUT_MS`. Non-positive or malformed values fall back
+ * to the default instead of disabling the bound or failing the connect.
+ */
+export function browserConnectTimeoutMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return positiveIntEnv(env, BROWSER_CONNECT_TIMEOUT_ENV) ?? DEFAULT_BROWSER_CONNECT_TIMEOUT_MS;
+}
+
 /** A browser test's stage identity and the environment knob that raises its budget. */
 export interface ReadyStage {
   stage: string;
@@ -81,12 +113,7 @@ export function readyBudget(
   envKey: string,
   env: Record<string, string | undefined> = process.env,
 ): number {
-  const raw = env[envKey];
-  if (raw !== undefined && /^\d+$/.test(raw.trim())) {
-    const parsed = Number(raw.trim());
-    if (Number.isInteger(parsed) && parsed > 0) return parsed;
-  }
-  return MIN_BROWSER_READY_MS;
+  return positiveIntEnv(env, envKey) ?? MIN_BROWSER_READY_MS;
 }
 
 /** The stage/label/budget options a suite passes to `waitForReady`. */
