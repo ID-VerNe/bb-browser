@@ -30,8 +30,14 @@ export async function scrollCommand(
 
   let pixelValue = DEFAULT_PIXELS;
   if (pixels !== undefined) {
-    pixelValue = parseInt(pixels, 10);
-    if (isNaN(pixelValue) || pixelValue <= 0) {
+    // Strict positive integer: reject "-100", "100abc", "3.5", "0", "" and
+    // unsafe integers before any daemon work (#158). parseInt used to accept
+    // the leading digits ("100abc" -> 100, "-100" -> default 300 when dropped).
+    if (!/^\d+$/.test(pixels)) {
+      throw new Error(`无效的像素值: ${pixels}`);
+    }
+    pixelValue = Number(pixels);
+    if (!Number.isSafeInteger(pixelValue) || pixelValue <= 0) {
       throw new Error(`无效的像素值: ${pixels}`);
     }
   }

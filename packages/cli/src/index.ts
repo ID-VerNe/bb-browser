@@ -52,7 +52,7 @@ declare const __BB_BROWSER_VERSION__: string;
 
 const VERSION = __BB_BROWSER_VERSION__;
 
-import { normalizeCommand } from "./command-alias.js";
+import { parseArgs, type ParsedArgs } from "./parse-args.js";
 
 // Commands that require --tab
 const TAB_REQUIRED_COMMANDS = new Set([
@@ -62,9 +62,6 @@ const TAB_REQUIRED_COMMANDS = new Set([
   "frame", "dialog", "network", "console", "errors",
   "goto", "cookies", "source",
 ]);
-
-// eval requires --tab unless --domain is provided
-const TAB_OR_DOMAIN_COMMANDS = new Set(["eval"]);
 
 const HELP_TEXT = `
 bb-browser - AI Agent 浏览器自动化工具
@@ -168,200 +165,6 @@ Frame / 对话框：
   --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
 `.trim();
 
-interface ParsedArgs {
-  command: string | null;
-  /** Absolute index in process.argv of the token that became `command`. */
-  commandIndex?: number;
-  args: string[];
-  flags: {
-    json: boolean;
-    help: boolean;
-    version: boolean;
-    interactive: boolean;
-    compact: boolean;
-    depth?: number;
-    selector?: string;
-    tab?: string;
-    days?: number;
-    jq?: string;
-    openclaw?: boolean;
-    port?: number;
-    cdpHost?: string;
-    since?: string;
-    domain?: string;
-    /** Boolean JS expression polled before pressing / taking a screenshot. */
-    waitFor?: string;
-    /** Raw --timeout value; parsed once, before any daemon work (#42). */
-    timeoutRaw?: string;
-    /** Capture the full scrollable page (screenshot). */
-    full?: boolean;
-    /** Wait for network idle before taking a screenshot. */
-    waitNetworkIdle?: boolean;
-    args?: string;
-    /** --no-auto-update: disable background self-update for this invocation. */
-    noAutoUpdate?: boolean;
-  };
-}
-
-function parseArgs(argv: string[]): ParsedArgs {
-  const args = argv.slice(2);
-
-  const result: ParsedArgs = {
-    command: null,
-    args: [],
-    flags: {
-      json: false,
-      help: false,
-      version: false,
-      interactive: false,
-      compact: false,
-    },
-  };
-
-  let skipNext = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (skipNext) {
-      skipNext = false;
-      continue;
-    }
-    if (arg === "--json") {
-      result.flags.json = true;
-    } else if (arg === "--jq") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.jq = args[nextIdx];
-        result.flags.json = true;
-      }
-    } else if (arg === "--openclaw") {
-      result.flags.openclaw = true;
-    } else if (arg === "--port") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.port = parseInt(args[nextIdx], 10);
-      }
-    } else if (arg === "--cdp-host") {
-      // Consumed here only so the value does not become a positional argument
-      // for `site`; cdp-discovery re-reads it from argv and owns the semantics.
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.cdpHost = args[nextIdx];
-      }
-    } else if (arg === "--help" || arg === "-h") {
-      result.flags.help = true;
-    } else if (arg === "--version" || arg === "-v") {
-      result.flags.version = true;
-    } else if (arg === "--no-auto-update") {
-      result.flags.noAutoUpdate = true;
-    } else if (arg === "--interactive" || arg === "-i") {
-      result.flags.interactive = true;
-    } else if (arg === "--compact" || arg === "-c") {
-      result.flags.compact = true;
-    } else if (arg === "--depth" || arg === "-d") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.depth = parseInt(args[nextIdx], 10);
-      }
-    } else if (arg === "--selector" || arg === "-s") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.selector = args[nextIdx];
-      }
-    } else if (arg === "--days") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.days = parseInt(args[nextIdx], 10);
-      }
-    } else if (arg === "--id") {
-      skipNext = true;
-    } else if (arg === "--tab") {
-      skipNext = true;
-    } else if (arg === "--domain") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.domain = args[nextIdx];
-      }
-    } else if (arg === "--wait-for") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.waitFor = args[nextIdx];
-      }
-    } else if (arg === "--timeout") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.timeoutRaw = args[nextIdx];
-      }
-    } else if (arg === "--full") {
-      result.flags.full = true;
-    } else if (arg === "--wait-network-idle") {
-      result.flags.waitNetworkIdle = true;
-    } else if (arg === "--args") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        result.flags.args = args[nextIdx];
-      }
-    } else if (arg === "--since") {
-      skipNext = true;
-    } else if (arg === "--method") {
-      skipNext = true;
-    } else if (arg === "--status") {
-      skipNext = true;
-    } else if (arg === "--type") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        (result.flags as Record<string, unknown>).type = args[nextIdx];
-      }
-    } else if (arg === "--filter") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        (result.flags as Record<string, unknown>).filter = args[nextIdx];
-      }
-    } else if (arg === "--limit") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        (result.flags as Record<string, unknown>).limit = parseInt(args[nextIdx], 10);
-      }
-    } else if (arg === "--request-id") {
-      skipNext = true;
-      const nextIdx = args.indexOf(arg) + 1;
-      if (nextIdx < args.length) {
-        (result.flags as Record<string, unknown>)["request-id"] = args[nextIdx];
-      }
-    } else if (arg === "--exclude-static") {
-      (result.flags as Record<string, unknown>).excludeStatic = true;
-    } else if (arg.startsWith("-")) {
-      // site 命令支持 adapter 自定义参数（如 --sort_type）。
-      // 对 site 命令透传未知 flag，避免其值被错当作位置参数。
-      if (result.command === "site") {
-        result.args.push(arg);
-      }
-    } else if (result.command === null) {
-      result.command = normalizeCommand(arg);
-      // `args` is process.argv.slice(2); keep the real argv position so the
-      // daemon passthrough can slice after the actual command even when global
-      // flags precede it (`bb-browser --json daemon status`).
-      result.commandIndex = i + 2;
-    } else {
-      result.args.push(arg);
-    }
-  }
-
-  return result;
-}
-
 /**
  * A validation failure that has already printed its own message. It unwinds
  * to main() without a hard process exit so a pending background refresh can
@@ -369,20 +172,17 @@ function parseArgs(argv: string[]): ParsedArgs {
  */
 class CliExitError extends Error {}
 
-/**
- * Check --tab requirement at CLI level.
- * Returns the tab ID string or exits with error.
- */
-function requireTab(command: string, globalTabId: string | undefined): string {
-  if (!globalTabId) {
-    console.error(`Missing --tab. Run 'bb-browser tab list' to see open tabs.`);
-    throw new CliExitError();
-  }
-  return globalTabId;
-}
-
 async function main(): Promise<void> {
-  const parsed = parseArgs(process.argv);
+  let parsed: ParsedArgs;
+  try {
+    parsed = parseArgs(process.argv);
+  } catch (error) {
+    // Invalid flag values (e.g. `--full=maybe`) surface as a clean CLI error.
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`错误：${message}`);
+    process.exitCode = 1;
+    return;
+  }
 
   // Detached background workers spawned by checkForUpdate()/maybeAutoUpdate().
   // Must run before version/help handling and must not trigger another check.
@@ -403,17 +203,10 @@ async function main(): Promise<void> {
   setJqExpression(parsed.flags.jq);
   setProtocolWarningSuppressed(parsed.flags.json);
 
-  // Parse global --tab
-  const tabArgIdx = process.argv.indexOf('--tab');
-  const globalTabId = tabArgIdx >= 0 && process.argv[tabArgIdx + 1]
-    ? process.argv[tabArgIdx + 1]
-    : undefined;
-
-  // Parse global --since
-  const sinceArgIdx = process.argv.indexOf('--since');
-  const globalSince = sinceArgIdx >= 0 && process.argv[sinceArgIdx + 1]
-    ? process.argv[sinceArgIdx + 1]
-    : undefined;
+  // Global --tab / --since come from the parser so `--tab=<id>`, `--since=<seq>`
+  // and duplicate flags (last wins) behave consistently (#158).
+  const globalTabId = parsed.flags.tab || undefined;
+  const globalSince = parsed.flags.since || undefined;
 
   if (parsed.flags.version) {
     console.log(VERSION);
@@ -461,8 +254,7 @@ async function main(): Promise<void> {
           console.error("用法：bb-browser open <url> [--tab current|<tabId>]");
           process.exitCode = 1; return;
         }
-        const tabIndex = process.argv.findIndex(a => a === "--tab");
-        const tab = tabIndex >= 0 ? process.argv[tabIndex + 1] : undefined;
+        const tab = parsed.flags.tab;
         await openCommand(url, { json: parsed.flags.json, tab });
         break;
       }
@@ -784,27 +576,24 @@ async function main(): Promise<void> {
       case "network": {
         const subCommand = parsed.args[0] || "requests";
         const urlOrFilter = parsed.args[1];
-        const abort = process.argv.includes("--abort");
-        const withBody = process.argv.includes("--with-body");
-        const bodyIndex = process.argv.findIndex(a => a === "--body");
-        const body = bodyIndex >= 0 ? process.argv[bodyIndex + 1] : undefined;
-        const methodIndex = process.argv.findIndex(a => a === "--method");
-        const method = methodIndex >= 0 ? process.argv[methodIndex + 1] : undefined;
-        const statusIndex = process.argv.findIndex(a => a === "--status");
-        const statusFilter = statusIndex >= 0 ? process.argv[statusIndex + 1] : undefined;
-        const excludeStatic = process.argv.includes("--exclude-static");
+        const abort = parsed.flags.abort === true;
+        const withBody = parsed.flags.withBody === true;
+        const body = parsed.flags.body;
+        const method = parsed.flags.method;
+        const statusFilter = parsed.flags.status;
+        const excludeStatic = parsed.flags.excludeStatic === true;
         await networkCommand(subCommand, urlOrFilter, { json: parsed.flags.json, abort, body, withBody, tabId: globalTabId, since: globalSince, method, status: statusFilter, excludeStatic });
         break;
       }
 
       case "console": {
-        const clear = process.argv.includes("--clear");
+        const clear = parsed.flags.clear === true;
         await consoleCommand({ json: parsed.flags.json, clear, tabId: globalTabId, since: globalSince });
         break;
       }
 
       case "errors": {
-        const clear = process.argv.includes("--clear");
+        const clear = parsed.flags.clear === true;
         await errorsCommand({ json: parsed.flags.json, clear, tabId: globalTabId, since: globalSince });
         break;
       }
