@@ -478,7 +478,7 @@ export class HttpServer {
         }
       };
       // Kept attached after settling so a late socket error never becomes an
-      // unhandled 'error' event; removed only when we destroy the request.
+      // unhandled 'error' event; only the data/end listeners are detached.
       const onError = (error: Error) => {
         if (settled) return;
         settled = true;
@@ -488,7 +488,6 @@ export class HttpServer {
       const cleanup = () => {
         req.off("data", onData);
         req.off("end", onEnd);
-        req.off("error", onError);
       };
 
       req.on("data", onData);
