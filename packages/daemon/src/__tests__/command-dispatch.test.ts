@@ -1,5 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { Request } from "@bb-browser/shared";
 import { dispatchRequest } from "../command-dispatch.js";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
@@ -70,6 +73,10 @@ class FakeCdp {
   staleProbeToken = false;
   /** Throw from the probe read (simulates a destroyed execution context). */
   probeReadThrows = false;
+  /** Raw base64 returned by Page.captureScreenshot. */
+  screenshotData = "Zm9v";
+  /** Result returned by Page.getLayoutMetrics. */
+  layoutMetrics: Record<string, unknown> = {};
   private pressCount = 0;
 
   constructor() {
@@ -183,6 +190,12 @@ class FakeCdp {
     }
     if (method === "DOM.resolveNode") {
       return { object: { objectId: "object-1" } } as T;
+    }
+    if (method === "Page.captureScreenshot") {
+      return { data: this.screenshotData } as T;
+    }
+    if (method === "Page.getLayoutMetrics") {
+      return this.layoutMetrics as T;
     }
     if (method === "Runtime.callFunctionOn") {
       if (String(params.functionDeclaration ?? "").includes("focused:")) {
@@ -1035,5 +1048,124 @@ describe("dispatchRequest tab_select", () => {
     );
 
     assert.equal(activateCalls(cdp).length, 0);
+  });
+});
+
+describe("dispatchRequest screenshot", () => {
+  function withPinixHome<T>(run: (home: string) => Promise<T>): Promise<T> {
+    const home = mkdtempSync(path.join(tmpdir(), "bb-shot-test-"));
+    const previous = process.env.PINIX_HOME;
+    process.env.PINIX_HOME = home;
+    return run(home).finally(() => {
+      if (previous === undefined) delete process.env.PINIX_HOME;
+      else process.env.PINIX_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    });
+  }
+
+  it("captures the viewport by default without asking for layout metrics", async () => {
+    const cdp = fakeConnection();
+    await withPinixHome(async (home) => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        includeBase64: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(response.result?.dataUrl, "data:image/png;base64,Zm9v");
+      assert.ok(existsSync(path.join(home, "data", "browser", "screenshots")));
+
+      const capture = cdp.commands.find((cmd) => cmd.method === "Page.captureScreenshot");
+      assert.deepEqual(capture?.params, { format: "png", fromSurface: true });
+      assert.equal(
+        cdp.commands.some((cmd) => cmd.method === "Page.getLayoutMetrics"),
+        false,
+      );
+    });
+  });
+
+  it("captures the full scrollable page when fullPage is set", async () => {
+    const cdp = fakeConnection();
+    cdp.layoutMetrics = {
+      cssContentSize: { width: 1280.4, height: 4096.2 },
+      cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 },
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        includeBase64: true,
+        fullPage: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      const metrics = cdp.commands.find((cmd) => cmd.method === "Page.getLayoutMetrics");
+      assert.ok(metrics, "full-page capture must read layout metrics");
+      const capture = cdp.commands.find((cmd) => cmd.method === "Page.captureScreenshot");
+      assert.deepEqual(capture?.params, {
+        format: "png",
+        fromSurface: true,
+        captureBeyondViewport: true,
+        clip: { x: 0, y: 0, width: 1281, height: 4097, scale: 1 },
+      });
+    });
+  });
+
+  it("falls back to legacy contentSize metrics and covers the viewport", async () => {
+    const cdp = fakeConnection();
+    cdp.layoutMetrics = {
+      contentSize: { width: 400, height: 300 },
+      layoutViewport: { clientWidth: 800, clientHeight: 600 },
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        fullPage: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      const capture = cdp.commands.find((cmd) => cmd.method === "Page.captureScreenshot");
+      assert.deepEqual((capture?.params as { clip?: unknown }).clip, {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        scale: 1,
+      });
+    });
+  });
+
+  it("reports pending network requests on network requests responses", async () => {
+    const cdp = fakeConnection();
+    const tab = cdp.tabManager.getTab("target-background")!;
+    tab.addNetworkRequest("r1", {
+      url: "https://example.com/api",
+      method: "GET",
+      type: "XHR",
+      timestamp: Date.now(),
+    });
+    tab.addNetworkRequest("r2", {
+      url: "wss://example.com/socket",
+      method: "GET",
+      type: "WebSocket",
+      timestamp: Date.now(),
+    });
+
+    const response = await dispatchRequest(cdp, {
+      method: "network",
+      action: "requests",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    // WebSocket streams are excluded: they never emit loadingFinished while open.
+    assert.equal(response.result?.pendingRequests, 1);
+
+    tab.updateNetworkFailure("r1", "net::ERR_ABORTED");
+    const after = await dispatchRequest(cdp, {
+      method: "network",
+      action: "requests",
+    } satisfies Request);
+    assert.equal(after.result?.pendingRequests, 0);
   });
 });

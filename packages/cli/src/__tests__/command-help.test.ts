@@ -1,0 +1,46 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
+
+const CLI_COMMANDS = [
+  "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
+  "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
+  "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
+  "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
+  "guide", "star",
+];
+
+describe("per-command help", () => {
+  it("has a help page for every CLI command", () => {
+    for (const command of CLI_COMMANDS) {
+      const help = getCommandHelp(command);
+      assert.ok(help, `missing help for ${command}`);
+      assert.match(help, /用法:/, `${command} help should show usage`);
+    }
+    assert.deepEqual([...CLI_COMMAND_HELP_KEYS].sort(), [...CLI_COMMANDS].sort());
+  });
+
+  it("documents screenshot flags without dumping the global manual", () => {
+    const help = getCommandHelp("screenshot")!;
+    assert.match(help, /bb-browser screenshot \[path\]/);
+    for (const flag of ["--full", "--wait-for <js>", "--wait-network-idle", "--timeout <ms>", "--tab <tabId>"]) {
+      assert.ok(help.includes(flag), `screenshot help missing ${flag}`);
+    }
+    assert.ok(!help.includes("bb-browser - AI Agent 浏览器自动化工具"), "must not print global help");
+  });
+
+  it("documents daemon foreground mode and forwarded daemon options", () => {
+    const help = getCommandHelp("daemon")!;
+    assert.match(help, /daemon --foreground/);
+    assert.match(help, /daemon run/);
+    assert.ok(help.includes("--foreground"));
+    assert.ok(help.includes("--host <host>"));
+    assert.ok(help.includes("--cdp-port <port>"));
+  });
+
+  it("resolves aliases and returns null for unknown commands", () => {
+    assert.equal(getCommandHelp("snapshot"), getCommandHelp("snap"));
+    assert.equal(getCommandHelp("nope"), null);
+    assert.equal(getCommandHelp(null), null);
+  });
+});

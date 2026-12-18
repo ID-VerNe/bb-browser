@@ -1387,10 +1387,27 @@ export async function dispatchRequest(
 
     case "screenshot": {
       await cdp.evaluate(target.id, CLEANUP_HIGHLIGHTS_SCRIPT, true).catch(() => {});
+      const captureParams: Record<string, unknown> = { format: "png", fromSurface: true };
+      if (request.fullPage) {
+        const metrics = await cdp.sessionCommand<{
+          cssContentSize?: { width: number; height: number };
+          contentSize?: { width: number; height: number };
+          cssLayoutViewport?: { clientWidth: number; clientHeight: number };
+          layoutViewport?: { clientWidth: number; clientHeight: number };
+        }>(target.id, "Page.getLayoutMetrics", {});
+        const content = metrics.cssContentSize ?? metrics.contentSize;
+        const viewport = metrics.cssLayoutViewport ?? metrics.layoutViewport;
+        if (content || viewport) {
+          const width = Math.max(1, Math.ceil(Math.max(content?.width ?? 0, viewport?.clientWidth ?? 0)));
+          const height = Math.max(1, Math.ceil(Math.max(content?.height ?? 0, viewport?.clientHeight ?? 0)));
+          captureParams.captureBeyondViewport = true;
+          captureParams.clip = { x: 0, y: 0, width, height, scale: 1 };
+        }
+      }
       const result = await cdp.sessionCommand<{ data: string }>(
         target.id,
         "Page.captureScreenshot",
-        { format: "png", fromSurface: true },
+        captureParams,
       );
       const dataDir = path.join(process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"), "data", "browser", "screenshots");
       mkdirSync(dataDir, { recursive: true });
@@ -2075,6 +2092,7 @@ export async function dispatchRequest(
 
           return ok({
             networkRequests: items,
+            pendingRequests: tab.getPendingRequestCount(),
             tab: shortId,
             cursor: queryResult.cursor,
           });

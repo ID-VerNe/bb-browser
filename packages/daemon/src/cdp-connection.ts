@@ -1179,6 +1179,12 @@ export class CdpConnection {
       return;
     }
 
+    if (method === "Network.loadingFinished") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
+      if (requestId) tab.finishNetworkRequest(requestId);
+      return;
+    }
+
     // Console events
     if (method === "Runtime.consoleAPICalled") {
       const type = String(params.type ?? "log");
@@ -1485,7 +1491,12 @@ export class CdpConnection {
     }
 
     if (typeof tabRef === "string" && !target) {
-      throw new Error(`Tab not found: ${tabRef}`);
+      throw new Error(
+        `Tab not found: ${tabRef}\n` +
+          "Run 'bb-browser tab list' to see current tabs. " +
+          "If the tab list changed, the daemon may have restarted (on Windows, sandboxed shells can kill background daemons); " +
+          "run 'bb-browser daemon --foreground' in a separate shell to keep it alive.",
+      );
     }
 
     target ??= targets[0];

@@ -205,22 +205,25 @@ bb-browser trace events --tab 8c08       # inspect the timeline
 bb-browser trace stop                    # stop recording (data kept)
 bb-browser status                        # managed browser / daemon state
 bb-browser screenshot page.png --tab 8c08      # take screenshot
+bb-browser screenshot full.png --full --wait-for "document.querySelector('#app')" --wait-network-idle --timeout 10000 --tab 8c08  # full-page screenshot after content/network settles
 bb-browser download https://example.com/a.png ./a.png --tab 8c08  # download an image by URL
 bb-browser download @3 ./hero.png --tab 8c08   # download an image by snapshot ref
 ```
+
+Run `bb-browser <command> --help` to see just that command's arguments and options.
 
 ### Command surface
 
 | Group | Commands |
 |-------|----------|
 | Navigation | `open <url> [--tab]`, `goto <url> --tab`, `back`, `forward`, `reload`, `close` |
-| Observe | `snap [-i] [-c] [-d <n>]`, `screenshot [path]`, `download <url\|ref> <path>`, `get text\|url\|title\|value\|html [ref]`, `eval "<js>"` |
+| Observe | `snap [-i] [-c] [-d <n>]`, `screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `download <url\|ref> <path>`, `get text\|url\|title\|value\|html [ref]`, `eval "<js>"` |
 | Interact | `click`, `hover`, `fill`, `type`, `check`, `uncheck`, `select`, `upload`, `press`, `scroll` |
 | Frame / dialog | `frame <selector>`, `frame main`, `dialog accept\|dismiss ["text"]` |
 | Tabs | `tab list`, `tab new [url]`, `tab select <ref>` |
 | Site | `site list`, `site search <query>`, `site info <name>`, `site recommend`, `site update`, `site <name> [args]` |
 | Debug | `network`, `console`, `errors`, `trace start\|events\|body\|stop\|status`, `cookies`, `source grep` |
-| Process | `daemon start\|status\|stop`, `status`, `guide`, `star` |
+| Process | `daemon start\|status\|stop\|shutdown`, `daemon --foreground\|run [daemon opts]`, `status`, `guide`, `star` |
 
 `--tab <id>` (the tabId printed by `open`) is required by the navigation, observe,
 interact, frame/dialog and debug commands above — **except `trace`**, whose `--tab`
@@ -247,6 +250,15 @@ The daemon binds to `127.0.0.1:19824` by default. You can customize the host wit
 ```bash
 bb-browser daemon --host 127.0.0.1    # IPv4 only (fix macOS IPv6 issues)
 bb-browser daemon --host 0.0.0.0      # listen on all interfaces (for Tailscale / ZeroTier remote access)
+```
+
+If your shell or sandbox kills background child processes when a command exits
+(for example Windows Job Objects with `KILL_ON_JOB_CLOSE`), keep the daemon in
+the foreground from a long-lived terminal or process manager instead:
+
+```bash
+bb-browser daemon --foreground --host 127.0.0.1   # logs to the terminal
+bb-browser daemon run --host 127.0.0.1            # same, explicit subcommand
 ```
 
 ### Connecting to Chrome on another machine (WSL2 / containers / remote)

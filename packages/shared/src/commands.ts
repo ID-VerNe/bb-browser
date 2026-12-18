@@ -128,6 +128,7 @@ export const COMMANDS: CommandDef[] = [
     requiresTab: true,
     params: {
       tab: { type: "string", required: true, description: "Tab short ID" },
+      fullPage: { type: "boolean", required: false, description: "Capture the full scrollable page instead of just the viewport" },
     },
   },
   {

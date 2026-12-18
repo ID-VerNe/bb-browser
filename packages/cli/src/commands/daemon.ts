@@ -5,6 +5,29 @@ export interface DaemonOptions {
   json?: boolean;
 }
 
+export type DaemonCliAction =
+  | { kind: "status" }
+  | { kind: "stop" }
+  | { kind: "start" }
+  | { kind: "run"; args: string[] };
+
+/**
+ * Map the raw args after `daemon` to a CLI action.
+ *
+ * `--foreground` is the explicit spelling of the long-standing bare
+ * `bb-browser daemon` foreground behavior (#145); `run` is an alias. Both are
+ * CLI markers and must not be forwarded to the daemon process, whose own
+ * parseArgs would reject unknown options.
+ */
+export function resolveDaemonCli(argvAfterDaemon: readonly string[]): DaemonCliAction {
+  const [first, ...rest] = argvAfterDaemon;
+  if (first === "status") return { kind: "status" };
+  if (first === "stop" || first === "shutdown") return { kind: "stop" };
+  if (first === "start") return { kind: "start" };
+  const forwarded = first === "run" ? rest : argvAfterDaemon;
+  return { kind: "run", args: forwarded.filter((arg) => arg !== "--foreground") };
+}
+
 export async function statusCommand(
   options: DaemonOptions = {}
 ): Promise<void> {
@@ -15,7 +38,7 @@ export async function statusCommand(
       console.log(JSON.stringify({ running: false }));
     } else {
       console.log("Daemon not running");
-      console.log("\n\u{1F4A1} 启动: bb-browser daemon start");
+      console.log("\n\u{1F4A1} 启动: bb-browser daemon start（或前台运行: bb-browser daemon --foreground）");
     }
     return;
   }

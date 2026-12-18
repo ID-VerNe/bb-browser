@@ -188,7 +188,11 @@ bb-browser tab select <ref>     # 切到该活动 tab（不保证离屏窗口下
 ```bash
 bb-browser screenshot --tab <id>             # 截图（自动保存）
 bb-browser screenshot path.png --tab <id>    # 截图到指定路径
+bb-browser screenshot full.png --full --tab <id>   # 整页截图（包含视口外内容）
+bb-browser screenshot ready.png --wait-for "document.querySelector('#app')?.textContent === 'ready'" --wait-network-idle --timeout 10000 --tab <id>  # 等内容/网络就绪再截
 ```
+
+`--wait-for <js>`、`--wait-network-idle`（连续 500ms 无在途请求）和 `--timeout <ms>`（默认 5000）也适用于 `press`（`--wait-for`/`--timeout`）。`bb-browser <command> --help` 可查看单命令选项；沙箱会清理后台进程时用 `bb-browser daemon --foreground`（或 `daemon run`）前台托管 daemon。
 
 ### 下载图片
 
@@ -201,7 +205,7 @@ bb-browser download @3 ./hero.png --tab <id>                             # 按�
 
 ### 等待页面加载
 
-CLI **没有 `wait` 命令**。需要等页面/元素就绪时，用 shell `sleep` 加 `snap` 轮询：
+CLI **没有独立 `wait` 命令**。`press` / `screenshot` 支持 `--wait-for <js>` 轮询页面条件、`screenshot` 额外支持 `--wait-network-idle`；其他场景用 shell `sleep` 加 `snap` 轮询：
 
 ```bash
 sleep 2 && bb-browser snap -i --tab <id>      # 等 2 秒再看结构

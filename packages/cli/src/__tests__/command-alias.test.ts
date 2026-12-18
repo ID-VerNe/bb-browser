@@ -28,12 +28,13 @@ describe("command aliases", () => {
       return;
     }
     // --help short-circuits before daemon discovery, so no browser is needed.
+    // It now prints the alias's own command help (#145) rather than the global manual.
     const result = spawnSync(process.execPath, [entry, "snapshot", "--help"], {
       encoding: "utf8",
       timeout: 30000,
     });
     assert.equal(result.status, 0, `snapshot --help failed:\n${result.stderr}`);
-    assert.match(result.stdout, /bb-browser - AI Agent/);
+    assert.match(result.stdout, /bb-browser snap \[options\] --tab <tabId>/);
     assert.doesNotMatch(result.stderr, /未知命令/);
   });
 
