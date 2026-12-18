@@ -139,6 +139,23 @@ function fail(error: unknown): Response {
   return { error: { message: buildRequestError(error).message } };
 }
 
+/**
+ * Render a malformed request value for a validation error message.
+ * Numbers use String() so NaN / Infinity stay distinguishable (JSON.stringify
+ * turns both into "null").
+ */
+function describeInvalidValue(value: unknown): string {
+  if (typeof value === "number") return String(value);
+  if (value === undefined) return "undefined";
+  if (typeof value === "bigint") return value.toString();
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? String(value) : json;
+  } catch {
+    return String(value);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Image download helpers (#107)
 // ---------------------------------------------------------------------------
@@ -2179,15 +2196,83 @@ export async function dispatchRequest(
     // Network observation
     // -----------------------------------------------------------------------
     case "network": {
-      const subCommand = request.action ?? request.networkCommand ?? "requests";
+      // #156: requests can come from Hub invoke / raw HTTP with arbitrary
+      // JSON shapes, so validate everything before it reaches TabState
+      // (e.g. `httpMethod: []` used to throw in `method.toUpperCase()` and
+      // `since: {}` leaked straight into the response cursor).
+      const rawSubCommand = request.action ?? request.networkCommand ?? "requests";
+      if (typeof rawSubCommand !== "string" || rawSubCommand.trim().length === 0) {
+        return fail(
+          `Invalid network subcommand: expected a non-empty string, got ${describeInvalidValue(rawSubCommand)}`,
+        );
+      }
+      const subCommand = rawSubCommand;
+      if (
+        subCommand !== "requests" &&
+        subCommand !== "route" &&
+        subCommand !== "unroute" &&
+        subCommand !== "clear"
+      ) {
+        return fail(`Unknown network subcommand: ${subCommand}`);
+      }
+
+      // Common query parameters — validated whenever present, even on
+      // subcommands that ignore them, so bad input is never silently accepted.
+      const since = request.since;
+      if (
+        since !== undefined &&
+        since !== "last_action" &&
+        !(typeof since === "number" && Number.isFinite(since))
+      ) {
+        return fail(
+          `Invalid since: expected a finite number or "last_action", got ${describeInvalidValue(since)}`,
+        );
+      }
+
+      const httpMethod = request.httpMethod;
+      if (httpMethod !== undefined) {
+        if (typeof httpMethod !== "string") {
+          return fail(`Invalid httpMethod: expected a string, got ${describeInvalidValue(httpMethod)}`);
+        }
+        if (httpMethod.trim().length === 0) {
+          return fail(
+            `Invalid httpMethod: expected a non-empty string, got ${describeInvalidValue(httpMethod)}`,
+          );
+        }
+      }
+
+      const filter = request.filter;
+      if (filter !== undefined && typeof filter !== "string") {
+        return fail(`Invalid filter: expected a string, got ${describeInvalidValue(filter)}`);
+      }
+
+      const status = request.status;
+      if (status !== undefined && typeof status !== "string") {
+        return fail(`Invalid status: expected a string, got ${describeInvalidValue(status)}`);
+      }
+
+      const rawLimit = request.limit;
+      if (
+        rawLimit !== undefined &&
+        !(typeof rawLimit === "number" && Number.isInteger(rawLimit) && rawLimit > 0)
+      ) {
+        return fail(
+          `Invalid limit: expected a positive integer, got ${describeInvalidValue(rawLimit)}`,
+        );
+      }
+      // A limit beyond the ring capacity cannot return more than the buffer
+      // holds; clamp so callers asking for "everything" get all stored entries.
+      const limit =
+        rawLimit === undefined ? undefined : Math.min(rawLimit, tab.networkRequests.capacity);
+
       switch (subCommand) {
         case "requests": {
           const queryResult = tab.getNetworkRequests({
-            since: request.since,
-            filter: request.filter,
-            method: request.httpMethod,
-            status: request.status,
-            limit: request.limit,
+            since,
+            filter,
+            method: httpMethod,
+            status,
+            limit,
           });
 
           let items = queryResult.items;
