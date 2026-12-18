@@ -45,7 +45,7 @@ class FakeCdp {
   failRestore = false;
   /** Simulates Target.activateTarget failing (target died mid-command). */
   failActivate = false;
-  /** `document.visibilityState` returned to tab_select after activation. */
+  /** `document.visibilityState` returned to tab_select and screenshot probes. */
   visibilityState = "visible";
   /** Simulates a Runtime.evaluate failure while reading visibilityState. */
   failVisibilityRead = false;
@@ -75,6 +75,13 @@ class FakeCdp {
   probeReadThrows = false;
   /** Raw base64 returned by Page.captureScreenshot. */
   screenshotData = "Zm9v";
+  /** Every Page.captureScreenshot request, in call order. */
+  readonly screenshotCalls: Array<Record<string, unknown>> = [];
+  /** Optional Page.captureScreenshot override, e.g. to hang the first call. */
+  screenshotHandler?: (
+    params: Record<string, unknown>,
+    callIndex: number,
+  ) => Promise<{ data: string }>;
   /** Result returned by Page.getLayoutMetrics. */
   layoutMetrics: Record<string, unknown> = {};
   private pressCount = 0;
@@ -158,6 +165,9 @@ class FakeCdp {
       const token = this.staleProbeToken ? "bb-probe-stale" : this.lastProbeToken;
       return { token, ...reading } as T;
     }
+    if (expression.includes("playwright-highlight-container")) {
+      return this.visibilityState as T;
+    }
     if (expression.includes("scrollBy")) return this.scrollResult as T;
     if (expression.includes("elementFromPoint")) return this.hitTopDocument as T;
     return undefined as T;
@@ -192,6 +202,11 @@ class FakeCdp {
       return { object: { objectId: "object-1" } } as T;
     }
     if (method === "Page.captureScreenshot") {
+      const callIndex = this.screenshotCalls.length;
+      this.screenshotCalls.push(params);
+      if (this.screenshotHandler) {
+        return (await this.screenshotHandler(params, callIndex)) as T;
+      }
       return { data: this.screenshotData } as T;
     }
     if (method === "Page.getLayoutMetrics") {
@@ -1135,6 +1150,102 @@ describe("dispatchRequest screenshot", () => {
         height: 600,
         scale: 1,
       });
+    });
+  });
+
+  it("sends a single capture for a visible tab", async () => {
+    const cdp = fakeConnection();
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(cdp.screenshotCalls.length, 1);
+    });
+  });
+
+  it("retries an identical capture when a hidden tab's capture hangs (#149)", async () => {
+    const cdp = fakeConnection();
+    cdp.visibilityState = "hidden";
+    cdp.screenshotHandler = (_params, callIndex) => {
+      if (callIndex === 0) return new Promise(() => {});
+      return Promise.resolve({ data: "YmFy" });
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        includeBase64: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      // The retry's result is used, not the hung first request.
+      assert.equal(response.result?.dataUrl, "data:image/png;base64,YmFy");
+      assert.equal(cdp.screenshotCalls.length, 2);
+      assert.deepEqual(cdp.screenshotCalls[0], cdp.screenshotCalls[1]);
+      assert.deepEqual(cdp.screenshotCalls[0], { format: "png", fromSurface: true });
+    });
+  });
+
+  it("does not retry a hidden tab capture that completes promptly", async () => {
+    const cdp = fakeConnection();
+    cdp.visibilityState = "hidden";
+    cdp.screenshotHandler = () => Promise.resolve({ data: "Zm9v" });
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(cdp.screenshotCalls.length, 1);
+    });
+  });
+
+  it("repeats the full-page clip params on a hidden-tab retry", async () => {
+    const cdp = fakeConnection();
+    cdp.visibilityState = "hidden";
+    cdp.layoutMetrics = {
+      cssContentSize: { width: 1280.4, height: 4096.2 },
+      cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 },
+    };
+    cdp.screenshotHandler = (_params, callIndex) => {
+      if (callIndex === 0) return new Promise(() => {});
+      return Promise.resolve({ data: "YmFy" });
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        fullPage: true,
+        includeBase64: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(response.result?.fullPage, true);
+      assert.equal(cdp.screenshotCalls.length, 2);
+      assert.deepEqual(cdp.screenshotCalls[1], {
+        format: "png",
+        fromSurface: true,
+        captureBeyondViewport: true,
+        clip: { x: 0, y: 0, width: 1281, height: 4097, scale: 1 },
+      });
+      assert.deepEqual(cdp.screenshotCalls[0], cdp.screenshotCalls[1]);
+    });
+  });
+
+  it("propagates a hidden tab capture failure without retrying", async () => {
+    const cdp = fakeConnection();
+    cdp.visibilityState = "hidden";
+    cdp.screenshotHandler = () => Promise.reject(new Error("capture failed"));
+
+    await withPinixHome(async () => {
+      await assert.rejects(
+        dispatchRequest(cdp, { method: "screenshot" } satisfies Request),
+        /capture failed/,
+      );
+      assert.equal(cdp.screenshotCalls.length, 1);
     });
   });
 

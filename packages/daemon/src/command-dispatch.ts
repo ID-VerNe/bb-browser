@@ -456,7 +456,53 @@ const CLEANUP_HIGHLIGHTS_SCRIPT = `(() => {
   }
   const c = document.getElementById('playwright-highlight-container');
   if (c) c.remove();
+  return document.visibilityState;
 })()`;
+
+/**
+ * How long a hidden-tab capture may stay unanswered before sending a duplicate.
+ * Visible/fresh tabs finish in tens of milliseconds, so the normal path never
+ * pays this delay.
+ */
+const SCREENSHOT_HIDDEN_RETRY_DELAY_MS = 250;
+
+/**
+ * Capture a screenshot on a tab Chromium reports as hidden.
+ *
+ * Off-screen/headed Chrome stops producing compositor frames for background
+ * tabs once they go idle, and `Page.captureScreenshot` then waits forever
+ * (30s COMMAND_TIMEOUT in practice). A second identical capture request makes
+ * Chrome complete the pending frame for both requests (#149). Return whichever
+ * result arrives, and swallow the first promise if the retry wins — its reply
+ * is an identical image we no longer need.
+ */
+async function captureHiddenTabScreenshot(
+  cdp: CdpConnection,
+  targetId: string,
+  params: Record<string, unknown>,
+): Promise<{ data: string }> {
+  const first = cdp.sessionCommand<{ data: string }>(
+    targetId,
+    "Page.captureScreenshot",
+    params,
+  );
+  first.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    first.then((result) => ({ kind: "done" as const, result })),
+    new Promise<{ kind: "retry" }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: "retry" }), SCREENSHOT_HIDDEN_RETRY_DELAY_MS);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+  if (outcome.kind === "done") return outcome.result;
+  return cdp.sessionCommand<{ data: string }>(
+    targetId,
+    "Page.captureScreenshot",
+    params,
+  );
+}
 
 async function buildSnapshot(
   cdp: CdpConnection,
@@ -1386,7 +1432,9 @@ export async function dispatchRequest(
     }
 
     case "screenshot": {
-      await cdp.evaluate(target.id, CLEANUP_HIGHLIGHTS_SCRIPT, true).catch(() => {});
+      const visibilityState = await cdp
+        .evaluate<string>(target.id, CLEANUP_HIGHLIGHTS_SCRIPT, true)
+        .catch(() => undefined);
       const captureParams: Record<string, unknown> = { format: "png", fromSurface: true };
       if (request.fullPage) {
         const metrics = await cdp.sessionCommand<{
@@ -1404,11 +1452,14 @@ export async function dispatchRequest(
           captureParams.clip = { x: 0, y: 0, width, height, scale: 1 };
         }
       }
-      const result = await cdp.sessionCommand<{ data: string }>(
-        target.id,
-        "Page.captureScreenshot",
-        captureParams,
-      );
+      const result =
+        visibilityState === "hidden"
+          ? await captureHiddenTabScreenshot(cdp, target.id, captureParams)
+          : await cdp.sessionCommand<{ data: string }>(
+              target.id,
+              "Page.captureScreenshot",
+              captureParams,
+            );
       const dataDir = path.join(process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"), "data", "browser", "screenshots");
       mkdirSync(dataDir, { recursive: true });
       const filename = `${Date.now()}.png`;
