@@ -11,6 +11,16 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { realpathSync } from "node:fs";
 import { resolve as resolvePath, sep } from "node:path";
+import {
+  ALLOWED_SCHEMES_ANY_SOURCE,
+  ALLOWED_SCHEMES_LOCAL_ONLY,
+  DENIED_SCHEMES,
+  HOST_PORT_PATTERN,
+  KNOWN_SCHEMES,
+  SCHEME_PATTERN,
+  parseUrlScheme,
+  stripUrlIgnoredChars,
+} from "@bb-browser/shared";
 
 /** Where a command came from. `cli` = trusted local HTTP, `hub` = remote provider stream. */
 export type InvokeSource = "cli" | "hub";
@@ -259,77 +269,8 @@ export function resolveWithinRoot(root: string, ...segments: string[]): string {
 // URL policy
 // ---------------------------------------------------------------------------
 
-const ALLOWED_SCHEMES_ANY_SOURCE = new Set(["http:", "https:"]);
-const ALLOWED_SCHEMES_LOCAL_ONLY = new Set(["file:"]);
-const DENIED_SCHEMES = new Set([
-  "javascript:",
-  "vbscript:",
-  "data:",
-  "view-source:",
-  "blob:",
-  "filesystem:",
-  "chrome:",
-  "chrome-extension:",
-  "chrome-devtools:",
-  "chrome-error:",
-  "devtools:",
-  "chrome-search:",
-  "chrome-untrusted:",
-  "chrome-native:",
-  "jar:",
-  "mhtml:",
-  "feed:",
-  "intent:",
-  "android-app:",
-  "isolated-app:",
-  "pwa:",
-  "tangram:",
-  "webcal:",
-  "skype:",
-  "geo:",
-  "bitcoin:",
-]);
-/**
- * Schemes that are *never* host:port, even though `foo:123` also looks like a
- * port. Without this `javascript:0/…` reads as host `javascript` port 0 and
- * sails past the scheme check — `data:80/…` and `vbscript:1` are the same
- * shape. Anything here is classified as a scheme first; only tokens outside
- * this set may fall through to the host:port branch.
- */
-const KNOWN_SCHEMES = new Set<string>([
-  ...DENIED_SCHEMES,
-  ...ALLOWED_SCHEMES_ANY_SOURCE,
-  ...ALLOWED_SCHEMES_LOCAL_ONLY,
-  "about:",
-  "mailto:",
-  "tel:",
-  "sms:",
-  "ftp:",
-  "ftps:",
-  "ws:",
-  "wss:",
-  "magnet:",
-  "itms-apps:",
-  "market:",
-]);
-const SCHEME_PATTERN = /^([A-Za-z][A-Za-z0-9+.-]*):/;
-/** `host:port` — a colon that is not a scheme separator. */
-const HOST_PORT_PATTERN = /^[A-Za-z0-9._-]+:\d+(?:[/?#]|$)/;
-
-/**
- * Strip the characters Chrome removes anywhere in a URL before parsing (TAB, LF,
- * CR and NUL). Without this `java\tscript:alert(1)` looks scheme-less to us but
- * Chrome happily runs it.
- */
-function stripUrlIgnoredChars(value: string): string {
-  let out = "";
-  for (const ch of value) {
-    const code = ch.charCodeAt(0);
-    if (code === 0x09 || code === 0x0a || code === 0x0d || code === 0x00) continue;
-    out += ch;
-  }
-  return out;
-}
+// Scheme classification lists and the URL parse helpers live in
+// `@bb-browser/shared` so the CLI and the daemon cannot drift apart.
 
 /**
  * Validate a URL before it reaches CDP (`Target.createTarget` / `Page.navigate`).
@@ -457,8 +398,7 @@ export async function assertRemoteUrlPublic(
   if (env.BB_ALLOW_PRIVATE_NETWORK_REMOTE === "1") return;
   const trimmed = stripUrlIgnoredChars(rawUrl).trim();
   if (!trimmed) return;
-  const schemeMatch = SCHEME_PATTERN.exec(trimmed);
-  const scheme = schemeMatch ? `${schemeMatch[1].toLowerCase()}:` : null;
+  const scheme = parseUrlScheme(trimmed);
   // Same rule as the sync check: only tokens that are not a known scheme can be
   // `host:port`, everything else is parsed as-is (`javascript:0/x` must not
   // become the host `javascript`).

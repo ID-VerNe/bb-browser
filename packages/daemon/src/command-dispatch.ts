@@ -9,15 +9,16 @@ import { readFileSync, mkdirSync, writeFileSync, existsSync, statSync, renameSyn
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
-import type {
-  Request,
-  Response,
-  ResponseData,
-  RefInfo,
-  RootChainStep,
-  SnapshotData,
-  TraceEntry,
-  TraceStatus,
+import {
+  type Request,
+  type Response,
+  type ResponseData,
+  type RefInfo,
+  type RootChainStep,
+  type SnapshotData,
+  type TraceEntry,
+  type TraceStatus,
+  normalizeNavigationUrl,
 } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import type { TabState } from "./tab-state.js";
@@ -1312,14 +1313,17 @@ async function resolveTabByDomain(
 // ---------------------------------------------------------------------------
 
 /**
- * Navigation guard. Scheme policy is synchronous; remote callers additionally
- * get their host resolved so a name pointing at loopback or the LAN is refused
- * before CDP ever sees it.
+ * Navigation guard. The URL is normalized through the shared `normalizeNavigationUrl`
+ * so `open` and `goto` behave the same; scheme policy is synchronous, and remote
+ * callers additionally get their host resolved so a name pointing at loopback or
+ * the LAN is refused before CDP ever sees it. Returns the normalized URL to navigate.
  */
-async function guardNavigationUrl(rawUrl: unknown, source: InvokeSource): Promise<void> {
-  assertNavigableUrl(rawUrl, source);
-  if (source !== "hub" || typeof rawUrl !== "string") return;
-  await assertRemoteUrlPublic(rawUrl);
+async function guardNavigationUrl(rawUrl: unknown, source: InvokeSource): Promise<string> {
+  const url = typeof rawUrl === "string" ? normalizeNavigationUrl(rawUrl) : rawUrl;
+  assertNavigableUrl(url, source);
+  if (source !== "hub" || typeof url !== "string") return url as string;
+  await assertRemoteUrlPublic(url);
+  return url;
 }
 
 /**
@@ -1341,9 +1345,9 @@ export async function dispatchRequest(
   // tab_new must work even when there are no existing tabs,
   // so handle it before ensurePageTarget().
   if (request.method === "tab_new") {
-    const url = request.url ?? "about:blank";
+    let url = request.url ?? "about:blank";
     try {
-      await guardNavigationUrl(url, source);
+      url = await guardNavigationUrl(url, source);
     } catch (error) {
       return fail(error);
     }
@@ -1396,12 +1400,13 @@ export async function dispatchRequest(
     // -----------------------------------------------------------------------
     case "open": {
       if (!request.url) return fail("Missing url parameter");
+      let url: string;
       try {
-        await guardNavigationUrl(request.url, source);
+        url = await guardNavigationUrl(request.url, source);
       } catch (error) {
         return fail(error);
       }
-      const seq = tab.recordAction({ action: 'open', url: request.url });
+      const seq = tab.recordAction({ action: 'open', url });
       if (tabRef === undefined) {
         // No specific tab requested — open in new tab.
         //
@@ -1416,19 +1421,19 @@ export async function dispatchRequest(
           { url: "about:blank", background: true },
         );
         const newTarget = await cdp.ensurePageTarget(created.targetId);
-        await cdp.pageCommand(newTarget.id, "Page.navigate", { url: request.url });
+        await cdp.pageCommand(newTarget.id, "Page.navigate", { url });
         const newTab = cdp.tabManager.getTab(newTarget.id);
         return ok({
-          url: request.url,
+          url,
           tabId: newTarget.id,
           tab: newTab?.shortId ?? newTarget.id.slice(-4).toLowerCase(),
           seq,
         });
       }
-      await cdp.pageCommand(target.id, "Page.navigate", { url: request.url });
+      await cdp.pageCommand(target.id, "Page.navigate", { url });
       tab.refs = {};
       return ok({
-        url: request.url,
+        url,
         title: target.title,
         tabId: target.id,
         tab: shortId,
@@ -1438,12 +1443,9 @@ export async function dispatchRequest(
 
     case "goto": {
       if (!request.url) return fail("Missing url");
-      let url = request.url;
-      if (!url.startsWith("http://") && !url.startsWith("https://")) {
-        url = "https://" + url;
-      }
+      let url: string;
       try {
-        await guardNavigationUrl(url, source);
+        url = await guardNavigationUrl(request.url, source);
       } catch (error) {
         return fail(error);
       }

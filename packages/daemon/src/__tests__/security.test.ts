@@ -621,6 +621,52 @@ describe("dispatchRequest url policy", () => {
     assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0);
   });
 
+  it("rejects port-shaped denied schemes on open and goto without touching CDP", async () => {
+    // Issue #141: `javascript:0/x`, `data:80/x`, `webcal:1/x` match
+    // `host:port`, but the token before the colon is a known denied scheme.
+    // They must pass through the normalizer unchanged, then be refused by the
+    // guard before any target is created or navigation is issued.
+    const payloads = ["javascript:0/(window.__pwn=6)", "data:80/x", "webcal:1/x"];
+    for (const source of ["cli", "hub"] as const) {
+      for (const payload of payloads) {
+        for (const method of ["open", "goto"] as const) {
+          const cdp = fakeConnection();
+          const response = await dispatchRequest(
+            cdp,
+            { method, url: payload, tabId: "targ" } as Request,
+            { source },
+          );
+          assert.ok(response.error, `${source}/${method} accepted ${payload}`);
+          assert.match(response.error!.message, /Scheme not allowed/);
+          assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${payload} reached CDP`);
+          assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `${payload} created a target`);
+        }
+      }
+    }
+  });
+
+  it("keeps about:blank and file:// intact for goto", async () => {
+    const cdp = fakeConnection();
+
+    const about = await dispatchRequest(
+      cdp,
+      { method: "goto", url: "about:blank", tabId: "targ" } satisfies Request,
+      { source: "cli" },
+    );
+    assert.equal(about.error, undefined);
+    let navigations = (cdp as unknown as FakeCdp).pageCommands.filter((c) => c.method === "Page.navigate");
+    assert.equal(navigations[navigations.length - 1].params.url, "about:blank");
+
+    const file = await dispatchRequest(
+      cdp,
+      { method: "goto", url: "file:///tmp/report.html", tabId: "targ" } satisfies Request,
+      { source: "cli" },
+    );
+    assert.equal(file.error, undefined);
+    navigations = (cdp as unknown as FakeCdp).pageCommands.filter((c) => c.method === "Page.navigate");
+    assert.equal(navigations[navigations.length - 1].params.url, "file:///tmp/report.html");
+  });
+
   it("lets local CLI open loopback dev servers", async () => {
     const cdp = fakeConnection();
     const response = await dispatchRequest(

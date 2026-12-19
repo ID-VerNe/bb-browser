@@ -54,6 +54,24 @@ describe("normalizeOpenUrl", () => {
     assert.equal(normalizeOpenUrl("javascript:alert(1)"), "javascript:alert(1)");
   });
 
+  it("does not mistake a port-shaped denied scheme for a host", () => {
+    // Issue #141: `javascript:0/x` etc. match `host:port`, but the token
+    // before the colon is a known denied scheme, so they must NOT get
+    // `https://`; the daemon's guard refuses them instead.
+    assert.equal(normalizeOpenUrl("javascript:0/x"), "javascript:0/x");
+    assert.equal(normalizeOpenUrl("data:80/x"), "data:80/x");
+    assert.equal(normalizeOpenUrl("webcal:1/x"), "webcal:1/x");
+  });
+
+  it("keeps the scheme casing of explicit http(s) URLs", () => {
+    assert.equal(normalizeOpenUrl("HTTP://example.com"), "HTTP://example.com");
+  });
+
+  it("returns an empty string for blank input", () => {
+    assert.equal(normalizeOpenUrl(""), "");
+    assert.equal(normalizeOpenUrl("   "), "");
+  });
+
   it("trims surrounding whitespace", () => {
     assert.equal(normalizeOpenUrl("  example.com  "), "https://example.com");
   });
