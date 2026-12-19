@@ -242,6 +242,18 @@ const STEALTH_SCRIPT = `
  */
 const CONNECT_ATTEMPT_TIMEOUT_MS = 5000;
 
+/**
+ * Short budget for one CDP domain enable during attach.
+ *
+ * A JS dialog already open before attach blocks the renderer: `Page.enable`
+ * does not get a reply until the dialog is answered via
+ * `Page.handleJavaScriptDialog` (#142). The full command budget (COMMAND_TIMEOUT)
+ * would hang attach on each blocked domain, so each enable races against this
+ * shorter timeout instead. Normal enables reply in milliseconds, so the no-dialog
+ * path is unaffected; this only caps the blocked-renderer wait.
+ */
+const ATTACH_ENABLE_TIMEOUT_MS = 5000;
+
 function fetchJson(url: string, timeoutMs: number = CONNECT_ATTEMPT_TIMEOUT_MS): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const req = httpRequest(url, { method: "GET" }, (res) => {
@@ -344,6 +356,12 @@ export interface CdpConnectionOptions {
    * injectable so tests can exercise the timeout without waiting 30s.
    */
   commandTimeoutMs?: number;
+  /**
+   * Short budget for one domain enable during attach (see
+   * `ATTACH_ENABLE_TIMEOUT_MS`). Injectable so tests can exercise the
+   * blocked-renderer timeout without waiting seconds.
+   */
+  attachEnableTimeoutMs?: number;
 }
 
 export class CdpConnection {
@@ -407,6 +425,8 @@ export class CdpConnection {
   private readonly connectAttemptTimeoutMs: number;
   /** Reply budget for one flat-session command. */
   private readonly commandTimeoutMs: number;
+  /** Short budget for one domain enable during attach. */
+  private readonly attachEnableTimeoutMs: number;
 
   constructor(
     host: string,
@@ -423,6 +443,7 @@ export class CdpConnection {
     this.reconnectDelays = options.reconnectDelaysMs ?? CDP_RECONNECT_DELAYS_MS;
     this.connectAttemptTimeoutMs = options.connectAttemptTimeoutMs ?? CONNECT_ATTEMPT_TIMEOUT_MS;
     this.commandTimeoutMs = options.commandTimeoutMs ?? COMMAND_TIMEOUT;
+    this.attachEnableTimeoutMs = options.attachEnableTimeoutMs ?? ATTACH_ENABLE_TIMEOUT_MS;
   }
 
   get connected(): boolean {
@@ -1407,6 +1428,42 @@ export class CdpConnection {
     return pending;
   }
 
+  /**
+   * Enable one CDP domain on the attach session, bounded by the short attach
+   * budget. A renderer blocked by an already-open JS dialog never answers
+   * enables until the dialog is answered (#142); the timeout lets attach
+   * proceed to the next domain instead of hanging on the full command budget.
+   *
+   * Timeout and command failure are both swallowed: other domains are still
+   * enabled, and the next `dialog` command can answer the open dialog directly.
+   * The underlying command's promise gets a no-op catch up front so a late
+   * rejection cannot surface as an unhandled rejection. A late reply only
+   * settles the abandoned command promise; it never touches the session maps or
+   * event state, and `isCurrent()` is still checked after these enables.
+   */
+  private async enableSessionDomain(sessionId: string, method: string): Promise<void> {
+    const command = this.sendSessionCommand(sessionId, method);
+    command.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `${method}: attach enable timed out after ${this.attachEnableTimeoutMs}ms`,
+            ),
+          ),
+        this.attachEnableTimeoutMs,
+      );
+      timer.unref?.();
+    });
+    try {
+      await Promise.race([command, timeout]).catch(() => {});
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async attachAndEnableNow(targetId: string): Promise<string> {
     const result = await this.browserCommand<{ sessionId: string }>(
       "Target.attachToTarget",
@@ -1432,11 +1489,11 @@ export class CdpConnection {
     // Enable on the explicit session id: if a detach clears
     // `sessions[targetId]` during these awaits, sessionCommand() would fall
     // back into attachAndEnable() and wait on this very in-flight promise.
-    await this.sendSessionCommand(sessionId, "Page.enable").catch(() => {});
-    await this.sendSessionCommand(sessionId, "Runtime.enable").catch(() => {});
-    await this.sendSessionCommand(sessionId, "Network.enable").catch(() => {});
-    await this.sendSessionCommand(sessionId, "DOM.enable").catch(() => {});
-    await this.sendSessionCommand(sessionId, "Accessibility.enable").catch(() => {});
+    await this.enableSessionDomain(sessionId, "Page.enable");
+    await this.enableSessionDomain(sessionId, "Runtime.enable");
+    await this.enableSessionDomain(sessionId, "Network.enable");
+    await this.enableSessionDomain(sessionId, "DOM.enable");
+    await this.enableSessionDomain(sessionId, "Accessibility.enable");
     if (!isCurrent()) {
       throw new Error(`Session detached while attaching: ${sessionId}`);
     }
