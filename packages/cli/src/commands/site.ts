@@ -1155,6 +1155,9 @@ export async function siteCommand(
     case "list":   await siteList(options); break;
     case "search":
       if (!args[1]) {
+        if (options.json) {
+          exitJsonError("site search: <query> is required.", { action: "bb-browser site list" });
+        }
         console.error("[error] site search: <query> is required.");
         console.error("  Usage: bb-browser site search <query>");
         process.exit(1);
@@ -1163,6 +1166,9 @@ export async function siteCommand(
       break;
     case "info":
       if (!args[1]) {
+        if (options.json) {
+          exitJsonError("site info: <name> is required.", { action: "bb-browser site list" });
+        }
         console.error("[error] site info: <name> is required.");
         console.error("  Usage: bb-browser site info <name>");
         process.exit(1);
@@ -1175,6 +1181,9 @@ export async function siteCommand(
     case "update":  siteUpdate(options); break;
     case "run":
       if (!args[1]) {
+        if (options.json) {
+          exitJsonError("site run: <name> is required.", { action: "bb-browser site list" });
+        }
         console.error("[error] site run: <name> is required.");
         console.error("  Usage: bb-browser site run <name> [args...]");
         console.error("  Try: bb-browser site list");
@@ -1186,6 +1195,11 @@ export async function siteCommand(
       if (subCommand.includes("/")) {
         await siteRun(subCommand, sliceAfter(options.rawArgs, subCommand) ?? args.slice(1), options);
       } else {
+        if (options.json) {
+          exitJsonError(`site: unknown subcommand "${subCommand}".`, {
+            action: "bb-browser site --help",
+          });
+        }
         console.error(`[error] site: unknown subcommand "${subCommand}".`);
         console.error("  Available: list, info, recommend, search, run, update");
         console.error("  Try: bb-browser site --help");

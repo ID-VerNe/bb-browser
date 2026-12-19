@@ -19,7 +19,6 @@ interface CommandHelpEntry {
 
 const COMMON_OPTIONS: HelpLine[] = [
   ["--json", "以 JSON 格式输出"],
-  ["--jq <expr>", "对 JSON 输出应用 jq 过滤"],
 ];
 
 const TAB_OPTION: HelpLine = ["--tab <tabId>", "标签页短 ID（open 输出，必需）"];
@@ -302,6 +301,9 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       "bb-browser site run <name> [args...]",
     ],
     summary: "管理并运行网站 adapter（社区库 + ~/.bb-browser/sites 本地覆盖）。",
+    options: [
+      ["--jq <expr>", "对 adapter JSON 结果应用 jq 过滤（仅 site 命令支持）"],
+    ],
   },
   daemon: {
     usage: [
