@@ -60,3 +60,15 @@ export {
   browserProbes,
   resolveSystemBrowser,
 } from "./browser-paths.js";
+
+export {
+  ALLOWED_SCHEMES_ANY_SOURCE,
+  ALLOWED_SCHEMES_LOCAL_ONLY,
+  DENIED_SCHEMES,
+  HOST_PORT_PATTERN,
+  KNOWN_SCHEMES,
+  SCHEME_PATTERN,
+  normalizeNavigationUrl,
+  parseUrlScheme,
+  stripUrlIgnoredChars,
+} from "./url-normalization.js";
