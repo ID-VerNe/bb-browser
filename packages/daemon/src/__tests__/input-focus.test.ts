@@ -232,6 +232,14 @@ describe("withTargetInputLock", () => {
   it("starts a queued section while the previous one is still running, after the wait budget", async () => {
     // The wait budget is what keeps a dead CDP socket from wedging the tab
     // forever: the section runs anyway, with a warning.
+    const WAIT_BUDGET_MS = 50;
+    // Date.now() rounds to whole milliseconds and the event loop can schedule
+    // the timer a millisecond or two late/early, so a budget wait can measure
+    // slightly under the nominal budget. The tolerance covers that jitter
+    // without weakening the check: a section that never waits still measures
+    // near zero and fails the assertion.
+    const WAIT_BUDGET_TOLERANCE_MS = 5;
+
     let release = () => {};
     const stuck = withTargetInputLock("tab-a", () =>
       new Promise<void>((resolve) => {
@@ -239,12 +247,19 @@ describe("withTargetInputLock", () => {
       }),
     );
 
-    const started = Date.now();
-    const result = await withTargetInputLock("tab-a", async () => "ran anyway", 50);
-    const waited = Date.now() - started;
+    const started = performance.now();
+    const result = await withTargetInputLock(
+      "tab-a",
+      async () => "ran anyway",
+      WAIT_BUDGET_MS,
+    );
+    const waited = performance.now() - started;
 
     assert.equal(result, "ran anyway");
-    assert.ok(waited >= 50, `queued section did not wait for the budget (${waited}ms)`);
+    assert.ok(
+      waited >= WAIT_BUDGET_MS - WAIT_BUDGET_TOLERANCE_MS,
+      `queued section did not wait for the budget (${waited.toFixed(1)}ms)`,
+    );
     release();
     await stuck;
   });
