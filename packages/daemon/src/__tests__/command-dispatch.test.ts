@@ -173,6 +173,10 @@ class FakeCdp {
     return undefined as T;
   }
 
+  async evaluateJsonSafe<T = unknown>(targetId: string, expression: string): Promise<T> {
+    return this.evaluate(targetId, expression);
+  }
+
   /** Mirrors CdpConnection.pageCommand (frameId injection is not modelled). */
   async pageCommand<T = unknown>(
     targetId: string,

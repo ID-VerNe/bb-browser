@@ -243,6 +243,33 @@ bb-browser site xueqiu/hot-stock 5 --jq '.items[] | {name, changePercent}'
 bb-browser site info xueqiu/stock   # view adapter args, example, domain
 ```
 
+### `eval` return values
+
+`eval` returns JSON-safe data. Plain JSON values (strings, numbers, booleans,
+`null`, plain objects/arrays) are returned as-is. Values that cannot be
+represented in JSON are wrapped in an envelope instead of leaking the raw CDP
+description object:
+
+```json
+{ "type": "undefined | nan | infinity | negative_infinity | negative_zero | bigint | function | symbol | date | regexp | map | set | reference", "description": "<human-readable>", "unserializableValue": "<raw value, when reported>" }
+```
+
+| Expression | `result` |
+|---|---|
+| `undefined` | `{ "type": "undefined", "description": "undefined" }` |
+| `NaN` | `{ "type": "nan", "description": "NaN", "unserializableValue": "NaN" }` |
+| `Infinity` | `{ "type": "infinity", "description": "Infinity", "unserializableValue": "Infinity" }` |
+| `-Infinity` | `{ "type": "negative_infinity", "description": "-Infinity", "unserializableValue": "-Infinity" }` |
+| `-0` | `{ "type": "negative_zero", "description": "-0", "unserializableValue": "-0" }` |
+| `10n` (bigint) | `{ "type": "bigint", "description": "10n", "unserializableValue": "10n" }` |
+| `(function foo(){})` | `{ "type": "function", "description": "function foo() {}" }` |
+| `Symbol('s')` | `{ "type": "symbol", "description": "Symbol(s)" }` |
+| `new Date()`, `/re/`, `new Map()`, `new Set()` | `{ "type": "date" \| "regexp" \| "map" \| "set", "description": "<desc>" }` |
+
+Known limitation: nested unserializable values (e.g. `{ a: 10n }`) still trip
+Chrome's `Object couldn't be returned by value` check and surface as an error;
+this is not handled by a second evaluation round.
+
 ## Daemon configuration
 
 The daemon binds to `127.0.0.1:19824` by default. You can customize the host with `--host`:

@@ -12,6 +12,7 @@ import WebSocket from "ws";
 import { COMMAND_TIMEOUT } from "@bb-browser/shared";
 import { TabStateManager, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
+import { serializeRemoteObject, type RawRemoteObject } from "./eval-serialize.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1772,5 +1773,29 @@ export class CdpConnection {
       );
     }
     return (result.result.value ?? result.result) as T;
+  }
+
+  /**
+   * Evaluate an expression and return a JSON-safe serialized result for the
+   * `eval` command. Unlike `evaluate()`, non-JSON values are mapped to an
+   * envelope (see eval-serialize.ts) instead of leaking the raw RemoteObject.
+   */
+  async evaluateJsonSafe(targetId: string, expression: string): Promise<unknown> {
+    const result = await this.sessionCommand<{
+      result: RawRemoteObject;
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(targetId, "Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (result.exceptionDetails) {
+      throw new Error(
+        result.exceptionDetails.exception?.description ||
+          result.exceptionDetails.text ||
+          "Runtime.evaluate failed",
+      );
+    }
+    return serializeRemoteObject(result.result);
   }
 }

@@ -230,6 +230,31 @@ bb-browser site xueqiu/hot-stock 5 --jq '.items[] | {name, changePercent}'
 bb-browser site info xueqiu/stock   # 查看 adapter 参数、示例、域名
 ```
 
+### `eval` 返回值
+
+`eval` 返回 JSON 安全的数据：普通 JSON 值（字符串、数字、布尔、`null`、
+普通对象/数组）原样返回；无法用 JSON 表示的值会被包成信封对象，而不是把
+原始 CDP 描述对象直接打印给用户：
+
+```json
+{ "type": "undefined | nan | infinity | negative_infinity | negative_zero | bigint | function | symbol | date | regexp | map | set | reference", "description": "<可读描述>", "unserializableValue": "<原始值，如有>" }
+```
+
+| 表达式 | `result` |
+|---|---|
+| `undefined` | `{ "type": "undefined", "description": "undefined" }` |
+| `NaN` | `{ "type": "nan", "description": "NaN", "unserializableValue": "NaN" }` |
+| `Infinity` | `{ "type": "infinity", "description": "Infinity", "unserializableValue": "Infinity" }` |
+| `-Infinity` | `{ "type": "negative_infinity", "description": "-Infinity", "unserializableValue": "-Infinity" }` |
+| `-0` | `{ "type": "negative_zero", "description": "-0", "unserializableValue": "-0" }` |
+| `10n`（bigint） | `{ "type": "bigint", "description": "10n", "unserializableValue": "10n" }` |
+| `(function foo(){})` | `{ "type": "function", "description": "function foo() {}" }` |
+| `Symbol('s')` | `{ "type": "symbol", "description": "Symbol(s)" }` |
+| `new Date()`、`/re/`、`new Map()`、`new Set()` | `{ "type": "date" \| "regexp" \| "map" \| "set", "description": "<描述>" }` |
+
+已知限制：嵌套的不可序列化值（例如 `{ a: 10n }`）仍会触发 Chrome 的
+`Object couldn't be returned by value` 校验并以错误返回；此处不做第二轮求值。
+
 ## Daemon 配置
 
 Daemon 默认绑定 `127.0.0.1:19824`，可通过 `--host` 自定义监听地址：

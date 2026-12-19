@@ -1375,7 +1375,7 @@ export async function dispatchRequest(
         script = `(async function(){return (${script})(${argsJson});})()`;
       }
 
-      const result = await cdp.evaluate<unknown>(resolved.targetId, script, true);
+      const result = await cdp.evaluateJsonSafe(resolved.targetId, script);
       return ok({ result, tab: resolved.shortId, seq });
     } catch (error) {
       return fail(error);
@@ -1560,7 +1560,14 @@ export async function dispatchRequest(
     }
 
     case "download": {
-      if (!request.path) return fail("Missing output path");
+      if (
+        typeof request.path !== "string" ||
+        request.path.trim().length === 0
+      ) {
+        return fail(
+          `Invalid path: expected a non-empty string, got ${describeInvalidValue(request.path)}`,
+        );
+      }
       if (!request.url && !request.ref) return fail("Missing image URL or ref");
 
       let imageUrl: string;
@@ -1781,17 +1788,31 @@ export async function dispatchRequest(
 
     case "upload": {
       let fileList: string[] = [];
-      if (Array.isArray(request.files)) {
-        fileList = request.files;
-      } else if (typeof request.files === "string") {
-        const raw = request.files.trim();
+      const rawFiles = request.files;
+
+      if (Array.isArray(rawFiles)) {
+        const nonString = (rawFiles as unknown[]).find((f) => typeof f !== "string");
+        if (nonString !== undefined) {
+          return fail(
+            `Invalid files: expected an array of file path strings, got non-string entry ${describeInvalidValue(nonString)}`,
+          );
+        }
+        fileList = [...rawFiles];
+      } else if (typeof rawFiles === "string") {
+        const raw = rawFiles.trim();
         if (raw.startsWith("[") && raw.endsWith("]")) {
           try {
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed)) {
-              fileList = parsed.map(String);
+              const nonString = (parsed as unknown[]).find((f) => typeof f !== "string");
+              if (nonString !== undefined) {
+                return fail(
+                  `Invalid files: expected an array of file path strings, got non-string entry ${describeInvalidValue(nonString)}`,
+                );
+              }
+              fileList = parsed as string[];
             }
-          } catch {}
+          } catch { /* fall through to string parsing */ }
         }
         if (fileList.length === 0) {
           if (existsSync(raw)) {
@@ -1802,6 +1823,10 @@ export async function dispatchRequest(
             fileList = [raw];
           }
         }
+      } else if (rawFiles !== undefined) {
+        return fail(
+          `Invalid files: expected an array of file path strings or a string, got ${describeInvalidValue(rawFiles)}`,
+        );
       }
 
       if (fileList.length === 0) {
@@ -2028,7 +2053,7 @@ export async function dispatchRequest(
         script = `(async function(){return (${script})(${argsJson});})()`;
       }
 
-      const result = await cdp.evaluate<unknown>(target.id, script, true);
+      const result = await cdp.evaluateJsonSafe(target.id, script);
       return ok({ result, tab: shortId, seq });
     }
 
