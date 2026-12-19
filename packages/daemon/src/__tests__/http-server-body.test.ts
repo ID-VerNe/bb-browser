@@ -16,6 +16,7 @@ interface HttpResult {
   status: number;
   body: any;
   raw: string;
+  headers: Record<string, string | string[] | undefined>;
 }
 
 /**
@@ -68,9 +69,22 @@ function readResponse(res: IncomingMessage): Promise<HttpResult> {
       } catch {
         body = undefined;
       }
-      resolve({ status: res.statusCode ?? 0, body, raw });
+      resolve({ status: res.statusCode ?? 0, body, raw, headers: res.headers });
     });
     res.on("error", reject);
+  });
+}
+
+function requestRaw(port: number, method: string, path: string): Promise<HttpResult> {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      { host: "127.0.0.1", port, method, path },
+      (res) => {
+        readResponse(res).then(resolve, reject);
+      },
+    );
+    req.on("error", reject);
+    req.end();
   });
 }
 
@@ -256,6 +270,36 @@ describe("POST /command body size limit", () => {
       const overRes = await postRaw(port, oneOver);
       assert.equal(overRes.status, 413);
       assert.equal(overRes.body?.error?.message, EXPECTED_LIMIT_MESSAGE);
+    });
+  });
+});
+
+describe("/status route matching (#160)", () => {
+  it("matches /status with a query string and a trailing slash", async () => {
+    await withServer(unavailableCdp(), async (port) => {
+      for (const path of ["/status?x=1", "/status/", "/status?tab=abc"]) {
+        const res = await requestRaw(port, "GET", path);
+        assert.equal(res.status, 200, `path ${path}`);
+        assert.equal(res.body?.running, true);
+      }
+    });
+  });
+
+  it("answers HEAD /status with 200, JSON headers, and no body", async () => {
+    await withServer(unavailableCdp(), async (port) => {
+      const res = await requestRaw(port, "HEAD", "/status");
+      assert.equal(res.status, 200);
+      assert.equal(res.raw, "");
+      assert.match(String(res.headers["content-type"] ?? ""), /application\/json/);
+      // HEAD reports the GET body's Content-Length, but sends no body.
+      assert.notEqual(String(res.headers["content-length"]), "0");
+    });
+  });
+
+  it("still 404s unknown paths", async () => {
+    await withServer(unavailableCdp(), async (port) => {
+      const res = await requestRaw(port, "GET", "/unknown?x=1");
+      assert.equal(res.status, 404);
     });
   });
 });

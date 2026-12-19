@@ -21,6 +21,24 @@ import { isPortConflict, selectDaemonPort, type PortSelection } from "./port-sel
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 /**
+ * Normalize `req.url` to a bare pathname for routing. Query strings are ignored
+ * and a single trailing slash is stripped, so `/status?x=1` and `/status/`
+ * match the same route as `/status`.
+ */
+function routePath(url: string): string {
+  let pathname: string;
+  try {
+    pathname = new URL(url, "http://localhost").pathname;
+  } catch {
+    pathname = url.split("?")[0] ?? "/";
+  }
+  if (pathname.length > 1 && pathname.endsWith("/")) {
+    pathname = pathname.slice(0, -1);
+  }
+  return pathname || "/";
+}
+
+/**
  * Maximum accepted request body for `POST /command` (1 MiB). Bounds how much a
  * single request can make the daemon buffer; raise this (or make it
  * configurable) if a command legitimately needs to send larger payloads.
@@ -224,13 +242,14 @@ export class HttpServer {
 
     if (!this.checkAuth(req, res)) return;
 
-    const url = req.url ?? "/";
+    const path = routePath(req.url ?? "/");
+    const method = req.method ?? "GET";
 
-    if (req.method === "POST" && url === "/command") {
+    if (method === "POST" && path === "/command") {
       this.handleCommand(req, res);
-    } else if (req.method === "GET" && url === "/status") {
+    } else if ((method === "GET" || method === "HEAD") && path === "/status") {
       this.handleStatus(req, res);
-    } else if (req.method === "POST" && url === "/shutdown") {
+    } else if (method === "POST" && path === "/shutdown") {
       this.handleShutdown(req, res);
     } else {
       this.sendJson(res, 404, { error: "Not found" });
@@ -320,7 +339,7 @@ export class HttpServer {
   // GET /status
   // ---------------------------------------------------------------------------
 
-  private handleStatus(_req: IncomingMessage, res: ServerResponse): void {
+  private handleStatus(req: IncomingMessage, res: ServerResponse): void {
     const tabs = this.cdp.tabManager.allTabs().map((tab) => ({
       shortId: tab.shortId,
       targetId: tab.targetId,
@@ -330,7 +349,7 @@ export class HttpServer {
       lastActionSeq: tab.lastActionSeq,
     }));
 
-    this.sendJson(res, 200, {
+    const payload = {
       running: true,
       // CLI compares this against PROTOCOL_VERSION from the same build. An
       // older daemon omits it, which is exactly the stale-daemon case (#38).
@@ -351,7 +370,20 @@ export class HttpServer {
       currentSeq: this.cdp.tabManager.currentSeq(),
       currentTargetId: this.cdp.currentTargetId,
       tabs,
-    });
+    };
+
+    // HTTP HEAD: send the same headers (including Content-Length for what the
+    // GET body would be) but no body.
+    if (req.method === "HEAD") {
+      const body = JSON.stringify(payload);
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+      });
+      res.end();
+      return;
+    }
+    this.sendJson(res, 200, payload);
   }
 
   // ---------------------------------------------------------------------------

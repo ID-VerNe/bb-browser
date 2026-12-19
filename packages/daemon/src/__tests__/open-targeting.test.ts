@@ -87,6 +87,10 @@ class FakeCdp {
     }
     return undefined as T;
   }
+
+  async evaluateJsonSafe<T = unknown>(targetId: string, expression: string): Promise<T> {
+    return this.evaluate(targetId, expression);
+  }
 }
 
 function fakeConnection(): CdpConnection {
