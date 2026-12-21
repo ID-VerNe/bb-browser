@@ -24,6 +24,9 @@ export async function checkCommand(ref: string, options: CheckOptions = {}): Pro
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
+    // --json changes the output format only; a failed check must still be a
+    // non-zero exit so scripts cannot mistake it for success.
+    if (!response.result && response.error) process.exitCode = 1;
   } else {
     if (response.result) {
       console.log("已勾选");
@@ -43,6 +46,7 @@ export async function uncheckCommand(ref: string, options: CheckOptions = {}): P
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
+    if (!response.result && response.error) process.exitCode = 1;
   } else {
     if (response.result) {
       console.log("已取消勾选");

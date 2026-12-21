@@ -44,8 +44,10 @@ class FakeCdp {
     type: string;
     role: string;
     disabled: boolean;
-    /** What the page does when toggled: toggle, revert (React controlled), or nothing. */
-    onToggle: "toggle" | "revert" | "none";
+    /** What the page does when toggled: toggle, revert (React controlled), none, or replace the node. */
+    onToggle: "toggle" | "revert" | "none" | "replace";
+    /** Whether the resolved node is still in the DOM (false after a re-render replacement). */
+    connected: boolean;
   } = {
     kind: "native",
     state: "false",
@@ -54,6 +56,7 @@ class FakeCdp {
     role: "",
     disabled: false,
     onToggle: "toggle",
+    connected: true,
   };
   /** How many times the page-side check apply script ran. */
   checkApplyCalls = 0;
@@ -281,6 +284,12 @@ class FakeCdp {
         if (before !== null && before !== want) {
           dispatched = true;
           if (m.onToggle === "toggle") m.state = want;
+          if (m.onToggle === "replace") {
+            // Re-render swaps the node: the old object keeps the wanted state
+            // but is detached from the DOM.
+            m.state = want;
+            m.connected = false;
+          }
         }
         return {
           result: {
@@ -298,7 +307,12 @@ class FakeCdp {
       }
       if (fn.includes("__bbCheckRead")) {
         return {
-          result: { value: this.checkModel.kind === "none" ? null : this.checkModel.state },
+          result: {
+            value: {
+              state: this.checkModel.kind === "none" ? null : this.checkModel.state,
+              connected: this.checkModel.connected,
+            },
+          },
         } as T;
       }
       return {
@@ -1635,6 +1649,7 @@ describe("dispatchRequest check/uncheck verification", () => {
       role: "checkbox",
       disabled: false,
       onToggle: "toggle",
+      connected: true,
     };
 
     const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
@@ -1654,6 +1669,7 @@ describe("dispatchRequest check/uncheck verification", () => {
       role: "button",
       disabled: false,
       onToggle: "none",
+      connected: true,
     };
 
     const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
@@ -1675,5 +1691,55 @@ describe("dispatchRequest check/uncheck verification", () => {
     assert.ok(response.error);
     assert.match(response.error.message, /disabled/);
     assert.match(response.error.message, /read back false/);
+  });
+});
+
+describe("dispatchRequest check/uncheck edge cases", () => {
+  it("fails instead of reporting success when the node is replaced during verification", async () => {
+    const cdp = fakeConnection();
+    // A re-render swaps the element: the detached old node reads "true", but
+    // the live DOM is a different, unchecked node. That must not count as success.
+    cdp.checkModel.onToggle = "replace";
+
+    const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
+
+    assert.ok(response.error, "a detached node must never be accepted as verified");
+    assert.match(response.error.message, /removed or replaced during verification/);
+    assert.match(response.error.message, /snap/);
+    assert.equal(response.result, undefined);
+  });
+
+  it("reports a non-checkbox input (text) as not checkable rather than toggling .checked", async () => {
+    const cdp = fakeConnection();
+    cdp.checkModel = {
+      kind: "none",
+      state: null,
+      tag: "input",
+      type: "text",
+      role: "",
+      disabled: false,
+      onToggle: "none",
+      connected: true,
+    };
+
+    const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
+
+    assert.ok(response.error);
+    assert.match(response.error.message, /not a checkable checkbox\/switch/);
+    assert.match(response.error.message, /tag=input, type=text/);
+  });
+
+  it("unchecks a native radio and verifies the cleared state", async () => {
+    const cdp = fakeConnection();
+    cdp.checkModel.kind = "native";
+    cdp.checkModel.tag = "input";
+    cdp.checkModel.type = "radio";
+    cdp.checkModel.state = "true";
+
+    const response = await dispatchRequest(cdp, { method: "uncheck", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.checked, false);
+    assert.equal(cdp.checkModel.state, "false");
   });
 });

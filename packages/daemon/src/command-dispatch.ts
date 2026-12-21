@@ -1404,11 +1404,15 @@ const CHECK_APPLY_SCRIPT = `function(desired) {
   const type = String((this.getAttribute && this.getAttribute('type')) || '').toLowerCase();
   const role = String((this.getAttribute && this.getAttribute('role')) || '').toLowerCase();
   const aria = this.getAttribute ? this.getAttribute('aria-checked') : null;
-  const kind = tag === 'input' && (type === 'checkbox' || type === 'radio')
+  const isInput = tag === 'input';
+  const isNative = isInput && (type === 'checkbox' || type === 'radio');
+  const kind = isNative
     ? 'native'
     : (aria === 'true' || aria === 'false' || aria === 'mixed'
       ? 'aria'
-      : (typeof this.checked === 'boolean' ? 'property' : 'none'));
+      // Every <input> has a boolean .checked property, including text/hidden/
+      // range. Only non-input custom elements may expose one as their state.
+      : (!isInput && typeof this.checked === 'boolean' ? 'property' : 'none'));
   const read = () => {
     if (kind === 'native' || kind === 'property') return this.checked ? 'true' : 'false';
     if (kind === 'aria') {
@@ -1431,29 +1435,45 @@ const CHECK_APPLY_SCRIPT = `function(desired) {
   if (before === null) return result;
   const want = desired ? 'true' : 'false';
   if (before === want) return result;
-  if (kind === 'property') {
+  if (kind === 'property' || (isNative && type === 'radio' && !desired)) {
+    // Custom checked property, or clearing a radio (a click cannot uncheck one):
+    // assign and notify listeners; the daemon verifies the result either way.
     this.checked = desired;
     this.dispatchEvent(new Event('input', { bubbles: true }));
     this.dispatchEvent(new Event('change', { bubbles: true }));
-  } else {
+  } else if (typeof this.click === 'function') {
+    // Native inputs and ARIA widgets go through click so framework handlers
+    // (React's onChange listens to click) see the same path a user does.
     this.click();
+  } else {
+    // SVG elements and other non-HTMLElement ARIA widgets have no click().
+    this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
   }
   result.dispatched = true;
   return result;
 }`;
 
-/** Page-side read-back of the current checkable state, or null. */
+/**
+ * Page-side read-back of the current checkable state plus connectivity.
+ *
+ * `connected` guards against reading a detached node after a re-render replaced
+ * it: the old node can keep `checked=true` while the live DOM shows unchecked.
+ */
 const CHECK_READ_SCRIPT = `function() {
   // __bbCheckRead
   const tag = String(this.tagName || '').toLowerCase();
   const type = String((this.getAttribute && this.getAttribute('type')) || '').toLowerCase();
   const aria = this.getAttribute ? this.getAttribute('aria-checked') : null;
-  if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
-    return this.checked ? 'true' : 'false';
+  const isInput = tag === 'input';
+  let state = null;
+  if (isInput && (type === 'checkbox' || type === 'radio')) {
+    state = this.checked ? 'true' : 'false';
+  } else if (aria === 'true' || aria === 'false' || aria === 'mixed') {
+    state = aria;
+  } else if (!isInput && typeof this.checked === 'boolean') {
+    state = this.checked ? 'true' : 'false';
   }
-  if (aria === 'true' || aria === 'false' || aria === 'mixed') return aria;
-  if (typeof this.checked === 'boolean') return this.checked ? 'true' : 'false';
-  return null;
+  return { state, connected: this.isConnected !== false };
 }`;
 
 interface CheckableSnapshot {
@@ -1938,7 +1958,12 @@ export async function dispatchRequest(
       // Read back through CDP (not an in-page setTimeout): hidden tabs throttle
       // page timers to ~1s, and a framework state update may land on the next
       // task. Poll for a short window so React-style re-renders can settle.
+      // A detached node is never accepted as success: React can replace the
+      // element on click, leaving the old node with checked=true while the live
+      // DOM is unchecked — exactly the false "已勾选" this verification exists
+      // to prevent.
       let finalState: string | null = probe.state;
+      let disconnected = false;
       const deadline = Date.now() + CHECK_VERIFY_TIMEOUT_MS;
       for (;;) {
         const read = await call(CHECK_READ_SCRIPT);
@@ -1946,13 +1971,25 @@ export async function dispatchRequest(
           finalState = null;
           break;
         }
-        finalState =
-          typeof read.result?.value === "string" ? (read.result.value as string) : null;
+        const readback = read.result?.value as
+          | { state?: string | null; connected?: boolean }
+          | undefined;
+        if (readback?.connected === false) {
+          disconnected = true;
+          break;
+        }
+        finalState = typeof readback?.state === "string" ? readback.state : null;
         if (finalState === want) {
           return ok({ tab: shortId, seq, checked: desired });
         }
         if (Date.now() >= deadline) break;
         await new Promise((resolve) => setTimeout(resolve, CHECK_VERIFY_INTERVAL_MS));
+      }
+      if (disconnected) {
+        return fail(
+          `Failed to ${request.method} ref @${request.ref}: the element was removed or replaced ` +
+            "during verification, so its final state cannot be confirmed. Run 'snap' again and retry.",
+        );
       }
       return fail(
         `Failed to ${request.method} ref @${request.ref}: expected checked=${want} but read back ` +
