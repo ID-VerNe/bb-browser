@@ -37,6 +37,14 @@ describe("per-command help", () => {
     assert.ok(help.includes("--args <json>"));
   });
 
+  it("documents eval top-level scope and --scoped (#181)", () => {
+    const help = getCommandHelp("eval")!;
+    assert.ok(help.includes("--scoped"));
+    assert.match(help, /顶层 const\/let\/class 会持久保留/);
+    assert.match(help, /IIFE/);
+    assert.match(help, /--scoped.*独立函数作用域/);
+  });
+
   it("documents upload --nth and selector behavior (#182)", () => {
     const help = getCommandHelp("upload")!;
     assert.ok(help.includes("--nth <index>"));

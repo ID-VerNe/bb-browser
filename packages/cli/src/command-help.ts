@@ -121,14 +121,15 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     options: [TAB_OPTION],
   },
   eval: {
-    usage: ['bb-browser eval "<js>" [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>]'],
-    summary: "在页面上下文执行 JavaScript（支持 await Promise）。",
+    usage: ['bb-browser eval "<js>" [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]'],
+    summary: "在页面上下文执行 JavaScript（支持 await Promise）。默认共享当前 tab 的页面顶层作用域，顶层 const/let/class 会持久保留，重复声明报 SyntaxError；可用 IIFE 包裹或加 --scoped 隔离。",
     args: [["script", "要执行的 JavaScript 源码"]],
     options: [
       ["--tab <tabId>", "标签页短 ID（与 --domain 二选一）"],
       ["--domain <host>", "按域名自动路由到匹配的标签页（或新建）"],
       ["--args <json>", "作为 IIFE 第一个参数传入的 JSON"],
       ["--timeout <ms>", "单条 eval 的执行超时（毫秒），默认 30000；可用 BB_BROWSER_TIMEOUT 修改默认值"],
+      ["--scoped", "在独立函数作用域内执行：顶层 const/let/class/var 不持久保留到页面，可重复声明同名变量（默认共享页面顶层作用域）"],
     ],
   },
   get: {

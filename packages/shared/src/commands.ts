@@ -151,6 +151,7 @@ export const COMMANDS: CommandDef[] = [
       domain: { type: "string", required: false, description: "Target domain — auto-routes to a matching tab or creates one" },
       args: { type: "string", required: false, description: "JSON arguments to pass to the script (accessible as first arg in an IIFE)" },
       timeoutMs: { type: "number", required: false, description: "Per-command timeout in milliseconds; defaults to BB_BROWSER_TIMEOUT or 30000" },
+      scoped: { type: "boolean", required: false, description: "Run in an isolated function scope so top-level const/let/class/var do not persist in the tab (default shares the page's top-level scope)" },
     },
   },
 

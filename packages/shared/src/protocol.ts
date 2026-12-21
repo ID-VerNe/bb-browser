@@ -70,6 +70,8 @@ export interface Request {
   args?: Record<string, unknown>;
   /** 单次 eval 的执行超时覆盖（毫秒）；缺省使用 COMMAND_TIMEOUT（BB_BROWSER_TIMEOUT，默认 30000） */
   timeoutMs?: number;
+  /** eval 在隔离的函数作用域中执行，顶层 const/let/class/var 不持久保留到页面（默认共享页面顶层作用域） */
+  scoped?: boolean;
   /** 选项值（select 命令使用） */
   value?: string;
   /** 标签页索引（tab 命令使用） */

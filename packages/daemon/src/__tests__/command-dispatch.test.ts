@@ -1817,3 +1817,96 @@ describe("dispatchRequest eval timeout (#183)", () => {
     assert.match(response.error?.message ?? "", /inspect the page state before retrying/);
   });
 });
+
+describe("dispatchRequest eval scope (#181)", () => {
+  const duplicate = "SyntaxError: Identifier 'c' has already been declared";
+
+  it("appends an actionable hint to duplicate top-level declaration SyntaxError", async () => {
+    const cdp = fakeConnection();
+    cdp.evaluateJsonSafe = async () => {
+      throw new Error(duplicate);
+    };
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "const c = 1; c",
+    } satisfies Request);
+
+    const message = response.error?.message ?? "";
+    assert.ok(message.startsWith(`${duplicate}\nHint:`), message);
+    assert.match(message, /IIFE/);
+    assert.match(message, /--scoped/);
+  });
+
+  it("does not append the hint to unrelated errors", async () => {
+    const cdp = fakeConnection();
+    cdp.evaluateJsonSafe = async () => {
+      throw new Error("ReferenceError: missingVar is not defined");
+    };
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "missingVar",
+    } satisfies Request);
+
+    assert.equal(response.error?.message, "ReferenceError: missingVar is not defined");
+  });
+
+  it("wraps scoped scripts in an isolated function-scope eval", async () => {
+    const cdp = fakeConnection();
+    const script = "const c = 1; c";
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script,
+      scoped: true,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const evaluate = cdp.commands.find((command) => command.method === "Runtime.evaluate");
+    assert.equal(
+      evaluate?.params.expression,
+      `(() => eval(${JSON.stringify(script)}))()`,
+    );
+  });
+
+  it("wraps the --args IIFE as a whole and keeps the timeout budget", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "function (a) { return a.x; }",
+      args: { x: 7 },
+      scoped: true,
+      timeoutMs: 12000,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const evaluate = cdp.commands.find((command) => command.method === "Runtime.evaluate");
+    const inner = `(async function(){return (function (a) { return a.x; })({"x":7});})()`;
+    assert.equal(evaluate?.params.expression, `(() => eval(${JSON.stringify(inner)}))()`);
+    assert.deepEqual(cdp.evalTimeouts, [12000]);
+  });
+
+  it("keeps the raw duplicate error (no hint) when --scoped is already active", async () => {
+    const cdp = fakeConnection();
+    cdp.evaluateJsonSafe = async () => {
+      throw new Error(duplicate);
+    };
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "const a = 1; const a = 2;",
+      scoped: true,
+    } satisfies Request);
+
+    assert.equal(response.error?.message, duplicate);
+  });
+
+  it("rejects non-boolean scoped before sending Runtime.evaluate", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "1+1",
+      scoped: "true" as unknown as boolean,
+    } satisfies Request);
+
+    assert.match(response.error?.message ?? "", /--scoped must be a boolean, got "true"/);
+    assert.equal(cdp.evalTimeouts.length, 0, "no Runtime.evaluate may be sent for invalid scoped");
+  });
+});

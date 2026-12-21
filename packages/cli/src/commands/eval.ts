@@ -26,6 +26,11 @@ export interface EvalOptions {
   domain?: string;
   args?: string;
   timeoutMs?: number;
+  /** Run the script in an isolated function scope (#181). */
+  scoped?: boolean;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request, options?: { timeoutMs?: number }) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 export async function evalCommand(
@@ -55,7 +60,8 @@ export async function evalCommand(
     }
   }
 
-  await ensureDaemonRunning();
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const request: Request = {
     method: "eval",
@@ -64,8 +70,10 @@ export async function evalCommand(
     ...(options.domain ? { domain: options.domain } : {}),
     ...(args !== undefined ? { args } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.scoped ? { scoped: true } : {}),
   };
 
+  const send = options.send ?? sendCommand;
   const effectiveTimeoutMs = options.timeoutMs ?? COMMAND_TIMEOUT;
   const transportTimeout = Math.min(
     effectiveTimeoutMs + EVAL_TRANSPORT_GRACE_MS,
@@ -74,7 +82,7 @@ export async function evalCommand(
 
   let response: Response;
   try {
-    response = await sendCommand(request, { timeoutMs: transportTimeout });
+    response = await send(request, { timeoutMs: transportTimeout });
   } catch (error) {
     // The daemon did not answer within its own budget plus grace (hung daemon
     // or an older daemon that ignored timeoutMs). Report the same actionable

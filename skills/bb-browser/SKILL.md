@@ -230,6 +230,12 @@ bb-browser eval "(async()=>{await new Promise(r=>setTimeout(r,45000));return 'do
 
 `eval` 默认执行超时 30000ms，可用 `--timeout <ms>` 覆盖单条命令预算，或用 `BB_BROWSER_TIMEOUT` 修改默认值（上限 2147483647ms）。超时报错会给出实际生效的阈值、调大方式，并提示脚本可能仍在页面运行、可能已产生部分副作用——重试前先用 `eval`/`snap` 核查页面状态，避免重复写入。
 
+`eval` 在当前 tab 的页面全局词法作用域中执行：顶层 `const`/`let`/`class` 声明会持久保留到该 tab（AJAX 局部刷新不重置），同一 tab 再次声明同名标识符会报 `SyntaxError: Identifier '...' has already been declared`（错误输出会附带提示）。独立调用建议用 IIFE 包裹（如 `bb-browser eval "(() => { const c = document.querySelector('#box'); return c.textContent; })()" --tab <id>`），或加 `--scoped` 让本次脚本在隔离的函数作用域中执行（顶层 `const`/`let`/`class`/`var` 不残留，支持 `--args`、Promise 与表达式返回值）：
+
+```bash
+bb-browser eval "const c = document.title; c" --tab <id> --scoped   # 每次调用独立作用域，可重复声明同名 const
+```
+
 ### Frame 切换
 
 ```bash
