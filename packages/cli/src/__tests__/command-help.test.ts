@@ -37,6 +37,13 @@ describe("per-command help", () => {
     assert.ok(help.includes("--args <json>"));
   });
 
+  it("documents upload --nth and selector behavior (#182)", () => {
+    const help = getCommandHelp("upload")!;
+    assert.ok(help.includes("--nth <index>"));
+    assert.ok(help.includes("--selector <sel>"));
+    assert.match(help, /默认第 0 个/);
+  });
+
   it("documents daemon foreground mode and forwarded daemon options", () => {
     const help = getCommandHelp("daemon")!;
     assert.match(help, /daemon --foreground/);

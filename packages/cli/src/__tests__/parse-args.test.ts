@@ -13,6 +13,18 @@ function parse(...tokens: string[]) {
 }
 
 describe("parseArgs (#158)", () => {
+  it("parses --nth strictly as a non-negative integer (#182)", () => {
+    assert.equal(parse("upload", "input[type=file]", "a.pdf", "--nth", "1").flags.nth, 1);
+    assert.equal(parse("upload", "--nth=0", "a.pdf").flags.nth, 0);
+    for (const raw of ["-1", "1.5", "1abc", "", "   ", "9007199254740993"]) {
+      assert.throws(
+        () => parse("upload", "a.pdf", "--nth", raw),
+        /--nth must be a non-negative integer/,
+        `raw=${JSON.stringify(raw)}`,
+      );
+    }
+  });
+
   it("keeps the default shape and normalizes command aliases", () => {
     const parsed = parse("snapshot", "--tab", "abc");
     assert.equal(parsed.command, "snap");
@@ -84,6 +96,7 @@ describe("parseArgs (#158)", () => {
       "--domain", "example.com",
       "--wait-for", "true",
       "--timeout", "5000",
+      "--nth", "1",
       "--args", '{"a":1}',
       "--since", "9",
       "--method", "GET",
@@ -107,6 +120,7 @@ describe("parseArgs (#158)", () => {
     assert.equal(parsed.flags.domain, "example.com");
     assert.equal(parsed.flags.waitFor, "true");
     assert.equal(parsed.flags.timeoutRaw, "5000");
+    assert.equal(parsed.flags.nth, 1);
     assert.equal(parsed.flags.args, '{"a":1}');
     assert.equal(parsed.flags.since, "9");
     assert.equal(parsed.flags.method, "GET");

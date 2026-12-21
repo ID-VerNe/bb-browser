@@ -99,14 +99,15 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     options: [TAB_OPTION],
   },
   upload: {
-    usage: ["bb-browser upload <ref|selector> <files...> --tab <tabId>"],
+    usage: ["bb-browser upload <ref|selector> <files...> [--nth <index>] --tab <tabId>"],
     summary: "向文件输入框上传本地文件。",
     args: [
       ["ref|selector", "目标元素 ref，或配合 -s 使用的 CSS 选择器"],
       ["files...", "一个或多个本地文件路径"],
     ],
     options: [
-      ["-s, --selector <sel>", "用 CSS 选择器定位文件输入框"],
+      ["-s, --selector <sel>", "用 CSS 选择器定位文件输入框（匹配多个时默认第 0 个并警告）"],
+      ["--nth <index>", "选择器命中多个元素时选择第几个（0 起始，默认 0）"],
       TAB_OPTION,
     ],
   },

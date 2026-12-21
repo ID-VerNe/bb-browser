@@ -2128,7 +2128,23 @@ export async function dispatchRequest(
         }
       }
 
+      let nth: number | undefined;
+      if (request.nth !== undefined) {
+        if (
+          typeof request.nth !== "number" ||
+          !Number.isSafeInteger(request.nth) ||
+          request.nth < 0
+        ) {
+          return fail(
+            `--nth must be a non-negative integer, got ${describeInvalidValue(request.nth)}`,
+          );
+        }
+        nth = request.nth;
+      }
+
       let backendNodeId: number | undefined;
+      let selectorMatches: number | undefined;
+      let selectorIndex: number | undefined;
       const targetRef = request.ref;
 
       try {
@@ -2144,23 +2160,40 @@ export async function dispatchRequest(
           }
         }
 
+        if (nth !== undefined && backendNodeId !== undefined) {
+          return fail("--nth can only be used with a CSS selector, not a snapshot ref");
+        }
+        if (nth !== undefined && !request.selector) {
+          return fail("--nth requires a CSS selector");
+        }
+
         if (!backendNodeId && request.selector) {
           const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
             target.id,
             "DOM.getDocument",
             {},
           );
-          const node = await cdp.pageCommand<{ nodeId: number }>(
+          const { nodeIds } = await cdp.pageCommand<{ nodeIds: number[] }>(
             target.id,
-            "DOM.querySelector",
+            "DOM.querySelectorAll",
             { nodeId: document.root.nodeId, selector: request.selector },
           );
-          if (!node.nodeId) {
+          const matches = Array.isArray(nodeIds) ? nodeIds : [];
+          if (matches.length === 0) {
             return fail(`Element not found for selector: ${request.selector}`);
           }
+          const index = nth ?? 0;
+          if (index >= matches.length) {
+            return fail(
+              `--nth ${index} is out of range: selector "${request.selector}" matched ` +
+                `${matches.length} element(s) (valid: 0-${matches.length - 1})`,
+            );
+          }
+          selectorMatches = matches.length;
+          selectorIndex = index;
           const described = await cdp.pageCommand<{
             node: { backendNodeId?: number };
-          }>(target.id, "DOM.describeNode", { nodeId: node.nodeId });
+          }>(target.id, "DOM.describeNode", { nodeId: matches[index] });
           backendNodeId = described.node.backendNodeId;
         }
 
@@ -2237,6 +2270,9 @@ export async function dispatchRequest(
           tab: shortId,
           seq,
           files: resolvedFiles,
+          ...(selectorMatches !== undefined
+            ? { selectorMatches, selectorIndex }
+            : {}),
         });
       } catch (err) {
         return fail(err);

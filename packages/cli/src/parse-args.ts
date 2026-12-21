@@ -51,6 +51,8 @@ export interface ParsedArgs {
     full?: boolean;
     /** Wait for network idle before taking a screenshot. */
     waitNetworkIdle?: boolean;
+    /** 0-based index among selector matches (upload, #182). */
+    nth?: number;
     args?: string;
     /** --no-auto-update: disable background self-update for this invocation. */
     noAutoUpdate?: boolean;
@@ -82,6 +84,15 @@ interface BooleanFlagSpec {
 
 const toInt = (raw: string): number => parseInt(raw, 10);
 
+/** Strict 0-based selector index parser for --nth (#182). */
+function parseNonNegativeIndex(raw: string): number {
+  const value = Number(raw);
+  if (raw.trim() === "" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`--nth must be a non-negative integer, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
 /** 带值 flag 表：token → 字段映射（保留既有映射）。 */
 const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--jq": { field: "jq", alsoJson: true },
@@ -97,6 +108,7 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--domain": { field: "domain" },
   "--wait-for": { field: "waitFor" },
   "--timeout": { field: "timeoutRaw" },
+  "--nth": { field: "nth", parse: parseNonNegativeIndex },
   "--args": { field: "args" },
   "--since": { field: "since" },
   "--method": { field: "method" },

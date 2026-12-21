@@ -124,11 +124,11 @@ describe("dispatchRequest upload handler", () => {
         if (method === "DOM.getDocument") {
           return { root: { nodeId: 1 } } as T;
         }
-        if (method === "DOM.querySelector") {
+        if (method === "DOM.querySelectorAll") {
           if (params.selector === "#missing-input") {
-            return { nodeId: 0 } as T;
+            return { nodeIds: [] } as T;
           }
-          return { nodeId: 10 } as T;
+          return { nodeIds: [10] } as T;
         }
         if (method === "DOM.describeNode") {
           return { node: { backendNodeId: 999 } } as T;
@@ -230,9 +230,11 @@ describe("dispatchRequest upload handler", () => {
     assert.ifError(res.error);
     assert.ok(res.result);
 
-    const queryCall = calls.find((c) => c.method === "DOM.querySelector");
+    const queryCall = calls.find((c) => c.method === "DOM.querySelectorAll");
     assert.ok(queryCall);
     assert.equal(queryCall?.params.selector, "input[type='file']");
+    assert.equal(res.result.selectorMatches, 1);
+    assert.equal(res.result.selectorIndex, 0);
 
     const uploadCall = calls.find((c) => c.method === "DOM.setFileInputFiles");
     assert.ok(uploadCall);
@@ -398,5 +400,142 @@ describe("dispatchRequest upload handler", () => {
 
     assert.ok(res.error);
     assert.match(res.error!.message, /Unknown ref: 9999/);
+  });
+
+  /** Mock a selector that resolves to two file inputs (backendNodeIds 111 and 222). */
+  function mockTwoFileInputs(
+    cdp: CdpConnection,
+    calls: Array<{ method: string; params: any }>,
+  ): void {
+    const originalPageCommand = cdp.pageCommand.bind(cdp);
+    cdp.pageCommand = async <T = unknown>(
+      targetId: string,
+      method: string,
+      params: any = {},
+    ): Promise<T> => {
+      if (method === "DOM.getDocument") {
+        calls.push({ method, params });
+        return { root: { nodeId: 1 } } as T;
+      }
+      if (method === "DOM.querySelectorAll") {
+        calls.push({ method, params });
+        return { nodeIds: [10, 11] } as T;
+      }
+      if (method === "DOM.describeNode") {
+        calls.push({ method, params });
+        return { node: { backendNodeId: params.nodeId === 10 ? 111 : 222 } } as T;
+      }
+      return originalPageCommand<T>(targetId, method, params);
+    };
+  }
+
+  it("reports the match count and defaults to the first match when --nth is omitted (#182)", async () => {
+    const calls: Array<{ method: string; params: any }> = [];
+    const cdp = createMockCdp(calls);
+    mockTwoFileInputs(cdp, calls);
+
+    const res = await dispatchRequest(cdp, {
+      method: "upload",
+      tabId: tab.shortId,
+      selector: "input[type=file]",
+      files: [tempFile1],
+    });
+
+    assert.ifError(res.error);
+    assert.equal(res.result?.selectorMatches, 2);
+    assert.equal(res.result?.selectorIndex, 0);
+    const uploadCall = calls.find((c) => c.method === "DOM.setFileInputFiles");
+    assert.equal(uploadCall?.params.backendNodeId, 111);
+  });
+
+  it("uploads to the nth selector match when --nth is provided (#182)", async () => {
+    const calls: Array<{ method: string; params: any }> = [];
+    const cdp = createMockCdp(calls);
+    mockTwoFileInputs(cdp, calls);
+
+    const res = await dispatchRequest(cdp, {
+      method: "upload",
+      tabId: tab.shortId,
+      selector: "input[type=file]",
+      nth: 1,
+      files: [tempFile1],
+    });
+
+    assert.ifError(res.error);
+    assert.equal(res.result?.selectorMatches, 2);
+    assert.equal(res.result?.selectorIndex, 1);
+    const uploadCall = calls.find((c) => c.method === "DOM.setFileInputFiles");
+    assert.equal(uploadCall?.params.backendNodeId, 222);
+  });
+
+  it("fails with the valid range when --nth is out of range (#182)", async () => {
+    const calls: Array<{ method: string; params: any }> = [];
+    const cdp = createMockCdp(calls);
+    mockTwoFileInputs(cdp, calls);
+
+    const res = await dispatchRequest(cdp, {
+      method: "upload",
+      tabId: tab.shortId,
+      selector: "input[type=file]",
+      nth: 2,
+      files: [tempFile1],
+    });
+
+    assert.ok(res.error);
+    assert.match(res.error!.message, /--nth 2 is out of range/);
+    assert.match(res.error!.message, /matched 2 element\(s\)/);
+    assert.match(res.error!.message, /valid: 0-1/);
+    assert.equal(
+      calls.some((c) => c.method === "DOM.setFileInputFiles"),
+      false,
+      "no upload may happen for an out-of-range nth",
+    );
+  });
+
+  it("rejects invalid nth values before resolving the selector (#182)", async () => {
+    for (const nth of [-1, 1.5, Number.NaN, "1" as unknown as number]) {
+      const calls: Array<{ method: string; params: any }> = [];
+      const cdp = createMockCdp(calls);
+      const res = await dispatchRequest(cdp, {
+        method: "upload",
+        tabId: tab.shortId,
+        selector: "input[type=file]",
+        nth,
+        files: [tempFile1],
+      });
+      assert.ok(res.error, `nth=${String(nth)} should fail`);
+      assert.match(res.error!.message, /--nth must be a non-negative integer/);
+      assert.equal(
+        calls.some((c) => c.method === "DOM.setFileInputFiles"),
+        false,
+        `nth=${String(nth)} must not upload`,
+      );
+    }
+  });
+
+  it("rejects --nth with a snapshot ref target (#182)", async () => {
+    const calls: Array<{ method: string; params: any }> = [];
+    const cdp = createMockCdp(calls);
+    tab.refs["3"] = {
+      backendDOMNodeId: 777,
+      role: "button",
+      name: "Upload",
+      tagName: "input",
+    } as RefInfo;
+
+    const res = await dispatchRequest(cdp, {
+      method: "upload",
+      tabId: tab.shortId,
+      ref: "@3",
+      nth: 1,
+      files: [tempFile1],
+    });
+
+    assert.ok(res.error);
+    assert.match(res.error!.message, /--nth can only be used with a CSS selector/);
+    assert.equal(
+      calls.some((c) => c.method === "DOM.setFileInputFiles"),
+      false,
+    );
   });
 });
