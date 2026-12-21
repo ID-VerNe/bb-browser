@@ -34,6 +34,8 @@ bb-browser fill @3 "text" --tab 8c08    # 填写输入框
 bb-browser close --tab 8c08             # 完成后关闭 tab
 ```
 
+> **Windows PowerShell（`pwsh`）注意**：`@` 会被当作 splatting/数组语法，`@ref` 必须用单引号包裹，否则会报「缺少 ref 参数」。在 PowerShell 下把上面的命令写成 `bb-browser click '@5' --tab 8c08`、`bb-browser fill '@3' "text" --tab 8c08`；bash/zsh 与 cmd 可直接写 `@5`。
+
 拿不准 tabId 时先跑 `bb-browser tab list`。
 
 ## Site 系统 — 把任何网站变成命令行 API
@@ -297,6 +299,7 @@ snap 返回的 `@ref` 是元素的临时标识：
 - 页面导航后 ref 失效，需重新 snap
 - 动态内容加载后需重新 snap
 - ref 格式：`@1`, `@2`, `@3`...
+- Windows PowerShell（`pwsh`）下 `@` 是 splatting/数组语法，所有带 ref 的命令都要给 ref 加单引号：`bb-browser click '@5' --tab <id>`、`bb-browser fill '@3' "text" --tab <id>`；直接写 `@5` 会报「缺少 ref 参数」（bash/zsh/cmd 无需加引号）
 
 详细说明：参见 [references/snapshot-refs.md](references/snapshot-refs.md)
 

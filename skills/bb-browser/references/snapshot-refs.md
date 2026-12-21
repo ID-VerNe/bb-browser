@@ -75,6 +75,8 @@ bb-browser fill @11 "password123" --tab 8c08
 bb-browser click @12 --tab 8c08
 ```
 
+> Windows PowerShell（`pwsh`）下 `@` 会被解析为 splatting/数组语法，`@ref` 必须用单引号包裹：`bb-browser click '@6' --tab 8c08`、`bb-browser fill '@10' "user@example.com" --tab 8c08`；bash/zsh 与 cmd 可直接写 `@6`。
+
 ## 用 Ref 下载图片
 
 `<img>` 元素拿到 ref 后可直接下载原图（读取 `currentSrc` / `src`）：
