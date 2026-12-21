@@ -120,13 +120,14 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     options: [TAB_OPTION],
   },
   eval: {
-    usage: ['bb-browser eval "<js>" [--tab <tabId> | --domain <host>] [--args <json>]'],
+    usage: ['bb-browser eval "<js>" [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>]'],
     summary: "在页面上下文执行 JavaScript（支持 await Promise）。",
     args: [["script", "要执行的 JavaScript 源码"]],
     options: [
       ["--tab <tabId>", "标签页短 ID（与 --domain 二选一）"],
       ["--domain <host>", "按域名自动路由到匹配的标签页（或新建）"],
       ["--args <json>", "作为 IIFE 第一个参数传入的 JSON"],
+      ["--timeout <ms>", "单条 eval 的执行超时（毫秒），默认 30000；可用 BB_BROWSER_TIMEOUT 修改默认值"],
     ],
   },
   get: {

@@ -364,4 +364,79 @@ describe("CdpConnection session-command dispatcher", () => {
       await fake.close();
     }
   });
+
+  it("honors a per-command timeout override longer than the connection default (#183)", async () => {
+    const port = PORT + 4;
+    const fake = await startFakeCdp(port);
+    const cdp = makeConnection(port, 100);
+    try {
+      await cdp.connect();
+      await cdp.attachAndEnable(TARGET_ID);
+      fake.holdMethods.add("Runtime.evaluate");
+
+      let settled = false;
+      const outcome = cdp
+        .sessionCommand<{ type: string; value: number }>(
+          TARGET_ID,
+          "Runtime.evaluate",
+          { expression: "7" },
+          500,
+        )
+        .then(
+          (value) => {
+            settled = true;
+            return { ok: true as const, value };
+          },
+          (error: Error) => {
+            settled = true;
+            return { ok: false as const, error: error.message };
+          },
+        );
+      await until(() => fake.held.length === 1, "the command to arrive");
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(settled, false, "must not time out at the 100ms connection default");
+
+      const message = fake.held[0];
+      fake.emit({
+        id: message.id,
+        sessionId: message.sessionId,
+        result: { type: "number", value: 7 },
+      });
+      assert.deepEqual(await bounded(outcome, "override timeout result"), {
+        ok: true,
+        value: { type: "number", value: 7 },
+      });
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("applies a shorter override through evaluateJsonSafe and reports the override budget (#183)", async () => {
+    const port = PORT + 5;
+    const fake = await startFakeCdp(port);
+    const cdp = makeConnection(port, 5000);
+    try {
+      await cdp.connect();
+      await cdp.attachAndEnable(TARGET_ID);
+      fake.holdMethods.add("Runtime.evaluate");
+
+      const started = Date.now();
+      const message = await bounded(
+        cdp
+          .evaluateJsonSafe(TARGET_ID, "new Promise(() => {})", undefined, 80)
+          .then(
+            () => "resolved",
+            (error: Error) => error.message,
+          ),
+        "short override rejection",
+        1000,
+      );
+      assert.equal(message, "Runtime.evaluate: timed out after 80ms");
+      assert.ok(Date.now() - started < 1000, "override must be shorter than the 5000ms default");
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
 });

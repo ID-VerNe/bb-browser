@@ -1774,16 +1774,22 @@ export class CdpConnection {
     });
   }
 
-  /** Send a session-level CDP command (flat protocol). */
+  /**
+   * Send a session-level CDP command (flat protocol).
+   *
+   * `timeoutMs` overrides the connection-wide command budget for this call
+   * (eval --timeout, #183). Omitted, `commandTimeoutMs` applies.
+   */
   async sessionCommand<T = unknown>(
     targetId: string,
     method: string,
     params: JsonObject = {},
+    timeoutMs?: number,
   ): Promise<T> {
     if (!this.socket) throw new Error("CDP not connected");
     const sessionId =
       this.sessions.get(targetId) ?? (await this.attachAndEnable(targetId));
-    return this.sendSessionCommand<T>(sessionId, method, params);
+    return this.sendSessionCommand<T>(sessionId, method, params, timeoutMs);
   }
 
   /**
@@ -1797,6 +1803,7 @@ export class CdpConnection {
     sessionId: string,
     method: string,
     params: JsonObject = {},
+    timeoutMs?: number,
   ): Promise<T> {
     // An attach can await; take the socket that will actually carry this command.
     // Responses and teardown are then matched against that instance, not
@@ -1805,6 +1812,7 @@ export class CdpConnection {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error("CDP connection closed"));
     }
+    const budget = timeoutMs ?? this.commandTimeoutMs;
     const id = this.nextId++;
     const payload = JSON.stringify({ id, method, params, sessionId });
     return new Promise<T>((resolve, reject) => {
@@ -1830,8 +1838,8 @@ export class CdpConnection {
       // daemon shutdown is not held open by a command budget.
       timer = setTimeout(() => {
         cleanup();
-        reject(new Error(`${method}: timed out after ${this.commandTimeoutMs}ms`));
-      }, this.commandTimeoutMs);
+        reject(new Error(`${method}: timed out after ${budget}ms`));
+      }, budget);
       timer.unref?.();
 
       try {
@@ -1907,6 +1915,7 @@ export class CdpConnection {
     targetId: string,
     expression: string,
     contextId?: number,
+    timeoutMs?: number,
   ): Promise<unknown> {
     const params: JsonObject = {
       expression,
@@ -1917,7 +1926,7 @@ export class CdpConnection {
     const result = await this.sessionCommand<{
       result: RawRemoteObject;
       exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(targetId, "Runtime.evaluate", params);
+    }>(targetId, "Runtime.evaluate", params, timeoutMs);
     if (result.exceptionDetails) {
       throw new Error(
         result.exceptionDetails.exception?.description ||

@@ -6,8 +6,10 @@
  * validate against the same 32-bit ceiling #31 enforces in `pressCommand()`.
  */
 
+import { MAX_TIMEOUT_MS } from "@bb-browser/shared";
+
 /** `setTimeout` takes a signed 32-bit delay; larger values overflow to ~1ms. */
-export const MAX_TIMEOUT_MS = 2_147_483_647;
+export { MAX_TIMEOUT_MS };
 
 /**
  * Convert a raw `--timeout` value to milliseconds, or throw a readable

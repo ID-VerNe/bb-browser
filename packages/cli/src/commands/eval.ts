@@ -2,17 +2,30 @@
  * eval 命令 - 在页面上下文中执行 JavaScript
  *
  * 支持 --domain 自动路由到匹配的 Tab（或新建），以及 --args 传递 JSON 参数。
+ * --timeout 覆盖该条 eval 的执行超时（#183）：daemon 会在该预算内返回可读的
+ * 超时错误，CLI 传输层多等一小段宽限，让 daemon 的错误先到达。
  */
 
-import type { Request, Response } from "@bb-browser/shared";
+import {
+  COMMAND_TIMEOUT,
+  DaemonTimeoutError,
+  formatEvalTimeoutMessage,
+  type Request,
+  type Response,
+} from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { MAX_TIMEOUT_MS } from "../timeout.js";
+
+/** Extra HTTP wait beyond the eval budget so the daemon's timeout error wins. */
+const EVAL_TRANSPORT_GRACE_MS = 2000;
 
 export interface EvalOptions {
   json?: boolean;
   tabId?: string | number;
   domain?: string;
   args?: string;
+  timeoutMs?: number;
 }
 
 export async function evalCommand(
@@ -21,7 +34,16 @@ export async function evalCommand(
 ): Promise<void> {
   if (!script) throw new Error("缺少 script 参数");
 
-  await ensureDaemonRunning();
+  if (
+    options.timeoutMs !== undefined &&
+    (!Number.isSafeInteger(options.timeoutMs) ||
+      options.timeoutMs < 0 ||
+      options.timeoutMs > MAX_TIMEOUT_MS)
+  ) {
+    throw new Error(
+      `--timeout must be a safe integer between 0 and ${MAX_TIMEOUT_MS}ms, got ${JSON.stringify(options.timeoutMs)}`,
+    );
+  }
 
   // Parse --args as JSON
   let args: Record<string, unknown> | undefined;
@@ -33,18 +55,44 @@ export async function evalCommand(
     }
   }
 
+  await ensureDaemonRunning();
+
   const request: Request = {
     method: "eval",
     script,
     ...(options.tabId !== undefined ? { tabId: options.tabId } : {}),
     ...(options.domain ? { domain: options.domain } : {}),
     ...(args !== undefined ? { args } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   };
 
-  const response: Response = await sendCommand(request);
+  const effectiveTimeoutMs = options.timeoutMs ?? COMMAND_TIMEOUT;
+  const transportTimeout = Math.min(
+    effectiveTimeoutMs + EVAL_TRANSPORT_GRACE_MS,
+    MAX_TIMEOUT_MS,
+  );
+
+  let response: Response;
+  try {
+    response = await sendCommand(request, { timeoutMs: transportTimeout });
+  } catch (error) {
+    // The daemon did not answer within its own budget plus grace (hung daemon
+    // or an older daemon that ignored timeoutMs). Report the same actionable
+    // message the daemon would have sent.
+    if (
+      error instanceof DaemonTimeoutError ||
+      (error instanceof Error && error.name === "DaemonTimeoutError")
+    ) {
+      throw new Error(formatEvalTimeoutMessage(effectiveTimeoutMs));
+    }
+    throw error;
+  }
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
+    // --json changes the output format only; a failed eval must still exit
+    // non-zero so scripts cannot mistake it for success.
+    if (!response.result && response.error) process.exitCode = 1;
   } else {
     if (response.result) {
       const result = response.result?.result;

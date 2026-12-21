@@ -12,10 +12,10 @@
  */
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import type { Request } from "@bb-browser/shared";
-import { COMMAND_TIMEOUT, DAEMON_PORT, PROTOCOL_VERSION } from "@bb-browser/shared";
+import type { Request, Response } from "@bb-browser/shared";
+import { DAEMON_PORT, PROTOCOL_VERSION, formatEvalTimeoutMessage } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
-import { dispatchRequest } from "./command-dispatch.js";
+import { dispatchRequest, resolveRequestTimeoutMs } from "./command-dispatch.js";
 import { isPortConflict, selectDaemonPort, type PortSelection } from "./port-selection.js";
 
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
@@ -299,6 +299,18 @@ export class HttpServer {
       return;
     }
 
+    // Validate the per-request budget before waiting on CDP so an invalid
+    // `timeoutMs` fails immediately instead of after Chrome connects (#183).
+    let commandTimeoutMs: number;
+    try {
+      commandTimeoutMs = resolveRequestTimeoutMs(request as unknown as Request);
+    } catch (error) {
+      this.sendJson(res, 400, {
+        error: { message: error instanceof Error ? error.message : "Invalid timeoutMs" },
+      });
+      return;
+    }
+
     try {
       // Wait for CDP to be ready (two-phase startup). A reconnect only gets a
       // short grace window — see CdpConnection.waitForCommandWindow.
@@ -317,15 +329,32 @@ export class HttpServer {
         }
       }
 
-      // Dispatch with timeout
-      const timeout = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Command timeout")), COMMAND_TIMEOUT),
-      );
-      const response = await Promise.race([
-        dispatchRequest(this.cdp, request as unknown as Request, { source: "cli" }),
-        timeout,
-      ]);
-      this.sendJson(res, 200, response);
+      // Dispatch with this request's timeout (#183). A timeout is reported as
+      // a normal error response so the CLI prints the actionable message
+      // instead of `Daemon HTTP 400: {...}`. The timer is cleared in finally
+      // so a long --timeout cannot leave a live handle behind.
+      let commandTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeout = new Promise<Response>((resolve) => {
+          commandTimer = setTimeout(() => {
+            resolve({
+              error: {
+                message:
+                  request.method === "eval"
+                    ? formatEvalTimeoutMessage(commandTimeoutMs)
+                    : "Command timeout",
+              },
+            });
+          }, commandTimeoutMs);
+        });
+        const response = await Promise.race([
+          dispatchRequest(this.cdp, request as unknown as Request, { source: "cli" }),
+          timeout,
+        ]);
+        this.sendJson(res, 200, response);
+      } finally {
+        if (commandTimer) clearTimeout(commandTimer);
+      }
     } catch (error) {
       this.sendJson(res, 400, {
         error: {

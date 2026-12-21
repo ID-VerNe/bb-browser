@@ -164,7 +164,7 @@ Frame / 对话框：
   --limit <n>          限制返回条数
   --request-id <id>    请求 ID（trace body）
   --wait-for <js>      press/screenshot 前轮询布尔表达式（异步内容就绪等）
-  --timeout <ms>       --wait-for/--wait-network-idle 的超时，默认 5000，上限 2147483647
+  --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
   --full               screenshot 截取整页
   --wait-network-idle  screenshot 前等待网络空闲（连续 500ms 无在途请求）
   --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
@@ -424,9 +424,14 @@ async function main(): Promise<void> {
         const script = parsed.args[0];
         if (!script) {
           throw new CliUsageError(
-            "用法：bb-browser eval <script> [--tab <tabId>] [--domain <domain>] [--args <json>]",
+            "用法：bb-browser eval <script> [--tab <tabId>] [--domain <domain>] [--args <json>] [--timeout <ms>]",
           );
         }
+        // Strict parse + range check before evalCommand() can ensure the daemon
+        // or touch the browser (#183), same rule as press/screenshot (#42).
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
         if (!globalTabId && !parsed.flags.domain) {
           throw new CliUsageError(
             "Missing --tab or --domain. Run 'bb-browser tab list' to see open tabs.",
@@ -437,6 +442,7 @@ async function main(): Promise<void> {
           tabId: globalTabId,
           domain: parsed.flags.domain,
           args: parsed.flags.args,
+          timeoutMs,
         });
         break;
       }

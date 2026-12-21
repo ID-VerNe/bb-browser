@@ -225,6 +225,16 @@ describe("POST /command body validation", () => {
     });
   });
 
+  it("rejects invalid eval timeoutMs with 400 before waiting for CDP (#183)", async () => {
+    await withServer(unavailableCdp(), async (port) => {
+      for (const timeoutMs of [-1, 1.5, "500"]) {
+        const res = await postRaw(port, JSON.stringify({ method: "eval", script: "1", timeoutMs }));
+        assert.equal(res.status, 400, `timeoutMs=${JSON.stringify(timeoutMs)}`);
+        assert.match(res.body?.error?.message ?? "", /--timeout must be a safe integer/);
+      }
+    });
+  });
+
   it("lets a valid JSON object through validation to the CDP readiness check", async () => {
     await withServer(unavailableCdp(), async (port) => {
       const res = await postRaw(port, JSON.stringify({ method: "tab_list" }));

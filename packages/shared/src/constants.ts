@@ -22,6 +22,25 @@ export const SSE_HEARTBEAT_INTERVAL = 15000; // 15 秒
 /** 命令执行超时时间（毫秒） */
 export const COMMAND_TIMEOUT = Number(process.env.BB_BROWSER_TIMEOUT) || 30000; // 默认 30 秒，可通过环境变量覆盖
 
+/** `setTimeout` / Node 定时器接受的 32-bit 有符号毫秒上限（#183） */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * `eval` 超时错误文案（#183）。
+ *
+ * CLI 传输层和 daemon 派发层共用这段文案：既给出实际生效的阈值，也说清
+ * 怎么调大（单条 `--timeout <ms>` 或默认值 `BB_BROWSER_TIMEOUT`），并提醒
+ * 超时只放弃了等待，页面里的脚本可能已经产生部分副作用。
+ */
+export function formatEvalTimeoutMessage(timeoutMs: number): string {
+  return (
+    `eval timed out after ${timeoutMs}ms. ` +
+    `The script may still be running in the page and may have already made changes — ` +
+    `inspect the page state before retrying. ` +
+    `Raise the limit per command with '--timeout <ms>' or change the default with BB_BROWSER_TIMEOUT.`
+  );
+}
+
 /** SSE 重连延迟（毫秒） */
 export const SSE_RECONNECT_DELAY = 3000; // 3 秒
 

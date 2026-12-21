@@ -382,15 +382,22 @@ export async function ensureDaemon(): Promise<void> {
 
 /**
  * Send a command to the daemon via POST /command.
+ *
+ * `timeoutMs` bounds the HTTP transport wait; omitted it uses COMMAND_TIMEOUT.
+ * `eval --timeout` passes a slightly larger transport budget than the daemon's
+ * own dispatch timeout so the daemon's actionable timeout error arrives first.
  */
-export async function daemonCommand(request: Request): Promise<Response> {
+export async function daemonCommand(
+  request: Request,
+  timeoutMs: number = COMMAND_TIMEOUT,
+): Promise<Response> {
   if (!cachedInfo) {
     cachedInfo = await readDaemonJson();
   }
   if (!cachedInfo) {
     throw new Error("No daemon.json found. Is the daemon running?");
   }
-  return httpJson<Response>("POST", "/command", cachedInfo, request, COMMAND_TIMEOUT);
+  return httpJson<Response>("POST", "/command", cachedInfo, request, timeoutMs);
 }
 
 /**

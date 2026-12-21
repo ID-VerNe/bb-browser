@@ -220,7 +220,10 @@ bb-browser snap -s ".result-list" --tab <id>  # 或直接看目标容器是否�
 bb-browser eval "document.title" --tab <id>             # 执行 JS
 bb-browser eval "window.scrollTo(0, 1000)" --tab <id>   # 滚动到指定位置
 bb-browser eval "document.title" --domain example.com   # 按域名路由
+bb-browser eval "(async()=>{await new Promise(r=>setTimeout(r,45000));return 'done'})()" --tab <id> --timeout 60000  # 单条 eval 最长 60s（默认 30s）
 ```
+
+`eval` 默认执行超时 30000ms，可用 `--timeout <ms>` 覆盖单条命令预算，或用 `BB_BROWSER_TIMEOUT` 修改默认值（上限 2147483647ms）。超时报错会给出实际生效的阈值、调大方式，并提示脚本可能仍在页面运行、可能已产生部分副作用——重试前先用 `eval`/`snap` 核查页面状态，避免重复写入。
 
 ### Frame 切换
 
