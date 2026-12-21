@@ -962,6 +962,9 @@ export class CdpConnection {
           // one — CDP domains (Network, Runtime, etc.) must be re-enabled.
           const existingTab = this.tabManager.getTab(targetId);
           if (existingTab) {
+            // A new session replaces the old one; context ids from the old
+            // session are dead and will be re-emitted by Runtime.enable below.
+            this.frameExecutionContexts.delete(targetId);
             // A new session replaces the old one; requests still marked
             // in-flight from it will never emit loadingFinished here.
             existingTab.clearPendingNetworkRequests();

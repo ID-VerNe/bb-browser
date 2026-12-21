@@ -1375,7 +1375,8 @@ async function runEvalScript(
     contextId = cdp.getFrameExecutionContextId(targetId, tab.activeFrameId);
     if (contextId === undefined) {
       throw new Error(
-        `Active frame (${tab.activeFrameId}) has no execution context — it may have navigated or been removed. ` +
+        `Active frame (${tab.activeFrameId}) has no execution context — it may have navigated or been removed ` +
+          "(cross-origin iframes have no execution context in the page session). " +
           "Run 'frame <selector>' again, or 'frame main' to return to the top document.",
       );
     }
