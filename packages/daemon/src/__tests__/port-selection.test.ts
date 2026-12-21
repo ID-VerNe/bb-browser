@@ -35,7 +35,8 @@ async function reserve(occupied: number): Promise<{ base: number; held: Server[]
         return { base, held };
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") {
+      // Windows returns EACCES (not EADDRINUSE) for system-reserved ports next to an ephemeral one.
+      if (!isPortConflict(error)) {
         await Promise.all(held.map(release));
         throw error;
       }
