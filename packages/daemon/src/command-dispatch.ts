@@ -1399,12 +1399,22 @@ async function runEvalScript(
   request: Request,
 ): Promise<unknown> {
   if (!request.script) throw new Error("Missing script parameter");
+  if (request.scoped !== undefined && typeof request.scoped !== "boolean") {
+    throw new Error(`--scoped must be a boolean, got ${describeInvalidValue(request.scoped)}`);
+  }
   const timeoutMs = resolveRequestTimeoutMs(request);
   // If args are provided, wrap the script in an IIFE that receives them.
   let script = request.script;
   if (request.args !== undefined) {
     const argsJson = JSON.stringify(request.args);
     script = `(async function(){return (${script})(${argsJson});})()`;
+  }
+  if (request.scoped) {
+    // `--scoped` runs the final script through direct eval inside an arrow
+    // function: top-level let/const/class/var declarations stay in that call's
+    // function scope (and a "use strict" directive still applies), while direct
+    // eval returns the script's completion value unlike a plain IIFE wrapper.
+    script = `(() => eval(${JSON.stringify(script)}))()`;
   }
   let contextId: number | undefined;
   if (tab.activeFrameId) {
@@ -1427,6 +1437,17 @@ async function runEvalScript(
       error.message === `Runtime.evaluate: timed out after ${timeoutMs}ms`
     ) {
       throw new Error(formatEvalTimeoutMessage(timeoutMs));
+    }
+    // Top-level lexical declarations persist in the tab's page scope, so a
+    // second eval with the same const/let fails. Point at the two fixes.
+    if (
+      !request.scoped &&
+      error instanceof Error &&
+      /SyntaxError: Identifier '.*' has already been declared/.test(error.message)
+    ) {
+      throw new Error(
+        `${error.message}\nHint: eval shares the page's top-level scope within a tab, so top-level const/let/class declarations persist across calls. Wrap the code in an IIFE, e.g. (() => { ... })(), or add --scoped to evaluate it in an isolated scope.`,
+      );
     }
     throw error;
   }

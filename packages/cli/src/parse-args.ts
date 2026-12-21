@@ -54,6 +54,8 @@ export interface ParsedArgs {
     /** 0-based index among selector matches (upload, #182). */
     nth?: number;
     args?: string;
+    /** eval: run in an isolated function scope so top-level declarations do not persist (#181). */
+    scoped?: boolean;
     /** --no-auto-update: disable background self-update for this invocation. */
     noAutoUpdate?: boolean;
     method?: string;
@@ -134,6 +136,7 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--compact": { field: "compact" },
   "-c": { field: "compact" },
   "--full": { field: "full" },
+  "--scoped": { field: "scoped" },
   "--wait-network-idle": { field: "waitNetworkIdle" },
   "--exclude-static": { field: "excludeStatic" },
   "--abort": { field: "abort" },

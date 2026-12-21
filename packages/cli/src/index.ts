@@ -425,7 +425,7 @@ async function main(): Promise<void> {
         const script = parsed.args[0];
         if (!script) {
           throw new CliUsageError(
-            "用法：bb-browser eval <script> [--tab <tabId>] [--domain <domain>] [--args <json>] [--timeout <ms>]",
+            "用法：bb-browser eval <script> [--tab <tabId>] [--domain <domain>] [--args <json>] [--timeout <ms>] [--scoped]",
           );
         }
         // Strict parse + range check before evalCommand() can ensure the daemon
@@ -444,6 +444,7 @@ async function main(): Promise<void> {
           domain: parsed.flags.domain,
           args: parsed.flags.args,
           timeoutMs,
+          scoped: parsed.flags.scoped,
         });
         break;
       }

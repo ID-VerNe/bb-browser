@@ -82,6 +82,16 @@ describe("parseArgs (#158)", () => {
     assert.deepEqual(parsed.args, []);
   });
 
+  it("parses --scoped as a boolean flag for eval (#181)", () => {
+    assert.equal(parse("eval", "1+1", "--tab", "t1", "--scoped").flags.scoped, true);
+    assert.equal(parse("eval", "1+1", "--tab", "t1", "--scoped=true").flags.scoped, true);
+    assert.equal(parse("eval", "1+1", "--tab", "t1", "--scoped=false").flags.scoped, false);
+    assert.throws(
+      () => parse("eval", "1+1", "--scoped=maybe"),
+      /Invalid boolean value for --scoped/,
+    );
+  });
+
   it("maps every known value flag to its existing field", () => {
     const parsed = parse(
       "snap",
