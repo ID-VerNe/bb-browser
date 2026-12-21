@@ -387,19 +387,20 @@ async function main(): Promise<void> {
         if (!target && !parsed.flags.selector) {
           throw new CliUsageError(
             "错误：缺少 ref 或 selector 参数",
-            "用法：bb-browser upload <ref|selector> <file-paths...> --tab <tabId>",
+            "用法：bb-browser upload <ref|selector> <file-paths...> [--nth <index>] --tab <tabId>",
           );
         }
         if (filePaths.length === 0) {
           throw new CliUsageError(
             "错误：缺少待上传的文件路径",
-            "用法：bb-browser upload <ref|selector> <file-paths...> --tab <tabId>",
+            "用法：bb-browser upload <ref|selector> <file-paths...> [--nth <index>] --tab <tabId>",
           );
         }
         await uploadCommand(target, filePaths, {
           json: parsed.flags.json,
           tabId: globalTabId,
           selector: parsed.flags.selector,
+          nth: parsed.flags.nth,
         });
         break;
       }

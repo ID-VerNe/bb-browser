@@ -73,4 +73,25 @@ describe("CLI uploadCommand validation", () => {
       }
     );
   });
+
+  it("rejects --nth combined with a snapshot ref target (#182)", async () => {
+    await assert.rejects(
+      async () => {
+        await uploadCommand("@1", [testFile], { nth: 1 });
+      },
+      /--nth 只能与 CSS 选择器一起使用/,
+    );
+  });
+
+  it("rejects invalid --nth values before touching the daemon (#182)", async () => {
+    for (const nth of [-1, 1.5, Number.NaN]) {
+      await assert.rejects(
+        async () => {
+          await uploadCommand("input[type=file]", [testFile], { nth });
+        },
+        /--nth must be a non-negative integer/,
+        `nth=${String(nth)}`,
+      );
+    }
+  });
 });

@@ -158,7 +158,8 @@ bb-browser uncheck @7 --tab <id>           # 取消勾选
 bb-browser select @4 "option" --tab <id>   # 下拉选择
 bb-browser upload @2 /path/file.png --tab <id>              # 上传单个本地文件
 bb-browser upload @2 /a.jpg /b.jpg --tab <id>               # 上传多个文件
-bb-browser upload "input[type=file]" /path/file --tab <id>  # 按 CSS 选择器上传
+bb-browser upload "input[type=file]" /path/file --tab <id>  # 按 CSS 选择器上传（匹配多个默认第 0 个并警告）
+bb-browser upload "input[type=file]" /path/opt.pdf --tab <id> --nth 1  # 选择第 2 个匹配（0 起始）
 bb-browser press Enter --tab <id>          # 按键
 bb-browser press Control+a --tab <id>      # 组合键
 bb-browser scroll down --tab <id>          # 向下滚动（默认 300px）
@@ -166,6 +167,8 @@ bb-browser scroll up 500 --tab <id>        # 向上滚动 500px
 ```
 
 `check` / `uncheck` 会触发真实页面事件切换状态（原生 `input[type=checkbox|radio]` 与带 `aria-checked` 的 ARIA 控件（如 `role=checkbox/switch/radio`）走 `click()`；非 `input` 且暴露 boolean `.checked` 属性的自定义元素回退赋值；取消勾选 radio 直接清空 `.checked`），随后回读 `checked` / `aria-checked`（最多等约 800ms 兼容 React 等异步更新）。元素不可勾选（如文本框、普通按钮）或状态未变为目标值（受控回弹、disabled、节点被重渲染替换）时报错并返回非零退出码，不会静默报「已勾选」；`--json` 失败时同样非零退出。
+
+`upload` 支持 `ref`、CSS 选择器或 `-s/--selector`。被自定义 Upload 按钮遮挡/隐藏、且无 `id`/`name` 的 `input[type=file]` 不会出现在 `snap -i` 中，直接用选择器即可；同页存在多个匹配时**默认取第 0 个并在 stderr 警告**，用 `--nth <index>`（0 起始）指定其他匹配，例如 `bb-browser upload 'input[type=file]' /path/file.pdf --tab <id> --nth 1` 选第二个上传区。`--nth` 只能与 CSS 选择器一起使用；目标为 label 或包含 `input[type=file]` 的容器时会自动解析到其中的文件输入框。
 
 ### 获取信息
 

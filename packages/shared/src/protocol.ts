@@ -137,6 +137,8 @@ export interface Request {
   excludeStatic?: boolean;
   /** 本地文件物理绝对路径列表（upload 操作时使用，支持数组、逗号分隔字符串或单个路径） */
   files?: string[] | string;
+  /** 选择器命中多个元素时选择第几个（0 起始，upload 操作使用；#182） */
+  nth?: number;
   // sourceCommand and sourcePattern are declared above with other deprecated aliases
 }
 
@@ -431,6 +433,10 @@ export interface ResponseData {
   sourceResults?: Array<{ url: string; matches: string[] }>;
   /** 上传的文件路径列表（upload 命令返回） */
   files?: string[];
+  /** upload 选择器匹配到的元素总数（按选择器定位时返回；#182） */
+  selectorMatches?: number;
+  /** upload 实际选中的匹配索引（默认 0 或 --nth；#182） */
+  selectorIndex?: number;
   /** 下载的图片信息（download 命令返回） */
   downloadedImage?: { path: string; bytes: number; mimeType: string };
   /** 滚动结果（scroll 命令返回）：是否真的发生位移 + 当前滚动偏移 */
