@@ -36,6 +36,27 @@ class FakeCdp {
   scrollResult: { scrolled: boolean; x: number; y: number } = { scrolled: true, x: 0, y: 200 };
   /** Result returned by the insertTextIntoNode focus script. */
   focusResult: { focused: boolean; tag?: string } = { focused: true };
+  /** State model for the element targeted by check/uncheck. */
+  checkModel: {
+    kind: "native" | "aria" | "property" | "none";
+    state: string | null;
+    tag: string;
+    type: string;
+    role: string;
+    disabled: boolean;
+    /** What the page does when toggled: toggle, revert (React controlled), or nothing. */
+    onToggle: "toggle" | "revert" | "none";
+  } = {
+    kind: "native",
+    state: "false",
+    tag: "input",
+    type: "checkbox",
+    role: "",
+    disabled: false,
+    onToggle: "toggle",
+  };
+  /** How many times the page-side check apply script ran. */
+  checkApplyCalls = 0;
   /** Simulates Browser.getWindowForTarget failing when set to `null`. */
   windowInfo: Record<string, unknown> | null = {
     windowId: 7,
@@ -245,8 +266,40 @@ class FakeCdp {
       return this.layoutMetrics as T;
     }
     if (method === "Runtime.callFunctionOn") {
-      if (String(params.functionDeclaration ?? "").includes("focused:")) {
+      const fn = String(params.functionDeclaration ?? "");
+      if (fn.includes("focused:")) {
         return { result: { value: this.focusResult } } as T;
+      }
+      if (fn.includes("__bbCheckApply")) {
+        this.checkApplyCalls += 1;
+        const args = params.arguments as Array<{ value?: unknown }> | undefined;
+        const desired = Boolean(args?.[0]?.value);
+        const want = desired ? "true" : "false";
+        const m = this.checkModel;
+        const before = m.kind === "none" ? null : m.state;
+        let dispatched = false;
+        if (before !== null && before !== want) {
+          dispatched = true;
+          if (m.onToggle === "toggle") m.state = want;
+        }
+        return {
+          result: {
+            value: {
+              kind: m.kind,
+              state: before,
+              tag: m.tag,
+              type: m.type,
+              role: m.role,
+              disabled: m.disabled,
+              dispatched,
+            },
+          },
+        } as T;
+      }
+      if (fn.includes("__bbCheckRead")) {
+        return {
+          result: { value: this.checkModel.kind === "none" ? null : this.checkModel.state },
+        } as T;
       }
       return {
         result: {
@@ -1524,5 +1577,103 @@ describe("dispatchRequest eval after frame", () => {
         String(cmd.params.expression) === "document.title",
     );
     assert.equal(leaked, undefined, "no Runtime.evaluate may be sent when the frame context is unknown");
+  });
+});
+
+describe("dispatchRequest check/uncheck verification", () => {
+  it("checks a native checkbox and reports the verified state", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.checked, true);
+    assert.equal(cdp.checkApplyCalls, 1);
+    assert.equal(cdp.checkModel.state, "true");
+
+    const unchecked = await dispatchRequest(cdp, { method: "uncheck", ref: "1" } satisfies Request);
+    assert.equal(unchecked.error, undefined);
+    assert.equal(unchecked.result?.checked, false);
+    assert.equal(cdp.checkModel.state, "false");
+  });
+
+  it("fails with the expected and actual state when a controlled checkbox reverts", async () => {
+    const cdp = fakeConnection();
+    // React-style controlled input: the click is seen, the state snaps back.
+    cdp.checkModel.onToggle = "revert";
+
+    const started = Date.now();
+    const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
+
+    assert.ok(response.error, "a reverted check must not be reported as success");
+    assert.match(response.error.message, /expected checked=true but read back false after \d+ms/);
+    assert.match(response.error.message, /input\[type=checkbox\]/);
+    assert.match(response.error.message, /kind=native/);
+    assert.equal(response.result, undefined);
+    assert.ok(Date.now() - started >= 700, "verification must wait for the framework update window");
+  });
+
+  it("does not toggle again when the checkbox already has the desired state", async () => {
+    const cdp = fakeConnection();
+    cdp.checkModel.state = "true";
+
+    const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.checked, true);
+    assert.equal(cdp.checkModel.state, "true", "re-checking a checked box must not uncheck it");
+    // Apply script runs once and returns without dispatching a click.
+    assert.equal(cdp.checkApplyCalls, 1);
+  });
+
+  it("checks a custom ARIA checkbox through click and verifies aria-checked", async () => {
+    const cdp = fakeConnection();
+    cdp.checkModel = {
+      kind: "aria",
+      state: "false",
+      tag: "div",
+      type: "",
+      role: "checkbox",
+      disabled: false,
+      onToggle: "toggle",
+    };
+
+    const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.checked, true);
+    assert.equal(cdp.checkModel.state, "true");
+  });
+
+  it("rejects an element that exposes no checked or aria-checked state", async () => {
+    const cdp = fakeConnection();
+    cdp.checkModel = {
+      kind: "none",
+      state: null,
+      tag: "div",
+      type: "",
+      role: "button",
+      disabled: false,
+      onToggle: "none",
+    };
+
+    const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
+
+    assert.ok(response.error);
+    assert.match(response.error.message, /not a checkable checkbox\/switch/);
+    assert.match(response.error.message, /tag=div/);
+    assert.match(response.error.message, /role=button/);
+    assert.match(response.error.message, /snap -i/);
+  });
+
+  it("reports disabled controls in the verification failure", async () => {
+    const cdp = fakeConnection();
+    cdp.checkModel.disabled = true;
+    cdp.checkModel.onToggle = "none";
+
+    const response = await dispatchRequest(cdp, { method: "check", ref: "1" } satisfies Request);
+
+    assert.ok(response.error);
+    assert.match(response.error.message, /disabled/);
+    assert.match(response.error.message, /read back false/);
   });
 });

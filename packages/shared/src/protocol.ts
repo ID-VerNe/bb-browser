@@ -342,6 +342,8 @@ export interface ResponseData {
   snapshotData?: SnapshotData;
   /** 获取的文本或属性值（get 操作返回） */
   value?: string;
+  /** 回读确认后的目标状态（check / uncheck 操作返回） */
+  checked?: boolean;
   /** 截图路径（screenshot 操作返回） */
   screenshotPath?: string;
   /** 截图在 pinix 数据区的 URI（screenshot 操作返回，`pinix://…`） */

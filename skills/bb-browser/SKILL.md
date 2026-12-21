@@ -165,6 +165,8 @@ bb-browser scroll down --tab <id>          # 向下滚动（默认 300px）
 bb-browser scroll up 500 --tab <id>        # 向上滚动 500px
 ```
 
+`check` / `uncheck` 会触发真实页面事件切换状态（原生 `input[type=checkbox|radio]` 与 `[role=checkbox][aria-checked]` 走 `click()`，仅暴露 boolean `.checked` 的自定义元素回退赋值），随后回读 `checked` / `aria-checked`（最多等约 800ms 兼容 React 等异步更新）。元素不可勾选或状态未变为目标值时报错并返回非零退出码，不会静默报「已勾选」。
+
 ### 获取信息
 
 ```bash
