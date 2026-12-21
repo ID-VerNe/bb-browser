@@ -383,6 +383,13 @@ export class CdpConnection {
    * treating an existing session as ready (#150).
    */
   private attaching = new Map<string, Promise<string>>();
+  /**
+   * targetId -> frameId -> default execution context id (from
+   * `Runtime.executionContextCreated`). `Runtime.evaluate` takes a `contextId`,
+   * not a `frameId`, so `eval` after `frame <selector>` reads it from here.
+   * Cleared/rebuilt with each attach session and on execution-context events.
+   */
+  private frameExecutionContexts = new Map<string, Map<string, number>>();
 
   readonly host: string;
   readonly port: number;
@@ -605,6 +612,7 @@ export class CdpConnection {
     this.sessions.clear();
     this.attachedTargets.clear();
     this.attaching.clear();
+    this.frameExecutionContexts.clear();
     this.currentTargetId = undefined;
 
     try {
@@ -954,6 +962,9 @@ export class CdpConnection {
           // one — CDP domains (Network, Runtime, etc.) must be re-enabled.
           const existingTab = this.tabManager.getTab(targetId);
           if (existingTab) {
+            // A new session replaces the old one; context ids from the old
+            // session are dead and will be re-emitted by Runtime.enable below.
+            this.frameExecutionContexts.delete(targetId);
             // A new session replaces the old one; requests still marked
             // in-flight from it will never emit loadingFinished here.
             existingTab.clearPendingNetworkRequests();
@@ -986,6 +997,7 @@ export class CdpConnection {
           if (targetId) {
             this.sessions.delete(targetId);
             this.attachedTargets.delete(sessionId);
+            this.frameExecutionContexts.delete(targetId);
           }
           // Do NOT call tabManager.removeTab() here — detach can happen
           // during same-tab navigation (cross-origin). The tab target still
@@ -1031,6 +1043,7 @@ export class CdpConnection {
           if (sessionId) {
             this.sessions.delete(targetId);
             this.attachedTargets.delete(sessionId);
+            this.frameExecutionContexts.delete(targetId);
             // No reply will ever arrive for commands sent to the closed tab.
             this.rejectSessionCommandsForSession(sessionId, `Target closed: ${targetId}`);
           }
@@ -1182,6 +1195,44 @@ export class CdpConnection {
     const method = event.method;
     const params = (event.params ?? {}) as JsonObject;
     if (typeof method !== "string") return;
+
+    // Execution-context bookkeeping for `eval` inside a selected frame.
+    // Runtime.enable re-emits every existing context before its reply, and a
+    // replaced session re-enables Runtime, so the map is complete from attach on.
+    if (method === "Runtime.executionContextCreated") {
+      const context = params.context as JsonObject | undefined;
+      const auxData = context?.auxData as JsonObject | undefined;
+      const contextId = context?.id;
+      const frameId = auxData?.frameId;
+      if (
+        typeof contextId === "number" &&
+        auxData?.isDefault === true &&
+        typeof frameId === "string"
+      ) {
+        let byFrame = this.frameExecutionContexts.get(targetId);
+        if (!byFrame) {
+          byFrame = new Map();
+          this.frameExecutionContexts.set(targetId, byFrame);
+        }
+        byFrame.set(frameId, contextId);
+      }
+      return;
+    }
+    if (method === "Runtime.executionContextDestroyed") {
+      const contextId = params.executionContextId;
+      const byFrame = this.frameExecutionContexts.get(targetId);
+      if (byFrame && typeof contextId === "number") {
+        for (const [frameId, id] of byFrame) {
+          if (id === contextId) byFrame.delete(frameId);
+        }
+        if (byFrame.size === 0) this.frameExecutionContexts.delete(targetId);
+      }
+      return;
+    }
+    if (method === "Runtime.executionContextsCleared") {
+      this.frameExecutionContexts.delete(targetId);
+      return;
+    }
 
     // Network interception (Fetch domain) — `network route`.
     // Handled before the tab guard: a paused request that is never answered
@@ -1474,6 +1525,10 @@ export class CdpConnection {
     const sessionId = result.sessionId;
     this.sessions.set(targetId, sessionId);
     this.attachedTargets.set(sessionId, targetId);
+    // A new session re-emits every existing execution context once Runtime is
+    // enabled below; drop ids from the old session so a stale frame entry
+    // cannot resolve to a dead context.
+    this.frameExecutionContexts.delete(targetId);
 
     // Register in tab state manager
     const tab = this.tabManager.addTab(targetId);
@@ -1833,19 +1888,36 @@ export class CdpConnection {
   }
 
   /**
+   * Default execution context id of `frameId` in `targetId`, or undefined when
+   * the frame is not (or no longer) backed by a live default context.
+   */
+  getFrameExecutionContextId(targetId: string, frameId: string): number | undefined {
+    return this.frameExecutionContexts.get(targetId)?.get(frameId);
+  }
+
+  /**
    * Evaluate an expression and return a JSON-safe serialized result for the
    * `eval` command. Unlike `evaluate()`, non-JSON values are mapped to an
    * envelope (see eval-serialize.ts) instead of leaking the raw RemoteObject.
+   *
+   * `contextId` targets a non-default execution context (the active frame set
+   * by `frame`); omitted, the command runs in the page's default context.
    */
-  async evaluateJsonSafe(targetId: string, expression: string): Promise<unknown> {
-    const result = await this.sessionCommand<{
-      result: RawRemoteObject;
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(targetId, "Runtime.evaluate", {
+  async evaluateJsonSafe(
+    targetId: string,
+    expression: string,
+    contextId?: number,
+  ): Promise<unknown> {
+    const params: JsonObject = {
       expression,
       awaitPromise: true,
       returnByValue: true,
-    });
+    };
+    if (contextId !== undefined) params.contextId = contextId;
+    const result = await this.sessionCommand<{
+      result: RawRemoteObject;
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(targetId, "Runtime.evaluate", params);
     if (result.exceptionDetails) {
       throw new Error(
         result.exceptionDetails.exception?.description ||
