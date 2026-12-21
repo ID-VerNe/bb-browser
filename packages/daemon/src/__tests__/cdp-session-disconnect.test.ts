@@ -6,9 +6,6 @@
  * promise and the listener behind. `disconnect()` also left the target ->
  * session map populated, so reusing the instance sent commands with a stale
  * session id. These tests drive a local fake browser over real sockets.
- *
- * Ports use the 18500 block: below the Linux ephemeral range 32768–60999, so
- * they cannot collide with ports handed out by listen(0).
  */
 
 import { describe, it } from "node:test";
@@ -21,8 +18,6 @@ import { TabStateManager } from "../tab-state.js";
 const { WebSocketServer } = createRequire(import.meta.url)("ws") as any;
 
 const TARGET_ID = "target-a";
-// Below the Linux ephemeral range 32768–60999; see file header.
-const PORT = 18500 + (process.pid % 200);
 
 interface FakeCdp {
   port: number;
@@ -38,12 +33,12 @@ interface FakeCdp {
   close(): Promise<void>;
 }
 
-async function startFakeCdp(port: number, targets: string[] = [TARGET_ID]): Promise<FakeCdp> {
+async function startFakeCdp(targets: string[] = [TARGET_ID]): Promise<FakeCdp> {
   const sockets = new Set<any>();
   const holdMethods = new Set<string>();
   const received: any[] = [];
   const state = {
-    port,
+    port: 0,
     attachCount: 0,
     holdMethods,
     received,
@@ -68,7 +63,7 @@ async function startFakeCdp(port: number, targets: string[] = [TARGET_ID]): Prom
       res.end(
         JSON.stringify({
           Browser: "FakeChrome/0.0",
-          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`,
+          webSocketDebuggerUrl: `ws://127.0.0.1:${state.port}/devtools/browser/fake`,
         }),
       );
       return;
@@ -118,8 +113,9 @@ async function startFakeCdp(port: number, targets: string[] = [TARGET_ID]): Prom
 
   await new Promise<void>((resolve, reject) => {
     httpServer.on("error", reject);
-    httpServer.listen(port, "127.0.0.1", () => resolve());
+    httpServer.listen(0, "127.0.0.1", () => resolve());
   });
+  state.port = (httpServer.address() as import("node:net").AddressInfo).port;
   return state;
 }
 
@@ -166,9 +162,8 @@ function makeConnection(port: number): CdpConnection {
 
 describe("CdpConnection session-command teardown", () => {
   it("rejects an in-flight session command when the socket closes without adding a listener", async () => {
-    const port = PORT;
-    const fake = await startFakeCdp(port);
-    const cdp = makeConnection(port);
+    const fake = await startFakeCdp();
+    const cdp = makeConnection(fake.port);
     try {
       await cdp.connect();
       const socket = clientSocket(cdp);
@@ -203,9 +198,8 @@ describe("CdpConnection session-command teardown", () => {
   });
 
   it("settles an in-flight session command on explicit disconnect and clears session state", async () => {
-    const port = PORT + 1;
-    const fake = await startFakeCdp(port);
-    const cdp = makeConnection(port);
+    const fake = await startFakeCdp();
+    const cdp = makeConnection(fake.port);
     try {
       await cdp.connect();
       const socket = clientSocket(cdp);
@@ -235,9 +229,8 @@ describe("CdpConnection session-command teardown", () => {
   });
 
   it("reattaches a target after disconnect + reconnect instead of reusing a stale session id", async () => {
-    const port = PORT + 2;
-    const fake = await startFakeCdp(port);
-    const cdp = makeConnection(port);
+    const fake = await startFakeCdp();
+    const cdp = makeConnection(fake.port);
     try {
       await cdp.connect();
       const first = await cdp.attachAndEnable(TARGET_ID);
@@ -261,9 +254,8 @@ describe("CdpConnection session-command teardown", () => {
   });
 
   it("keeps the normal session-command path intact and removes its listener on reply", async () => {
-    const port = PORT + 3;
-    const fake = await startFakeCdp(port);
-    const cdp = makeConnection(port);
+    const fake = await startFakeCdp();
+    const cdp = makeConnection(fake.port);
     try {
       await cdp.connect();
       const socket = clientSocket(cdp);
@@ -287,9 +279,8 @@ describe("CdpConnection session-command teardown", () => {
   });
 
   it("rejects an in-flight session command when the target is destroyed (#151)", async () => {
-    const port = PORT + 4;
-    const fake = await startFakeCdp(port);
-    const cdp = makeConnection(port);
+    const fake = await startFakeCdp();
+    const cdp = makeConnection(fake.port);
     try {
       await cdp.connect();
       const socket = clientSocket(cdp);
@@ -321,10 +312,9 @@ describe("CdpConnection session-command teardown", () => {
   });
 
   it("rejects only commands of the detached session, leaving other sessions pending (#151)", async () => {
-    const port = PORT + 5;
     const targetB = "target-b";
-    const fake = await startFakeCdp(port, [TARGET_ID, targetB]);
-    const cdp = makeConnection(port);
+    const fake = await startFakeCdp([TARGET_ID, targetB]);
+    const cdp = makeConnection(fake.port);
     try {
       await cdp.connect();
       const socket = clientSocket(cdp);

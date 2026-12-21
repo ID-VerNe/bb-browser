@@ -32,8 +32,6 @@ const EPHEMERAL_PORTS = "(3[2-9]\\d{3}|[45]\\d{4}|60[0-9]{3})";
 const PORT_BANDS = [
   { file: "packages/cli/src/__tests__/daemon-startup.test.ts", base: 18000, span: 13 },
   { file: "packages/daemon/src/__tests__/daemon-lifecycle.test.ts", base: 18100, span: 12 },
-  { file: "packages/daemon/src/__tests__/port-selection.test.ts", base: 18200, span: 153 },
-  { file: "packages/daemon/src/__tests__/cdp-session-disconnect.test.ts", base: 18500, span: 203 },
   { file: "packages/daemon/src/__tests__/cdp-attach-race.test.ts", base: 18800, span: 100 },
   { file: "packages/daemon/src/__tests__/cdp-session-concurrency.test.ts", base: 19000, span: 104 },
 ] as const;
