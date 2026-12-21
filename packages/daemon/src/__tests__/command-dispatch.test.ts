@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { Request } from "@bb-browser/shared";
-import { dispatchRequest } from "../command-dispatch.js";
+import { COMMAND_TIMEOUT, type Request } from "@bb-browser/shared";
+import { dispatchRequest, resolveRequestTimeoutMs } from "../command-dispatch.js";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 
@@ -24,6 +24,8 @@ class FakeCdp {
     url: "https://example.com",
   };
   readonly commands: RecordedCommand[] = [];
+  /** Timeout budgets passed to evaluateJsonSafe (eval --timeout, #183). */
+  readonly evalTimeouts: Array<number | undefined> = [];
   currentTargetId: string | undefined;
 
   /**
@@ -216,7 +218,9 @@ class FakeCdp {
     targetId: string,
     expression: string,
     contextId?: number,
+    timeoutMs?: number,
   ): Promise<T> {
+    this.evalTimeouts.push(timeoutMs);
     return this.evaluate(targetId, expression, true, contextId);
   }
 
@@ -1741,5 +1745,75 @@ describe("dispatchRequest check/uncheck edge cases", () => {
     assert.equal(response.error, undefined);
     assert.equal(response.result?.checked, false);
     assert.equal(cdp.checkModel.state, "false");
+  });
+});
+
+describe("dispatchRequest eval timeout (#183)", () => {
+  it("resolves the default budget for eval and ignores timeout overrides on other commands", () => {
+    assert.equal(resolveRequestTimeoutMs({ method: "eval" }), COMMAND_TIMEOUT);
+    assert.equal(resolveRequestTimeoutMs({ method: "eval", timeoutMs: 12000 }), 12000);
+    assert.equal(resolveRequestTimeoutMs({ method: "click", timeoutMs: 12000 }), COMMAND_TIMEOUT);
+  });
+
+  it("rejects invalid timeout values with the CLI's --timeout wording", () => {
+    for (const timeoutMs of [-1, 1.5, 2_147_483_648, Number.NaN, "500" as unknown as number]) {
+      assert.throws(
+        () => resolveRequestTimeoutMs({ method: "eval", timeoutMs }),
+        /--timeout must be a safe integer between 0 and 2147483647ms/,
+        `timeoutMs=${String(timeoutMs)}`,
+      );
+    }
+  });
+
+  it("forwards timeoutMs to evaluateJsonSafe", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "1+1",
+      timeoutMs: 12000,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.deepEqual(cdp.evalTimeouts, [12000]);
+  });
+
+  it("uses the daemon default when timeoutMs is omitted", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "1+1",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.deepEqual(cdp.evalTimeouts, [COMMAND_TIMEOUT]);
+  });
+
+  it("fails without evaluating when timeoutMs is invalid", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "1+1",
+      timeoutMs: -5,
+    } satisfies Request);
+
+    assert.match(response.error?.message ?? "", /--timeout must be a safe integer/);
+    assert.equal(cdp.evalTimeouts.length, 0, "no Runtime.evaluate may be sent for an invalid budget");
+  });
+
+  it("maps the CDP eval timeout rejection to the actionable side-effect warning", async () => {
+    const cdp = fakeConnection();
+    cdp.evaluateJsonSafe = async () => {
+      throw new Error(`Runtime.evaluate: timed out after 12000ms`);
+    };
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "1+1",
+      timeoutMs: 12000,
+    } satisfies Request);
+
+    assert.match(response.error?.message ?? "", /eval timed out after 12000ms/);
+    assert.match(response.error?.message ?? "", /--timeout <ms>/);
+    assert.match(response.error?.message ?? "", /BB_BROWSER_TIMEOUT/);
+    assert.match(response.error?.message ?? "", /inspect the page state before retrying/);
   });
 });

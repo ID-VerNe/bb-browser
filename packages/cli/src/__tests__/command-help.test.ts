@@ -29,6 +29,14 @@ describe("per-command help", () => {
     assert.ok(!help.includes("bb-browser - AI Agent 浏览器自动化工具"), "must not print global help");
   });
 
+  it("documents eval --timeout and its default env override", () => {
+    const help = getCommandHelp("eval")!;
+    assert.match(help, /bb-browser eval "<js>".*--timeout <ms>/);
+    assert.ok(help.includes("--timeout <ms>"));
+    assert.ok(help.includes("BB_BROWSER_TIMEOUT"));
+    assert.ok(help.includes("--args <json>"));
+  });
+
   it("documents daemon foreground mode and forwarded daemon options", () => {
     const help = getCommandHelp("daemon")!;
     assert.match(help, /daemon --foreground/);

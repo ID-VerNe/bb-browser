@@ -29,10 +29,12 @@ export {
   COMMAND_TIMEOUT,
   DAEMON_HOST,
   DAEMON_PORT,
+  MAX_TIMEOUT_MS,
   PROTOCOL_VERSION,
   SSE_HEARTBEAT_INTERVAL,
   SSE_MAX_RECONNECT_ATTEMPTS,
   SSE_RECONNECT_DELAY,
+  formatEvalTimeoutMessage,
 } from "./constants.js";
 
 export {
@@ -48,6 +50,7 @@ export {
   type DaemonInfo,
   DAEMON_DIR,
   DAEMON_JSON,
+  DaemonTimeoutError,
   readDaemonJson,
   isProcessAlive,
   httpJson,

@@ -27,7 +27,15 @@ export function handleJqResponse(response: Response): void {
   }
 }
 
-export async function sendCommand(request: Request): Promise<Response> {
+export interface SendCommandOptions {
+  /** Transport timeout override in ms (eval --timeout, #183). */
+  timeoutMs?: number;
+}
+
+export async function sendCommand(
+  request: Request,
+  options: SendCommandOptions = {},
+): Promise<Response> {
   await ensureDaemon();
-  return daemonCommand(request);
+  return daemonCommand(request, options.timeoutMs);
 }

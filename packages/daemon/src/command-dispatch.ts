@@ -10,6 +10,9 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import {
+  COMMAND_TIMEOUT,
+  MAX_TIMEOUT_MS,
+  formatEvalTimeoutMessage,
   type Request,
   type Response,
   type ResponseData,
@@ -1348,6 +1351,34 @@ async function guardNavigationUrl(rawUrl: unknown, source: InvokeSource): Promis
 }
 
 /**
+ * Per-request execution budget (#183).
+ *
+ * Only `eval` may override the daemon-wide COMMAND_TIMEOUT via
+ * `request.timeoutMs` (from `eval --timeout <ms>`); other commands ignore the
+ * field so a generic request cannot stretch their budget. Invalid values fail
+ * loudly instead of silently falling back to the default.
+ */
+export function resolveRequestTimeoutMs(
+  request: Pick<Request, "method" | "timeoutMs">,
+): number {
+  if (request.method !== "eval" || request.timeoutMs === undefined) {
+    return COMMAND_TIMEOUT;
+  }
+  const timeoutMs = request.timeoutMs;
+  if (
+    typeof timeoutMs !== "number" ||
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 0 ||
+    timeoutMs > MAX_TIMEOUT_MS
+  ) {
+    throw new Error(
+      `--timeout must be a safe integer between 0 and ${MAX_TIMEOUT_MS}ms, got ${JSON.stringify(timeoutMs)}`,
+    );
+  }
+  return timeoutMs;
+}
+
+/**
  * Run an `eval` script on a tab, honoring the frame selected by `frame`.
  *
  * `Runtime.evaluate` has no `frameId` parameter: it needs the default execution
@@ -1356,6 +1387,10 @@ async function guardNavigationUrl(rawUrl: unknown, source: InvokeSource): Promis
  * running in the main frame after switching to an iframe (#179). A frame whose
  * context is gone (navigated away or removed) fails with an actionable message
  * instead of silently evaluating in the wrong document.
+ *
+ * The request budget (`--timeout`, #183) is passed to the CDP command itself:
+ * otherwise `Runtime.evaluate` would still abort at the connection default
+ * while the HTTP layer waits for a longer override.
  */
 async function runEvalScript(
   cdp: CdpConnection,
@@ -1364,6 +1399,7 @@ async function runEvalScript(
   request: Request,
 ): Promise<unknown> {
   if (!request.script) throw new Error("Missing script parameter");
+  const timeoutMs = resolveRequestTimeoutMs(request);
   // If args are provided, wrap the script in an IIFE that receives them.
   let script = request.script;
   if (request.args !== undefined) {
@@ -1381,7 +1417,19 @@ async function runEvalScript(
       );
     }
   }
-  return cdp.evaluateJsonSafe(targetId, script, contextId);
+  try {
+    return await cdp.evaluateJsonSafe(targetId, script, contextId, timeoutMs);
+  } catch (error) {
+    // Direct dispatchRequest callers (Hub provider, tests) have no HTTP
+    // wrapper timeout; give them the same actionable timeout message.
+    if (
+      error instanceof Error &&
+      error.message === `Runtime.evaluate: timed out after ${timeoutMs}ms`
+    ) {
+      throw new Error(formatEvalTimeoutMessage(timeoutMs));
+    }
+    throw error;
+  }
 }
 
 /** How long `check`/`uncheck` waits for the page to reflect the new state. */

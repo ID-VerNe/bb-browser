@@ -66,6 +66,17 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
+/**
+ * httpJson abort reason: the daemon did not answer before the transport
+ * timeout. Carries the budget so callers (eval) can report the real limit.
+ */
+export class DaemonTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`Daemon request timed out after ${timeoutMs}ms`);
+    this.name = "DaemonTimeoutError";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP client
 // ---------------------------------------------------------------------------
@@ -116,7 +127,7 @@ export function httpJson<T>(
     req.on("error", reject);
     req.on("timeout", () => {
       req.destroy();
-      reject(new Error("Daemon request timed out"));
+      reject(new DaemonTimeoutError(timeout));
     });
     if (payload) req.write(payload);
     req.end();
