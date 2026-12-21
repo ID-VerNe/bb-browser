@@ -590,6 +590,38 @@ describe("root chains in a real browser", { skip: chromePath ? false : "no Chrom
     assert.deepEqual(await hits(tab), ["deep"]);
   });
 
+  it("runs eval in the frame selected by `frame` and back in the top document after `frame main`", async (t) => {
+    if (skipIfUnavailable(t)) return;
+    const { tab } = await snapPage();
+    const conn = cdp!;
+
+    const switched = await dispatchRequest(
+      conn,
+      { method: "frame", tab, selector: "#same-origin" } as never,
+      { source: "cli" },
+    );
+    assert.equal(switched.error, undefined, `frame failed: ${switched.error?.message ?? ""}`);
+
+    const inFrame = await dispatchRequest(
+      conn,
+      { method: "eval", tab, script: "location.pathname + ':' + !!document.getElementById('framed')" } as never,
+      { source: "cli" },
+    );
+    assert.equal(inFrame.error, undefined, `eval in frame failed: ${inFrame.error?.message ?? ""}`);
+    assert.equal((inFrame.result as { result: string }).result, "/frame:true");
+
+    const main = await dispatchRequest(conn, { method: "frame_main", tab } as never, { source: "cli" });
+    assert.equal(main.error, undefined, `frame main failed: ${main.error?.message ?? ""}`);
+
+    const inTop = await dispatchRequest(
+      conn,
+      { method: "eval", tab, script: "location.pathname + ':' + !!document.getElementById('light')" } as never,
+      { source: "cli" },
+    );
+    assert.equal(inTop.error, undefined, `eval in top failed: ${inTop.error?.message ?? ""}`);
+    assert.equal((inTop.result as { result: string }).result, "/top:true");
+  });
+
   it("crosses a frame into a shadow root inside it", async (t) => {
     if (skipIfUnavailable(t)) return;
     const { tab, refs } = await snapPage();

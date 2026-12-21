@@ -28,10 +28,19 @@
  *      skipped (see `setFocusEmulation`).
  */
 
+import type { RootChainStep } from "@bb-browser/shared";
 import type { CdpConnection } from "./cdp-connection.js";
 
 /** Event used as the arrival probe. */
 export type ProbeEvent = "mousedown";
+
+/**
+ * Where a ref's events land, as the chain from the top document to the ref's
+ * own document window. Empty means the top-level window itself; a ref inside a
+ * same-origin iframe (or a shadow root inside one) carries its chain, so the
+ * probe is installed/read in the document that actually receives the press.
+ */
+export type InputProbeScope = readonly RootChainStep[];
 
 /** `document.visibilityState` as reported by Chrome. */
 export type VisibilityState = "visible" | "hidden" | "prerender";
@@ -76,44 +85,97 @@ export async function ensureSoftFocus(cdp: CdpConnection, targetId: string): Pro
 }
 
 /**
+ * Page-side prelude that resolves `scopeWindow` from a ref's root chain.
+ *
+ * The chain is walked exactly like `resolveBackendNodeIdByRootChain`: direct
+ * children matched by `tag[index]`, `shadow` steps opening `shadowRoot`, `frame`
+ * steps opening `contentDocument`. Same-origin frames are reachable from the
+ * top document; a chain that no longer resolves yields `null`, and the probe
+ * degrades to "inconclusive" instead of arming in the wrong window.
+ */
+function probeScopePrelude(scope: InputProbeScope): string {
+  return `const steps = ${JSON.stringify(scope)};
+  const descend = (container, segment) => {
+    const open = segment.indexOf('[');
+    const tag = (open < 0 ? segment : segment.slice(0, open)).toLowerCase();
+    const close = open < 0 ? -1 : segment.indexOf(']', open);
+    const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
+    const matches = [];
+    const children = container.children;
+    for (let i = 0; i < children.length; i += 1) {
+      if (children[i].nodeName.toLowerCase() === tag) matches.push(children[i]);
+    }
+    return matches[index > 0 ? index - 1 : 0] || null;
+  };
+  const findTarget = () => {
+    let root = document;
+    let element = null;
+    for (let i = 0; i < steps.length; i += 1) {
+      const path = steps[i].path.split('/').filter(Boolean);
+      for (let j = 0; j < path.length; j += 1) {
+        element = descend(root, path[j]);
+        if (!element) return null;
+        root = element;
+      }
+      if (steps[i].kind === 'shadow') root = element.shadowRoot;
+      else if (steps[i].kind === 'frame') root = element.contentDocument;
+      else root = null;
+      if (i < steps.length - 1 && !root) return null;
+    }
+    return element;
+  };
+  const scopeWindow = steps.length === 0
+    ? window
+    : (() => {
+        const target = findTarget();
+        return target && target.ownerDocument ? target.ownerDocument.defaultView : null;
+      })();`;
+}
+
+/**
  * Install a capture-phase listener that records whether the next event of
- * `event` reaches the page. Returns the probe token, or `null` if the probe
- * could not be installed.
+ * `event` reaches the ref's document window. Returns the probe token, or `null`
+ * if the probe could not be installed.
  *
  * The token makes the reading robust against stale probes: a probe armed for an
  * earlier click, or one left behind by a page that overwrote the registry key,
  * cannot be mistaken for this one.
  *
- * Capture phase on `window` runs before page bubble handlers, but a page that
+ * Capture phase on the window runs before page bubble handlers, but a page that
  * calls `stopImmediatePropagation()` from its own earlier capture listener can
  * still hide the event from us — see `needsHardActivation`.
  *
- * Scope: the probe lives in the top-level window only. Refs resolved inside an
- * iframe (`frame` command) dispatch into the child frame, so the probe there
- * would always miss; that path is not covered yet.
+ * Scope: the probe lives in the target ref's own document window (top window
+ * for top-document refs, the iframe's window for refs behind same-origin
+ * frames), never in the top window on behalf of a child frame — events
+ * dispatched inside a frame do not bubble to the parent window.
  */
 export async function armInputProbe(
   cdp: CdpConnection,
   targetId: string,
   event: ProbeEvent,
+  scope: InputProbeScope = [],
 ): Promise<string | null> {
   const token = `bb-probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   try {
-    await cdp.evaluate<boolean>(
+    const armed = await cdp.evaluate<boolean>(
       targetId,
       `(() => {
+        ${probeScopePrelude(scope)}
+        const win = scopeWindow;
+        if (!win) return false;
         const key = ${JSON.stringify(PROBE_KEY)};
-        const previous = window[key];
+        const previous = win[key];
         if (previous && typeof previous.remove === "function") previous.remove();
         const guard = { token: ${JSON.stringify(token)}, event: ${JSON.stringify(event)}, seen: false, handler: null, remove: null };
         guard.handler = () => { guard.seen = true; };
-        guard.remove = () => window.removeEventListener(guard.event, guard.handler, { capture: true });
-        window[key] = guard;
-        window.addEventListener(guard.event, guard.handler, { capture: true, passive: true });
+        guard.remove = () => win.removeEventListener(guard.event, guard.handler, { capture: true });
+        win[key] = guard;
+        win.addEventListener(guard.event, guard.handler, { capture: true, passive: true });
         return true;
       })()`,
     );
-    return token;
+    return armed ? token : null;
   } catch {
     return null;
   }
@@ -134,6 +196,7 @@ export async function readInputProbe(
   cdp: CdpConnection,
   targetId: string,
   token: string,
+  scope: InputProbeScope = [],
 ): Promise<InputProbeResult | null> {
   try {
     const result = await cdp.evaluate<{
@@ -143,12 +206,15 @@ export async function readInputProbe(
     }>(
       targetId,
       `(() => {
+        ${probeScopePrelude(scope)}
+        const win = scopeWindow;
         const key = ${JSON.stringify(PROBE_KEY)};
-        const guard = window[key];
-        window[key] = null;
-        if (!guard) return { token: null, seen: false, visibility: document.visibilityState };
+        if (!win) return { token: null, seen: false, visibility: document.visibilityState };
+        const guard = win[key];
+        win[key] = null;
+        if (!guard) return { token: null, seen: false, visibility: win.document.visibilityState };
         if (typeof guard.remove === "function") guard.remove();
-        return { token: guard.token, seen: !!guard.seen, visibility: document.visibilityState };
+        return { token: guard.token, seen: !!guard.seen, visibility: win.document.visibilityState };
       })()`,
     );
     if (!result || result.token !== token) return null;
@@ -405,13 +471,14 @@ export async function replayWithFocusEmulation(
   cdp: CdpConnection,
   targetId: string,
   replay: () => Promise<void>,
+  scope: InputProbeScope = [],
 ): Promise<ReplayStatus> {
-  const token = await armInputProbe(cdp, targetId, "mousedown");
+  const token = await armInputProbe(cdp, targetId, "mousedown", scope);
 
   if (!(await setFocusEmulation(cdp, targetId, true))) {
     // Nothing was replayed, so there is no reading to take — just take the probe
     // back down; leaving it would keep a capture listener on the page.
-    if (token) await readInputProbe(cdp, targetId, token);
+    if (token) await readInputProbe(cdp, targetId, token, scope);
     return "skipped";
   }
 
@@ -419,7 +486,7 @@ export async function replayWithFocusEmulation(
   try {
     await replay();
   } finally {
-    if (token) reading = await readInputProbe(cdp, targetId, token);
+    if (token) reading = await readInputProbe(cdp, targetId, token, scope);
     await setFocusEmulation(cdp, targetId, false);
   }
 
@@ -466,38 +533,6 @@ export async function restoreWindowBounds(
         err instanceof Error ? err.message : String(err)
       }`,
     );
-    return false;
-  }
-}
-
-/**
- * Whether a press at this point in the top document lands on ordinary content.
- *
- * A ref that is itself a frame owner (`<iframe>`, embedded editors, payment
- * widgets) belongs to the top document but its centre is inside the child
- * document, where the top-window probe cannot see the press. Hit-test before
- * arming — a false miss would activate the window and replay into the frame.
- *
- * An unknown hit test (evaluate failed) also reports `false`: losing a click is
- * acceptable, raising the window is not.
- */
-export async function hitTestsTopDocument(
-  cdp: CdpConnection,
-  targetId: string,
-  x: number,
-  y: number,
-): Promise<boolean> {
-  try {
-    return await cdp.evaluate<boolean>(
-      targetId,
-      `(() => {
-        const el = document.elementFromPoint(${Number(x)}, ${Number(y)});
-        // The i flag matters for application/xhtml+xml, where tagName keeps
-        // the authored case (a lowercase iframe is still a frame owner there).
-        return !!el && !/^(iframe|frame|object|embed)$/i.test(el.tagName);
-      })()`,
-    );
-  } catch {
     return false;
   }
 }

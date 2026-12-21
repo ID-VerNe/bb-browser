@@ -227,6 +227,8 @@ bb-browser frame "#iframe-id" --tab <id>   # 切换到 iframe
 bb-browser frame main --tab <id>           # 返回主 frame
 ```
 
+`frame "#iframe-id"` 后，后续 `eval` 在该同源 iframe 的文档上下文中执行（`document` 指向 iframe 文档）；`frame main` 恢复主文档。若 iframe 已导航或移除，`eval` 会报错提示重新 `frame` 或 `frame main`。
+
 ### 对话框处理
 
 ```bash

@@ -35,7 +35,6 @@ import {
   armInputProbe,
   captureWindowBounds,
   ensureSoftFocus,
-  hitTestsTopDocument,
   needsHardActivation,
   readDocumentVisibility,
   readInputProbe,
@@ -884,14 +883,14 @@ async function getInteractablePoint(
   targetId: string,
   backendNodeId: number,
   steps: RootChainStep[] = [],
-): Promise<{ x: number; y: number; topFrame: boolean }> {
+): Promise<{ x: number; y: number; topFrame: boolean; hitIsContent: boolean }> {
   const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
     targetId,
     "DOM.resolveNode",
     { backendNodeId },
   );
   const call = await cdp.sessionCommand<{
-    result: { value?: { x?: number; y?: number; topFrame?: boolean } };
+    result: { value?: { x?: number; y?: number; topFrame?: boolean; hitIsContent?: boolean } };
     exceptionDetails?: { text?: string };
   }>(targetId, "Runtime.callFunctionOn", {
     objectId: resolved.object.objectId,
@@ -904,12 +903,29 @@ async function getInteractablePoint(
       if (!rect || rect.width <= 0 || rect.height <= 0) {
         throw new Error('Element is not visible');
       }
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      // Hit-test in the element's own document (viewport-local coordinates):
+      // a ref that is itself a frame owner, or a press covered by a nested
+      // frame, routes into the child document and the probe in this window
+      // would never see it. An unknown test is treated as a miss — losing a
+      // click is acceptable, activating the window is not.
+      let hitIsContent = false;
+      try {
+        const hit = this.ownerDocument.elementFromPoint(x, y);
+        // The i flag matters for application/xhtml+xml, where tagName keeps
+        // the authored case (a lowercase iframe is still a frame owner there).
+        hitIsContent = !!hit && !/^(iframe|frame|object|embed)$/i.test(hit.tagName);
+      } catch {
+        hitIsContent = false;
+      }
       return {
-        x: rect.left + rect.width / 2,
-        y: rect.top + rect.height / 2,
+        x,
+        y,
         // Same-origin or cross-origin, a child frame's window is not top.
-        // Only the top document can be watched by the input probe.
+        // Only the top document can be watched by the top-window probe.
         topFrame: window === window.top,
+        hitIsContent,
       };
     }`,
     returnByValue: true,
@@ -936,7 +952,7 @@ async function getInteractablePoint(
   // reachable from here. Both shortcuts must be consistent with the chain walk
   // below, which is why the chain is passed whole and not pre-filtered.
   if (topFrame || !steps.some((step) => step.kind === "frame")) {
-    return { x: point.x, y: point.y, topFrame };
+    return { x: point.x, y: point.y, topFrame, hitIsContent: point.hitIsContent === true };
   }
   const offset = await frameViewportOffset(cdp, targetId, steps);
   if (!offset) {
@@ -945,7 +961,12 @@ async function getInteractablePoint(
         "(cross-origin or detached). Run snapshot again, or drive that frame directly.",
     );
   }
-  return { x: point.x + offset.x, y: point.y + offset.y, topFrame };
+  return {
+    x: point.x + offset.x,
+    y: point.y + offset.y,
+    topFrame,
+    hitIsContent: point.hitIsContent === true,
+  };
 }
 
 /**
@@ -1327,6 +1348,42 @@ async function guardNavigationUrl(rawUrl: unknown, source: InvokeSource): Promis
 }
 
 /**
+ * Run an `eval` script on a tab, honoring the frame selected by `frame`.
+ *
+ * `Runtime.evaluate` has no `frameId` parameter: it needs the default execution
+ * context id of the frame. `frame` only records `tab.activeFrameId` (and DOM
+ * commands pass it as a `frameId` param), so without this lookup `eval` kept
+ * running in the main frame after switching to an iframe (#179). A frame whose
+ * context is gone (navigated away or removed) fails with an actionable message
+ * instead of silently evaluating in the wrong document.
+ */
+async function runEvalScript(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  request: Request,
+): Promise<unknown> {
+  if (!request.script) throw new Error("Missing script parameter");
+  // If args are provided, wrap the script in an IIFE that receives them.
+  let script = request.script;
+  if (request.args !== undefined) {
+    const argsJson = JSON.stringify(request.args);
+    script = `(async function(){return (${script})(${argsJson});})()`;
+  }
+  let contextId: number | undefined;
+  if (tab.activeFrameId) {
+    contextId = cdp.getFrameExecutionContextId(targetId, tab.activeFrameId);
+    if (contextId === undefined) {
+      throw new Error(
+        `Active frame (${tab.activeFrameId}) has no execution context — it may have navigated or been removed. ` +
+          "Run 'frame <selector>' again, or 'frame main' to return to the top document.",
+      );
+    }
+  }
+  return cdp.evaluateJsonSafe(targetId, script, contextId);
+}
+
+/**
  * Dispatch a command request. This is the core function that handles all
  * browser automation commands via CDP.
  */
@@ -1373,13 +1430,7 @@ export async function dispatchRequest(
       const resolved = await resolveTabByDomain(cdp, request.domain);
       const seq = resolved.tab.recordAction({ action: 'eval', url: request.domain });
 
-      let script = request.script;
-      if (request.args !== undefined) {
-        const argsJson = JSON.stringify(request.args);
-        script = `(async function(){return (${script})(${argsJson});})()`;
-      }
-
-      const result = await cdp.evaluateJsonSafe(resolved.targetId, script);
+      const result = await runEvalScript(cdp, resolved.targetId, resolved.tab, request);
       return ok({ result, tab: resolved.shortId, seq });
     } catch (error) {
       return fail(error);
@@ -1663,18 +1714,14 @@ export async function dispatchRequest(
       // tail alone made `frameViewportOffset` look the frame up in the top
       // document and click inside a decoy frame with no error.
       const point = await getInteractablePoint(cdp, target.id, backendNodeId, refInfo?.rootChain ?? []);
-      // The probe lives in the top-level document only, so a ref inside an iframe
-      // can only ever miss it. Skip the probe there: that path can lose a click,
-      // but it can never trigger a replay (and therefore never a double click).
-      // `point.topFrame` only says the ref's element belongs to the top document;
-      // the press itself can still be routed into a child frame when the point
-      // is covered by one. Hit-test before arming so a guaranteed miss cannot
-      // turn into an activation plus a replay.
-      const canProbe =
-        request.method === "click" &&
-        !tab.activeFrameId &&
-        point.topFrame &&
-        (await hitTestsTopDocument(cdp, target.id, point.x, point.y));
+      // The probe is installed in the ref's own document window (top window,
+      // or the same-origin iframe's window reached through its root chain), so
+      // events dispatched inside an iframe are observed too. The hit test runs
+      // in that same document: a ref that is itself a frame owner, or a point
+      // covered by a nested frame, routes the press elsewhere, and without a
+      // probe there is no replay (and no double click).
+      const probeScope = refInfo?.rootChain ?? [];
+      const canProbe = request.method === "click" && point.hitIsContent;
 
       const movePointer = () =>
         cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
@@ -1693,7 +1740,7 @@ export async function dispatchRequest(
       // click is silently assumed to have landed.
       const replayStatus = await withTargetInputLock(target.id, async () => {
         const probeToken = canProbe
-          ? await armInputProbe(cdp, target.id, "mousedown")
+          ? await armInputProbe(cdp, target.id, "mousedown", probeScope)
           : null;
         await movePointer();
         try {
@@ -1704,19 +1751,20 @@ export async function dispatchRequest(
         } catch (err) {
           // Clear the probe even when the press failed, otherwise the guard and
           // its capture listener stay in the page until the next click.
-          if (probeToken) await readInputProbe(cdp, target.id, probeToken);
+          if (probeToken) await readInputProbe(cdp, target.id, probeToken, probeScope);
           throw err;
         }
-        const probe = probeToken ? await readInputProbe(cdp, target.id, probeToken) : null;
+        const probe = probeToken ? await readInputProbe(cdp, target.id, probeToken, probeScope) : null;
         if (!needsHardActivation(probe)) return undefined;
         // The window is not moved and no focus is taken: the only step that
         // actually makes a hidden renderer accept input is the scoped
         // `Emulation.setFocusEmulationEnabled` toggle, applied after the probe
         // has already answered "was this press dropped".
         return await replayWithFocusEmulation(cdp, target.id, () =>
-          // Probe said nothing arrived in the top document, so replaying
+          // Probe said nothing arrived in the target document, so replaying
           // cannot click twice there.
           mouseClick(cdp, target.id, point.x, point.y),
+          probeScope,
         );
       });
 
@@ -2047,16 +2095,12 @@ export async function dispatchRequest(
       // tab, or eval without domain.
       if (!request.script) return fail("Missing script parameter");
       const seq = tab.recordAction({ action: 'eval' });
-
-      // If args are provided, wrap the script in an IIFE that receives them.
-      let script = request.script;
-      if (request.args !== undefined) {
-        const argsJson = JSON.stringify(request.args);
-        script = `(async function(){return (${script})(${argsJson});})()`;
+      try {
+        const result = await runEvalScript(cdp, target.id, tab, request);
+        return ok({ result, tab: shortId, seq });
+      } catch (error) {
+        return fail(error);
       }
-
-      const result = await cdp.evaluateJsonSafe(target.id, script);
-      return ok({ result, tab: shortId, seq });
     }
 
     // -----------------------------------------------------------------------

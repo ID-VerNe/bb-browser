@@ -67,6 +67,12 @@ class FakeCdp {
   topFrame = true;
   /** Whether elementFromPoint at the click point resolves to ordinary content. */
   hitTopDocument = true;
+  /** Frame id reported by `frame <selector>` (DOM.describeNode). */
+  frameIdForSelector = "frame-1";
+  /** Frame id -> default execution context id known to the connection double. */
+  readonly frameContexts = new Map<string, number>([["frame-1", 101]]);
+  /** Report an unresolvable frame offset (null) for a ref inside a frame. */
+  failFrameOffset = false;
   /** Throw on the Nth `mousePressed` (simulates the target dying mid-replay). */
   failAtPress: number | null = null;
   /** Return a stale probe token (simulates a probe left over from a navigation). */
@@ -144,8 +150,14 @@ class FakeCdp {
     targetId: string,
     expression: string,
     returnByValue = true,
+    contextId?: number,
   ): Promise<T> {
-    this.commands.push({ scope: "session", targetId, method: "Runtime.evaluate", params: { expression, returnByValue } });
+    this.commands.push({
+      scope: "session",
+      targetId,
+      method: "Runtime.evaluate",
+      params: { expression, returnByValue, ...(contextId !== undefined ? { contextId } : {}) },
+    });
     if (expression === "document.visibilityState") {
       if (this.failVisibilityRead) throw new Error("Execution context was destroyed");
       return this.visibilityState as T;
@@ -169,12 +181,23 @@ class FakeCdp {
       return this.visibilityState as T;
     }
     if (expression.includes("scrollBy")) return this.scrollResult as T;
+    if (expression.includes("element.clientLeft")) {
+      return (this.failFrameOffset ? undefined : { x: 10, y: 20 }) as T;
+    }
     if (expression.includes("elementFromPoint")) return this.hitTopDocument as T;
     return undefined as T;
   }
 
-  async evaluateJsonSafe<T = unknown>(targetId: string, expression: string): Promise<T> {
-    return this.evaluate(targetId, expression);
+  async evaluateJsonSafe<T = unknown>(
+    targetId: string,
+    expression: string,
+    contextId?: number,
+  ): Promise<T> {
+    return this.evaluate(targetId, expression, true, contextId);
+  }
+
+  getFrameExecutionContextId(_targetId: string, frameId: string): number | undefined {
+    return this.frameContexts.get(frameId);
   }
 
   /** Mirrors CdpConnection.pageCommand (frameId injection is not modelled). */
@@ -193,6 +216,11 @@ class FakeCdp {
   ): Promise<T> {
     this.commands.push({ scope: "session", targetId, method, params });
 
+    if (method === "Runtime.evaluate" && String(params.expression ?? "").includes("element.clientLeft")) {
+      return (this.failFrameOffset
+        ? { result: { value: null } }
+        : { result: { value: { x: 10, y: 20 } } }) as T;
+    }
     if (method === "Emulation.setFocusEmulationEnabled" && this.failEmulation) {
       throw new Error("Emulation.setFocusEmulationEnabled failed");
     }
@@ -220,7 +248,22 @@ class FakeCdp {
       if (String(params.functionDeclaration ?? "").includes("focused:")) {
         return { result: { value: this.focusResult } } as T;
       }
-      return { result: { value: { x: 100, y: 200, topFrame: this.topFrame } } } as T;
+      return {
+        result: {
+          value: { x: 100, y: 200, topFrame: this.topFrame, hitIsContent: this.hitTopDocument },
+        },
+      } as T;
+    }
+    if (method === "DOM.getDocument") return { root: { nodeId: 1 } } as T;
+    if (method === "DOM.querySelector") return { nodeId: 2 } as T;
+    if (method === "DOM.describeNode") {
+      return {
+        node: {
+          frameId: this.frameIdForSelector,
+          nodeName: "IFRAME",
+          attributes: ["id", "content", "src", "https://example.com/mainpage.html"],
+        },
+      } as T;
     }
     return {} as T;
   }
@@ -645,23 +688,47 @@ describe("dispatchRequest input focus", () => {
     );
   });
 
-  it("skips the probe and the fallback for a ref that lives in an iframe", async () => {
+  it("arms the probe in the ref's iframe window and replays there when the press is dropped", async () => {
     const cdp = fakeConnection();
     // `snap` pierces same-origin iframes, so a ref can point inside a child
-    // frame while tab.activeFrameId is still null.
+    // frame while tab.activeFrameId is still null. On an off-screen headed
+    // Chrome the tab is hidden, so the press is dropped; the probe has to live
+    // in the frame's own window or it can never observe the press/replay (#179).
     cdp.topFrame = false;
-    cdp.probe = { seen: false, visibility: "hidden" };
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.refs["1"].rootChain = [
+      { kind: "frame", path: "html/body/iframe" },
+      { path: "html/body/button" },
+    ];
+    cdp.probeQueue = [
+      { seen: false, visibility: "hidden" },
+      { seen: true, visibility: "visible" },
+    ];
 
     const response = await dispatchRequest(cdp, { method: "click", ref: "1" } satisfies Request);
 
     assert.equal(response.error, undefined);
-    // No probe (it would always miss), no activation, no replay.
-    assert.equal(
-      cdp.commands.filter((cmd) => String(cmd.params.expression ?? "").includes("__bbInputProbeGuard")).length,
-      0,
+    assert.equal(response.result?.replay, "delivered");
+    // Top coords = frame-local (100,200) + offset (10,20).
+    const press = presses(cdp)[0];
+    assert.equal(press.params.x, 110);
+    assert.equal(press.params.y, 220);
+    const probeCalls = cdp.commands.filter((cmd) =>
+      String(cmd.params.expression ?? "").includes("__bbInputProbe"),
     );
-    assert.equal(activateCalls(cdp).length, 0);
-    assert.equal(presses(cdp).length, 1);
+    assert.ok(probeCalls.length > 0, "the iframe ref must still be probed");
+    for (const call of probeCalls) {
+      assert.match(
+        String(call.params.expression),
+        /"kind":"frame"/,
+        "the probe must be scoped to the ref's frame chain, not the top window",
+      );
+    }
+    assert.equal(presses(cdp).length, 2);
+    assert.deepEqual(
+      emulationToggles(cdp).map((cmd) => cmd.params.enabled),
+      [true, false],
+    );
   });
 
   it("skips the probe when the click point lands on a frame owner", async () => {
@@ -1396,5 +1463,66 @@ describe("dispatchRequest screenshot", () => {
       action: "requests",
     } satisfies Request);
     assert.equal(after.result?.pendingRequests, 0);
+  });
+});
+
+describe("dispatchRequest eval after frame", () => {
+  it("runs eval in the active frame's default execution context, and back in the top context after frame main", async () => {
+    const cdp = fakeConnection();
+
+    const framed = await dispatchRequest(cdp, {
+      method: "frame",
+      selector: "#content",
+    } satisfies Request);
+    assert.equal(framed.error, undefined);
+    assert.equal(framed.result?.frameInfo?.frameId, "frame-1");
+
+    const inFrame = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "location.pathname",
+    } satisfies Request);
+    assert.equal(inFrame.error, undefined);
+    const frameEval = cdp.commands.find(
+      (cmd) =>
+        cmd.method === "Runtime.evaluate" &&
+        String(cmd.params.expression) === "location.pathname",
+    );
+    assert.equal(frameEval?.params.contextId, 101, "eval must run in the selected frame's context");
+
+    const back = await dispatchRequest(cdp, { method: "frame_main" } satisfies Request);
+    assert.equal(back.error, undefined);
+
+    const inTop = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "document.title",
+    } satisfies Request);
+    assert.equal(inTop.error, undefined);
+    const topEval = cdp.commands.find(
+      (cmd) =>
+        cmd.method === "Runtime.evaluate" &&
+        String(cmd.params.expression) === "document.title",
+    );
+    assert.equal(topEval?.params.contextId, undefined, "frame main must restore the top context");
+  });
+
+  it("fails with an actionable error when the active frame's context is gone", async () => {
+    const cdp = fakeConnection();
+    await dispatchRequest(cdp, { method: "frame", selector: "#content" } satisfies Request);
+    cdp.frameContexts.clear();
+
+    const response = await dispatchRequest(cdp, {
+      method: "eval",
+      script: "document.title",
+    } satisfies Request);
+
+    assert.ok(response.error, "eval must not fall back to the main frame silently");
+    assert.match(response.error.message, /no execution context/);
+    assert.match(response.error.message, /frame main/);
+    const leaked = cdp.commands.find(
+      (cmd) =>
+        cmd.method === "Runtime.evaluate" &&
+        String(cmd.params.expression) === "document.title",
+    );
+    assert.equal(leaked, undefined, "no Runtime.evaluate may be sent when the frame context is unknown");
   });
 });
