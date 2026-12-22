@@ -403,6 +403,13 @@ for url in "url1" "url2" "url3"; do
 done
 ```
 
+### 人机验证 / 风控插屏边界
+
+- 复用真实浏览器和登录态**不等于**能通过 Cloudflare managed challenge / Turnstile；目标站仍可能返回验证码插屏。
+- `open`/`goto`/`eval`/`snap`/`get` 检测到常见挑战页特征时会在响应 `result.warning` 附带警告，文本模式向 stderr 输出 `提示：...`；`--json` 下保留字段、不写 stderr。
+- 看到该警告时，页面文本/DOM 大概率是验证码页而不是目标内容，不要当数据解析：先核查页面标题/URL，再人工完成验证、降低请求频率或改用站点官方 API。
+- 只做检测提示，不识别、不绕过验证码；`open`/`goto` 返回时页面可能尚未加载完，检测是 best-effort。
+
 ## 深入文档
 
 | 文档 | 说明 |

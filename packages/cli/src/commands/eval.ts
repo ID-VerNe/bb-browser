@@ -14,6 +14,7 @@ import {
   type Response,
 } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 
@@ -113,6 +114,7 @@ export async function evalCommand(
       } else {
         console.log("undefined");
       }
+      printResultWarning(response);
     } else {
       console.error(`错误: ${response.error?.message}`);
       process.exit(1);

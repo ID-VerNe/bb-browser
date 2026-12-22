@@ -34,6 +34,7 @@ import {
   withRouteLock,
 } from "./network-routes.js";
 import { assertNavigableUrl, assertRemoteUrlPublic, type InvokeSource } from "./security.js";
+import { detectChallengeWarning } from "./challenge-detection.js";
 import {
   armInputProbe,
   captureWindowBounds,
@@ -140,6 +141,19 @@ function ok(data?: ExtResponseData): Response {
 
 function fail(error: unknown): Response {
   return { error: { message: buildRequestError(error).message } };
+}
+
+/**
+ * Attach a bot-challenge warning to observation results (#192). Detection is
+ * best-effort and never turns a successful command into a failure.
+ */
+async function withChallengeWarning(
+  cdp: CdpConnection,
+  targetId: string,
+  data: ExtResponseData,
+): Promise<ExtResponseData> {
+  const warning = await detectChallengeWarning(cdp, targetId);
+  return warning ? { ...data, warning } : data;
 }
 
 /**
@@ -1612,7 +1626,7 @@ export async function dispatchRequest(
       const seq = resolved.tab.recordAction({ action: 'eval', url: request.domain });
 
       const result = await runEvalScript(cdp, resolved.targetId, resolved.tab, request);
-      return ok({ result, tab: resolved.shortId, seq });
+      return ok(await withChallengeWarning(cdp, resolved.targetId, { result, tab: resolved.shortId, seq }));
     } catch (error) {
       return fail(error);
     }
@@ -1655,22 +1669,22 @@ export async function dispatchRequest(
         const newTarget = await cdp.ensurePageTarget(created.targetId);
         await cdp.pageCommand(newTarget.id, "Page.navigate", { url });
         const newTab = cdp.tabManager.getTab(newTarget.id);
-        return ok({
+        return ok(await withChallengeWarning(cdp, newTarget.id, {
           url,
           tabId: newTarget.id,
           tab: newTab?.shortId ?? newTarget.id.slice(-4).toLowerCase(),
           seq,
-        });
+        }));
       }
       await cdp.pageCommand(target.id, "Page.navigate", { url });
       tab.refs = {};
-      return ok({
+      return ok(await withChallengeWarning(cdp, target.id, {
         url,
         title: target.title,
         tabId: target.id,
         tab: shortId,
         seq,
-      });
+      }));
     }
 
     case "goto": {
@@ -1686,7 +1700,7 @@ export async function dispatchRequest(
       // Wait briefly for navigation
       await new Promise(r => setTimeout(r, 500));
       tab.refs = {};
-      return ok({ tab: shortId, seq, url });
+      return ok(await withChallengeWarning(cdp, target.id, { tab: shortId, seq, url }));
     }
 
     case "back": {
@@ -1726,12 +1740,12 @@ export async function dispatchRequest(
         // selector, both of which must not fall back to the whole page.
         return fail(error);
       }
-      return ok({
+      return ok(await withChallengeWarning(cdp, target.id, {
         title: target.title,
         url: target.url,
         snapshotData,
         tab: shortId,
-      });
+      }));
     }
 
     case "screenshot": {
@@ -2303,16 +2317,16 @@ export async function dispatchRequest(
     case "get": {
       if (!request.attribute) return fail("Missing attribute parameter");
       if (request.attribute === "url" && !request.ref) {
-        return ok({
+        return ok(await withChallengeWarning(cdp, target.id, {
           value: await cdp.evaluate<string>(target.id, "location.href", true),
           tab: shortId,
-        });
+        }));
       }
       if (request.attribute === "title" && !request.ref) {
-        return ok({
+        return ok(await withChallengeWarning(cdp, target.id, {
           value: await cdp.evaluate<string>(target.id, "document.title", true),
           tab: shortId,
-        });
+        }));
       }
       if (!request.ref) return fail("Missing ref parameter");
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
@@ -2322,7 +2336,7 @@ export async function dispatchRequest(
       } catch (error) {
         return fail(error);
       }
-      return ok({ value, tab: shortId });
+      return ok(await withChallengeWarning(cdp, target.id, { value, tab: shortId }));
     }
 
     case "press": {
@@ -2385,7 +2399,7 @@ export async function dispatchRequest(
       const seq = tab.recordAction({ action: 'eval' });
       try {
         const result = await runEvalScript(cdp, target.id, tab, request);
-        return ok({ result, tab: shortId, seq });
+        return ok(await withChallengeWarning(cdp, target.id, { result, tab: shortId, seq }));
       } catch (error) {
         return fail(error);
       }
