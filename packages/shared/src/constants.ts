@@ -5,6 +5,15 @@
 /** Daemon HTTP 服务端口 */
 export const DAEMON_PORT = 19824;
 
+declare const __BB_BROWSER_VERSION__: string;
+
+/**
+ * 构建版本（#194）。CLI 与 daemon 都从这份常量取值，release bundle 由根
+ * `tsup.config.ts` 注入；未注入的开发/测试环境回落为 `0.0.0-dev`。
+ */
+export const BUILD_VERSION: string =
+  typeof __BB_BROWSER_VERSION__ === "string" ? __BB_BROWSER_VERSION__ : "0.0.0-dev";
+
 /** Daemon 主机地址 */
 export const DAEMON_HOST = "127.0.0.1";
 

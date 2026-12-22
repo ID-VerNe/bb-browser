@@ -82,8 +82,10 @@ pnpm install && pnpm build && npm link
 无需手动升级；更新结果写入 `~/.bb-browser/auto-update.json` 和
 `~/.bb-browser/auto-update.log`。源码构建 / `npm link` / pnpm 等非 npm 全局安装
 不会自动更新，仍会打印手动升级提示。可用 `--no-auto-update` 或环境变量
-`BB_BROWSER_NO_AUTO_UPDATE=1` 关闭（CI 环境默认关闭）。已运行的 daemon 不会
-被自动重启，升级后首次连接若协议不匹配会提示 `bb-browser daemon stop`。
+`BB_BROWSER_NO_AUTO_UPDATE=1` 关闭（CI 环境默认关闭）。自动更新成功后会停止正在
+运行的 daemon，下一条命令自动启动新版本。CLI 复用时若发现 daemon 未上报构建版本
+或版本不一致，也会自动停止并重启（stderr 提示一次，`--json` 下静默）；同一构建内
+协议不匹配仍不强制重启，首次复用会提示 `bb-browser daemon stop`。
 
 ### 使用
 

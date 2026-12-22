@@ -88,8 +88,11 @@ in a detached worker, so no manual upgrade is needed. Outcomes are recorded in
 checkouts, `npm link`, and pnpm/other global layouts are not auto-updated and
 keep printing the manual upgrade hint. Disable with `--no-auto-update` or
 `BB_BROWSER_NO_AUTO_UPDATE=1` (CI environments disable it by default). A running
-daemon is not restarted automatically; if its protocol no longer matches, the
-CLI prints a `bb-browser daemon stop` hint on first reuse.
+daemon is stopped after a successful auto-update so the next command spawns the
+new build. When reusing a daemon, the CLI also replaces it (with one stderr
+warning, silent under `--json`) if its reported build version is missing or
+differs from the CLI's. Within the same build, a protocol mismatch is not fatal
+and still prints a `bb-browser daemon stop` hint on first reuse.
 
 ### Use
 

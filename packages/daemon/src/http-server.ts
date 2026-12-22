@@ -13,7 +13,7 @@
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Request, Response } from "@bb-browser/shared";
-import { DAEMON_PORT, PROTOCOL_VERSION, formatEvalTimeoutMessage } from "@bb-browser/shared";
+import { BUILD_VERSION, DAEMON_PORT, PROTOCOL_VERSION, formatEvalTimeoutMessage } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import { dispatchRequest, resolveRequestTimeoutMs } from "./command-dispatch.js";
 import { isPortConflict, selectDaemonPort, type PortSelection } from "./port-selection.js";
@@ -382,7 +382,10 @@ export class HttpServer {
       running: true,
       // CLI compares this against PROTOCOL_VERSION from the same build. An
       // older daemon omits it, which is exactly the stale-daemon case (#38).
+      // `version` identifies the installed build so a CLI upgraded by npm
+      // auto-update can replace a daemon still running old code (#194).
       protocolVersion: PROTOCOL_VERSION,
+      version: BUILD_VERSION,
       cdpConnected: this.cdp.connected,
       // A lost connection is not the same as a broken one: the daemon keeps
       // retrying, and the attempt counter is the only visible sign of it (#180).

@@ -26,6 +26,7 @@ export {
 } from "./protocol.js";
 
 export {
+  BUILD_VERSION,
   COMMAND_TIMEOUT,
   DAEMON_HOST,
   DAEMON_PORT,

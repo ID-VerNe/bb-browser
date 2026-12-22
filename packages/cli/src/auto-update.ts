@@ -32,6 +32,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compareVersions } from "./update-check.js";
+import { stopDaemon } from "./daemon-manager.js";
 
 export const AUTO_UPDATE_COMMAND = "__auto-update";
 export const UPDATE_PACKAGE_NAME = "@id-verne/bb-browser";
@@ -556,10 +557,18 @@ export interface RunAutoUpdateWorkerOptions {
   logPath?: string;
   now?: () => number;
   runInstall?: (version: string, npmPrefix: string) => InstallResult;
+  /** Best-effort daemon stop after a successful install (test seam). */
+  stopDaemon?: () => Promise<unknown>;
 }
 
-/** Worker entry point; runs `npm install -g` and records the outcome. */
-export function runAutoUpdateWorker(options: RunAutoUpdateWorkerOptions): boolean {
+/**
+ * Worker entry point; runs `npm install -g`, records the outcome and, on
+ * success, stops any running daemon so the next command spawns the freshly
+ * installed build instead of keeping old code in memory (#194).
+ */
+export async function runAutoUpdateWorker(
+  options: RunAutoUpdateWorkerOptions,
+): Promise<boolean> {
   const statePath = options.statePath ?? defaultStatePath();
   const lockPath = options.lockPath ?? defaultLockPath();
   const logPath = options.logPath ?? defaultLogPath();
@@ -608,6 +617,13 @@ export function runAutoUpdateWorker(options: RunAutoUpdateWorkerOptions): boolea
       `[${new Date(finishedAt).toISOString()}] auto-update ${version}: ${ok ? "success" : "failed"}` +
         (ok ? "" : `\n${truncateTail(detail, 4000)}`),
     );
+    if (ok) {
+      try {
+        await (options.stopDaemon ?? stopDaemon)();
+      } catch {
+        // Best effort: the CLI also replaces version-mismatched daemons on use.
+      }
+    }
   } finally {
     releaseLock(lockPath);
   }
