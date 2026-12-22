@@ -11,6 +11,7 @@ import { dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import type { Request, Response } from "@bb-browser/shared";
 import {
+  BUILD_VERSION,
   COMMAND_TIMEOUT,
   DAEMON_HOST,
   DAEMON_JSON,
@@ -136,6 +137,8 @@ export interface ReusableDaemonStatus {
   running?: boolean;
   /** Absent means a daemon built before the handshake was introduced (#38). */
   protocolVersion?: number;
+  /** Installed build version; absent on daemons predating #194. */
+  version?: string;
   cdpConnected?: boolean;
   /** Chrome briefly went away and the daemon is actively retrying (#180). */
   cdpReconnecting?: boolean;
@@ -175,6 +178,46 @@ export function isReusableDaemonStatus(status: ReusableDaemonStatus): boolean {
     status.running &&
     (status.cdpConnected !== false || status.cdpReconnecting === true),
   );
+}
+
+/**
+ * A daemon whose build version matches this CLI can be reused. A missing
+ * `version` identifies a daemon built before #194 (old code loaded in memory
+ * after an upgrade) and is treated as a mismatch so it gets replaced.
+ */
+export function isDaemonVersionMatch(
+  status: Pick<ReusableDaemonStatus, "version">,
+  expected: string = BUILD_VERSION,
+): boolean {
+  return status.version === expected;
+}
+
+/** Build versions already announced in this CLI process. */
+const warnedDaemonVersions = new Set<string>();
+
+/**
+ * Announce a daemon running different code before `ensureDaemon()` replaces
+ * it. Suppressed under `--json` like the protocol warning so machine-readable
+ * output keeps stderr clean.
+ */
+export function warnIfDaemonVersionMismatch(
+  status: ReusableDaemonStatus,
+  warn: (message: string) => void = (message) => console.error(message),
+  expected: string = BUILD_VERSION,
+): boolean {
+  if (!status.running || suppressProtocolWarnings) return false;
+  if (status.version === expected) return false;
+
+  const observed = status.version === undefined ? "absent" : String(status.version);
+  if (warnedDaemonVersions.has(observed)) return false;
+  warnedDaemonVersions.add(observed);
+
+  warn(
+    `bb-browser: daemon 版本不一致（daemon: ${
+      status.version === undefined ? "旧版本（未上报）" : observed
+    }, CLI: ${expected}），正在重启 daemon 以加载当前版本代码。`,
+  );
+  return true;
 }
 
 /** Observed protocol versions already announced in this CLI process. */
@@ -245,10 +288,14 @@ export async function ensureDaemon(): Promise<void> {
     try {
       const status = await httpJson<ReusableDaemonStatus>("GET", "/status", cachedInfo, undefined, 2000);
       if (isReusableDaemonStatus(status)) {
-        // Warn only when we actually keep it — a daemon about to be stopped
-        // would make the "still in use" advice false.
-        warnIfProtocolMismatch(status);
-        return;
+        if (isDaemonVersionMatch(status)) {
+          // Warn only when we actually keep it — a daemon about to be stopped
+          // would make the "still in use" advice false.
+          warnIfProtocolMismatch(status);
+          return;
+        }
+        warnIfDaemonVersionMismatch(status);
+        await stopDaemon();
       }
     } catch {}
     daemonReady = false;
@@ -290,12 +337,16 @@ export async function ensureDaemon(): Promise<void> {
     try {
       const status = await httpJson<ReusableDaemonStatus>("GET", "/status", info, undefined, 2000);
       if (isReusableDaemonStatus(status)) {
-        warnIfProtocolMismatch(status);
-        cachedInfo = info;
-        daemonReady = true;
-        return;
-      }
-      if (status.running && status.cdpConnected === false && !status.cdpReconnecting) {
+        if (isDaemonVersionMatch(status)) {
+          warnIfProtocolMismatch(status);
+          cachedInfo = info;
+          daemonReady = true;
+          return;
+        }
+        warnIfDaemonVersionMismatch(status);
+        await stopDaemon();
+        info = null;
+      } else if (status.running && status.cdpConnected === false && !status.cdpReconnecting) {
         await stopDaemon();
         info = null;
       }

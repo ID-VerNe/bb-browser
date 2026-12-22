@@ -77,6 +77,7 @@ let baseInfo: FakeDaemonInfo;
 // Filled in `before()`: @bb-browser/shared freezes DAEMON_JSON at import time,
 // so it must not be imported until BB_BROWSER_HOME has been redirected.
 let protocolVersion = 0;
+let buildVersion = "";
 // The default port the CLI probes before spawning; filled in `before()` for the
 // same import-order reason as DAEMON_JSON.
 let defaultPort = 0;
@@ -151,7 +152,7 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
   if (req.method === "GET" && req.url === "/status") {
     statusCalls++;
     send(respawnSimulated
-      ? { running: true, cdpConnected: true, cdpReconnecting: false, protocolVersion: protocolVersion }
+      ? { running: true, cdpConnected: true, cdpReconnecting: false, protocolVersion: protocolVersion, version: buildVersion }
       : statusResponse);
     return;
   }
@@ -163,12 +164,13 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
 before(async () => {
   const shared = await import("@bb-browser/shared");
   protocolVersion = shared.PROTOCOL_VERSION;
+  buildVersion = shared.BUILD_VERSION;
   defaultPort = shared.DAEMON_PORT;
   setSuppressed = (await import("../daemon-manager.js")).setProtocolWarningSuppressed;
   // DAEMON_JSON is frozen on DAEMON_DIR now, so the CLI keeps using the
   // fixture while any spawned daemon inherits CHILD_HOME and stays away from it.
   process.env.BB_BROWSER_HOME = CHILD_HOME;
-  statusResponse = { running: true, protocolVersion };
+  statusResponse = { running: true, protocolVersion, version: buildVersion };
   fakeCdp = http.createServer((req, res) => {
     if (req.url !== "/json/version") {
       res.writeHead(404);
@@ -341,6 +343,7 @@ describe("ensureDaemon reuses a reconnecting daemon", () => {
     statusResponse = {
       running: true,
       protocolVersion: protocolVersion,
+      version: buildVersion,
       cdpConnected: false,
       cdpReconnecting: true,
       cdpReconnectAttempts: 2,
@@ -368,7 +371,7 @@ describe("ensureDaemon reuses a reconnecting daemon", () => {
   });
 
   it("genuine disconnect: stop and respawn still happen", async () => {
-    statusResponse = { running: true, protocolVersion: protocolVersion, cdpConnected: false };
+    statusResponse = { running: true, protocolVersion: protocolVersion, cdpConnected: false, version: buildVersion };
     respawnSimulated = false;
     shutdownCalls = 0;
     statusCalls = 0;
@@ -380,6 +383,120 @@ describe("ensureDaemon reuses a reconnecting daemon", () => {
       statusCalls >= 2,
       `expected /status polling after respawn, got ${statusCalls} call(s)`,
     );
+  });
+});
+
+describe("daemon build version (#194)", () => {
+  it("matches only the exact build version", () => {
+    assert.equal(manager.isDaemonVersionMatch({ version: buildVersion }), true);
+    assert.equal(manager.isDaemonVersionMatch({ version: "2026.1201.1" }), false);
+    assert.equal(manager.isDaemonVersionMatch({}), false);
+    assert.equal(
+      manager.isDaemonVersionMatch({ version: "x" }, "x"),
+      true,
+      "explicit expected version is honored",
+    );
+  });
+
+  async function captured(fn: () => Promise<void>): Promise<string[]> {
+    const written: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => { written.push(args.map(String).join(" ")); };
+    try {
+      await fn();
+    } finally {
+      console.error = original;
+    }
+    return written;
+  }
+
+  it("replaces a daemon running an older build and explains why", async () => {
+    statusResponse = {
+      running: true,
+      protocolVersion,
+      version: "2026.1201.1",
+      cdpConnected: true,
+    };
+    respawnSimulated = false;
+    shutdownCalls = 0;
+    statusCalls = 0;
+
+    const written = await captured(() => manager.ensureDaemon());
+
+    assert.equal(shutdownCalls, 1, "a build mismatch must stop the stale daemon");
+    const warnings = written.filter((line) => !line.startsWith("bb-browser: port "));
+    assert.equal(warnings.length, 1, `expected one version warning, got:\n${written.join("\n")}`);
+    assert.match(warnings[0], /版本不一致/);
+    assert.match(warnings[0], /2026\.1201\.1/);
+    assert.match(warnings[0], /正在重启 daemon/);
+    assert.ok(statusCalls >= 2, "a replacement daemon should be polled");
+  });
+
+  it("treats a missing version as a stale daemon predating #194", async () => {
+    statusResponse = { running: true, protocolVersion, cdpConnected: true };
+    respawnSimulated = false;
+    shutdownCalls = 0;
+
+    const written = await captured(() => manager.ensureDaemon());
+
+    assert.equal(shutdownCalls, 1);
+    const warnings = written.filter((line) => !line.startsWith("bb-browser: port "));
+    assert.equal(warnings.length, 1, `expected one version warning, got:\n${written.join("\n")}`);
+    assert.match(warnings[0], /旧版本（未上报）/);
+  });
+
+  it("replaces a mismatched daemon on the warm-cache re-check", async () => {
+    statusResponse = {
+      running: true,
+      protocolVersion,
+      version: buildVersion,
+      cdpConnected: true,
+    };
+    respawnSimulated = false;
+    shutdownCalls = 0;
+    await manager.ensureDaemon();
+    assert.equal(shutdownCalls, 0, "matching daemon is reused");
+
+    statusResponse = {
+      running: true,
+      protocolVersion,
+      version: "2026.1203.3",
+      cdpConnected: true,
+    };
+    const written = await captured(() => manager.ensureDaemon());
+
+    assert.equal(shutdownCalls, 1);
+    assert.ok(written.some((line) => line.includes("版本不一致") && line.includes("2026.1203.3")));
+  });
+
+  it("keeps stderr clean under --json while still replacing the daemon", async () => {
+    statusResponse = {
+      running: true,
+      protocolVersion,
+      version: "2026.1204.4",
+      cdpConnected: true,
+    };
+    respawnSimulated = false;
+    shutdownCalls = 0;
+    setSuppressed(true);
+    let written: string[];
+    try {
+      written = await captured(() => manager.ensureDaemon());
+    } finally {
+      setSuppressed(false);
+    }
+    assert.equal(shutdownCalls, 1);
+    const stale = written.filter((line) => !line.startsWith("bb-browser: port "));
+    assert.deepEqual(stale, []);
+  });
+
+  it("announces a mismatched version only once per process", () => {
+    const status = { running: true, version: "2026.1299.9" };
+    let warns = 0;
+    const warn = () => { warns++; };
+    assert.equal(manager.warnIfDaemonVersionMismatch(status, warn), true);
+    assert.equal(manager.warnIfDaemonVersionMismatch(status, warn), false);
+    assert.equal(warns, 1);
   });
 });
 
@@ -427,7 +544,7 @@ describe("daemon protocol handshake (#38)", () => {
   }
 
   it("still reuses an old-protocol daemon, but tells the user how to restart it", async (t) => {
-    statusResponse = { running: true, protocolVersion: 0, cdpConnected: true };
+    statusResponse = { running: true, protocolVersion: 0, cdpConnected: true, version: buildVersion };
     respawnSimulated = false;
     shutdownCalls = 0;
     statusCalls = 0;
@@ -442,26 +559,26 @@ describe("daemon protocol handshake (#38)", () => {
   });
 
   it("does not repeat the warning on a warm status re-check", async (t) => {
-    statusResponse = { running: true, protocolVersion: 0, cdpConnected: true };
+    statusResponse = { running: true, protocolVersion: 0, cdpConnected: true, version: buildVersion };
     const { all } = await ensureWithCapturedStderr(t);
     assert.deepEqual(all, []);
   });
 
   it("flags a daemon that predates the handshake as stale", async (t) => {
-    statusResponse = { running: true, cdpConnected: true };
+    statusResponse = { running: true, cdpConnected: true, version: buildVersion };
     const { all } = await ensureWithCapturedStderr(t);
     assert.equal(all.length, 1, "reuse must write the handshake warning and nothing else");
     assert.match(all[0], /旧版本（未上报）/);
   });
 
   it("stays silent on a matching protocol", async (t) => {
-    statusResponse = { running: true, protocolVersion: protocolVersion, cdpConnected: true };
+    statusResponse = { running: true, protocolVersion: protocolVersion, cdpConnected: true, version: buildVersion };
     const { all } = await ensureWithCapturedStderr(t);
     assert.deepEqual(all, []);
   });
 
   it("does not warn about a daemon it is about to stop", async (t) => {
-    statusResponse = { running: true, protocolVersion: 8, cdpConnected: false };
+    statusResponse = { running: true, protocolVersion: 8, cdpConnected: false, version: buildVersion };
     respawnSimulated = false;
     shutdownCalls = 0;
 
@@ -472,7 +589,7 @@ describe("daemon protocol handshake (#38)", () => {
   });
 
   it("stays silent under --json even for a stale daemon", async (t) => {
-    statusResponse = { running: true, protocolVersion: 7, cdpConnected: true };
+    statusResponse = { running: true, protocolVersion: 7, cdpConnected: true, version: buildVersion };
     respawnSimulated = false;
     setSuppressed(true);
     let all: string[];
@@ -496,7 +613,7 @@ describe("daemon protocol handshake (#38)", () => {
    * case does not assert it.)
    */
   it("does not read a busy-port notice as a protocol warning", async (t) => {
-    statusResponse = { running: true, protocolVersion: 8, cdpConnected: false };
+    statusResponse = { running: true, protocolVersion: 8, cdpConnected: false, version: buildVersion };
     respawnSimulated = false;
     shutdownCalls = 0;
 

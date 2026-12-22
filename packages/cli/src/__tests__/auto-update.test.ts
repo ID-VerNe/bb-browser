@@ -480,14 +480,16 @@ describe("maybeAutoUpdate", () => {
 });
 
 describe("runAutoUpdateWorker", () => {
-  it("records success and releases the lock", () => {
+  it("records success, stops the running daemon and releases the lock", async () => {
     const dir = tempDir();
     const statePath = join(dir, "state.json");
     const lockPath = join(dir, "update.lock");
     const logPath = join(dir, "update.log");
     writeFileSync(lockPath, "{}");
+    let stopCalls = 0;
+    let sawLockDuringStop = false;
 
-    const ok = runAutoUpdateWorker({
+    const ok = await runAutoUpdateWorker({
       version: "2026.1216.43747",
       npmPrefix: dir,
       statePath,
@@ -495,9 +497,15 @@ describe("runAutoUpdateWorker", () => {
       logPath,
       now: () => NOW,
       runInstall: () => ({ status: 0, output: "added 1 package" }),
+      stopDaemon: async () => {
+        stopCalls++;
+        sawLockDuringStop = readFileSync(lockPath, "utf8") === "{}";
+      },
     });
 
     assert.equal(ok, true);
+    assert.equal(stopCalls, 1);
+    assert.equal(sawLockDuringStop, true, "stop must finish before the lock is released");
     assert.deepEqual(readJson(statePath), {
       attemptedAt: NOW,
       version: "2026.1216.43747",
@@ -508,14 +516,15 @@ describe("runAutoUpdateWorker", () => {
     assert.throws(() => readFileSync(lockPath));
   });
 
-  it("records failure with the npm output tail and releases the lock", () => {
+  it("does not stop the daemon on failure", async () => {
     const dir = tempDir();
     const statePath = join(dir, "state.json");
     const lockPath = join(dir, "update.lock");
     const logPath = join(dir, "update.log");
     writeFileSync(lockPath, "{}");
+    let stopCalls = 0;
 
-    const ok = runAutoUpdateWorker({
+    const ok = await runAutoUpdateWorker({
       version: "2026.1216.43747",
       npmPrefix: dir,
       statePath,
@@ -523,9 +532,11 @@ describe("runAutoUpdateWorker", () => {
       logPath,
       now: () => NOW,
       runInstall: () => ({ status: 243, output: "npm ERR! code EACCES" }),
+      stopDaemon: async () => { stopCalls++; },
     });
 
     assert.equal(ok, false);
+    assert.equal(stopCalls, 0);
     const state = readJson(statePath);
     assert.equal(state.status, "failed");
     assert.match(String(state.message), /EACCES/);
@@ -533,10 +544,32 @@ describe("runAutoUpdateWorker", () => {
     assert.throws(() => readFileSync(lockPath));
   });
 
-  it("rejects an invalid version without running npm", () => {
+  it("still reports success when stopping the daemon throws", async () => {
+    const dir = tempDir();
+    const statePath = join(dir, "state.json");
+    const lockPath = join(dir, "update.lock");
+
+    const ok = await runAutoUpdateWorker({
+      version: "2026.1216.43747",
+      npmPrefix: dir,
+      statePath,
+      lockPath,
+      logPath: join(dir, "update.log"),
+      now: () => NOW,
+      runInstall: () => ({ status: 0, output: "added 1 package" }),
+      stopDaemon: async () => { throw new Error("daemon unreachable"); },
+    });
+
+    assert.equal(ok, true);
+    assert.equal(readJson(statePath).status, "success");
+    assert.throws(() => readFileSync(lockPath));
+  });
+
+  it("rejects an invalid version without running npm or stopping the daemon", async () => {
     const dir = tempDir();
     let calls = 0;
-    const ok = runAutoUpdateWorker({
+    let stopCalls = 0;
+    const ok = await runAutoUpdateWorker({
       version: "2026.1216.43747; rm -rf /",
       npmPrefix: dir,
       statePath: join(dir, "state.json"),
@@ -544,12 +577,14 @@ describe("runAutoUpdateWorker", () => {
       logPath: join(dir, "update.log"),
       now: () => NOW,
       runInstall: () => { calls++; return { status: 0, output: "" }; },
+      stopDaemon: async () => { stopCalls++; },
     });
     assert.equal(ok, false);
     assert.equal(calls, 0);
+    assert.equal(stopCalls, 0);
   });
 
-  it("keeps the parent's attemptedAt timestamp", () => {
+  it("keeps the parent's attemptedAt timestamp", async () => {
     const dir = tempDir();
     const statePath = join(dir, "state.json");
     writeFileSync(statePath, JSON.stringify({
@@ -558,7 +593,7 @@ describe("runAutoUpdateWorker", () => {
       status: "started",
     }));
 
-    runAutoUpdateWorker({
+    await runAutoUpdateWorker({
       version: "2026.1216.43747",
       npmPrefix: dir,
       statePath,
@@ -566,6 +601,7 @@ describe("runAutoUpdateWorker", () => {
       logPath: join(dir, "update.log"),
       now: () => NOW,
       runInstall: () => ({ status: 0, output: "" }),
+      stopDaemon: async () => {},
     });
 
     const state = readJson(statePath);
@@ -573,14 +609,15 @@ describe("runAutoUpdateWorker", () => {
     assert.equal(state.status, "success");
   });
 
-  it("records non-empty diagnostics when npm fails without output", () => {
+  it("records non-empty diagnostics when npm fails without output", async () => {
     const dir = tempDir();
     const statePath = join(dir, "state.json");
     const lockPath = join(dir, "update.lock");
     const logPath = join(dir, "update.log");
     writeFileSync(lockPath, "{}");
+    let stopCalls = 0;
 
-    const ok = runAutoUpdateWorker({
+    const ok = await runAutoUpdateWorker({
       version: "2026.1216.43747",
       npmPrefix: dir,
       statePath,
@@ -593,9 +630,11 @@ describe("runAutoUpdateWorker", () => {
         durationMs: 250,
         command: "node npm-cli.js",
       }),
+      stopDaemon: async () => { stopCalls++; },
     });
 
     assert.equal(ok, false);
+    assert.equal(stopCalls, 0);
     const state = readJson(statePath);
     assert.equal(state.status, "failed");
     assert.match(String(state.message), /exited with code 1 after 250ms/);

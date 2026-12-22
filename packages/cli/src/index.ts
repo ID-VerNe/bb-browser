@@ -2,6 +2,7 @@
  * bb-browser CLI 入口
  */
 
+import { BUILD_VERSION } from "@bb-browser/shared";
 import { openCommand } from "./commands/open.js";
 import { gotoCommand } from "./commands/goto.js";
 import { snapshotCommand } from "./commands/snapshot.js";
@@ -55,11 +56,9 @@ import {
   reportCliUsageError,
 } from "./cli-errors.js";
 
-declare const __BB_BROWSER_VERSION__: string;
-
-const VERSION = __BB_BROWSER_VERSION__;
-
 import { parseArgs, type ParsedArgs } from "./parse-args.js";
+
+const VERSION = BUILD_VERSION;
 
 // Commands that require --tab
 const TAB_REQUIRED_COMMANDS = new Set([
@@ -204,10 +203,10 @@ async function main(): Promise<void> {
     return;
   }
   if (parsed.command === AUTO_UPDATE_COMMAND) {
-    process.exitCode = runAutoUpdateWorker({
+    process.exitCode = (await runAutoUpdateWorker({
       version: parsed.args[0] ?? "",
       npmPrefix: parsed.args[1] ?? "",
-    })
+    }))
       ? 0
       : 1;
     return;
