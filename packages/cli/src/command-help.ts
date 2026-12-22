@@ -228,7 +228,7 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
     summary: "查看、拦截或清空当前标签页的网络请求。",
     options: [
-      ["--with-body", "requests：附带响应 body"],
+      ["--with-body", "requests：附带请求/响应 body（文本模式只预览前 200 字符，完整内容用 --json）"],
       ["--exclude-static", "requests：排除静态资源"],
       ["--method <method>", "requests：按 HTTP 方法过滤"],
       ["--status <code|4xx|5xx>", "requests 按状态码过滤；route 设置 mock 状态码"],

@@ -225,7 +225,7 @@ bb-browser snap -s ".result-list" --tab <id>  # 或直接看目标容器是否�
 bb-browser eval "document.title" --tab <id>             # 执行 JS
 bb-browser eval "window.scrollTo(0, 1000)" --tab <id>   # 滚动到指定位置
 bb-browser eval "document.title" --domain example.com   # 按域名路由
-bb-browser eval "(async()=>{await new Promise(r=>setTimeout(r,45000));return 'done'})()" --tab <id> --timeout 60000  # 单条 eval 最长 60s（默认 30s）
+bb-browser eval "(async()=>{await new Promise(r=>setTimeout(r,45000));return 'done'})()" --tab <id> --timeout 60000  # 默认 30s，--timeout 可覆盖
 ```
 
 `eval` 默认执行超时 30000ms，可用 `--timeout <ms>` 覆盖单条命令预算，或用 `BB_BROWSER_TIMEOUT` 修改默认值（上限 2147483647ms）。超时报错会给出实际生效的阈值、调大方式，并提示脚本可能仍在页面运行、可能已产生部分副作用——重试前先用 `eval`/`snap` 核查页面状态，避免重复写入。
@@ -257,7 +257,7 @@ bb-browser dialog accept "text" --tab <id>   # 确认并输入（prompt）
 
 ```bash
 bb-browser network requests --tab <id>                     # 查看网络请求
-bb-browser network requests "api" --with-body --tab <id>   # 过滤 + 完整请求/响应体
+bb-browser network requests "api" --with-body --tab <id>   # 过滤 + 请求/响应体（文本只预览 200 字符，完整用 --json）
 bb-browser network route "*analytics*" --abort --tab <id>  # 拦截并阻止请求
 bb-browser network route "*/api/user" --body '{}' --tab <id>  # 拦截并 mock 响应
 bb-browser network unroute --tab <id>                      # 移除所有拦截规则
