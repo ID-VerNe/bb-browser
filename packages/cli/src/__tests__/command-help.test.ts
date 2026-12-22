@@ -52,6 +52,13 @@ describe("per-command help", () => {
     assert.match(help, /默认第 0 个/);
   });
 
+  it("documents network --with-body preview limit and --json (#195)", () => {
+    const help = getCommandHelp("network")!;
+    assert.ok(help.includes("--with-body"));
+    assert.match(help, /200 字符/);
+    assert.match(help, /--json/);
+  });
+
   it("documents daemon foreground mode and forwarded daemon options", () => {
     const help = getCommandHelp("daemon")!;
     assert.match(help, /daemon --foreground/);

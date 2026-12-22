@@ -376,7 +376,7 @@ export const COMMANDS: CommandDef[] = [
       method: { type: "string", required: false, description: "Filter by HTTP method (GET, POST, etc.)" },
       status: { type: "string", required: false, description: "Filter by status: '4xx', '5xx', or exact code like '200'" },
       limit: { type: "number", required: false, description: "Max number of results to return" },
-      withBody: { type: "boolean", required: false, description: "Include request and response bodies" },
+      withBody: { type: "boolean", required: false, description: "Include request and response bodies (text output previews the first 200 chars; use --json for full bodies)" },
       excludeStatic: { type: "boolean", required: false, description: "Exclude static assets (.js, .css, .png, etc.)" },
       tab: { type: "string", required: true, description: "Tab short ID" },
     },

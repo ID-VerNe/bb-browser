@@ -95,7 +95,7 @@ bb-browser network requests "api" --tab 8c08
 # 也可以用 --filter
 bb-browser network requests --filter "api" --tab 8c08
 
-# 包含完整请求/响应体
+# 包含请求/响应体（文本模式仅预览前 200 字符；完整内容加 --json）
 bb-browser network requests --with-body --tab 8c08
 
 # 排除静态资源 + 增量
@@ -113,6 +113,7 @@ GET https://api.example.com/data
   请求体: {"query":"test"}    # --with-body 时显示
   响应体: {"result":[...]}    # --with-body 时显示
 ```
+`--with-body` 文本模式下，请求体/响应体超过 200 字符会截断并标注 `…（已截断，共 N 字符，用 --json 查看完整内容）`。
 
 ### network route 详解
 

@@ -2,10 +2,21 @@
  * network 命令 - 网络监控和拦截
  */
 
-import type { Request } from "@bb-browser/shared";
+import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 
-interface NetworkOptions {
+/** Text mode previews only the head of a body; the rest needs `--json`. */
+export const BODY_PREVIEW_CHARS = 200;
+
+export function formatBodyPreview(body: string): string {
+  if (body.length <= BODY_PREVIEW_CHARS) return body;
+  return (
+    `${body.slice(0, BODY_PREVIEW_CHARS)}…` +
+    `（已截断，共 ${body.length} 字符，用 --json 查看完整内容）`
+  );
+}
+
+export interface NetworkOptions {
   json?: boolean;
   abort?: boolean;
   body?: string;
@@ -15,6 +26,8 @@ interface NetworkOptions {
   method?: string;
   status?: string;
   excludeStatic?: boolean;
+  /** Test seam — production uses the daemon client. */
+  send?: (request: Request) => Promise<Response>;
 }
 
 export async function networkCommand(
@@ -53,7 +66,8 @@ export async function networkCommand(
     tabId: options.tabId,
   };
 
-  const response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response = await send(request);
 
   // Failures first — `--json` must not turn a failed command into exit code 0.
   if (response.error) {
@@ -103,12 +117,10 @@ export async function networkCommand(
             const responseHeaderCount = req.responseHeaders ? Object.keys(req.responseHeaders).length : 0;
             console.log(`  请求头: ${requestHeaderCount}, 响应头: ${responseHeaderCount}`);
             if (req.requestBody !== undefined) {
-              const preview = req.requestBody.length > 200 ? `${req.requestBody.slice(0, 200)}...` : req.requestBody;
-              console.log(`  请求体: ${preview}`);
+              console.log(`  请求体: ${formatBodyPreview(req.requestBody)}`);
             }
             if (req.responseBody !== undefined) {
-              const preview = req.responseBody.length > 200 ? `${req.responseBody.slice(0, 200)}...` : req.responseBody;
-              console.log(`  响应体: ${preview}`);
+              console.log(`  响应体: ${formatBodyPreview(req.responseBody)}`);
             }
             if (req.bodyError) {
               console.log(`  Body错误: ${req.bodyError}`);
