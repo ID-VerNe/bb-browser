@@ -5,6 +5,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface SnapshotOptions {
@@ -51,6 +52,7 @@ export async function snapshotCommand(
         console.log("");
         console.log(response.result.snapshotData.snapshot);
       }
+      printResultWarning(response);
     } else {
       console.error(`错误: ${response.error?.message}`);
       process.exit(1);

@@ -10,6 +10,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface GetOptions {
@@ -50,6 +51,7 @@ export async function getCommand(
     if (response.result) {
       const value = response.result?.value ?? "";
       console.log(value);
+      printResultWarning(response);
     } else {
       console.error(`错误: ${response.error?.message}`);
       process.exit(1);

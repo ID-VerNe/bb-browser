@@ -10,6 +10,7 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { normalizeNavigationUrl } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { getSiteHintForDomain } from "./site.js";
 
@@ -82,6 +83,7 @@ export async function openCommand(
       if (response.result?.title) {
         console.log(`title: ${response.result.title}`);
       }
+      printResultWarning(response);
       if (response.result?.tab && response.result?.tabId && response.result.tab !== response.result.tabId) {
         console.log(`targetId: ${response.result.tabId}`);
       }

@@ -7,6 +7,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface GotoOptions {
@@ -38,6 +39,7 @@ export async function gotoCommand(
     if (response.result) {
       console.log(`tab: ${response.result.tab}`);
       console.log(`url: ${response.result.url}`);
+      printResultWarning(response);
     } else {
       console.error(`Error: ${response.error?.message}`);
       process.exit(1);
