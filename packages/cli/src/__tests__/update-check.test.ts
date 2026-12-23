@@ -191,6 +191,92 @@ describe("checkForUpdate with a fresh cache", () => {
   });
 });
 
+describe("update interval window (#199)", () => {
+  it("defaults to a 6h window: 5h-old cache is fresh, 7h-old is stale", async () => {
+    const fresh = freshCache();
+    writeCache(fresh.cachePath, NOW - 5 * 60 * 60 * 1000, "2026.1207.15345");
+    let fetched = 0;
+    const freshOpts = baseOptions({
+      cachePath: fresh.cachePath,
+      fetchLatest: async () => { fetched++; return "2026.1208.1"; },
+    });
+    checkForUpdate(freshOpts);
+    await flush();
+    assert.equal(fetched, 0, "a 5h-old cache must not hit the network");
+    assert.equal(freshOpts.warnings.length, 1, "a fresh newer cache warns immediately");
+
+    const stale = freshCache();
+    writeCache(stale.cachePath, NOW - 7 * 60 * 60 * 1000, "2026.1201.1");
+    let staleFetched = 0;
+    const staleOpts = baseOptions({
+      cachePath: stale.cachePath,
+      fetchLatest: async () => { staleFetched++; return "2026.1207.15345"; },
+    });
+    checkForUpdate(staleOpts);
+    assert.equal(staleOpts.warnings.length, 0, "a stale entry is not warned about this run");
+    await flush();
+    assert.equal(staleFetched, 1, "a 7h-old cache refreshes in the background");
+    assert.equal(JSON.parse(readFileSync(stale.cachePath, "utf8")).latest, "2026.1207.15345");
+  });
+
+  it("honours a custom intervalMs", async () => {
+    const configPath = freshCache();
+    writeCache(configPath.cachePath, NOW - 30 * 60 * 1000, "2026.1207.15345");
+    let fetched = 0;
+    const fresh = baseOptions({
+      cachePath: configPath.cachePath,
+      intervalMs: 60 * 60 * 1000,
+      fetchLatest: async () => { fetched++; return "2026.1208.1"; },
+    });
+    checkForUpdate(fresh);
+    await flush();
+    assert.equal(fetched, 0, "30m-old cache is fresh under a 1h window");
+    assert.equal(fresh.warnings.length, 1);
+
+    const stale = freshCache();
+    writeCache(stale.cachePath, NOW - 2 * 60 * 60 * 1000, "2026.1201.1");
+    let staleFetched = 0;
+    const opts = baseOptions({
+      cachePath: stale.cachePath,
+      intervalMs: 60 * 60 * 1000,
+      fetchLatest: async () => { staleFetched++; return "2026.1207.15345"; },
+    });
+    checkForUpdate(opts);
+    await flush();
+    assert.equal(staleFetched, 1, "2h-old cache is stale under a 1h window");
+    assert.equal(JSON.parse(readFileSync(stale.cachePath, "utf8")).latest, "2026.1207.15345");
+  });
+
+  it("a failed refresh still starts a full 6h window", async () => {
+    const { cachePath } = freshCache();
+    let now = NOW;
+    let calls = 0;
+    const failing = () => {
+      calls++;
+      return Promise.reject(new Error("ENOTFOUND"));
+    };
+    const runOnce = () => checkForUpdate(baseOptions({
+      cachePath,
+      now: () => now,
+      fetchLatest: failing,
+    }));
+
+    runOnce();
+    await flush();
+    assert.equal(calls, 1);
+
+    now = NOW + 5 * 60 * 60 * 1000;
+    runOnce();
+    await flush();
+    assert.equal(calls, 1, "still inside the 6h window");
+
+    now = NOW + 7 * 60 * 60 * 1000;
+    runOnce();
+    await flush();
+    assert.equal(calls, 2, "past the 6h window the registry is retried");
+  });
+});
+
 describe("checkForUpdate with a stale cache", () => {
   it("refreshes in the background and does not warn this run", async () => {
     const { cachePath } = freshCache();
@@ -270,7 +356,7 @@ describe("checkForUpdate with a stale cache", () => {
       await flush();
     }
 
-    assert.equal(calls, 1, "a failed refresh still starts the 24h window");
+    assert.equal(calls, 1, "a failed refresh still starts the full window");
     assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), {
       checkedAt: NOW,
       latest: null,
@@ -428,7 +514,7 @@ describe("runUpdateCheckWorker", () => {
     });
   });
 
-  it("records a failed worker refresh as a 24h null window", async () => {
+  it("records a failed worker refresh as a null window", async () => {
     const { cachePath } = freshCache();
     await runUpdateCheckWorker({
       cachePath,

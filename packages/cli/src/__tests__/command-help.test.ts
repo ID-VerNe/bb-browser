@@ -7,7 +7,7 @@ const CLI_COMMANDS = [
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
-  "guide", "star",
+  "config", "guide", "star",
 ];
 
 describe("per-command help", () => {
@@ -66,6 +66,13 @@ describe("per-command help", () => {
     assert.ok(help.includes("--foreground"));
     assert.ok(help.includes("--host <host>"));
     assert.ok(help.includes("--cdp-port <port>"));
+  });
+
+  it("documents config update-interval and its default (#199)", () => {
+    const help = getCommandHelp("config")!;
+    assert.match(help, /bb-browser config set update-interval <duration>/);
+    assert.match(help, /默认 6h/);
+    assert.match(help, /BB_BROWSER_UPDATE_INTERVAL/);
   });
 
   it("resolves aliases and returns null for unknown commands", () => {
