@@ -79,15 +79,20 @@ git clone https://github.com/ID-VerNe/bb-browser && cd bb-browser
 pnpm install && pnpm build && npm link
 ```
 
-**Auto-update:** a CLI installed with `npm install -g` checks the npm registry at
-most once a day (`dist-tags.latest`, 24h cache, in the background, never blocking
-the command). When a newer version exists it runs
+**Auto-update:** a CLI installed with `npm install -g` checks the npm registry
+every 6 hours by default (`dist-tags.latest`, cached for the configured interval,
+in the background, never blocking the command). Change the interval with
+`bb-browser config set update-interval <duration>` (`30m`, `6h`, `1d`; range
+1m–30d), restore the default with `bb-browser config unset update-interval`, or
+override per environment with `BB_BROWSER_UPDATE_INTERVAL`; `bb-browser config`
+shows the effective value and source. When a newer version exists it runs
 `npm install -g --prefix <current global prefix> @id-verne/bb-browser@<version>`
 in a detached worker, so no manual upgrade is needed. Outcomes are recorded in
 `~/.bb-browser/auto-update.json` and `~/.bb-browser/auto-update.log`. Source
 checkouts, `npm link`, and pnpm/other global layouts are not auto-updated and
 keep printing the manual upgrade hint. Disable with `--no-auto-update` or
-`BB_BROWSER_NO_AUTO_UPDATE=1` (CI environments disable it by default). A running
+`BB_BROWSER_NO_AUTO_UPDATE=1` (CI environments disable it by default). A failed
+auto-update is retried after 24h regardless of the check interval. A running
 daemon is stopped after a successful auto-update so the next command spawns the
 new build. When reusing a daemon, the CLI also replaces it (with one stderr
 warning, silent under `--json`) if its reported build version is missing or

@@ -31,6 +31,7 @@ import { traceCommand } from "./commands/trace.js";
 import { cookiesCommand } from "./commands/cookies.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
+import { configCommand } from "./commands/config.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
@@ -47,6 +48,7 @@ import {
   maybeAutoUpdate,
   runAutoUpdateWorker,
 } from "./auto-update.js";
+import { resolveUpdateInterval } from "./settings.js";
 import { parseTimeoutMs } from "./timeout.js";
 import {
   CliUsageError,
@@ -145,6 +147,12 @@ Frame / 对话框：
   daemon [start|status|stop|shutdown]  管理 daemon
   daemon --foreground|run [daemon opts] 前台运行 daemon（沙箱/Job Object/进程管理器）
 
+配置：
+  config [list]                查看本机配置（更新检查间隔等）
+  config get update-interval   查看更新检查间隔（默认 6h）
+  config set update-interval <duration>  设置更新检查间隔（30m/6h/1d，范围 1m~30d）
+  config unset update-interval 恢复默认 6h
+
 选项：
   --json               以 JSON 格式输出
   --port <n>           指定 Chrome CDP 端口
@@ -235,13 +243,15 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Behind a 24h cache, background refresh and TTY/--json output gates (#38).
-  // npm-global installs self-update in a detached worker; --json output stays
-  // clean and the foreground command never waits for npm.
+  // Behind the configured update interval (6h default, #199), background
+  // refresh and TTY/--json output gates (#38). npm-global installs self-update
+  // in a detached worker; --json output stays clean and the foreground command
+  // never waits for npm.
   const autoUpdateAllowed =
     !parsed.flags.noAutoUpdate && !isAutoUpdateDisabled();
   checkForUpdate({
     currentVersion: VERSION,
+    intervalMs: resolveUpdateInterval().ms,
     ...updateCheckFlags(parsed.flags, process.stderr.isTTY),
     ...(autoUpdateAllowed
       ? {
@@ -670,6 +680,11 @@ async function main(): Promise<void> {
           requestId: (f["request-id"] as string | undefined) || parsed.args[1],
           excludeStatic: f.excludeStatic as boolean | undefined,
         });
+        break;
+      }
+
+      case "config": {
+        configCommand(parsed.args, { json: parsed.flags.json });
         break;
       }
 

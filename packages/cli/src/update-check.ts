@@ -4,18 +4,19 @@
  * Publishing is already automatic; this module tells a user that the registry
  * has a newer build and, when the caller supplies `onNewer`, triggers the
  * background self-update (see auto-update.ts) for npm-global installs. The
- * registry check itself is cached for 24h and never blocks a command: TTY
- * invocations refresh in-process after the command starts, while --json /
- * non-TTY invocations spawn a detached refresh worker.
+ * registry check itself is cached for the configured update interval (6h by
+ * default, see settings.ts) and never blocks a command: TTY invocations
+ * refresh in-process after the command starts, while --json / non-TTY
+ * invocations spawn a detached refresh worker.
  */
 
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
+import { DEFAULT_UPDATE_INTERVAL_MS } from "./settings.js";
 
 const REGISTRY_URL = "https://registry.npmjs.org/@id-verne%2Fbb-browser";
-const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 1500;
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
 export const UPDATE_CHECK_COMMAND = "__update-check";
@@ -26,7 +27,7 @@ function defaultCachePath(): string {
 
 interface CachedUpdate {
   checkedAt: number;
-  /** null means the last refresh failed — it still starts the 24h window. */
+  /** null means the last refresh failed — it still starts the full window. */
   latest: string | null;
 }
 
@@ -38,6 +39,11 @@ export interface CheckForUpdateOptions {
   now?: () => number;
   /** Injectable registry read so tests never touch the network. */
   fetchLatest?: () => Promise<string | null>;
+  /**
+   * Cache window in ms. Defaults to 6h; the CLI passes the resolved
+   * `update-interval` setting (env > config.json > default).
+   */
+  intervalMs?: number;
   /** Warning goes to stderr and only when a human is attached. */
   isTTY?: boolean;
   /** --json / --jq output must stay byte-for-byte machine readable. */
@@ -173,8 +179,9 @@ export async function runUpdateCheckWorker(
 }
 
 /**
- * Warn once a day at most. A stale entry is refreshed in the background and
- * only reported on the next invocation — the network never blocks a command.
+ * Warn once per update interval at most (6h by default). A stale entry is
+ * refreshed in the background and only reported on the next invocation — the
+ * network never blocks a command.
  */
 export function checkForUpdate(options: CheckForUpdateOptions): void {
   const {
@@ -190,6 +197,7 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
 
   const cachePath = options.cachePath ?? defaultCachePath();
   const fetchLatest = options.fetchLatest ?? fetchLatestVersion;
+  const intervalMs = options.intervalMs ?? DEFAULT_UPDATE_INTERVAL_MS;
   const cached = readCache(cachePath);
   const age = cached ? now() - cached.checkedAt : Number.POSITIVE_INFINITY;
 
@@ -199,7 +207,7 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
   // command until the clock catches up, so just leave it alone.
   if (cached && age < 0) return;
 
-  if (cached && age < CACHE_TTL_MS) {
+  if (cached && age < intervalMs) {
     if (cached.latest && compareVersions(currentVersion, cached.latest) < 0) {
       notifyNewer(cached.latest);
     }
@@ -217,7 +225,7 @@ export function checkForUpdate(options: CheckForUpdateOptions): void {
   }
 
   // Record the attempt either way. Without this, an offline registry would
-  // be retried on every invocation instead of once a day.
+  // be retried on every invocation instead of once per interval.
   void Promise.resolve()
     .then(fetchLatest)
     .then((latest) => {

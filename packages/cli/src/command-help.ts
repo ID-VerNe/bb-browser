@@ -332,6 +332,22 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       ["--hub-token <token>", "Hub 认证 token（透传 daemon）"],
     ],
   },
+  config: {
+    usage: [
+      "bb-browser config [list]",
+      "bb-browser config get update-interval",
+      "bb-browser config set update-interval <duration>",
+      "bb-browser config unset update-interval",
+    ],
+    summary:
+      "查看/修改本机 CLI 配置（~/.bb-browser/config.json）。当前配置项：update-interval" +
+      "（npm registry 更新检查间隔，默认 6h，格式 <正整数><m|h|d>，范围 1m ~ 30d）。" +
+      "环境变量 BB_BROWSER_UPDATE_INTERVAL 优先级高于配置文件。",
+    args: [
+      ["update-interval", "更新检查间隔，例如 30m、6h、1d"],
+    ],
+    options: COMMON_OPTIONS,
+  },
   guide: {
     usage: ["bb-browser guide"],
     summary: "查看如何把任意网站封装成 site adapter。",

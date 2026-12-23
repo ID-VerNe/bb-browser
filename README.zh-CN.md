@@ -76,13 +76,17 @@ git clone https://github.com/ID-VerNe/bb-browser && cd bb-browser
 pnpm install && pnpm build && npm link
 ```
 
-**自动更新：** 通过 `npm install -g` 安装的 CLI 每天最多检查一次 npm registry
-（`dist-tags.latest`，24h 缓存，后台进行，不阻塞命令）。发现新版本后会在后台
+**自动更新：** 通过 `npm install -g` 安装的 CLI 默认每 6 小时检查一次 npm registry
+（`dist-tags.latest`，按配置的间隔缓存，后台进行，不阻塞命令）。可用
+`bb-browser config set update-interval <duration>` 修改间隔（`30m`、`6h`、`1d`，
+范围 1m–30d），`bb-browser config unset update-interval` 恢复默认，或通过环境变量
+`BB_BROWSER_UPDATE_INTERVAL` 临时覆盖；`bb-browser config` 查看生效值与来源。发现新版本后会在后台
 自动执行 `npm install -g --prefix <当前全局前缀> @id-verne/bb-browser@<版本>`，
 无需手动升级；更新结果写入 `~/.bb-browser/auto-update.json` 和
 `~/.bb-browser/auto-update.log`。源码构建 / `npm link` / pnpm 等非 npm 全局安装
 不会自动更新，仍会打印手动升级提示。可用 `--no-auto-update` 或环境变量
-`BB_BROWSER_NO_AUTO_UPDATE=1` 关闭（CI 环境默认关闭）。自动更新成功后会停止正在
+`BB_BROWSER_NO_AUTO_UPDATE=1` 关闭（CI 环境默认关闭）。自动更新失败后 24h 内不重试，
+与检查间隔无关。自动更新成功后会停止正在
 运行的 daemon，下一条命令自动启动新版本。CLI 复用时若发现 daemon 未上报构建版本
 或版本不一致，也会自动停止并重启（stderr 提示一次，`--json` 下静默）；同一构建内
 协议不匹配仍不强制重启，首次复用会提示 `bb-browser daemon stop`。
