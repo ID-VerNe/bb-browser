@@ -1,6 +1,6 @@
 ---
 name: bb-browser
-description: 所有需要浏览器的操作都用这个工具。通过真实浏览器 + 用户登录态访问任意网页、内部系统、登录后页面，执行信息获取、表单填写、点击、数据提取、截图、测试与自动化。也用于打开/调试本地开发页面，以及 site 系统（50+ 平台一键调用，列表以 `bb-browser site list` 为准）、带登录态的 fetch、网络请求拦截与 mock、操作录制等高级功能。
+description: 所有需要浏览器的操作都用这个工具。通过真实浏览器 + 用户登录态访问任意网页、内部系统、登录后页面，执行信息获取、表单填写、点击、数据提取、截图、测试与自动化。也用于打开/调试本地开发页面，以及 site 系统（50 个平台一键调用，以 `bb-browser site list` 为准）、带登录态的 fetch、网络请求拦截与 mock、操作录制等高级功能。
 allowed-tools: Bash(bb-browser:*)
 ---
 
@@ -24,11 +24,11 @@ allowed-tools: Bash(bb-browser:*)
 
 ## 快速开始
 
-`open` 会返回 tabId（4 位短 ID，如 `8c08`）。**除 `open` / `tab` / `site` / `daemon` / `guide` / `star` / `status` / `trace` 外，其余命令都必须带 `--tab <tabId>`，否则报 `Missing --tab`；`eval` 可用 `--domain <host>` 代替 `--tab`。**
+`open` 会返回 tabId（4 位短 ID，如 `8c08`）。**除 `open` / `tab` / `site` / `daemon` / `config` / `guide` / `star` / `status` / `trace` 外，其余命令都必须带 `--tab <tabId>`，否则报 `Missing --tab`；`eval` 可用 `--domain <host>` 代替 `--tab`。**
 
 ```bash
 bb-browser open <url>                   # 打开页面，输出里带 tabId（如 8c08）
-bb-browser snap -i --tab 8c08           # 获取可交互元素（返回 @ref）
+bb-browser snap -i --tab 8c08           # 获取可交互元素（返回 ref，输出形如 [ref=0]）
 bb-browser click @5 --tab 8c08          # 点击元素
 bb-browser fill @3 "text" --tab 8c08    # 填写输入框
 bb-browser close --tab 8c08             # 完成后关闭 tab
@@ -40,7 +40,7 @@ bb-browser close --tab 8c08             # 完成后关闭 tab
 
 ## Site 系统 — 把任何网站变成命令行 API
 
-site 系统是 bb-browser 的核心特性，通过 adapter 将网站功能 CLI 化，覆盖 50+ 平台。site 命令不需要 `--tab`。
+site 系统是 bb-browser 的核心特性，通过 adapter 将网站功能 CLI 化，覆盖 50 个平台（2026-12-23 实测 `bb-browser site list --json`：50 个平台 / 146 条记录，含 `twitter/_helper`、`xueqiu/_helper` 两个内部 helper；以 `bb-browser site list` 为准）。site 命令不需要 `--tab`。
 
 ```bash
 # 常用命令
@@ -53,7 +53,7 @@ bb-browser site update                        # 更新社区 adapter 库
 bb-browser site twitter/search "Claude Code"  # 搜索推文
 bb-browser site zhihu/hot                     # 知乎热榜
 bb-browser site github/repo owner/repo        # 仓库信息
-bb-browser site youtube/transcript <video_id> # 获取字幕
+bb-browser site youtube/transcript --tab <id>  # 获取字幕（tab 须在 YouTube 视频播放页；可选 lang 参数）
 bb-browser site reddit/thread <url>           # 帖子详情
 bb-browser site eastmoney/stock "茅台"         # 股票查询
 bb-browser site weibo/hot                     # 微博热搜
@@ -117,8 +117,8 @@ bb-browser goto https://example.com/next --tab 8c08  # 保持上下文跳转
 ## 核心工作流
 
 1. `open` 打开页面，拿到 tabId
-2. `snap -i --tab <id>` 查看可操作元素（返回 @ref）
-3. 用 `@ref` 执行操作（`click` / `fill` 等，均带 `--tab`）
+2. `snap -i --tab <id>` 查看可操作元素（返回 ref，快照中显示为 `[ref=<n>]`）
+3. 用 ref（`@<n>` 或 `<n>`）执行操作（`click` / `fill` 等，均带 `--tab`）
 4. 页面变化后重新 `snap -i`
 5. 任务完成后 `close --tab <id>` 关闭 tab
 
@@ -140,8 +140,8 @@ bb-browser close --tab <id>               # 关闭 tab
 
 ```bash
 bb-browser snap --tab <id>              # 完整页面结构
-bb-browser snap -i --tab <id>           # 只显示可交互元素（推荐）
-bb-browser snap -c --tab <id>           # 移除空结构节点
+bb-browser snap -i --tab <id>           # 只显示可交互元素（推荐；输出形如 [ref=0]）
+bb-browser snap -c --tab <id>           # 紧凑输出（省略 <tag> 标签后缀并缩短文本截断长度）
 bb-browser snap -d 3 --tab <id>         # 限制树深度为 3 层
 bb-browser snap -s ".main" --tab <id>   # 限定 CSS 选择器范围
 bb-browser snap --json --tab <id>       # JSON 格式输出
@@ -247,10 +247,12 @@ bb-browser frame main --tab <id>           # 返回主 frame
 
 ### 对话框处理
 
+`dialog` 是「先 arm 再触发」语义：当前没有待处理对话框时只装配处理器，等下一次原生对话框弹出时自动处理；若已有待处理对话框（`pendingDialog`）则立即处理它。处理器在触发后不会被清空，同一 tab 后续弹窗仍按该设置自动处理，直到被新命令覆盖。
+
 ```bash
-bb-browser dialog accept --tab <id>          # 确认对话框
-bb-browser dialog dismiss --tab <id>         # 取消对话框
-bb-browser dialog accept "text" --tab <id>   # 确认并输入（prompt）
+bb-browser dialog accept --tab <id>          # 装配接受处理器（或立即接受当前待处理对话框）
+bb-browser dialog dismiss --tab <id>         # 装配取消处理器（或立即取消当前待处理对话框）
+bb-browser dialog accept "text" --tab <id>   # 接受 prompt 对话框并输入文本
 ```
 
 ### 网络与调试
@@ -276,36 +278,47 @@ bb-browser trace stop                                      # 停止录制
 bb-browser trace status                                    # 查看录制状态
 ```
 
-增量查询用 `--since <seq>`（network / console / errors / trace events 支持）。
+增量查询用 `--since <seq>`（network / console / errors / trace events 支持；`network` / `console` / `errors` 也接受 `--since last_action`，`trace events` 只接受数字 seq）。`console` / `errors` 的 `--clear` 清空对应记录；`network` 没有 `--clear`（会被忽略并按 `network requests` 执行），需用 `network clear` 子命令清空；`source grep <pattern>` 搜索已加载 JS 源码；`cookies --filter <str>` 按名称/域名过滤（daemon 侧实现）。
 
 详细的 network 高级用法：参见 [references/fetch-and-network.md](references/fetch-and-network.md)
+
+### 配置
+
+```bash
+bb-browser config                              # 查看本机配置（等同 config list）
+bb-browser config get update-interval         # 查看更新检查间隔（默认 6h）
+bb-browser config set update-interval 30m    # 设置更新检查间隔（<正整数><m|h|d>，范围 1m~30d）
+bb-browser config unset update-interval       # 恢复默认 6h
+```
+
+`config` 不需要 `--tab`，也不需要 daemon。npm registry 更新检查间隔默认 6h，优先级为 `BB_BROWSER_UPDATE_INTERVAL` > `~/.bb-browser/config.json`（键 `updateInterval`）> 默认 `6h`；更新检查缓存仍为 `~/.bb-browser/update-check.json`。`--json` 返回 `{key,value,intervalMs,source,default,configPath,warning?}`（`packages/cli/src/commands/config.ts:47-123`、`packages/cli/src/settings.ts:20-233`）。自动更新失败重试仍固定 24 小时；自动更新安装成功后会停止正在运行的 daemon（下一条命令启动新版本，`packages/cli/src/auto-update.ts:620-626`）；CLI 复用 daemon 时若发现 `/status` 的 `version` 缺失或不一致也会自动重启（stderr 提示一次，`--json` 下静默，`packages/cli/src/daemon-manager.ts:188-221`）。`--no-auto-update`（或 `BB_BROWSER_NO_AUTO_UPDATE=1`）只禁用后台自动更新，不影响 6h 节流的版本检查。
 
 ## 全局选项
 
 ```bash
---tab <tabId>        # 指定标签页 ID —— 除 open/tab/site/daemon/guide/star/status/trace 外均为必填
---json               # 以 JSON 格式输出（所有命令通用）
+--tab <tabId>        # 指定标签页 ID —— 除 open/tab/site/daemon/config/guide/star/status/trace 外均为必填（eval 可用 --domain 代替）
+--json               # 以 JSON 格式输出（除 guide / star 外均支持；guide / star 忽略 --json 只输出纯文本）
 --since <seq>        # 增量查询（network/console/errors/trace events）
---filter <str>       # URL 或文字过滤
---limit <n>          # 限制返回条数
---jq <expr>          # 对 JSON 输出应用 jq 过滤
+--filter <str>       # URL 或文字过滤（CLI 仅在 cookies / trace events 读取；network requests 使用位置参数过滤，见 references/fetch-and-network.md）
+--limit <n>          # 限制返回条数（CLI 仅在 trace events 读取；daemon 端 network/console/errors 也支持 limit 字段）
+--jq <expr>          # 对 site adapter 的 JSON 结果应用 jq 过滤（仅 site 命令支持，其他命令带 --jq 会报错）
 ```
 
 ## Ref 使用说明
 
-snap 返回的 `@ref` 是元素的临时标识：
+snap 返回的 ref（快照中显示为 `[ref=<n>]`，命令行写作 `@<n>` 或 `<n>`）是元素的临时标识：
 
 ```
-@1 [button] "提交"
-@2 [input type="text"] placeholder="请输入姓名"
-@3 [a] "查看详情"
+button [ref=0] "提交"
+textbox [ref=1] "请输入姓名"
+link [ref=2] "查看详情"
 ```
 
 注意：
 - 页面导航后 ref 失效，需重新 snap
 - 动态内容加载后需重新 snap
-- ref 格式：`@1`, `@2`, `@3`...
-- Windows PowerShell（`pwsh`）下 `@` 是 splatting/数组语法，所有带 ref 的命令都要给 ref 加单引号：`bb-browser click '@5' --tab <id>`、`bb-browser fill '@3' "text" --tab <id>`；直接写 `@5` 会报「缺少 ref 参数」（bash/zsh/cmd 无需加引号）
+- ref 在快照输出中以 `[ref=<n>]` 显示（0 起始），命令行接受 `@<n>` 或纯数字 `<n>`（如 `@0` 或 `0`）
+- Windows PowerShell（`pwsh`）下 `@` 是 splatting/数组语法，带 `@` 的 ref 必须用单引号包裹，否则会报「缺少 ref 参数」：`bb-browser click '@5' --tab <id>`、`bb-browser fill '@3' "text" --tab <id>`；`@0` 在 PowerShell 里尤其要加引号（`'@0'`），或直接写纯数字 `0`。bash/zsh/cmd 无需加引号
 
 详细说明：参见 [references/snapshot-refs.md](references/snapshot-refs.md)
 
@@ -350,20 +363,20 @@ bb-browser eval "[...document.querySelectorAll('a')].map(a => a.href).join('\n')
 
 ```bash
 bb-browser snap -i --tab <id>
-# @1 [button] "登录"
-# @2 [input] placeholder="用户名"
-# @3 [input type="password"]
+# button [ref=0] "登录"
+# textbox [ref=1] "用户名"
+# textbox [ref=2] "密码"
 
-bb-browser fill @2 "username" --tab <id>
-bb-browser fill @3 "password" --tab <id>
-bb-browser click @1 --tab <id>
+bb-browser fill @1 "username" --tab <id>
+bb-browser fill @2 "password" --tab <id>
+bb-browser click @0 --tab <id>
 ```
 
 `-i` 只显示可交互元素，过滤掉大量无关内容。
 
 ## MCP 集成
 
-bb-browser 自身**不提供 MCP server**：`--mcp` 不是已识别参数（单独使用时落到帮助输出，跟在其他命令后会被静默忽略），
+bb-browser 自身**不提供 MCP server**：`--mcp` 不是已识别参数（单独使用时打印帮助输出；跟在有位置参数的命令后会作为位置参数处理，例如带 `--tab` 时 `bb-browser eval --mcp --tab <id>` 会执行 `--mcp` 并报 `ReferenceError: mcp is not defined`，`bb-browser click --mcp --tab <id>` 会报 `Unknown ref: --mcp`；`eval --mcp` 不带 `--tab`/`--domain` 时先报 `Missing --tab or --domain`），
 `npx -y @id-verne/bb-browser --mcp` 也不会启动任何服务。需要 MCP 形态时，用
 `bb-browser` 的 HTTP daemon（默认 `127.0.0.1:19824`，凭据在 `~/.bb-browser/daemon.json`）
 自己包一层 MCP server，或直接用 CLI / Hub invoke。
@@ -409,6 +422,8 @@ done
 - `open`/`goto`/`eval`/`snap`/`get` 检测到常见挑战页特征时会在响应 `result.warning` 附带警告，文本模式向 stderr 输出 `提示：...`；`--json` 下保留字段、不写 stderr。
 - 看到该警告时，页面文本/DOM 大概率是验证码页而不是目标内容，不要当数据解析：先核查页面标题/URL，再人工完成验证、降低请求频率或改用站点官方 API。
 - 只做检测提示，不识别、不绕过验证码；`open`/`goto` 返回时页面可能尚未加载完，检测是 best-effort。
+
+<!-- 证据来源：packages/daemon/src/challenge-detection.ts:1-152 detectChallengeWarning / classifyChallengePage；packages/daemon/src/command-dispatch.ts:150-157 withChallengeWarning 及 1629,1672,1681,1703,1743,2320,2326,2339,2402 调用点；packages/cli/src/result-warning.ts:11-20 printResultWarning（仅文本模式向 stderr 打印） -->
 
 ## 深入文档
 

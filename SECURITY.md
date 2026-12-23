@@ -4,10 +4,11 @@
 
 Please **do not** open a public issue for a security problem.
 
-- Preferred: open a draft advisory via GitHub's private vulnerability reporting on
-  this repository (Security → Advisories → New draft advisory).
-- If that is unavailable, email the maintainer listed in `package.json` and
-  include `SECURITY` in the subject.
+- Preferred (and only contact channel currently configured): open a draft advisory
+  via GitHub's private vulnerability reporting on this repository
+  (Security → Advisories → New draft advisory).
+- `package.json` does not list a maintainer email address (`"author": ""`), so do
+  not expect an email contact to be answered.
 
 Expect an acknowledgement within 72 hours. We will confirm the report, agree on a
 fix window and a disclosure date, and credit you in the release notes unless you
@@ -15,7 +16,10 @@ ask otherwise.
 
 ## Supported versions
 
-Only the latest published minor version receives security fixes.
+Only the latest published version receives security fixes. This fork uses
+date-stamped versions (`YYYY.MMDD.HHmmss`, e.g. `2026.1202.102454`) published
+to npm as `@id-verne/bb-browser` by `.github/workflows/publish.yml` instead of
+semver-by-intent; there is no separate "minor version" line.
 
 ## Threat model
 
@@ -23,8 +27,8 @@ Only the latest published minor version receives security fixes.
 
 | Path | Trust level | Notes |
 |---|---|---|
-| Local HTTP (`127.0.0.1:19824`) | trusted | Bearer token is auto-generated per daemon start unless `--token` is passed. Requests carrying a non-loopback `Origin` header are rejected. |
-| Pinix Hub provider stream (`--hub`) | **untrusted** | The Hub does not authenticate callers on behalf of the clip: per `pinix/docs/protocol.md` §3.2 the clip token is forwarded verbatim and must be verified by the provider. |
+| Local HTTP (`127.0.0.1:19824`) | trusted | Bearer token is auto-generated per daemon start (`randomBytes(16).toString("hex")`) unless `--token` is passed; requests with a missing or wrong token get HTTP 401. Requests carrying a non-loopback `Origin` header are rejected with HTTP 403 (`packages/daemon/src/http-server.ts`). `POST /command` is capped at 1 MiB (`MAX_COMMAND_BODY_BYTES`) and must be a JSON object. |
+| Pinix Hub provider stream (`--hub`) | **untrusted** | The Hub does not authenticate callers on behalf of the clip: per `pinix/docs/protocol.md` §3.2 the clip token is forwarded verbatim and must be verified by the provider (`packages/daemon/src/security.ts`). |
 
 Consequences, by design:
 
@@ -41,12 +45,15 @@ Consequences, by design:
   `devtools:` and friends are always refused; `file:` is refused remotely and
   allowed for the local CLI only.
 - Remote navigations to loopback and private networks (`localhost`, `*.localhost`,
-  `127.0.0.0/8`, `0.0.0.0`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`,
-  `100.64/10`, `::1`, `fc00::/7`, `fe80::/10`, and IPv4-mapped forms such as
-  `::ffff:127.0.0.1`) are refused, because `open http://127.0.0.1:…` followed by
-  `snap` reads any local service. `BB_ALLOW_PRIVATE_NETWORK_REMOTE=1` opts back in.
-  Hostnames are resolved and re-checked, so a name pointing at a private address
-  is caught as well.
+  `0.0.0.0/8`, `127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`,
+  `100.64/10`, `::`, `::1`, `fc00::/7`, `fe80::/10`, and IPv4-mapped forms such as
+  `::ffff:127.0.0.1`, with trailing dots stripped) are refused, because
+  `open http://127.0.0.1:…` followed by `snap` reads any local service.
+  `BB_ALLOW_PRIVATE_NETWORK_REMOTE=1` opts back in. Hostnames are resolved and
+  re-checked, so a name pointing at a private address is caught as well.
+  (Note: `site_list`, `site_info`, `site_search` and `site_run` are classified as
+  remote-allowed in `security.ts`, though `hub-bridge.ts` currently registers only
+  non-site commands on the `browser` clip.)
 - If `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) is set, the clip registers with
   `tokenProtected: true`, and each remote invoke must carry a matching token
   (constant-time comparison). The clip data read/write path is **not** covered:
@@ -73,14 +80,32 @@ Consequences, by design:
   is refused instead of being mapped to a sibling directory.
 
 - **CLI auto-update is an opt-out update channel.** A CLI installed with
-  `npm install -g` fetches `dist-tags.latest` from the npm registry once a day
-  and, when newer, runs `npm install -g --prefix <same global prefix>
-  @id-verne/bb-browser@<version>` in the background (only for a real
-  npm-global layout; symlinked/source/pnpm installs are skipped). Anyone who
-  can publish to the npm package or tamper with the registry response controls
-  the code that gets installed. Disable it with `--no-auto-update`,
-  `BB_BROWSER_NO_AUTO_UPDATE=1`, or by using a source/linked install. CI
-  environments disable it automatically.
+  `npm install -g` fetches `dist-tags.latest` from the npm registry once per
+  update-check interval — default 6 hours (`DEFAULT_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000`
+  in `packages/cli/src/settings.ts`; `BB_BROWSER_UPDATE_INTERVAL` > `~/.bb-browser/config.json`
+  `updateInterval` > default 6h; range 1m ~ 30d) — and, when newer, runs
+  `npm install -g --prefix <same global prefix>
+  @id-verne/bb-browser@<version>` in the background (only for a real npm-global
+  layout; symlinked/source/pnpm installs are skipped). On success the worker stops
+  any running daemon (`packages/cli/src/auto-update.ts` `runAutoUpdateWorker`), and
+  a CLI whose build version differs from a running daemon's `/status.version`
+  replaces it automatically (`packages/cli/src/daemon-manager.ts`
+  `isDaemonVersionMatch` / `warnIfDaemonVersionMismatch`). Anyone who can publish to
+  the npm package or tamper with the registry response controls the code that gets
+  installed. Disable auto-update with `--no-auto-update`,
+  `BB_BROWSER_NO_AUTO_UPDATE=1`, or by using a source/linked install (the
+  update check itself still runs). CI environments (where `CI` is set and not
+  `false`) disable auto-update automatically (`isAutoUpdateDisabled`). The
+  auto-update failure retry cooldown remains 24h (`RETRY_MS` in
+  `packages/cli/src/auto-update.ts`).
+
+- **Bot-challenge detection is advisory only.** `open`, `goto`, `eval`, `snap` and
+  `get` attach a `result.warning` when the page looks like a Cloudflare/Turnstile
+  interstitial (`packages/daemon/src/challenge-detection.ts`, read-only CDP probe; it
+  never attempts to solve or bypass a challenge and never turns a successful command
+  into a failure). In text mode `packages/cli/src/result-warning.ts` prints
+  `提示：${warning}` to stderr; under `--json` the warning stays in `result.warning`
+  and stderr stays clean.
 
 ### Out of scope
 

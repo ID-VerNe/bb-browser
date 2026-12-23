@@ -1,6 +1,6 @@
 ---
 name: bb-browser-openclaw
-description: Turn any website into a CLI command. 50+ platforms — Twitter, Reddit, GitHub, YouTube, Zhihu, Bilibili, Weibo, and more. Uses OpenClaw's browser directly, no daemon or separate browser setup needed.
+description: Turn any website into a CLI command. 50 platforms (run `bb-browser site list` for the current list) — Twitter, Reddit, GitHub, YouTube, Zhihu, Bilibili, Weibo, and more. Uses OpenClaw's browser directly, no separate browser setup needed.
 requires:
   bins: bb-browser
 allowed-tools: Bash(bb-browser:*)
@@ -8,9 +8,9 @@ allowed-tools: Bash(bb-browser:*)
 
 # bb-browser sites — The web as CLI
 
-50+ platforms. One-liner structured data from any website using your login state.
+50 platforms (2026-12-23 实测 `bb-browser site list --json`：50 个平台 / 146 条记录，含 `twitter/_helper`、`xueqiu/_helper` 两个内部 helper；以 `bb-browser site list` 为准). One-liner structured data from any website using your login state.
 
-**All commands use `--openclaw` to run through OpenClaw's browser. No daemon or separate browser setup needed.**
+**Use `--openclaw` to run site adapters through OpenClaw's browser** (via `npx openclaw browser ...`, see `packages/cli/src/openclaw-bridge.ts`). With `--openclaw`, CDP discovery also prefers OpenClaw's browser before launching a managed local browser, so no separate browser setup is needed. Note: the CLI still ensures the local daemon is running (auto-started if needed) to read adapter metadata (`site_info`), but the adapter JS itself executes in OpenClaw's browser tabs.
 
 ## Quick Start
 
@@ -30,9 +30,9 @@ bb-browser site hackernews/top 5 --openclaw
 bb-browser site v2ex/hot --openclaw
 ```
 
-## IMPORTANT: Always use --openclaw
+## IMPORTANT: Always use --openclaw for adapter execution
 
-Every `bb-browser site` command MUST include `--openclaw` to use OpenClaw's browser:
+Every `bb-browser site <adapter>` / `bb-browser site run <adapter>` command MUST include `--openclaw` to run through OpenClaw's browser instead of the local daemon/Chrome:
 
 ```bash
 # Correct
@@ -44,12 +44,17 @@ bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[] | {name, changePerc
 bb-browser site twitter/search "AI agent"
 ```
 
+> 说明：
+> - `site list` / `site search` / `site info` / `site recommend` / `site update` 管理元信息与本地库，不需要 `--openclaw`（若 daemon 尚未启动、且希望避免拉起本地浏览器，也可加 `--openclaw` 让 CDP 发现优先复用 OpenClaw）。
+> - 在 `--openclaw` 执行路径下，adapter 会优先复用 OpenClaw 浏览器里域名匹配的已有 tab；没有时新开 `https://<domain><startPath>` 并固定等待 3 秒（`packages/cli/src/commands/site.ts:937-1026`，等待在 L983），且不会使用 `--tab` 参数。
+> - 已知限制：`--openclaw` 路径当前不会自动前置注入同目录的 `_helper.js`（对比 daemon 路径 `packages/daemon/src/site-adapter.ts:470-478`）。依赖 `twitter/_helper.js` 的 7 个 adapter（`twitter/bookmarks`、`twitter/following`、`twitter/for_you`、`twitter/notifications`、`twitter/thread`、`twitter/tweets`、`twitter/user`）和依赖 `xueqiu/_helper.js` 的 3 个 adapter（`xueqiu/feed`、`xueqiu/hot`、`xueqiu/search`）在 `--openclaw` 下会因缺少 helper 函数而失败，请改用本地 daemon 模式运行。
+
 ## Data Extraction (most common use)
 
 ```bash
 # Social media
 bb-browser site twitter/search "OpenClaw" --openclaw
-bb-browser site twitter/thread <tweet-url> --openclaw
+bb-browser site twitter/thread <tweet-id-or-url> --openclaw
 bb-browser site reddit/thread <post-url> --openclaw
 bb-browser site weibo/hot --openclaw
 bb-browser site xiaohongshu/search "query" --openclaw
@@ -72,9 +77,11 @@ bb-browser site 36kr/newsflash --openclaw
 bb-browser site wikipedia/summary "Python" --openclaw
 
 # Video
-bb-browser site youtube/transcript VIDEO_ID --openclaw
+bb-browser site youtube/transcript --openclaw
 bb-browser site bilibili/search "query" --openclaw
 ```
+
+> `youtube/transcript` 不接受视频 ID 参数（其参数仅有可选的 `lang`），会从当前 tab 的 `location.href` 解析视频 ID，且要求 OpenClaw 浏览器里已打开对应的 YouTube 视频播放页（否则返回 `Not on a video page`）。`site list --json` 里每个 adapter 的参数以 `bb-browser site info <name>` 为准。
 
 ## Filtering with --jq
 
@@ -113,6 +120,8 @@ Adapters run inside OpenClaw's browser tabs. If a site requires login:
 3. Complete login manually in the browser window
 4. Retry the command
 
+When an adapter returns `{error}` without its own `hint`, bb-browser checks `error` against `/401|403|unauthorized|forbidden|not.?logged|login.?required|sign.?in|auth/i` and suggests: `Please log in to https://<domain> in your OpenClaw browser first, then retry.` An adapter-provided `hint` takes precedence.
+
 ## Creating New Adapters
 
 Turn any website into a CLI command:
@@ -126,6 +135,8 @@ bb-browser guide
 ```
 
 ## Sample platforms
+
+> 仅为分类示例，不是全量清单；以 `bb-browser site list` 为准。
 
 | Category | Platforms |
 |----------|-----------|

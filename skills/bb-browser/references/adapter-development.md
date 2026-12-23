@@ -8,7 +8,7 @@
 4. 保存到 `~/.bb-browser/sites/` 测试
 5. 提交 PR 到社区仓库
 
-<!-- 证据来源：packages/cli/src/index.ts:601-658 guide 命令输出 -->
+<!-- 证据来源：packages/cli/src/index.ts:725-746 guide 命令输出 -->
 
 ## Step 1：逆向 API
 
@@ -17,7 +17,7 @@
 bb-browser network clear --tab <tabId>
 
 # 刷新页面触发请求
-bb-browser refresh --tab <tabId>
+bb-browser reload --tab <tabId>
 
 # 查看 API 请求（filter 是位置参数，不是 --filter）
 bb-browser network requests "api" --with-body --json --tab <tabId>
@@ -44,7 +44,7 @@ bb-browser eval "fetch('/api/endpoint',{credentials:'include'}).then(r=>r.json()
 
 ### 元数据格式（`/* @meta */` 块）
 
-<!-- 证据来源：site.ts:56-118 parseSiteMeta() -->
+<!-- 证据来源：packages/cli/src/commands/site.ts:115-178 parseSiteMeta()；packages/daemon/src/site-adapter.ts:192-254 同构实现 -->
 
 ```javascript
 /* @meta
@@ -70,13 +70,13 @@ async function(args) {
 
 | 字段 | 必需 | 说明 |
 |------|------|------|
-| `name` | 是 | 唯一标识，格式 `platform/command` |
-| `description` | 是 | 功能描述 |
-| `domain` | 是 | 目标网站域名（用于自动 tab 匹配） |
-| `startPath` | 否 | 打开新 tab 时使用的同源起始路径（如 `/search`、`/v0/topstories.json`）；根路径会跳转到其他域名或登录页时使用，跨源值会被忽略 |
-| `args` | 是 | 参数定义，每个参数含 `required` 和 `description` |
-| `capabilities` | 否 | 能力标签数组 |
-| `readOnly` | 否 | 是否只读操作 |
+| `name` | 否 | 唯一标识，格式 `platform/command`；省略时由相对文件路径推导（如 `platform/command`） |
+| `description` | 否 | 功能描述（缺省为空串） |
+| `domain` | 否 | 目标网站域名（用于自动 tab 匹配与新建 tab；缺省为空串），建议填写 |
+| `startPath` | 否 | 打开新 tab 时使用的同源起始路径（如 `/search`、`/v0/topstories.json`）；根路径会跳转到其他域名或登录页时使用，跨源或非法值会被忽略（回退为 `https://<domain>/`）。见 `packages/daemon/src/site-adapter.ts:112-124` `buildSiteStartUrl()` |
+| `args` | 否 | 参数定义（对象，每个键含 `required` 和 `description`）；缺省为 `{}`，旧 `// @tag` 模式下 `@args a,b` 会解析为全部 `required: true` |
+| `capabilities` | 否 | 能力标签数组（解析并保存在元信息中） |
+| `readOnly` | 否 | 是否只读操作；`true` 时若执行期间因页面导航导致上下文丢失，运行器最多重试 2 次（非只读 adapter 不重试，避免重复写入） |
 | `example` | 否 | 使用示例 |
 
 ### 旧格式兼容
@@ -91,7 +91,7 @@ async function(args) {
 // @example bb-browser site platform/command value
 ```
 
-<!-- 证据来源：site.ts:100-117 旧格式解析 -->
+<!-- 证据来源：packages/cli/src/commands/site.ts:150-178 旧格式解析；packages/daemon/src/site-adapter.ts:226-254 -->
 
 ## 三层复杂度示例
 
@@ -275,15 +275,26 @@ const fiber = document.querySelector('#App')._reactRootContainer?._internalRoot?
 ## Step 4：测试
 
 ```bash
-# 保存到私有目录
+# 保存到私有目录（优先级高于社区库）
 # 文件路径：~/.bb-browser/sites/platform/command.js
+
+# 可选：查看 adapter 元信息（参数、示例、域名、只读标记）
+bb-browser site info platform/command
 
 # 测试运行
 bb-browser site platform/command "test query" --json
 
-# 验证输出格式
+# 验证输出格式（文本模式会 pretty-print adapter 返回的 JSON）
 bb-browser site platform/command "test query"
+
+# 可选：用 --jq 在结果上应用 jq 过滤（仅 site 命令支持）
+bb-browser site platform/command "test query" --jq '.items[] | {title}'
 ```
+
+说明：
+- 匹配多个同名 adapter 时私有目录 `~/.bb-browser/sites/` 优先于社区目录 `~/.bb-browser/bb-sites/`（`packages/daemon/src/site-adapter.ts:284-293`）。
+- 同目录下的 `_helper.js` 会被自动前置注入到同目录 adapter 的执行上下文中（`packages/daemon/src/site-adapter.ts:470-478`）。
+- 运行 site 命令时会尝试在后台静默更新社区库（`startSilentUpdate`，`packages/cli/src/commands/site.ts:1211-1212`）。
 
 ## Step 5：贡献社区
 
@@ -319,9 +330,9 @@ return {error: 'HTTP 401', hint: 'Not logged in?'};
 return {error: 'Rate limited', hint: 'Try again in 60 seconds'};
 ```
 
-系统会自动检测 401/403/unauthorized/login 等关键词，生成登录提示。
+系统仅在 adapter 未提供 `hint` 时，才会用正则 `/401|403|unauthorized|forbidden|not.?logged|login.?required|sign.?in|auth/i` 自动检测 `error` 是否属于登录错误并生成登录提示；adapter 自己返回的 `hint` 优先级更高，不会被覆盖。
 
-<!-- 证据来源：site.ts:406-427 错误检测逻辑 -->
+<!-- 证据来源：packages/cli/src/site-errors.ts:22-46 AUTH_ERROR_RE 与 resolveSiteErrorHint()；packages/cli/src/commands/site.ts:1085-1101 错误输出 -->
 
 ## 报告 Adapter Bug
 
