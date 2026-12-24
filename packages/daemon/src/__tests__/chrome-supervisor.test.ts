@@ -86,20 +86,31 @@ function createManager() {
 function createSupervisor(overrides: Partial<ChromeSupervisorDeps> = {}) {
   const scheduler = createScheduler();
   const fixtures = createManager();
+  let currentTime = 1_000;
   const supervisor = new ManagedChromeSupervisor({
     manager: fixtures.manager,
     host: "127.0.0.1",
     port: 9222,
     userDataDir: "C:\\Users\\test\\.bb-browser\\browser\\user-data",
+    binaryPath: "C:\\chrome\\chrome.exe",
     initialBackoffMs: 10,
     maxBackoffMs: 30,
     cdpFailureThreshold: 3,
+    stableResetMs: 30_000,
+    now: () => currentTime,
     setTimeout: scheduler.setTimeoutImpl,
     clearTimeout: scheduler.clearTimeoutImpl,
     log: () => undefined,
     ...overrides,
   });
-  return { supervisor, scheduler, fixtures };
+  return {
+    supervisor,
+    scheduler,
+    fixtures,
+    setNow: (time: number) => {
+      currentTime = time;
+    },
+  };
 }
 
 describe("ManagedChromeSupervisor", () => {
@@ -138,6 +149,43 @@ describe("ManagedChromeSupervisor", () => {
 
     fixtures.children[3].emit("exit", 1, "SIGTERM");
     assert.equal(scheduler.pendingDelay(), 30);
+  });
+
+  it("resets backoff history after a stable connected period", async () => {
+    const { supervisor, scheduler, fixtures, setNow } = createSupervisor();
+    await supervisor.start();
+    supervisor.noteCdpReady();
+
+    fixtures.children[0].emit("exit", 1, "SIGTERM");
+    assert.equal(supervisor.status.restartAttempts, 1);
+    assert.equal(scheduler.pendingDelay(), 10);
+    await scheduler.runNext();
+    supervisor.noteCdpReady();
+
+    setNow(32_000);
+    fixtures.children[1].emit("exit", 1, "SIGTERM");
+    assert.equal(supervisor.status.restartAttempts, 1);
+    assert.equal(scheduler.pendingDelay(), 10);
+  });
+
+  it("converges a stale child ownership to detached when CDP recovers", async () => {
+    const { supervisor, scheduler, fixtures } = createSupervisor();
+    await supervisor.start();
+
+    fixtures.children[0].emit("exit", 0, null);
+    assert.equal(supervisor.status.ownership, "child");
+    assert.equal(scheduler.timers.size, 1);
+
+    supervisor.noteCdpReady();
+    assert.equal(scheduler.timers.size, 0);
+    assert.equal(supervisor.status.ownership, "detached");
+    assert.equal(supervisor.status.state, "running");
+
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    assert.equal(scheduler.timers.size, 1);
+    assert.equal(fixtures.children[0].killed, false);
   });
 
   it("does not schedule a restart after active daemon stop", async () => {
@@ -280,6 +328,37 @@ describe("ManagedChromeSupervisor", () => {
     assert.match(lost.hint, /automatically restarting/);
     assert.match(lost.hint, /restart 2/);
     assert.match(lost.launchCommand ?? "", /chrome\.exe/);
+
+    const reconnectingLost = describeChromeUnavailable({
+      everConnected: true,
+      reconnecting: true,
+      chrome: {
+        ...supervisor.status,
+        state: "running",
+      },
+      host: "127.0.0.1",
+      port: 9222,
+    });
+    assert.match(reconnectingLost.hint, /keeps reconnecting/);
+    assert.match(reconnectingLost.hint, /start the dedicated profile persistently/);
+    assert.match(reconnectingLost.hint, /chrome\.exe/);
+
+    const reconnectingNever = describeChromeUnavailable({
+      everConnected: false,
+      reconnecting: true,
+      chrome: {
+        ...supervisor.status,
+        managed: false,
+        ownership: "external",
+        state: "external",
+      },
+      host: "127.0.0.1",
+      port: 9222,
+    });
+    assert.equal(reconnectingNever.connectionState, "never-connected");
+    assert.match(reconnectingNever.hint, /Chrome has not answered yet/);
+    assert.match(reconnectingNever.hint, /run the dedicated profile persistently/);
+    assert.match(reconnectingNever.hint, /chrome\.exe/);
   });
 
   it("builds a quoted cross-platform manual launch command", () => {

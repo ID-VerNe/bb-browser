@@ -69,6 +69,8 @@ export interface ChromeSupervisorDeps {
   initialBackoffMs?: number;
   maxBackoffMs?: number;
   cdpFailureThreshold?: number;
+  /** A connection that stays healthy for this long resets crash-backoff history. */
+  stableResetMs?: number;
   now?: () => number;
   setTimeout?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
   clearTimeout?: (timer: ReturnType<typeof setTimeout>) => void;
@@ -173,7 +175,10 @@ export function describeChromeUnavailable(input: DescribeChromeUnavailableInput)
     if (reconnecting) {
       hint =
         `A Chrome restart was detected; the daemon keeps reconnecting (attempt ${attempt}). ` +
-        "Retry in a moment, or check 'bb-browser daemon status'.";
+        "Retry in a moment, or check 'bb-browser daemon status'." +
+        (launchCommand
+          ? ` If it does not recover, start the dedicated profile persistently with: ${launchCommand}`
+          : "");
     } else {
       hint =
         "Chrome connection was lost. If Chrome was started from a temporary shell, it may have exited when that shell closed. " +
@@ -182,7 +187,11 @@ export function describeChromeUnavailable(input: DescribeChromeUnavailableInput)
           : "Restart Chrome with the same remote-debugging port and profile.");
     }
   } else if (reconnecting) {
-    hint = `Chrome has not answered yet; still trying (attempt ${attempt}). Retry in a moment.`;
+    hint =
+      `Chrome has not answered yet; still trying (attempt ${attempt}). Retry in a moment.` +
+      (launchCommand
+        ? ` If it does not start, run the dedicated profile persistently with: ${launchCommand}`
+        : "");
   } else {
     hint = launchCommand
       ? `Chrome has not started or its remote-debugging port is unavailable. Start it with: ${launchCommand}`
@@ -206,6 +215,7 @@ export class ManagedChromeSupervisor {
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly cdpFailureThreshold: number;
+  private readonly stableResetMs: number;
   private readonly now: () => number;
   private readonly setTimeoutImpl: (
     callback: () => void,
@@ -224,6 +234,7 @@ export class ManagedChromeSupervisor {
   private restartAttempts = 0;
   private consecutiveCdpFailures = 0;
   private lastError: string | null = null;
+  private lastReadyAt: number | null = null;
   private lastExit: ChromeExitInfo | null = null;
   private nextAttemptAt: number | null = null;
   private binaryPath: string | null;
@@ -238,6 +249,7 @@ export class ManagedChromeSupervisor {
     this.initialBackoffMs = deps.initialBackoffMs ?? 1_000;
     this.maxBackoffMs = deps.maxBackoffMs ?? 30_000;
     this.cdpFailureThreshold = deps.cdpFailureThreshold ?? 3;
+    this.stableResetMs = deps.stableResetMs ?? 30_000;
     this.now = deps.now ?? Date.now;
     this.setTimeoutImpl = deps.setTimeout ?? setTimeout;
     this.clearTimeoutImpl = deps.clearTimeout ?? clearTimeout;
@@ -328,7 +340,16 @@ export class ManagedChromeSupervisor {
     if (this.state === "running" || this.state === "backoff") {
       this.state = "running";
       this.lastError = null;
+
+      // The daemon's child may have exited while a detached/CLI-launched
+      // browser still owns the CDP endpoint. A ready endpoint means the daemon
+      // no longer owns a killable process; converge ownership instead of
+      // keeping a stale `child` handle that suppresses later recovery.
+      if (this.ownership === "child" && !this.child) {
+        this.ownership = "detached";
+      }
     }
+    this.lastReadyAt = this.now();
   }
 
   /**
@@ -339,11 +360,11 @@ export class ManagedChromeSupervisor {
     if (!this.managed || this.stopRequested || !everConnected) return;
     if (this.ownership === "external" || this.ownership === "disabled") return;
     if (this.state !== "running" || this.timer) return;
-    if (this.ownership === "child" && !this.child) return;
 
     this.consecutiveCdpFailures += 1;
     if (this.consecutiveCdpFailures < this.cdpFailureThreshold) return;
 
+    this.resetBackoffAfterStableRun();
     this.consecutiveCdpFailures = 0;
     this.lastError = formatError(error);
     this.log(`[Chrome] CDP remained unavailable; recovering managed Chrome after ${this.cdpFailureThreshold} failures`);
@@ -434,10 +455,22 @@ export class ManagedChromeSupervisor {
       return;
     }
 
+    this.resetBackoffAfterStableRun();
     this.state = "backoff";
     this.log(`[Chrome] Managed process exited (code=${code}, signal=${signal}); scheduling restart`);
     this.scheduleRestart("process-exit");
   };
+
+  private resetBackoffAfterStableRun(): void {
+    if (
+      this.restartAttempts > 0 &&
+      this.lastReadyAt !== null &&
+      this.now() - this.lastReadyAt >= this.stableResetMs
+    ) {
+      this.restartAttempts = 0;
+      this.consecutiveCdpFailures = 0;
+    }
+  }
 
   private scheduleRestart(reason: string): void {
     if (!this.managed || this.stopRequested || this.timer) return;
