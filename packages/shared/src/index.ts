@@ -49,8 +49,10 @@ export {
 
 export {
   MODIFIER_BITS,
+  formatModifierTypoError,
   parseKeyCombo,
   type ModifierName,
+  type ModifierTypo,
   type ParsedKeyCombo,
 } from "./key-combo.js";
 

@@ -9,7 +9,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { MODIFIER_BITS, parseKeyCombo } from "../key-combo.js";
+import {
+  MODIFIER_BITS,
+  formatModifierTypoError,
+  parseKeyCombo,
+} from "../key-combo.js";
 
 describe("parseKeyCombo", () => {
   it("keeps a plain single key untouched", () => {
@@ -134,6 +138,16 @@ describe("parseKeyCombo", () => {
     assert.deepEqual(parseKeyCombo("Tab").modifierTypos, []);
     // Exact aliases are not flagged either.
     assert.deepEqual(parseKeyCombo("Ctrl+V").modifierTypos, []);
+  });
+
+  it("formats modifier typos with the token, suggestion, and supported aliases", () => {
+    const message = formatModifierTypoError([
+      { token: "Crtl", suggestion: "Control" },
+    ]);
+    assert.equal(
+      message,
+      "无法识别的修饰键：\"Crtl\"（是否想写 Control？）。支持 Control/Ctrl、Meta/Cmd/Command、Alt/Option、Shift（大小写不敏感）。",
+    );
   });
 
   it("supports modifier-only chords with a clean display", () => {

@@ -325,6 +325,8 @@ describe("press modifier chords (#201)", () => {
     const cases: Array<[string, string, string[]]> = [
       ["ctrl+v", "v", ["Control"]],
       ["Control+V", "V", ["Control"]],
+      ["control+v", "v", ["Control"]],
+      ["Meta+V", "V", ["Meta"]],
       ["cmd+v", "v", ["Meta"]],
       ["Shift+Tab", "Tab", ["Shift"]],
       ["option+arrowleft", "arrowleft", ["Alt"]],
@@ -343,6 +345,37 @@ describe("press modifier chords (#201)", () => {
       assert.equal(press?.key, key, input);
       assert.deepEqual(press?.modifiers, modifiers, input);
     }
+  });
+
+  it("rejects a misspelled modifier before ensuring the daemon or sending a press", async () => {
+    const requests: Request[] = [];
+    let ensured = 0;
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.join(" "));
+
+    try {
+      await assert.rejects(
+        pressCommand("Crtl+V", {
+          json: true,
+          tabId: "ab12",
+          ensure: async () => {
+            ensured += 1;
+          },
+          send: async (request) => {
+            requests.push(request);
+            return { result: {} };
+          },
+        }),
+        /无法识别的修饰键："Crtl"（是否想写 Control？）.*支持 Control\/Ctrl/,
+      );
+    } finally {
+      console.log = originalLog;
+    }
+
+    assert.equal(ensured, 0, "an invalid chord must not start or connect the daemon");
+    assert.deepEqual(requests, [], "no press request may be sent for a typo");
+    assert.deepEqual(logs, [], "the command must not print a successful key press");
   });
 
   it("accepts a modifier-only chord such as Control+Shift", async () => {

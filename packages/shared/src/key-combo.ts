@@ -237,3 +237,15 @@ export function parseKeyCombo(
 function mainIsV(key: string): boolean {
   return key.trim().toUpperCase() === "V";
 }
+
+/**
+ * Format the user-facing error for tokens that look like misspelled modifiers.
+ * The CLI rejects these before sending a request; the daemon keeps the same
+ * message for Hub callers that send a raw chord in `key`.
+ */
+export function formatModifierTypoError(typos: readonly ModifierTypo[]): string {
+  const details = typos
+    .map((t) => `"${t.token}"（是否想写 ${t.suggestion}？）`)
+    .join("、");
+  return `无法识别的修饰键：${details}。支持 Control/Ctrl、Meta/Cmd/Command、Alt/Option、Shift（大小写不敏感）。`;
+}

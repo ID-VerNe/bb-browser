@@ -3,8 +3,13 @@
  * 用法：bb-browser press <key>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { parseKeyCombo } from "@bb-browser/shared";
+import {
+  formatModifierTypoError,
+  parseKeyCombo,
+  type ModifierTypo,
+  type Request,
+  type Response,
+} from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
@@ -39,9 +44,17 @@ const MAX_TIMER_MS = MAX_TIMEOUT_MS;
  * parser accepts aliases (`Ctrl`, `Cmd`/`Command`, `Option`) and is
  * case-insensitive (#201); the daemon maps the canonical names to CDP bits.
  */
-function parseKey(keyString: string): { key: string; modifiers: string[] } {
+function parseKey(keyString: string): {
+  key: string;
+  modifiers: string[];
+  modifierTypos: ModifierTypo[];
+} {
   const combo = parseKeyCombo(keyString);
-  return { key: combo.key, modifiers: combo.modifiers };
+  return {
+    key: combo.key,
+    modifiers: combo.modifiers,
+    modifierTypos: combo.modifierTypos,
+  };
 }
 
 export async function pressCommand(
@@ -50,7 +63,15 @@ export async function pressCommand(
 ): Promise<void> {
   if (!keyString) throw new Error("缺少 key 参数");
 
-  const { key, modifiers } = parseKey(keyString);
+  const { key, modifiers, modifierTypos } = parseKey(keyString);
+
+  // The daemon also guards raw chords, but the CLI splits the chord into
+  // key/modifiers before sending. Reject typos locally so a misspelled modifier
+  // cannot be lost and become a literal main-key press (#207).
+  if (modifierTypos.length > 0) {
+    throw new Error(formatModifierTypoError(modifierTypos));
+  }
+
   // A modifier-only chord (e.g. "Control+Shift") has no main key but is valid;
   // only a completely empty parse is rejected.
   if (!key && modifiers.length === 0) throw new Error("无效的按键格式");

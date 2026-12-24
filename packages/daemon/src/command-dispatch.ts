@@ -14,6 +14,7 @@ import {
   MAX_TIMEOUT_MS,
   MODIFIER_BITS,
   formatEvalTimeoutMessage,
+  formatModifierTypoError,
   parseKeyCombo,
   type ModifierName,
   type Request,
@@ -2479,14 +2480,7 @@ export async function dispatchRequest(
       // literal main key and silently type a character; abort with a suggestion
       // instead of dispatching (#201 review).
       if (combo.modifierTypos.length > 0) {
-        const details = combo.modifierTypos
-          .map((t) => `"${t.token}"（是否想写 ${t.suggestion}？）`)
-          .join("、");
-        return fail(
-          new Error(
-            `无法识别的修饰键：${details}。支持 Control/Ctrl、Meta/Cmd/Command、Alt/Option、Shift（大小写不敏感）。`,
-          ),
-        );
+        return fail(new Error(formatModifierTypoError(combo.modifierTypos)));
       }
 
       // A pure modifier chord ("Control+Shift") has an empty main key but is
