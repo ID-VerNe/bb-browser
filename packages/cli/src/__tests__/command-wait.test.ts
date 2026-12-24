@@ -1,0 +1,332 @@
+/**
+ * CLI readiness waits for snap/open/click (#201 item 3).
+ *
+ * These waits are orchestrated over the existing eval/network commands and run
+ * after navigation-triggering commands have returned. They must not change the
+ * command's own request shape or retry the original click/open action.
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type { Request, Response, ResponseData } from "@bb-browser/shared";
+import { snapshotCommand } from "../commands/snapshot.js";
+import { openCommand } from "../commands/open.js";
+import { clickCommand } from "../commands/click.js";
+import { parseArgs } from "../parse-args.js";
+
+const noEnsure = async () => {};
+
+function snapshotResponse(): Response {
+  return {
+    result: {
+      title: "Add Actions secret",
+      url: "https://github.com/example/repo/settings/secrets/actions/new",
+      snapshotData: { snapshot: "button [ref=0]", refs: { "0": { role: "button" } } },
+    },
+  };
+}
+
+function openResponse(tab = "ab12"): Response {
+  return {
+    result: {
+      tab,
+      tabId: `target-${tab}`,
+      url: "https://github.com/example/repo/settings/secrets/actions/new",
+      title: "Add Actions secret",
+    },
+  };
+}
+
+function clickResponse(tab = "ab12"): Response {
+  return {
+    result: { tab, role: "button", name: "New repository secret" } as ResponseData,
+  };
+}
+
+function evalTrue(): Response {
+  return { result: { result: true } };
+}
+
+describe("snap readiness waits", () => {
+  it("polls until the predicate is true before sending snap", async () => {
+    const requests: Request[] = [];
+    let evalIndex = 0;
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "eval") {
+        return evalIndex++ === 0
+          ? { result: { result: false } }
+          : evalTrue();
+      }
+      return snapshotResponse();
+    };
+
+    await snapshotCommand({
+      tabId: "ab12",
+      waitFor: "document.querySelectorAll('input').length > 0",
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.deepEqual(requests.map(request => request.method), ["eval", "eval", "snap"]);
+    assert.equal(requests[0].tabId, "ab12");
+    assert.equal(requests.at(-1)?.method, "snap");
+  });
+
+  it("waits for network idle before snap", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "network") {
+        return { result: { pendingRequests: 0, networkRequests: [], tab: "ab12", cursor: 0 } };
+      }
+      return snapshotResponse();
+    };
+
+    await snapshotCommand({
+      tabId: "ab12",
+      waitNetworkIdle: true,
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.equal(requests[0].method, "network");
+    assert.equal(requests.at(-1)?.method, "snap");
+  });
+
+  it("does not send snap when the predicate times out", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "eval") return { result: { result: false } };
+      return snapshotResponse();
+    };
+
+    await assert.rejects(
+      snapshotCommand({
+        tabId: "ab12",
+        waitFor: "document.querySelectorAll('input').length > 0",
+        timeoutMs: 20,
+        ensure: noEnsure,
+        send,
+      }),
+      /Timed out after 20ms waiting for:/,
+    );
+    assert.equal(requests.some(request => request.method === "snap"), false);
+  });
+
+  it("retries a destroyed execution context during navigation", async () => {
+    const requests: Request[] = [];
+    let evalIndex = 0;
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method !== "eval") return snapshotResponse();
+      evalIndex += 1;
+      if (evalIndex === 1) {
+        return { error: { message: "Execution context was destroyed" } };
+      }
+      return evalTrue();
+    };
+
+    await snapshotCommand({
+      tabId: "ab12",
+      waitFor: "document.querySelectorAll('input').length > 0",
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.equal(requests.filter(request => request.method === "eval").length, 2);
+    assert.equal(requests.at(-1)?.method, "snap");
+  });
+
+  it("does not retry a real predicate expression error", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "eval") {
+        return { error: { message: "ReferenceError: missing is not defined" } };
+      }
+      return snapshotResponse();
+    };
+
+    await assert.rejects(
+      snapshotCommand({
+        tabId: "ab12",
+        waitFor: "missing.value",
+        timeoutMs: 1000,
+        ensure: noEnsure,
+        send,
+      }),
+      /--wait-for failed: ReferenceError/,
+    );
+    assert.equal(requests.some(request => request.method === "snap"), false);
+  });
+
+  it("validates timeout before ensuring the daemon", async () => {
+    let ensured = 0;
+    const ensure = async () => { ensured += 1; };
+    const send = async (): Promise<Response> => snapshotResponse();
+
+    await assert.rejects(
+      snapshotCommand({ tabId: "ab12", timeoutMs: 0, waitFor: "true", ensure, send }),
+      /--timeout must be a positive number/,
+    );
+    assert.equal(ensured, 0);
+  });
+});
+
+describe("open readiness waits", () => {
+  it("uses the returned short tab ID for a new tab", async () => {
+    const requests: Request[] = [];
+    let evalIndex = 0;
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "open") return openResponse("newtab");
+      if (request.method === "eval") {
+        return evalIndex++ === 0 ? { result: { result: false } } : evalTrue();
+      }
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await openCommand("https://github.com/example/repo/settings/secrets/actions/new", {
+      waitFor: "document.querySelectorAll('input').length > 0",
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.equal(requests[0].method, "open");
+    assert.equal(requests[1].method, "eval");
+    assert.equal(requests[1].tabId, "newtab");
+  });
+
+  it("waits for network idle after opening", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "open") return openResponse();
+      if (request.method === "network") {
+        return { result: { pendingRequests: 0, networkRequests: [], tab: "ab12", cursor: 0 } };
+      }
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await openCommand("https://example.com", {
+      waitNetworkIdle: true,
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.equal(requests[0].method, "open");
+    assert.ok(requests.length > 1, "network idle should poll more than once");
+    assert.ok(
+      requests.slice(1).every(request => request.method === "network"),
+      "all post-open requests should be network polls",
+    );
+  });
+});
+
+describe("click readiness waits", () => {
+  it("waits after a successful click without sending another click", async () => {
+    const requests: Request[] = [];
+    let evalIndex = 0;
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "click") return clickResponse();
+      if (request.method === "eval") {
+        return evalIndex++ === 0 ? { result: { result: false } } : evalTrue();
+      }
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await clickCommand("3", {
+      tabId: "ab12",
+      waitFor: "document.querySelectorAll('input').length > 0",
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.deepEqual(requests.map(request => request.method), ["click", "eval", "eval"]);
+    assert.equal(requests.filter(request => request.method === "click").length, 1);
+  });
+
+  it("does not repeat the click when the wait times out", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "click") return clickResponse();
+      if (request.method === "eval") return { result: { result: false } };
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await assert.rejects(
+      clickCommand("3", {
+        tabId: "ab12",
+        waitFor: "document.querySelectorAll('input').length > 0",
+        timeoutMs: 20,
+        ensure: noEnsure,
+        send,
+      }),
+      /Timed out after 20ms waiting for:/,
+    );
+    assert.equal(requests.filter(request => request.method === "click").length, 1);
+  });
+
+  it("retries context destruction after a navigation click", async () => {
+    const requests: Request[] = [];
+    let evalIndex = 0;
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "click") return clickResponse();
+      if (request.method === "eval") {
+        evalIndex += 1;
+        if (evalIndex === 1) {
+          return { error: { message: "Cannot find context with specified id" } };
+        }
+        return evalTrue();
+      }
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await clickCommand("3", {
+      tabId: "ab12",
+      waitFor: "document.querySelectorAll('input').length > 0",
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.equal(requests.filter(request => request.method === "click").length, 1);
+    assert.equal(requests.filter(request => request.method === "eval").length, 2);
+  });
+});
+
+describe("CLI parsing for new wait flags", () => {
+  for (const command of ["open", "snap", "click"]) {
+    it(`parses wait options for ${command}`, () => {
+      const parsed = parseArgs([
+        "node",
+        "bb-browser",
+        command,
+        ...(command === "open" ? ["https://example.com"] : ["3"]),
+        "--wait-for",
+        "true",
+        "--wait-network-idle",
+        "--timeout",
+        "2500",
+        "--tab",
+        "ab12",
+      ]);
+
+      assert.equal(parsed.flags.waitFor, "true");
+      assert.equal(parsed.flags.waitNetworkIdle, true);
+      assert.equal(parsed.flags.timeoutRaw, "2500");
+      assert.equal(parsed.flags.tab, "ab12");
+    });
+  }
+});

@@ -94,9 +94,9 @@ HTTP 层状态码：非法 JSON / 非对象 / 非法 `timeoutMs` 返回 400，`P
 
 | 组 | 命令 |
 |----|------|
-| 导航 | `open <url> [--tab <id>]`, `goto <url> --tab`, `back --tab`, `forward --tab`, `reload --tab`, `close --tab` |
-| 观察 | `snap [-i] [-c] [-d <n>] [-s <sel>] --tab`（别名 `snapshot`）, `screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>] --tab`, `download <url\|ref> <path> --tab`, `get text\|url\|title\|value\|html [ref] --tab`, `eval "<js>" [--tab <id> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
-| 交互 | `click/hover/fill/type/press/scroll/check/uncheck/select/upload --tab`；`press --wait-for <js> --timeout <ms>` / `screenshot --wait-for/--wait-network-idle`；`upload <ref\|selector> <files...> [-s <selector>] [--nth <index>] --tab`；`check/uncheck` 会回读状态并在失败时报错（响应含 `checked`） |
+| 导航 | `open <url> [--tab <id>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `goto <url> --tab`, `back --tab`, `forward --tab`, `reload --tab`, `close --tab` |
+| 观察 | `snap [-i] [-c] [-d <n>] [-s <sel>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>] --tab`（别名 `snapshot`）, `screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>] --tab`, `download <url\|ref> <path> --tab`, `get text\|url\|title\|value\|html [ref] --tab`, `eval "<js>" [--tab <id> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
+| 交互 | `click/hover/fill/type/press/scroll/check/uncheck/select/upload --tab`；`open/click/snap/screenshot` 支持 `--wait-for`/`--wait-network-idle`/`--timeout`，`press` 支持 `--wait-for`/`--timeout`；`upload <ref\|selector> <files...> [-s <selector>] [--nth <index>] --tab`；`check/uncheck` 会回读状态并在失败时报错（响应含 `checked`） |
 | Frame / 对话框 | `frame <selector> --tab`, `frame main --tab`, `dialog accept\|dismiss ["text"] --tab` |
 | Tab | `tab list`, `tab new [url]`, `tab select <ref>`（`close --tab <id>`） |
 | Site | `site list`, `site search <query>`, `site info <name>`, `site recommend [--days <n>]`, `site update`, `site run <name> [args]`, `site <name> [args]` |

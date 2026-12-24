@@ -6,13 +6,46 @@
  * `network`) — no extra protocol methods are needed.
  */
 
-import type { NetworkRequestInfo, Request, Response } from "@bb-browser/shared";
+import { MAX_TIMEOUT_MS, type NetworkRequestInfo, type Request, type Response } from "@bb-browser/shared";
 
 const POLL_INTERVAL_MS = 100;
 const NETWORK_IDLE_MS = 500;
 const MAX_LISTED_REQUESTS = 500;
+export const DEFAULT_WAIT_TIMEOUT_MS = 5000;
 
 export type CommandSender = (request: Request) => Promise<Response>;
+
+/**
+ * CDP evaluates against the execution context that existed when the command
+ * started. A full-document navigation can destroy that context while a poll is
+ * in flight; these errors are transient and should be retried until the caller's
+ * deadline, unlike a real exception in the user's predicate.
+ */
+const TRANSIENT_NAVIGATION_ERROR_PATTERNS = [
+  /execution context was destroyed/i,
+  /cannot find context with specified id/i,
+  /execution context is destroyed/i,
+];
+
+export function isTransientNavigationError(message: unknown): boolean {
+  return typeof message === "string" &&
+    TRANSIENT_NAVIGATION_ERROR_PATTERNS.some(pattern => pattern.test(message));
+}
+
+/** Validate and resolve the shared `--timeout` budget for wait flags. */
+export function resolveWaitTimeout(timeoutMs?: number): number {
+  const resolved = timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
+  if (!Number.isFinite(resolved) || resolved <= 0) {
+    throw new Error(`--timeout must be a positive number of milliseconds, got ${timeoutMs}`);
+  }
+  if (resolved > MAX_TIMEOUT_MS) {
+    throw new Error(
+      `--timeout must be at most ${MAX_TIMEOUT_MS}ms (~24.8 days), got ${resolved}; ` +
+      "larger delays overflow setTimeout and fire immediately",
+    );
+  }
+  return resolved;
+}
 
 /**
  * Poll a page predicate through the existing `eval` command.
@@ -22,12 +55,18 @@ export type CommandSender = (request: Request) => Promise<Response>;
  * combobox. No protocol change is needed: `eval` already runs with
  * awaitPromise enabled on the daemon side, so the expression may be async.
  */
+export interface PredicateWaitOptions {
+  /** Retry CDP context-destroyed errors caused by an in-flight navigation. */
+  retryTransientErrors?: boolean;
+}
+
 export async function waitForPredicate(
   expression: string,
   timeoutMs: number,
   tabId: string | number | undefined,
   send: CommandSender,
   deadline: number = Date.now() + timeoutMs,
+  options: PredicateWaitOptions = {},
 ): Promise<void> {
   // Wrap in an async IIFE so a promise expression is awaited rather than
   // coerced to a truthy Promise object.
@@ -53,7 +92,17 @@ export async function waitForPredicate(
       }),
     ]).finally(() => clearTimeout(timer));
 
-    if (response.error) throw new Error(`--wait-for failed: ${response.error.message}`);
+    if (response.error) {
+      const message = response.error.message;
+      if (options.retryTransientErrors && isTransientNavigationError(message)) {
+        if (Date.now() >= deadline) throw timeoutError();
+        await new Promise(resolve =>
+          setTimeout(resolve, Math.min(POLL_INTERVAL_MS, Math.max(0, deadline - Date.now()))),
+        );
+        continue;
+      }
+      throw new Error(`--wait-for failed: ${message}`);
+    }
     if (response.result?.result === true) {
       // The predicate may have resolved at the very edge of the budget; do not
       // continue after the caller's wall-clock allowance has expired.
@@ -74,6 +123,20 @@ export interface NetworkIdleWaitOptions {
   /** How long the in-flight count must stay at zero (default 500ms). */
   idleMs?: number;
   pollMs?: number;
+  /** Retry transient context/navigation errors until the deadline. */
+  retryTransientErrors?: boolean;
+}
+
+export interface CommandReadinessOptions {
+  tabId?: string | number;
+  timeoutMs: number;
+  send: CommandSender;
+  waitFor?: string;
+  waitNetworkIdle?: boolean;
+  /** Shared wall-clock deadline when another wait already consumed budget. */
+  deadline?: number;
+  /** Retry context-destroyed errors after click/open-triggered navigation. */
+  retryTransientErrors?: boolean;
 }
 
 /**
@@ -112,7 +175,7 @@ export function countInFlightRequests(requests: readonly NetworkRequestInfo[]): 
  * request entry; older daemons fall back to fetching the full list once.
  */
 export async function waitForNetworkIdle(options: NetworkIdleWaitOptions): Promise<void> {
-  const { tabId, timeoutMs, send } = options;
+  const { tabId, timeoutMs, send, retryTransientErrors = false } = options;
   const deadline = options.deadline ?? Date.now() + timeoutMs;
   const idleMs = options.idleMs ?? NETWORK_IDLE_MS;
   const pollMs = options.pollMs ?? POLL_INTERVAL_MS;
@@ -140,7 +203,17 @@ export async function waitForNetworkIdle(options: NetworkIdleWaitOptions): Promi
       }),
     ]).finally(() => clearTimeout(timer));
 
-    if (response.error) throw new Error(`--wait-network-idle failed: ${response.error.message}`);
+    if (response.error) {
+      const message = response.error.message;
+      if (retryTransientErrors && isTransientNavigationError(message)) {
+        if (Date.now() >= deadline) throw timeoutError();
+        await new Promise(resolve =>
+          setTimeout(resolve, Math.min(pollMs, Math.max(0, deadline - Date.now()))),
+        );
+        continue;
+      }
+      throw new Error(`--wait-network-idle failed: ${message}`);
+    }
 
     const result = response.result;
     let pending: number;
@@ -166,5 +239,38 @@ export async function waitForNetworkIdle(options: NetworkIdleWaitOptions): Promi
     }
     if (Date.now() >= deadline) throw timeoutError();
     await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
+  }
+}
+
+/**
+ * Run the shared CLI readiness sequence: predicate first, then network idle.
+ * Both waits share one deadline so a long predicate does not grant a second
+ * full timeout to network-idle polling.
+ */
+export async function waitForCommandReadiness(
+  options: CommandReadinessOptions,
+): Promise<void> {
+  const deadline = options.deadline ?? Date.now() + options.timeoutMs;
+  const retryTransientErrors = options.retryTransientErrors === true;
+
+  if (options.waitFor) {
+    await waitForPredicate(
+      options.waitFor,
+      options.timeoutMs,
+      options.tabId,
+      options.send,
+      deadline,
+      { retryTransientErrors },
+    );
+  }
+
+  if (options.waitNetworkIdle) {
+    await waitForNetworkIdle({
+      tabId: options.tabId,
+      timeoutMs: options.timeoutMs,
+      send: options.send,
+      deadline,
+      retryTransientErrors,
+    });
   }
 }

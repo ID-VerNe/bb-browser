@@ -145,6 +145,7 @@ bb-browser snap -c --tab <id>           # 紧凑输出（省略 <tag> 标签后�
 bb-browser snap -d 3 --tab <id>         # 限制树深度为 3 层
 bb-browser snap -s ".main" --tab <id>   # 限定 CSS 选择器范围
 bb-browser snap --json --tab <id>       # JSON 格式输出
+bb-browser snap -i --tab <id> --wait-for "document.querySelectorAll('input').length > 0" --wait-network-idle --timeout 10000
 # 选项可组合：bb-browser snap -i -c -d 5 --tab <id>
 ```
 
@@ -152,6 +153,7 @@ bb-browser snap --json --tab <id>       # JSON 格式输出
 
 ```bash
 bb-browser click @5 --tab <id>             # 点击
+bb-browser click @5 --tab <id> --wait-for "document.querySelector('#new-secret')" --wait-network-idle --timeout 10000  # 点击后等导航/渲染
 bb-browser hover @5 --tab <id>             # 悬停
 bb-browser fill @3 "text" --tab <id>       # 清空并填写
 bb-browser type @3 "text" --tab <id>       # 追加输入（不清空）
@@ -269,7 +271,7 @@ bb-browser screenshot full.png --full --tab <id>   # 整页截图（包含视口
 bb-browser screenshot ready.png --wait-for "document.querySelector('#app')?.textContent === 'ready'" --wait-network-idle --timeout 10000 --tab <id>  # 等内容/网络就绪再截
 ```
 
-`--wait-for <js>`、`--wait-network-idle`（连续 500ms 无在途请求）和 `--timeout <ms>`（默认 5000）也适用于 `press`（`--wait-for`/`--timeout`）。`bb-browser <command> --help` 可查看单命令选项；沙箱会清理后台进程时用 `bb-browser daemon --foreground`（或 `daemon run`）前台托管 daemon。
+`--wait-for <js>`、`--wait-network-idle`（连续 500ms 无在途请求）和 `--timeout <ms>`（默认 5000）适用于 `screenshot`、`snap`、`open`、`click`；`press` 支持 `--wait-for`/`--timeout`。`bb-browser <command> --help` 可查看单命令选项；沙箱会清理后台进程时用 `bb-browser daemon --foreground`（或 `daemon run`）前台托管 daemon。
 
 ### 下载图片
 
@@ -282,7 +284,23 @@ bb-browser download @3 ./hero.png --tab <id>                             # 按�
 
 ### 等待页面加载
 
-CLI **没有独立 `wait` 命令**。`press` / `screenshot` 支持 `--wait-for <js>` 轮询页面条件、`screenshot` 额外支持 `--wait-network-idle`；其他场景用 shell `sleep` 加 `snap` 轮询：
+CLI **没有独立 `wait` 命令**。`snap`、`open`、`click`、`screenshot` 支持 `--wait-for <js>` 轮询页面条件和 `--wait-network-idle`（连续 500ms 无在途请求），`press` 支持 `--wait-for`/`--timeout`；等待超时会失败且不会继续执行快照、点击后的观察或截图。导航触发的执行上下文销毁错误会在超时前自动重试。
+
+GitHub 等前端 hydration 页面点击导航后标题已变、但输入框尚未渲染时，优先在 `snap` 前等待目标元素：
+
+```bash
+bb-browser click '@new-secret' --tab <id> \
+  --wait-for "document.querySelectorAll('input').length > 0" \
+  --wait-network-idle --timeout 10000
+bb-browser snap -i --tab <id>
+
+# 也可以让 snap 自己等待，避免在两个命令之间手工 sleep
+bb-browser snap -i --tab <id> \
+  --wait-for "document.querySelectorAll('input').length > 0" \
+  --wait-network-idle --timeout 10000
+```
+
+其他场景仍可用 shell `sleep` 加 `snap` 轮询：
 
 ```bash
 sleep 2 && bb-browser snap -i --tab <id>      # 等 2 秒再看结构

@@ -223,6 +223,8 @@ bb-browser trace stop                    # 停止录制（数据保留）
 bb-browser status                        # 受管浏览器 / daemon 状态
 bb-browser screenshot page.png --tab 8c08      # 截图
 bb-browser screenshot full.png --full --wait-for "document.querySelector('#app')" --wait-network-idle --timeout 10000 --tab 8c08  # 等待内容/网络就绪后整页截图
+bb-browser click '@new-secret' --tab 8c08 --wait-for "document.querySelectorAll('input').length > 0" --wait-network-idle --timeout 10000
+bb-browser snap -i --tab 8c08 --wait-for "document.querySelectorAll('input').length > 0" --wait-network-idle --timeout 10000  # 等 hydration 完成再快照
 bb-browser download https://example.com/a.png ./a.png --tab 8c08  # 按 URL 下载图片
 bb-browser download '@3' ./hero.png --tab 8c08   # 按快照 ref 下载图片
 ```
@@ -235,9 +237,9 @@ bb-browser download '@3' ./hero.png --tab 8c08   # 按快照 ref 下载图片
 
 | 分组 | 命令 |
 |------|------|
-| 导航 | `open <url> [--tab <tabId>]`、`goto <url> --tab <tabId>`、`back`、`forward`、`reload`、`close` |
-| 观察 | `snap [-i] [-c] [-d <n>] [-s <selector>]`（别名 `snapshot`）、`screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`download <url\|ref> <path>`、`get text\|url\|title\|value\|html [ref]`、`eval "<js>" [--tab <tabId> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
-| 交互 | `click <ref>`、`hover <ref>`、`fill <ref> <text>`、`type <ref> <text>`、`check <ref>`、`uncheck <ref>`、`select <ref> <value>`、`upload <ref\|selector> <files...> [-s <selector>] [--nth <index>]`、`press <key> [--wait-for <js>] [--timeout <ms>]`、`scroll <up\|down\|left\|right> [px]` |
+| 导航 | `open <url> [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`goto <url> --tab <tabId>`、`back`、`forward`、`reload`、`close` |
+| 观察 | `snap [-i] [-c] [-d <n>] [-s <selector>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`（别名 `snapshot`）、`screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`download <url\|ref> <path>`、`get text\|url\|title\|value\|html [ref]`、`eval "<js>" [--tab <tabId> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
+| 交互 | `click <ref> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`hover <ref>`、`fill <ref> <text>`、`type <ref> <text>`、`check <ref>`、`uncheck <ref>`、`select <ref> <value>`、`upload <ref\|selector> <files...> [-s <selector>] [--nth <index>]`、`press <key> [--wait-for <js>] [--timeout <ms>]`、`scroll <up\|down\|left\|right> [px]` |
 | Frame / 对话框 | `frame <selector>`、`frame main`、`dialog accept\|dismiss ["text"]` |
 | Tab | `tab [list]`、`tab new [url]`、`tab select <ref>` |
 | Site | `site list`、`site search <query>`、`site info <name>`、`site recommend [--days <n>]`、`site update`、`site run <name> [args...]`、`site <name> [args...]` |

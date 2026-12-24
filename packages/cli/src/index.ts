@@ -95,10 +95,10 @@ bb-browser - AI Agent 浏览器自动化工具
   star                         ⭐ Star bb-browser on GitHub
 
 浏览器操作：
-  open <url> [--tab]           打开 URL（新 tab 或指定 tab）
+  open <url> [--tab]           打开 URL（新 tab 或指定 tab；支持等待选项）
   goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文）
-  snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot)
-  click <ref>                  点击元素 (--tab required)
+  snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot；支持等待选项)
+  click <ref>                  点击元素 (--tab required；支持导航后等待选项)
   hover <ref>                  悬停元素 (--tab required)
   fill <ref> <text>            填充输入框 (--tab required)
   type <ref> <text>            逐字符输入 (--tab required)
@@ -170,10 +170,10 @@ Frame / 对话框：
   --exclude-static     排除静态资源（trace events/network requests）
   --limit <n>          限制返回条数
   --request-id <id>    请求 ID（trace body）
-  --wait-for <js>      press/screenshot 前轮询布尔表达式（异步内容就绪等）
+  --wait-for <js>      press/screenshot/snap/open/click 轮询布尔表达式（异步内容就绪等）
   --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
   --full               screenshot 截取整页
-  --wait-network-idle  screenshot 前等待网络空闲（连续 500ms 无在途请求）
+  --wait-network-idle  screenshot/snap/open/click 等待网络空闲（连续 500ms 无在途请求）
   --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
   --version, -v        显示版本号
   --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
@@ -288,7 +288,16 @@ async function main(): Promise<void> {
           );
         }
         const tab = parsed.flags.tab;
-        await openCommand(url, { json: parsed.flags.json, tab });
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await openCommand(url, {
+          json: parsed.flags.json,
+          tab,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
+        });
         break;
       }
 
@@ -302,6 +311,9 @@ async function main(): Promise<void> {
       }
 
       case "snap": {
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
         await snapshotCommand({
           json: parsed.flags.json,
           interactive: parsed.flags.interactive,
@@ -309,6 +321,9 @@ async function main(): Promise<void> {
           maxDepth: parsed.flags.depth,
           selector: parsed.flags.selector,
           tabId: globalTabId,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
         });
         break;
       }
@@ -321,7 +336,16 @@ async function main(): Promise<void> {
             "用法：bb-browser click <ref> --tab <tabId>",
           );
         }
-        await clickCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await clickCommand(ref, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
+        });
         break;
       }
 

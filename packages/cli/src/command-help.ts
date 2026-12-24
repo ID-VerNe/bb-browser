@@ -22,13 +22,21 @@ const COMMON_OPTIONS: HelpLine[] = [
 ];
 
 const TAB_OPTION: HelpLine = ["--tab <tabId>", "标签页短 ID（open 输出，必需）"];
+const WAIT_FOR_OPTION: HelpLine = ["--wait-for <js>", "等待布尔 JS 表达式为真（导航/渲染完成）"];
+const WAIT_NETWORK_IDLE_OPTION: HelpLine = ["--wait-network-idle", "等待连续 500ms 无在途网络请求"];
+const WAIT_TIMEOUT_OPTION: HelpLine = ["--timeout <ms>", "等待总超时，默认 5000，最大 2147483647"];
 
 export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
   open: {
-    usage: ["bb-browser open <url> [--tab <tabId>]"],
+    usage: ["bb-browser open <url> [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
     summary: "打开 URL。省略 --tab 时新建标签页；输出 tab 短 ID 供后续命令使用。",
     args: [["url", "要打开的 URL（http/https/about:blank 等）"]],
-    options: [["--tab <tabId>", "在已有标签页中打开（不新建）"]],
+    options: [
+      ["--tab <tabId>", "在已有标签页中打开（不新建）"],
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
+    ],
   },
   goto: {
     usage: ["bb-browser goto <url> --tab <tabId>"],
@@ -44,14 +52,22 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       ["-c, --compact", "移除空结构节点"],
       ["-d, --depth <n>", "限制树深度"],
       ["-s, --selector <sel>", "限定 CSS 选择器范围"],
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
       TAB_OPTION,
     ],
   },
   click: {
-    usage: ["bb-browser click <ref> --tab <tabId>"],
-    summary: "点击快照 ref 对应的元素。",
+    usage: ["bb-browser click <ref> --tab <tabId> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
+    summary: "点击快照 ref 对应的元素；点击触发导航时可等待新文档渲染完成。",
     args: [["ref", "快照中的元素 ref（如 @3）"]],
-    options: [TAB_OPTION],
+    options: [
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
+      TAB_OPTION,
+    ],
   },
   hover: {
     usage: ["bb-browser hover <ref> --tab <tabId>"],
