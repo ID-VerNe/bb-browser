@@ -22,6 +22,64 @@ export class CliUsageError extends Error {
 }
 
 /**
+ * 命令执行失败时可附带的机器可读上下文（#208）。
+ *
+ * 典型场景：`open` 已经创建并导航了新标签页，但随后的 `--wait-for` 超时；
+ * 此时错误消息之外还需要把 tab 短 ID 交还给调用方，否则 tab 会成为无法
+ * `close` / 继续等待的孤儿。字段均为可选；空值不输出到 JSON。
+ */
+export interface CliErrorContext {
+  /** daemon 分配的短标签页 ID（如 `abcd`）。 */
+  tab?: string;
+  /** 完整 CDP target id，仅在与短 ID 不同且可用时附带。 */
+  tabId?: string;
+}
+
+/**
+ * 命令已开始执行（通常已产生副作用，如创建 tab）后抛出的失败。
+ *
+ * 与 `CliUsageError` 区分：它不是参数校验问题，因此不走用法提示渲染；
+ * `context` 会被顶层 catch 合并进 JSON 错误对象，并在文本模式追加 `tab:` 行。
+ * 原始错误通过 `cause` 保留（如 wait-for 的超时错误）。
+ */
+export class CliCommandError extends Error {
+  readonly context: CliErrorContext;
+
+  constructor(message: string, context: CliErrorContext = {}, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "CliCommandError";
+    this.context = context;
+  }
+}
+
+/**
+ * 从任意抛出值中提取 tab 上下文。
+ *
+ * 优先读取 `CliCommandError.context`；同时兼容命令代码直接在裸 Error 上
+ * 附加 `tab` / `tabId` 字段的写法，方便后续命令（click/snap 等）复用同一
+ * 渲染通道而不必强制改用包装类。
+ */
+export function extractCliErrorContext(error: unknown): CliErrorContext | undefined {
+  if (!error || typeof error !== "object") return undefined;
+
+  const record = error as {
+    context?: unknown;
+    tab?: unknown;
+    tabId?: unknown;
+  };
+  const source: Record<string, unknown> =
+    record.context && typeof record.context === "object"
+      ? (record.context as Record<string, unknown>)
+      : record;
+
+  const tab = typeof source.tab === "string" && source.tab.length > 0 ? source.tab : undefined;
+  const tabId =
+    typeof source.tabId === "string" && source.tabId.length > 0 ? source.tabId : undefined;
+
+  return tab || tabId ? { tab, tabId } : undefined;
+}
+
+/**
  * 从原始 argv 检测是否表达了 JSON 输出意图。
  *
  * 解析阶段（`--full=maybe` 这类布尔值非法）还拿不到 `ParsedArgs`，只能看
@@ -43,14 +101,55 @@ export function isJqSupportedCommand(command: string | null | undefined): boolea
   return command !== null && command !== undefined && JQ_SUPPORTED_COMMANDS.has(command);
 }
 
-/** JSON 错误载荷（沿用 main catch 块 `{ error: { message } }` 形状）。 */
-export function renderCliErrorJson(message: string): string {
-  return JSON.stringify({ error: { message } });
+/**
+ * JSON 错误载荷（沿用 main catch 块 `{ error: { message } }` 形状）。
+ *
+ * 有 `context` 且字段非空时，把 `tab` / `tabId` 合并进同一个 `error` 对象；
+ * 无 context（含 `undefined`）时输出与历史完全一致，便于既有调用方与快照测试。
+ */
+export function renderCliErrorJson(message: string, context?: CliErrorContext): string {
+  const error: Record<string, unknown> = { message };
+  if (context?.tab) error.tab = context.tab;
+  // tabId is the full target id; when it duplicates the short id there is no
+  // second identifier to expose.
+  if (context?.tabId && context.tabId !== context.tab) error.tabId = context.tabId;
+  return JSON.stringify({ error });
 }
 
 /** 文本错误行（保留无 `--json` 路径的原有 stderr 输出）。 */
 export function renderCliUsageText(error: CliUsageError): string[] {
   return error.usage ? [error.message, error.usage] : [error.message];
+}
+
+/**
+ * 通用命令失败的文本行：首行保持历史的 `错误：<message>`，仅在携带 tab
+ * 上下文时追加一行可直接复制的 `tab: <id>`（#208）。
+ */
+export function renderCliFailureLines(message: string, context?: CliErrorContext): string[] {
+  const lines = [`错误：${message}`];
+  if (context?.tab) lines.push(`tab: ${context.tab}`);
+  return lines;
+}
+
+/**
+ * 渲染顶层通用 catch 的命令失败并返回进程退出码（始终为 1）。
+ *
+ * `--json` 时错误写到 stdout（单行 JSON，含可选 tab 字段）；文本模式写到
+ * stderr。与 `reportCliUsageError` 一样不调用 `process.exit`，由调用方设置
+ * `process.exitCode`，避免打断后台更新 worker 的收尾。
+ */
+export function reportCommandFailure(error: unknown, json: boolean): number {
+  const message = error instanceof Error ? error.message : String(error);
+  const context = extractCliErrorContext(error);
+
+  if (json) {
+    console.log(renderCliErrorJson(message, context));
+  } else {
+    for (const line of renderCliFailureLines(message, context)) {
+      console.error(line);
+    }
+  }
+  return 1;
 }
 
 /**

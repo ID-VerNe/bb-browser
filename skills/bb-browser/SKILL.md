@@ -286,6 +286,8 @@ bb-browser download @3 ./hero.png --tab <id>                             # 按�
 
 CLI **没有独立 `wait` 命令**。`snap`、`open`、`click`、`screenshot` 支持 `--wait-for <js>` 轮询页面条件和 `--wait-network-idle`（连续 500ms 无在途请求），`press` 支持 `--wait-for`/`--timeout`；等待超时会失败且不会继续执行快照、点击后的观察或截图。导航触发的执行上下文销毁错误会在超时前自动重试。
 
+`open` 的等待发生在新标签页已创建之后：超时不会自动关闭该 tab，错误仍会带回它的 ID——`--json` 为 `error.tab`（完整 target id 不同时另有 `error.tabId`），文本模式在 `tab: <id>` 行给出。可用该 ID 继续等待/检查，或 `bb-browser close --tab <id>` 关闭。
+
 GitHub 等前端 hydration 页面点击导航后标题已变、但输入框尚未渲染时，优先在 `snap` 前等待目标元素：
 
 ```bash

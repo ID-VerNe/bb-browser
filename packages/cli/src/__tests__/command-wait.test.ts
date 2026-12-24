@@ -12,6 +12,7 @@ import type { Request, Response, ResponseData } from "@bb-browser/shared";
 import { snapshotCommand } from "../commands/snapshot.js";
 import { openCommand } from "../commands/open.js";
 import { clickCommand } from "../commands/click.js";
+import { CliCommandError } from "../cli-errors.js";
 import { parseArgs } from "../parse-args.js";
 
 const noEnsure = async () => {};
@@ -201,6 +202,62 @@ describe("open readiness waits", () => {
     assert.equal(requests[0].method, "open");
     assert.equal(requests[1].method, "eval");
     assert.equal(requests[1].tabId, "newtab");
+  });
+
+  it("attaches the created tab id to a predicate wait timeout (#208)", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "open") return openResponse("abcd");
+      if (request.method === "eval") return { result: { result: false } };
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await assert.rejects(
+      openCommand("https://example.com", {
+        waitFor: "false",
+        timeoutMs: 20,
+        ensure: noEnsure,
+        send,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof CliCommandError, "wait timeout should carry tab context");
+        assert.match(error.message, /Timed out after 20ms waiting for: false/);
+        assert.equal(error.context.tab, "abcd");
+        assert.equal(error.context.tabId, "target-abcd");
+        assert.ok(error.cause, "original wait error should be preserved as cause");
+        return true;
+      },
+    );
+
+    // The open request itself was sent exactly once and the tab was created.
+    assert.equal(requests.filter(request => request.method === "open").length, 1);
+  });
+
+  it("attaches the tab id when network-idle wait times out (#208)", async () => {
+    const send = async (request: Request): Promise<Response> => {
+      if (request.method === "open") return openResponse("abcd");
+      if (request.method === "network") {
+        // Pending requests never drain, so the idle deadline expires.
+        return {
+          result: { pendingRequests: 2, networkRequests: [], tab: "abcd", cursor: 0 },
+        };
+      }
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await assert.rejects(
+      openCommand("https://example.com", {
+        waitNetworkIdle: true,
+        timeoutMs: 20,
+        ensure: noEnsure,
+        send,
+      }),
+      (error: unknown) =>
+        error instanceof CliCommandError &&
+        error.message.includes("waiting for network idle") &&
+        error.context.tab === "abcd",
+    );
   });
 
   it("waits for network idle after opening", async () => {

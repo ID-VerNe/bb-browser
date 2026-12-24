@@ -9,11 +9,15 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  CliCommandError,
   CliUsageError,
   argvWantsJson,
+  extractCliErrorContext,
   isJqSupportedCommand,
   renderCliErrorJson,
+  renderCliFailureLines,
   renderCliUsageText,
+  reportCommandFailure,
 } from "../cli-errors.js";
 import { parseArgs } from "../parse-args.js";
 
@@ -144,5 +148,120 @@ describe("CLI end-to-end validation output (built artifact only)", () => {
     assert.notEqual(result.status, 0);
     const payload = JSON.parse(result.stdout.trim());
     assert.ok(payload.error?.message || payload.error, "site JSON error payload");
+  });
+});
+
+describe("command failure tab context (#208)", () => {
+  const timeoutMessage = "Timed out after 20ms waiting for: false";
+
+  it("keeps the historical JSON shape when no tab context is attached", () => {
+    const payload = JSON.parse(renderCliErrorJson(timeoutMessage));
+    assert.deepEqual(payload, { error: { message: timeoutMessage } });
+  });
+
+  it("merges tab and tabId into the JSON error object", () => {
+    const error = new CliCommandError(timeoutMessage, {
+      tab: "abcd",
+      tabId: "target-abcd",
+    });
+    const context = extractCliErrorContext(error);
+    assert.ok(context);
+    const payload = JSON.parse(renderCliErrorJson(error.message, context));
+    assert.deepEqual(payload, {
+      error: { message: timeoutMessage, tab: "abcd", tabId: "target-abcd" },
+    });
+  });
+
+  it("omits empty/duplicate context fields", () => {
+    assert.deepEqual(
+      JSON.parse(renderCliErrorJson("m", { tab: "abcd", tabId: "abcd" })),
+      { error: { message: "m", tab: "abcd" } },
+    );
+    assert.deepEqual(
+      JSON.parse(renderCliErrorJson("m", { tab: "", tabId: "" })),
+      { error: { message: "m" } },
+    );
+  });
+
+  it("extracts context from CliCommandError and plain attached properties", () => {
+    const fromClass = extractCliErrorContext(
+      new CliCommandError("m", { tab: "a", tabId: "t" }),
+    );
+    assert.equal(fromClass?.tab, "a");
+    assert.equal(fromClass?.tabId, "t");
+
+    const plain = Object.assign(new Error("m"), { tab: "a", tabId: "t" });
+    const fromPlain = extractCliErrorContext(plain);
+    assert.equal(fromPlain?.tab, "a");
+    assert.equal(fromPlain?.tabId, "t");
+
+    assert.equal(extractCliErrorContext(new Error("m")), undefined);
+    assert.equal(extractCliErrorContext(null), undefined);
+  });
+
+  it("renders the text error line plus a copyable tab line", () => {
+    assert.deepEqual(renderCliFailureLines("boom"), ["错误：boom"]);
+    assert.deepEqual(renderCliFailureLines("boom", { tab: "abcd" }), [
+      "错误：boom",
+      "tab: abcd",
+    ]);
+  });
+
+  it("reportCommandFailure emits JSON to stdout and returns exit code 1", () => {
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+    try {
+      const code = reportCommandFailure(
+        new CliCommandError(timeoutMessage, { tab: "abcd", tabId: "target-abcd" }),
+        true,
+      );
+      assert.equal(code, 1);
+      assert.equal(errors.length, 0, "JSON errors must stay on stdout");
+      assert.equal(logs.length, 1);
+      assert.deepEqual(JSON.parse(logs[0]), {
+        error: { message: timeoutMessage, tab: "abcd", tabId: "target-abcd" },
+      });
+    } finally {
+      console.log = originalLog;
+      console.error = originalError;
+    }
+  });
+
+  it("reportCommandFailure emits tab text to stderr without JSON", () => {
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+    try {
+      const code = reportCommandFailure(
+        new CliCommandError(timeoutMessage, { tab: "abcd" }),
+        false,
+      );
+      assert.equal(code, 1);
+      assert.equal(logs.length, 0, "text errors must stay on stderr");
+      assert.deepEqual(errors, [`错误：${timeoutMessage}`, "tab: abcd"]);
+    } finally {
+      console.log = originalLog;
+      console.error = originalError;
+    }
+  });
+
+  it("reportCommandFailure preserves plain-error text output", () => {
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+    try {
+      const code = reportCommandFailure(new Error("boom"), false);
+      assert.equal(code, 1);
+      assert.deepEqual(errors, ["错误：boom"]);
+    } finally {
+      console.error = originalError;
+    }
   });
 });

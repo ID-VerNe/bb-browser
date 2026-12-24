@@ -56,6 +56,7 @@ import {
   isJqSupportedCommand,
   renderCliErrorJson,
   reportCliUsageError,
+  reportCommandFailure,
 } from "./cli-errors.js";
 
 import { parseArgs, type ParsedArgs } from "./parse-args.js";
@@ -785,15 +786,12 @@ async function main(): Promise<void> {
       process.exitCode = reportCliUsageError(error, parsed.flags.json);
       return;
     }
-    const message = error instanceof Error ? error.message : String(error);
 
-    if (parsed.flags.json) {
-      console.log(renderCliErrorJson(message));
-    } else {
-      console.error(`错误：${message}`);
-    }
-
-    process.exitCode = 1; return;
+    // Generic command failure. Errors carrying tab context (e.g. open's
+    // post-navigation wait timeout, #208) render extra machine-readable
+    // fields / a text `tab:` line; other errors keep the historical output.
+    process.exitCode = reportCommandFailure(error, parsed.flags.json);
+    return;
   }
 }
 
