@@ -369,14 +369,21 @@ function loadBuildDomTreeScript(): string {
 /**
  * Metadata keywords that mark a field as a credential/secret. Matched
  * case-insensitively against the normalized `name`/`id`/`aria-label`/
- * `placeholder`/`autocomplete`. `pat` needs word boundaries because a
- * substring match would hit "pattern"/"compatible".
+ * `placeholder`/`autocomplete`. `pat`/`pwd`/`otp` need word boundaries
+ * because a substring match would hit "pattern"/"compatible". Compound
+ * keywords allow arbitrary whitespace so spaced, kebab/snake and
+ * concatenated lowercase forms all match (e.g. `api key`/`api-key`/
+ * `api_key`/`apikey`); camelCase is split by `normalizeFieldMetadata`
+ * before matching (`apiKey` → `api key`, `otpCode` → `otp code`).
  */
 const SENSITIVE_FIELD_PATTERN =
-  /password|passwd|passphrase|\bpwd\b|\bpass\b|secret|token|credential|authorization|bearer|\bjwt\b|\bpat\b|\botp\b|one time code|api key|access key|secret key|private key|密码|密钥|令牌|口令|凭证|私钥|访问令牌/i;
+  /password|passwd|passphrase|\bpwd\b|\bpw\b|\bpass\b|secret|token|credential|authorization|bearer|\bjwt\b|\bpat\b|\botp\b|one\s*time\s*code|api\s*key|access\s*key|secret\s*key|private\s*key|sms\s*code|auth\s*code|verification\s*code|otp\s*code|passcode|密码|密钥|令牌|口令|凭证|私钥|访问令牌/i;
 
 function normalizeFieldMetadata(value: string | undefined): string {
   return (value ?? "")
+    // Split camelCase before lowercasing so `apiKey` becomes `api key` and
+    // `otpCode` becomes `otp code` (word-boundary alternatives can then hit).
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .toLowerCase()
     .replace(/[-_]+/g, " ")
     .replace(/\s+/g, " ")
