@@ -15,6 +15,7 @@ import { createServer, type Server, type IncomingMessage, type ServerResponse } 
 import type { Request, Response } from "@bb-browser/shared";
 import { BUILD_VERSION, DAEMON_PORT, PROTOCOL_VERSION, formatEvalTimeoutMessage } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
+import type { ManagedChromeStatus } from "./chrome-supervisor.js";
 import { dispatchRequest, resolveRequestTimeoutMs } from "./command-dispatch.js";
 import { isPortConflict, selectDaemonPort, type PortSelection } from "./port-selection.js";
 
@@ -90,6 +91,7 @@ export interface HttpServerOptions {
   cdp: CdpConnection;
   cdpHost?: string;
   cdpPort?: number;
+  chromeStatus?: () => ManagedChromeStatus | null;
   onShutdown?: () => void;
   /**
    * Move to a free port when the requested one is taken. Off only when the
@@ -107,6 +109,7 @@ export class HttpServer {
   private readonly cdp: CdpConnection;
   private readonly cdpHost: string | null;
   private readonly cdpPort: number | null;
+  private readonly chromeStatus?: () => ManagedChromeStatus | null;
   private readonly onShutdown?: () => void;
   private readonly portFallback: boolean;
   private startTime = 0;
@@ -118,6 +121,7 @@ export class HttpServer {
     this.cdp = options.cdp;
     this.cdpHost = options.cdpHost ?? null;
     this.cdpPort = options.cdpPort ?? null;
+    this.chromeStatus = options.chromeStatus;
     this.onShutdown = options.onShutdown;
     this.portFallback = options.portFallback ?? true;
   }
@@ -318,11 +322,17 @@ export class HttpServer {
         try {
           await this.cdp.waitForCommandWindow();
         } catch {
-          const { context, hint } = this.cdp.describeUnavailable();
+          const unavailable = this.cdp.describeUnavailable();
+          const message = unavailable.hint
+            ? `Chrome not connected (CDP at ${unavailable.context})\n${unavailable.hint}`
+            : `Chrome not connected (CDP at ${unavailable.context})`;
           this.sendJson(res, 503, {
             error: {
-              message: `Chrome not connected (CDP at ${context})`,
-              hint,
+              message,
+              hint: unavailable.hint,
+              connectionState: unavailable.connectionState,
+              chromeState: unavailable.chromeState,
+              launchCommand: unavailable.launchCommand,
             },
           });
           return;
@@ -398,6 +408,7 @@ export class HttpServer {
       cdpEverConnected: this.cdp.everConnected,
       cdpHost: this.cdpHost,
       cdpPort: this.cdpPort,
+      chrome: this.chromeStatus?.() ?? null,
       uptime: this.uptime,
       currentSeq: this.cdp.tabManager.currentSeq(),
       currentTargetId: this.cdp.currentTargetId,

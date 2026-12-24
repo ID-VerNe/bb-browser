@@ -117,14 +117,51 @@ export async function statusCommand(
   if (status.cdpConnected === false) {
     const reconnecting = Boolean(status.cdpReconnecting);
     const everConnected = status.cdpEverConnected !== false;
+    const chrome = status.chrome as
+      | {
+          managed?: boolean;
+          state?: string;
+          launchCommand?: string | null;
+          launchAttempts?: number;
+          restartAttempts?: number;
+          lastError?: string | null;
+        }
+      | undefined;
+    const launchCommand = typeof chrome?.launchCommand === "string" ? chrome.launchCommand : null;
+    const managedRecovering =
+      chrome?.managed === true &&
+      (chrome.state === "backoff" || chrome.state === "starting" || chrome.state === "stopping");
+
     // Never advise killing the daemon while it is healing itself: it retries on
     // its own, and a restart just throws away the retry loop.
-    if (reconnecting) {
+    if (managedRecovering) {
+      const attempt = everConnected
+        ? Math.max(chrome?.restartAttempts ?? 1, 1)
+        : Math.max(chrome?.launchAttempts ?? 1, 1);
+      console.log(
+        everConnected
+          ? `\n⚠️ Chrome 连接中断，托管 Chrome 正在自动重启（第 ${attempt} 次），稍等几秒再试，无需重启 daemon`
+          : `\n⚠️ Chrome 尚未连上，daemon 正在启动专用 Chrome（第 ${attempt} 次），稍等几秒再试`,
+      );
+    } else if (chrome?.state === "failed") {
+      console.log(
+        `\n⚠️ Chrome 未连接，专用 Chrome 自动恢复失败：${chrome.lastError ?? "未知错误"}`,
+      );
+    } else if (reconnecting) {
       console.log("\n⚠️ Chrome 未连接。daemon 正在自动重连，稍等几秒再试，无需重启 daemon");
     } else if (everConnected) {
-      console.log("\n⚠️ Chrome 未连接。请确认 Chrome 正在运行，daemon 会自动重连");
+      console.log(
+        "\n⚠️ Chrome 连接已中断。如果 Chrome 是从临时 shell 启动的，它可能已随该 shell 会话退出；" +
+          "请用持久后台方式启动带独立 profile 的 Chrome。",
+      );
     } else {
-      console.log("\n⚠️ Chrome 从未连上。请确认 Chrome 的调试端口已开启，daemon 会自动重连");
+      console.log(
+        "\n⚠️ Chrome 从未连上。请确认 Chrome 已启动且远程调试端口已开启；daemon 会继续尝试恢复。",
+      );
+    }
+
+    if (launchCommand) {
+      console.log(`\n可直接执行的启动命令：\n${launchCommand}`);
     }
   } else {
     console.log("\n\u{1F4A1} 停止: bb-browser daemon shutdown");

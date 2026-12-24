@@ -16,14 +16,19 @@ import { mkdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import type { ChildProcess } from "node:child_process";
 import { DAEMON_PORT, DAEMON_HOST } from "@bb-browser/shared";
 import { HttpServer } from "./http-server.js";
 import { CdpConnection } from "./cdp-connection.js";
 import { TabStateManager } from "./tab-state.js";
 import { HubBridge } from "./hub-bridge.js";
 import { expectedClipToken } from "./security.js";
-import { createChromeManager } from "./chrome.js";
+import {
+  createChromeManager,
+  defaultChromeUserDataDir,
+  findManagedBrowserUserDataDir,
+  findSystemChrome,
+} from "./chrome.js";
+import { ManagedChromeSupervisor } from "./chrome-supervisor.js";
 import { isLocalHost, shouldManageChrome } from "./chrome-management.js";
 
 // ---------------------------------------------------------------------------
@@ -434,9 +439,6 @@ async function main(): Promise<void> {
   // Clean up any stale daemon before starting
   await cleanupStaleDaemon();
 
-  // Auto-manage Chrome headless-shell (unless --no-chrome)
-  let chromeProcess: ChildProcess | null = null;
-
   if (options.noChrome) {
     // Say it out loud: this can now come from the environment rather than a
     // flag, and a browserless daemon is otherwise indistinguishable in the log.
@@ -458,18 +460,35 @@ async function main(): Promise<void> {
     );
   }
 
-  if (manageChrome) {
-    const chrome = createChromeManager();
+  const chrome = createChromeManager();
+  // The CLI's detached launcher uses browser/user-data; daemon-spawned recovery
+  // historically used chrome-data. Prefer an existing managed profile so a
+  // restart preserves that session and profile lock.
+  const managedUserDataDir = manageChrome
+    ? findManagedBrowserUserDataDir(options.cdpPort)
+    : null;
+  const chromeUserDataDir = managedUserDataDir ?? defaultChromeUserDataDir();
+  const chromeSupervisor = new ManagedChromeSupervisor({
+    manager: chrome,
+    host: options.cdpHost,
+    port: options.cdpPort,
+    userDataDir: chromeUserDataDir,
+    managed: manageChrome,
+    // External mode still benefits from a copy-pasteable manual command.
+    binaryPath: manageChrome ? null : findSystemChrome(),
+  });
 
+  if (manageChrome) {
     // Ensure headless-shell binary is available (download if needed)
     try {
-      await chrome.ensureBinary();
+      await chromeSupervisor.ensureBinary();
     } catch (error) {
       console.error(`[Daemon] Failed to get headless-shell: ${error instanceof Error ? error.message : String(error)}`);
       console.error("[Daemon] Falling back to external Chrome. Use --no-chrome to suppress this.");
     }
 
-    // Check if Chrome is already running on the target port
+    // Check if Chrome is already running on the target port. Such a browser is
+    // not owned by the daemon: never kill it or claim its process exit.
     let chromeAlreadyRunning = false;
     try {
       const controller = new AbortController();
@@ -482,15 +501,17 @@ async function main(): Promise<void> {
       }
     } catch {}
 
-    if (!chromeAlreadyRunning) {
-      try {
-        chromeProcess = chrome.launch(options.cdpPort);
-        await chrome.waitForCdp(options.cdpHost, options.cdpPort);
-      } catch (error) {
-        console.error(`[Daemon] Failed to launch Chrome: ${error instanceof Error ? error.message : String(error)}`);
+    if (chromeAlreadyRunning) {
+      console.error(`[Daemon] Chrome already running on port ${options.cdpPort}`);
+      if (managedUserDataDir) {
+        chromeSupervisor.markDetached();
+      } else {
+        chromeSupervisor.markExternal();
       }
     } else {
-      console.error(`[Daemon] Chrome already running on port ${options.cdpPort}`);
+      // The supervisor keeps retrying in the background if the first launch or
+      // CDP readiness wait fails. HTTP starts below so status/503 stay available.
+      await chromeSupervisor.start();
     }
   }
 
@@ -501,13 +522,33 @@ async function main(): Promise<void> {
   try {
     cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl);
   } catch (error) {
+    if (!manageChrome) {
+      console.error(
+        `[Daemon] ${error instanceof Error ? error.message : String(error)}`,
+      );
+      process.exit(1);
+    }
+
+    // Managed mode keeps the daemon/HTTP surface alive while the supervisor
+    // and CDP reconnect loop recover the dedicated browser.
     console.error(
-      `[Daemon] ${error instanceof Error ? error.message : String(error)}`,
+      `[Daemon] Initial CDP discovery failed: ${error instanceof Error ? error.message : String(error)}`,
     );
-    process.exit(1);
+    console.error("[Daemon] Starting HTTP status/command surface while Chrome recovery continues.");
+    cdpEndpoint = {
+      host: options.cdpHost,
+      port: options.cdpPort,
+      browserWebSocketUrl: options.cdpWsUrl,
+    };
   }
 
-  const cdp = new CdpConnection(cdpEndpoint.host, cdpEndpoint.port, tabManager, cdpEndpoint.browserWebSocketUrl);
+  const cdp = new CdpConnection(cdpEndpoint.host, cdpEndpoint.port, tabManager, cdpEndpoint.browserWebSocketUrl, {
+    chromeStatus: () => chromeSupervisor.status,
+    onConnectionSuccess: () => chromeSupervisor.noteCdpReady(),
+    onConnectionFailure: (error, everConnected) => {
+      chromeSupervisor.noteCdpFailure(error, everConnected);
+    },
+  });
 
   // Hub bridge (created after CDP, started after CDP connects)
   let hubBridge: HubBridge | null = null;
@@ -524,11 +565,9 @@ async function main(): Promise<void> {
     }
     cdp.disconnect();
     await httpServer.stop();
-    // Kill managed Chrome process
-    if (chromeProcess && !chromeProcess.killed) {
-      console.error("[Daemon] Stopping managed Chrome");
-      chromeProcess.kill("SIGTERM");
-    }
+    // Stop the supervisor first so the exit event below cannot schedule a
+    // restart, then terminate the daemon-owned Chrome process.
+    chromeSupervisor.stop();
     cleanupDaemonJson();
     process.exit(0);
   };
@@ -542,6 +581,7 @@ async function main(): Promise<void> {
     cdp,
     cdpHost: cdpEndpoint.host,
     cdpPort: cdpEndpoint.port,
+    chromeStatus: () => chromeSupervisor.status,
     onShutdown: shutdown,
   });
 

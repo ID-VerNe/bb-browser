@@ -98,11 +98,65 @@ function whichOnPath(name: string): string | null {
   }
 }
 
-function findSystemChrome(): string | null {
+export function findSystemChrome(): string | null {
   // Shared probe list with the CLI. Windows entries live here rather than in a
   // duplicate list, which is how win32 ended up with no candidates at all.
   // `browserProbes("win32")` holds no PATH probes, so no `which` is attempted.
   return resolveSystemBrowser(os.platform(), { exists: existsSync, which: whichOnPath });
+}
+
+/** Dedicated profile owned by the daemon; never the user's everyday profile. */
+export function defaultChromeUserDataDir(): string {
+  return path.join(
+    process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser"),
+    "chrome-data",
+  );
+}
+
+/**
+ * Find a dedicated bb-browser profile that belongs to the requested CDP port.
+ * The CLI historically writes this profile under `~/.bb-browser/browser/user-data`
+ * and a `cdp-port` file; `BB_BROWSER_HOME` is honored by the daemon but was not
+ * by the older CLI path, so both locations are checked.
+ */
+export function findManagedBrowserUserDataDir(port?: number): string | null {
+  const legacyBrowserDir = path.join(os.homedir(), ".bb-browser", "browser");
+  const browserDirs = [...new Set([BROWSER_DIR, legacyBrowserDir])];
+
+  for (const browserDir of browserDirs) {
+    const userDataDir = path.join(browserDir, "user-data");
+    if (!existsSync(userDataDir)) continue;
+
+    if (port !== undefined) {
+      let portMatches = false;
+      const portFile = path.join(browserDir, "cdp-port");
+      try {
+        if (existsSync(portFile) && Number(readFileSync(portFile, "utf8").trim()) === port) {
+          portMatches = true;
+        }
+      } catch {
+        // Ignore an unreadable port file and fall through to DevToolsActivePort.
+      }
+
+      if (!portMatches) {
+        const activePortFile = path.join(userDataDir, "DevToolsActivePort");
+        try {
+          const activePort = Number(readFileSync(activePortFile, "utf8").split(/\r?\n/)[0]?.trim());
+          portMatches = activePort === port;
+        } catch {
+          // No active-port evidence.
+        }
+      }
+
+      if (!portMatches) continue;
+    }
+
+    const hasProfilePrefs = existsSync(path.join(userDataDir, "Default", "Preferences"));
+    const hasActivePort = existsSync(path.join(userDataDir, "DevToolsActivePort"));
+    if (hasProfilePrefs || hasActivePort) return userDataDir;
+  }
+
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -651,10 +705,7 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
           : unsupportedPlatformError();
       }
 
-      const userDataDir = options?.userDataDir ?? path.join(
-        process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser"),
-        "chrome-data",
-      );
+      const userDataDir = options?.userDataDir ?? defaultChromeUserDataDir();
       const windowSize = options?.windowSize ?? process.env.CHROME_WINDOW_SIZE ?? "1920,1080";
 
       mkdirSync(userDataDir, { recursive: true });
