@@ -233,7 +233,7 @@ bb-browser eval "localStorage.removeItem('__tmp_token'); ({ cleared: true })" --
 - 仅适用于**同源** tab（`localStorage` 按 origin 隔离）；跨源不能用此通道，应走带登录态的页面内请求或其他安全密钥交换。
 - 密钥不要出现在 `eval` 脚本文本里（会进 shell 历史/进程参数/trace）；脚本只包含提取规则，提取到的值留在页面存储中。
 - `finally` 里 `removeItem`，保证赋值失败或脚本异常时中转值也不残留；崩溃遗留用上面的清理命令处理。
-- **不要用 `snap` 或 `get value` 核对密钥。** `get value` 走的是 `getAttribute('value')`（HTML 属性），不是输入框实时 `.value`：native setter 赋值后属性通常仍为空，会误判失败；而一旦页面把密钥写进 `value` 属性，`snap`/`get value` 又会把明文回显到终端。需要确认赋值结果时，只用目标脚本已经返回的 `{ ok, length }`，或在页面内只读取长度/是否非空（不返回明文）：
+- **不要用 `snap` 或 `get value` 核对密钥。** `get value` 走的是 `getAttribute('value')`（HTML 属性），不是输入框实时 `.value`：native setter 赋值后属性通常仍为空，会误判失败；而且 `get value` 不做密钥脱敏，密钥若写在 `value` 属性里会原样回显。`snap` 会把识别为密码/密钥的字段（password 类型、secret/token 等元数据）脱敏成长度标记，但通用文本框等未命中规则的控件不扫描值、仍可能显示明文，因此也不能当作可靠的长度核对手段。需要确认赋值结果时，只用目标脚本已经返回的 `{ ok, length }`，或在页面内只读取长度/是否非空（不返回明文）：
 
 ```bash
 bb-browser eval "(() => {
