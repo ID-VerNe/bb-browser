@@ -319,3 +319,57 @@ describe("press --wait-for", () => {
     );
   });
 });
+
+describe("press modifier chords (#201)", () => {
+  it("splits Ctrl/Cmd aliases into a canonical main key and modifiers", async () => {
+    const cases: Array<[string, string, string[]]> = [
+      ["ctrl+v", "v", ["Control"]],
+      ["Control+V", "V", ["Control"]],
+      ["cmd+v", "v", ["Meta"]],
+      ["Shift+Tab", "Tab", ["Shift"]],
+      ["option+arrowleft", "arrowleft", ["Alt"]],
+    ];
+    for (const [input, key, modifiers] of cases) {
+      const requests: Request[] = [];
+      await pressCommand(input, {
+        json: true,
+        ensure: noEnsure,
+        send: async (request) => {
+          requests.push(request);
+          return { result: {} };
+        },
+      });
+      const press = requests.find((r) => r.method === "press");
+      assert.equal(press?.key, key, input);
+      assert.deepEqual(press?.modifiers, modifiers, input);
+    }
+  });
+
+  it("prints the paste warning to stderr in text mode", async () => {
+    const errors: string[] = [];
+    const logs: string[] = [];
+    const origError = console.error;
+    const origLog = console.log;
+    console.error = (...args: unknown[]) => errors.push(args.join(" "));
+    console.log = (...args: unknown[]) => logs.push(args.join(" "));
+    try {
+      await pressCommand("Control+V", {
+        ensure: noEnsure,
+        send: async () => ({
+          result: { tab: "t1", seq: 1, warning: "Ctrl/Cmd+V 不保证原生粘贴" },
+        }),
+      });
+    } finally {
+      console.error = origError;
+      console.log = origLog;
+    }
+    assert.ok(
+      logs.some((line) => line.includes("已按下: Control+V")),
+      `stdout should show the pressed chord: ${logs.join("\n")}`,
+    );
+    assert.ok(
+      errors.some((line) => line.includes("粘贴")),
+      `stderr should carry the paste warning: ${errors.join("\n")}`,
+    );
+  });
+});

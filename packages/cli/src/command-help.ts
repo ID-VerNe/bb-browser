@@ -155,8 +155,13 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
   },
   press: {
     usage: ["bb-browser press <key> [options] --tab <tabId>"],
-    summary: "向页面发送按键。",
-    args: [["key", "按键名，如 Enter 或 Control+a"]],
+    summary: "向页面发送按键或组合键（如 Enter、Control+a、Ctrl+V、Meta+V、Shift+Tab）。",
+    args: [
+      [
+        "key",
+        "按键或组合键；修饰键支持 Control/Ctrl、Meta/Cmd/Command、Alt/Option、Shift，大小写不敏感。Ctrl/Cmd+V 是合成按键，不保证触发浏览器原生粘贴，且不会输入字面 V；可靠赋值用 fill 或文档中的 native setter 方案。",
+      ],
+    ],
     options: [
       ["--wait-for <js>", "发送按键前轮询布尔 JS 表达式，直到为真"],
       ["--timeout <ms>", "--wait-for 的超时，默认 5000，最大 2147483647"],

@@ -369,6 +369,10 @@ function presses(cdp: FakeCdp): RecordedCommand[] {
   );
 }
 
+function keyEvents(cdp: FakeCdp): RecordedCommand[] {
+  return cdp.commands.filter((cmd) => cmd.method === "Input.dispatchKeyEvent");
+}
+
 describe("dispatchRequest input focus", () => {
   it("soft-focuses a background target instead of activating the window", async () => {
     const cdp = fakeConnection();
@@ -989,6 +993,142 @@ describe("dispatchRequest fill/type focus", () => {
     assert.equal(keyDown?.params.code, "Enter");
     assert.equal(keyDown?.params.windowsVirtualKeyCode, 13);
     assert.equal(keyDown?.params.nativeVirtualKeyCode, 13);
+  });
+
+  it("dispatches Control+V as a modifier chord and never types a literal V (#201)", async () => {
+    const cdp = withInputRefs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "press", key: "Control+V",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const events = keyEvents(cdp);
+    assert.deepEqual(
+      events.map((e) => e.params.type),
+      ["keyDown", "keyDown", "keyUp", "keyUp"],
+      "Control down, V down, V up, Control up — no char event",
+    );
+
+    const [ctrlDown, vDown, vUp, ctrlUp] = events;
+    assert.equal(ctrlDown.params.key, "Control");
+    assert.equal(ctrlDown.params.code, "ControlLeft");
+    assert.equal(ctrlDown.params.windowsVirtualKeyCode, 17);
+    assert.equal(ctrlDown.params.modifiers, 0);
+
+    assert.equal(vDown.params.key, "V");
+    assert.equal(vDown.params.code, "KeyV");
+    assert.equal(vDown.params.windowsVirtualKeyCode, 86);
+    assert.equal(vDown.params.modifiers, 2, "V keydown carries the Ctrl bit");
+    assert.equal(vUp.params.modifiers, 2, "V keyup still reports Ctrl held");
+    assert.equal(ctrlUp.params.modifiers, 0, "release reports no remaining modifiers");
+
+    assert.equal(
+      events.some((e) => e.params.type === "char"),
+      false,
+      "no char event for a Ctrl shortcut",
+    );
+    assert.equal(
+      cdp.commands.some((cmd) => cmd.method === "Input.insertText"),
+      false,
+      "no text insertion for a paste chord",
+    );
+
+    // The daemon must surface the native-paste limitation instead of claiming
+    // the clipboard was pasted.
+    assert.match(String(response.result?.warning ?? ""), /粘贴/);
+    assert.ok(
+      typeof response.result?.tab === "string" && response.result.tab.length > 0,
+    );
+    assert.equal(typeof response.result?.seq, "number");
+  });
+
+  it("accepts the CLI split shape {key:'v', modifiers:['Control']} and ctrl alias", async () => {
+    const cdp = withInputRefs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "press", key: "v", modifiers: ["ctrl"],
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const events = keyEvents(cdp);
+    const vDown = events.find(
+      (e) => e.params.type === "keyDown" && e.params.key === "v",
+    );
+    assert.ok(vDown, "main V keydown present");
+    assert.equal(vDown?.params.modifiers, 2);
+    assert.equal(events.some((e) => e.params.type === "char"), false);
+    assert.match(String(response.result?.warning ?? ""), /粘贴/);
+  });
+
+  it("maps Meta+V, Shift+Tab and Control+A with correct bits and no char", async () => {
+    const meta = withInputRefs();
+    const metaResp = await dispatchRequest(meta, { method: "press", key: "Meta+V" } satisfies Request);
+    const metaV = keyEvents(meta).find(
+      (e) => e.params.type === "keyDown" && e.params.key === "V",
+    );
+    assert.equal(metaV?.params.modifiers, 4);
+    assert.equal(metaV?.params.code, "KeyV");
+    assert.match(String(metaResp.result?.warning ?? ""), /粘贴/);
+
+    const shiftTab = withInputRefs();
+    await dispatchRequest(shiftTab, { method: "press", key: "Shift+Tab" } satisfies Request);
+    const tabDown = keyEvents(shiftTab).find(
+      (e) => e.params.type === "keyDown" && e.params.key === "Tab",
+    );
+    assert.equal(tabDown?.params.modifiers, 8);
+    assert.equal(tabDown?.params.code, "Tab");
+    assert.equal(tabDown?.params.windowsVirtualKeyCode, 9);
+
+    const ctrlA = withInputRefs();
+    const respA = await dispatchRequest(ctrlA, { method: "press", key: "Control+A" } satisfies Request);
+    const aDown = keyEvents(ctrlA).find(
+      (e) => e.params.type === "keyDown" && e.params.key === "A",
+    );
+    assert.equal(aDown?.params.modifiers, 2);
+    assert.equal(keyEvents(ctrlA).some((e) => e.params.type === "char"), false);
+    assert.equal(respA.result?.warning, undefined, "select-all is not a paste chord");
+  });
+
+  it("resolves lowercase named keys (ctrl+arrowleft) to the right vk", async () => {
+    const cdp = withInputRefs();
+    await dispatchRequest(cdp, { method: "press", key: "ctrl+arrowleft" } satisfies Request);
+    const arrowDown = keyEvents(cdp).find(
+      (e) => e.params.type === "keyDown" && e.params.key === "arrowleft",
+    );
+    assert.ok(arrowDown);
+    assert.equal(arrowDown?.params.code, "ArrowLeft");
+    assert.equal(arrowDown?.params.windowsVirtualKeyCode, 37);
+    assert.equal(arrowDown?.params.modifiers, 2);
+  });
+
+  it("still sends a char event for an unmodified single key (no regression)", async () => {
+    const cdp = withInputRefs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "press", key: "a",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const events = keyEvents(cdp);
+    assert.deepEqual(
+      events.map((e) => e.params.type),
+      ["keyDown", "char", "keyUp"],
+    );
+    const char = events.find((e) => e.params.type === "char");
+    assert.equal(char?.params.text, "a");
+    assert.equal(char?.params.modifiers, 0);
+    const down = events.find((e) => e.params.type === "keyDown");
+    assert.equal(down?.params.code, "KeyA");
+    assert.equal(down?.params.windowsVirtualKeyCode, 65);
+  });
+
+  it("sends an uppercase char for Shift+letter", async () => {
+    const cdp = withInputRefs();
+    await dispatchRequest(cdp, { method: "press", key: "Shift+V" } satisfies Request);
+    const char = keyEvents(cdp).find((e) => e.params.type === "char");
+    assert.equal(char?.params.text, "V");
+    assert.equal(char?.params.modifiers, 8);
   });
 });
 

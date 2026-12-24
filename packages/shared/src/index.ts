@@ -48,6 +48,13 @@ export {
 } from "./commands.js";
 
 export {
+  MODIFIER_BITS,
+  parseKeyCombo,
+  type ModifierName,
+  type ParsedKeyCombo,
+} from "./key-combo.js";
+
+export {
   type DaemonInfo,
   DAEMON_DIR,
   DAEMON_JSON,

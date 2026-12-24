@@ -211,6 +211,7 @@ bb-browser dialog accept --tab 8c08       # 先 arm 再触发；已有待处理�
 bb-browser dialog accept "text" --tab 8c08 # arm 一个对 prompt 输入文本并接受的处理器
 bb-browser press Enter --tab 8c08        # 发送按键
 bb-browser press Control+a --wait-for "document.readyState==='complete'" --timeout 5000 --tab 8c08
+bb-browser press Ctrl+V --tab 8c08       # 组合键（Ctrl/Meta/Alt/Shift 别名均可）；不保证原生粘贴，见下方说明
 bb-browser eval "document.title" --tab 8c08    # 执行 JS
 bb-browser eval "fetch('/api/me').then(r=>r.json())" --tab 8c08  # 带登录态的请求
 bb-browser eval "const t = document.title; t" --tab 8c08 --scoped   # 隔离作用域，可重复声明 const
@@ -227,6 +228,8 @@ bb-browser download '@3' ./hero.png --tab 8c08   # 按快照 ref 下载图片
 ```
 
 `bb-browser <command> --help` 可只查看该命令的参数与选项。
+
+> **press 组合键与粘贴限制**：修饰键支持 `Control`/`Ctrl`、`Meta`/`Cmd`/`Command`、`Alt`/`Option`、`Shift`，大小写不敏感（如 `Control+a`、`Ctrl+V`、`Meta+V`、`Shift+Tab`）。CDP 合成按键不保证触发浏览器原生粘贴，`Ctrl/Cmd+V` 也不会再输入字面 `V`；响应可能带 `warning`。需要可靠写入文本时优先 `fill <ref> <text>`（`Input.insertText`），React 等受控组件可用原生 setter 赋值并派发 `input` 事件。敏感值跨 tab 传值（同源 `localStorage` 中转、用后即删、只回传长度）的完整示例见 `skills/bb-browser/SKILL.md`。
 
 ### 命令面
 
