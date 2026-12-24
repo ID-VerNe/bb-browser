@@ -237,6 +237,8 @@ bb-browser trace stop                    # stop recording (data kept)
 bb-browser status                        # managed browser / daemon state
 bb-browser screenshot page.png --tab 8c08      # take screenshot
 bb-browser screenshot full.png --full --wait-for "document.querySelector('#app')" --wait-network-idle --timeout 10000 --tab 8c08  # full-page screenshot after content/network settles
+bb-browser click '@new-secret' --tab 8c08 --wait-for "document.querySelectorAll('input').length > 0" --wait-network-idle --timeout 10000
+bb-browser snap -i --tab 8c08 --wait-for "document.querySelectorAll('input').length > 0" --wait-network-idle --timeout 10000  # wait for hydration before snapshot
 bb-browser download https://example.com/a.png ./a.png --tab 8c08  # download an image by URL
 bb-browser download '@3' ./hero.png --tab 8c08   # download an image by snapshot ref
 ```
@@ -249,9 +251,9 @@ Run `bb-browser <command> --help` to see just that command's arguments and optio
 
 | Group | Commands |
 |-------|----------|
-| Navigation | `open <url> [--tab <tabId>]`, `goto <url> --tab <tabId>`, `back`, `forward`, `reload`, `close` |
-| Observe | `snap [-i] [-c] [-d <n>] [-s <selector>]` (alias `snapshot`), `screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `download <url\|ref> <path>`, `get text\|url\|title\|value\|html [ref]`, `eval "<js>" [--tab <tabId> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
-| Interact | `click <ref>`, `hover <ref>`, `fill <ref> <text>`, `type <ref> <text>`, `check <ref>`, `uncheck <ref>`, `select <ref> <value>`, `upload <ref\|selector> <files...> [-s <selector>] [--nth <index>]`, `press <key> [--wait-for <js>] [--timeout <ms>]`, `scroll <up\|down\|left\|right> [px]` |
+| Navigation | `open <url> [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `goto <url> --tab <tabId>`, `back`, `forward`, `reload`, `close` |
+| Observe | `snap [-i] [-c] [-d <n>] [-s <selector>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]` (alias `snapshot`), `screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `download <url\|ref> <path>`, `get text\|url\|title\|value\|html [ref]`, `eval "<js>" [--tab <tabId> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
+| Interact | `click <ref> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `hover <ref>`, `fill <ref> <text>`, `type <ref> <text>`, `check <ref>`, `uncheck <ref>`, `select <ref> <value>`, `upload <ref\|selector> <files...> [-s <selector>] [--nth <index>]`, `press <key> [--wait-for <js>] [--timeout <ms>]`, `scroll <up\|down\|left\|right> [px]` |
 | Frame / dialog | `frame <selector>`, `frame main`, `dialog accept\|dismiss ["text"]` |
 | Tabs | `tab [list]`, `tab new [url]`, `tab select <ref>` |
 | Site | `site list`, `site search <query>`, `site info <name>`, `site recommend [--days <n>]`, `site update`, `site run <name> [args...]`, `site <name> [args...]` |

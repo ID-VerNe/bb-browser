@@ -12,11 +12,20 @@ import { normalizeNavigationUrl } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 import { getSiteHintForDomain } from "./site.js";
 
 export interface OpenOptions {
   json?: boolean;
   tab?: string;  // "current" | tabId | undefined（新建 tab）
+  /** Boolean JS expression polled after navigation starts. */
+  waitFor?: string;
+  /** Wait until the tab has no in-flight network requests for a short window. */
+  waitNetworkIdle?: boolean;
+  timeoutMs?: number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 export function resolveOpenTabOption(tab: string): string {
@@ -43,8 +52,11 @@ export async function openCommand(
     throw new Error("缺少 URL 参数");
   }
 
+  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
+  const ensure = options.ensure ?? ensureDaemonRunning;
+
   // 确保 Daemon 运行
-  await ensureDaemonRunning();
+  await ensure();
 
   // 补全 URL 协议
   const normalizedUrl = normalizeOpenUrl(url);
@@ -68,33 +80,46 @@ export async function openCommand(
   // 不指定 --tab 时，tabId 为 undefined，扩展会创建新 tab
 
   // 发送请求
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
+
+  if (!response.result) {
+    console.error(`错误: ${response.error?.message}`);
+    process.exit(1);
+  }
+
+  const waitTabId = response.result.tab ?? response.result.tabId ?? options.tab;
+  if (options.waitFor || options.waitNetworkIdle) {
+    await waitForCommandReadiness({
+      tabId: waitTabId,
+      timeoutMs,
+      send,
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+      retryTransientErrors: true,
+    });
+  }
 
   // 输出结果
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
   } else {
-    if (response.result) {
-      const tab = response.result?.tab ?? response.result?.tabId;
-      if (tab) {
-        console.log(`tab: ${tab}`);
-      }
-      console.log(`url: ${response.result?.url ?? normalizedUrl}`);
-      if (response.result?.title) {
-        console.log(`title: ${response.result.title}`);
-      }
-      printResultWarning(response);
-      if (response.result?.tab && response.result?.tabId && response.result.tab !== response.result.tabId) {
-        console.log(`targetId: ${response.result.tabId}`);
-      }
-      // 提示：如果该域名有 site adapter，引导使用
-      const siteHint = getSiteHintForDomain(normalizedUrl);
-      if (siteHint) {
-        console.log(`\nhint: ${siteHint}`);
-      }
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
+    const tab = response.result.tab ?? response.result.tabId;
+    if (tab) {
+      console.log(`tab: ${tab}`);
+    }
+    console.log(`url: ${response.result.url ?? normalizedUrl}`);
+    if (response.result.title) {
+      console.log(`title: ${response.result.title}`);
+    }
+    printResultWarning(response);
+    if (response.result.tab && response.result.tabId && response.result.tab !== response.result.tabId) {
+      console.log(`targetId: ${response.result.tabId}`);
+    }
+    // 提示：如果该域名有 site adapter，引导使用
+    const siteHint = getSiteHintForDomain(normalizedUrl);
+    if (siteHint) {
+      console.log(`\nhint: ${siteHint}`);
     }
   }
 }

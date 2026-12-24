@@ -7,6 +7,7 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
 export interface SnapshotOptions {
   json?: boolean;
@@ -19,13 +20,38 @@ export interface SnapshotOptions {
   /** CSS 选择器范围 */
   selector?: string;
   tabId?: string | number;
+  /** Boolean JS expression polled before the snapshot is taken. */
+  waitFor?: string;
+  /** Wait until the tab has no in-flight network requests for a short window. */
+  waitNetworkIdle?: boolean;
+  timeoutMs?: number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 export async function snapshotCommand(
   options: SnapshotOptions = {}
 ): Promise<void> {
+  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
+  const ensure = options.ensure ?? ensureDaemonRunning;
+
   // 确保 Daemon 运行
-  await ensureDaemonRunning();
+  await ensure();
+
+  const send = options.send ?? sendCommand;
+  if (options.waitFor || options.waitNetworkIdle) {
+    await waitForCommandReadiness({
+      tabId: options.tabId,
+      timeoutMs,
+      send,
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+      // snap may follow a click/open navigation; tolerate the old execution
+      // context being destroyed while the new document hydrates.
+      retryTransientErrors: true,
+    });
+  }
 
   // 构造请求
   const request: Request = {
@@ -38,7 +64,7 @@ export async function snapshotCommand(
   };
 
   // 发送请求
-  const response: Response = await sendCommand(request);
+  const response: Response = await send(request);
 
   // 输出结果
   if (options.json) {

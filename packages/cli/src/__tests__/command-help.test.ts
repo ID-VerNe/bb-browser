@@ -29,6 +29,15 @@ describe("per-command help", () => {
     assert.ok(!help.includes("bb-browser - AI Agent 浏览器自动化工具"), "must not print global help");
   });
 
+  it("documents wait flags for navigation and snapshot commands (#201)", () => {
+    for (const command of ["open", "snap", "click"]) {
+      const help = getCommandHelp(command)!;
+      for (const flag of ["--wait-for <js>", "--wait-network-idle", "--timeout <ms>"]) {
+        assert.ok(help.includes(flag), `${command} help missing ${flag}`);
+      }
+    }
+  });
+
   it("documents eval --timeout and its default env override", () => {
     const help = getCommandHelp("eval")!;
     assert.match(help, /bb-browser eval "<js>".*--timeout <ms>/);

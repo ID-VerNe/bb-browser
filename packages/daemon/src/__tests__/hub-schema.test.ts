@@ -41,11 +41,27 @@ describe("published command schemas", () => {
     // parameter, so the registry disagreed with the command definition. Assert
     // over the whole set rather than over a few interesting commands.
     for (const cmd of COMMANDS) {
+      const wireParams = Object.entries(cmd.params)
+        .filter(([, def]) => def.cliOnly !== true)
+        .map(([name]) => name);
       assert.deepEqual(
         Object.keys(schemaOf(cmd.method).properties).sort(),
-        Object.keys(cmd.params).sort(),
-        `${cmd.method} publishes a different parameter set than it declares`,
+        wireParams.sort(),
+        `${cmd.method} publishes a different wire parameter set than it declares`,
       );
+    }
+
+    for (const method of ["open", "snap", "click"]) {
+      const cmd = getCommand(method);
+      assert.ok(cmd, `unknown command: ${method}`);
+      for (const name of ["waitFor", "waitNetworkIdle", "timeoutMs"]) {
+        assert.equal(cmd.params[name]?.cliOnly, true, `${method}.${name} must be CLI-only`);
+        assert.equal(
+          schemaOf(method).properties[name],
+          undefined,
+          `${method}.${name} must not be published to Hub`,
+        );
+      }
     }
   });
 

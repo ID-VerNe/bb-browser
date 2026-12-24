@@ -17,6 +17,12 @@ export interface ParamDef {
   position?: number;
   description: string;
   default?: string | number | boolean;
+  /**
+   * CLI-only orchestration option. It is not sent as a daemon/Hub request field
+   * and is omitted from the published JSON schema; the CLI implements it by
+   * polling existing `eval`/`network` commands.
+   */
+  cliOnly?: boolean;
 }
 
 export interface CommandDef {
@@ -63,6 +69,9 @@ export const COMMANDS: CommandDef[] = [
     params: {
       url: { type: "string", required: true, position: 0, description: "URL to open" },
       tab: { type: "string", required: false, description: "Tab short ID to navigate in (omit to open in a new tab)" },
+      waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression after navigation starts", cliOnly: true },
+      waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle after navigation starts", cliOnly: true },
+      timeoutMs: { type: "number", required: false, description: "CLI-only: timeout for waitFor/waitNetworkIdle in milliseconds (default 5000)", cliOnly: true },
     },
   },
   {
@@ -120,6 +129,9 @@ export const COMMANDS: CommandDef[] = [
       compact: { type: "boolean", required: false, description: "Remove empty structural nodes for a more concise tree" },
       maxDepth: { type: "number", required: false, description: "Limit tree depth" },
       selector: { type: "string", required: false, description: "CSS selector to filter the snapshot scope" },
+      waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression before taking the snapshot", cliOnly: true },
+      waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle before taking the snapshot", cliOnly: true },
+      timeoutMs: { type: "number", required: false, description: "CLI-only: timeout for waitFor/waitNetworkIdle in milliseconds (default 5000)", cliOnly: true },
     },
   },
   {
@@ -165,6 +177,9 @@ export const COMMANDS: CommandDef[] = [
     params: {
       ref: { type: "string", required: true, position: 0, description: "Element ref from snapshot" },
       tab: { type: "string", required: true, description: "Tab short ID" },
+      waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression after the click", cliOnly: true },
+      waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle after the click", cliOnly: true },
+      timeoutMs: { type: "number", required: false, description: "CLI-only: timeout for waitFor/waitNetworkIdle in milliseconds (default 5000)", cliOnly: true },
     },
   },
   {
@@ -465,13 +480,16 @@ export const COMMANDS: CommandDef[] = [
  * routing target and the daemon refuses to run without one.
  *
  * Note that `filter`-style helpers that drop parameters are exactly how this
- * went wrong before: every declared parameter must show up in `properties`.
+ * went wrong before: every wire parameter must show up in `properties`. The
+ * only deliberate exception is `cliOnly`, which describes flags implemented by
+ * the local CLI and is not accepted by the daemon/Hub protocol.
  */
 export function commandToJsonSchema(cmd: CommandDef): string {
   const properties: Record<string, Record<string, unknown>> = {};
   const required: string[] = [];
   const tabIsOperand = cmd.tabOperand === true;
   for (const [name, def] of Object.entries(cmd.params)) {
+    if (def.cliOnly === true) continue;
     const prop: Record<string, unknown> = { type: def.type, description: def.description };
     if (def.default !== undefined) prop.default = def.default;
     properties[name] = prop;

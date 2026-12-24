@@ -6,10 +6,16 @@
 import type { Request, Response, ResponseData } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
 export interface ClickOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Boolean JS expression polled after the click triggers navigation. */
+  waitFor?: string;
+  /** Wait until the tab has no in-flight network requests for a short window. */
+  waitNetworkIdle?: boolean;
+  timeoutMs?: number;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
@@ -36,6 +42,7 @@ export async function clickCommand(
     throw new Error("缺少 ref 参数");
   }
 
+  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
   const ensure = options.ensure ?? ensureDaemonRunning;
   await ensure();
 
@@ -48,10 +55,26 @@ export async function clickCommand(
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
 
+  if (!response.result) {
+    console.error(`错误: ${response.error?.message}`);
+    process.exit(1);
+  }
+
+  if (options.waitFor || options.waitNetworkIdle) {
+    await waitForCommandReadiness({
+      tabId: response.result.tab ?? options.tabId,
+      timeoutMs,
+      send,
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+      retryTransientErrors: true,
+    });
+  }
+
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
   } else {
-    if (response.result) {
+    {
       const role = (response.result as any)?.role ?? "element";
       const name = (response.result as any)?.name;
       if (name) {
@@ -63,12 +86,9 @@ export async function clickCommand(
       // dropped. A replay that did not land is not a command failure — the
       // press was dispatched — but staying silent would report a click that
       // never reached the page as successful (#36).
-      const replay = response.result?.replay;
+      const replay = response.result.replay;
       const warning = replay ? REPLAY_WARNINGS[replay] : undefined;
       if (warning) console.error(warning);
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
     }
   }
 }
