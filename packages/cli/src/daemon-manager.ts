@@ -481,7 +481,17 @@ export async function stopDaemon(): Promise<boolean> {
   if (isProcessAlive(info.pid)) {
     try {
       process.kill(info.pid, "SIGKILL");
-    } catch {}
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(
+        `bb-browser: failed to force-stop daemon PID ${info.pid} ` +
+          `(${code ?? "unknown error"}: ${detail}). ` +
+          `The daemon record was kept at ${DAEMON_JSON}; stop the process manually ` +
+          "or run the command from the same user/permission context that started it.",
+      );
+      return false;
+    }
   }
   await deleteDaemonJson();
   return true;

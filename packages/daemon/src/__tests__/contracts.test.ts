@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isProcessAlive } from "@bb-browser/shared";
 import { TabStateManager, type TabState } from "../tab-state.js";
 
 // ---------------------------------------------------------------------------
@@ -703,19 +704,6 @@ describe("TabStateManager + TabState contract tests", () => {
 // ---------------------------------------------------------------------------
 // daemon.json PID strategy tests
 // ---------------------------------------------------------------------------
-
-/**
- * Mirrors the isProcessAlive helper from @bb-browser/cli daemon-manager.
- * Uses signal 0 which doesn't actually send a signal — just checks existence.
- */
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 describe("daemon.json PID strategy", () => {
   const testDir = path.join(os.tmpdir(), "bb-browser-test-" + process.pid);

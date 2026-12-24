@@ -57,12 +57,24 @@ export async function readDaemonJson(): Promise<DaemonInfo | null> {
 // Process liveness
 // ---------------------------------------------------------------------------
 
+/**
+ * Check whether a process is alive.
+ *
+ * `EPERM` means the process exists but the current context cannot signal it;
+ * it must not be treated as a crashed daemon. Only `ESRCH` and invalid PIDs
+ * indicate that the process is gone.
+ */
 export function isProcessAlive(pid: number): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return code !== "ESRCH";
   }
 }
 
