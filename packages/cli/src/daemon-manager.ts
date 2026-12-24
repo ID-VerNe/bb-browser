@@ -31,6 +31,12 @@ import { discoverCdpPort, type CdpEndpoint } from "./cdp-discovery.js";
 let cachedInfo: DaemonInfo | null = null;
 let daemonReady = false;
 
+/** Test-only deterministic cold-cache reset. */
+export function resetDaemonCacheForTests(): void {
+  cachedInfo = null;
+  daemonReady = false;
+}
+
 // ---------------------------------------------------------------------------
 // daemon.json helpers
 // ---------------------------------------------------------------------------
@@ -39,6 +45,25 @@ async function deleteDaemonJson(): Promise<void> {
   try {
     await unlink(DAEMON_JSON);
   } catch {}
+}
+
+/**
+ * Stop a known daemon and abort the respawn path when the record survives a
+ * denied force-kill. Continuing would leave the old process holding the port
+ * while the CLI reports a misleading orphan-daemon error.
+ */
+async function stopExistingDaemon(pid?: number): Promise<void> {
+  const stopped = await stopDaemon();
+  if (!stopped && typeof pid === "number" && existsSync(DAEMON_JSON)) {
+    const manualStop = process.platform === "win32"
+      ? `Stop-Process -Id ${pid} -Force`
+      : `kill -9 ${pid}`;
+    throw new Error(
+      `bb-browser: failed to stop daemon PID ${pid}; its record was kept at ${DAEMON_JSON}. ` +
+        `Stop it manually (for example: ${manualStop}) or run the command ` +
+        "from the same user/permission context that started it.",
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -284,20 +309,24 @@ export function getDaemonPath(): string {
  */
 export async function ensureDaemon(): Promise<void> {
   if (daemonReady && cachedInfo) {
+    const warmInfo = cachedInfo;
     // Quick re-check: is it still alive and CDP connected?
+    let status: ReusableDaemonStatus | null = null;
     try {
-      const status = await httpJson<ReusableDaemonStatus>("GET", "/status", cachedInfo, undefined, 2000);
-      if (isReusableDaemonStatus(status)) {
-        if (isDaemonVersionMatch(status)) {
-          // Warn only when we actually keep it — a daemon about to be stopped
-          // would make the "still in use" advice false.
-          warnIfProtocolMismatch(status);
-          return;
-        }
-        warnIfDaemonVersionMismatch(status);
-        await stopDaemon();
-      }
+      status = await httpJson<ReusableDaemonStatus>("GET", "/status", warmInfo, undefined, 2000);
     } catch {}
+
+    if (status && isReusableDaemonStatus(status)) {
+      if (isDaemonVersionMatch(status)) {
+        // Warn only when we actually keep it — a daemon about to be stopped
+        // would make the "still in use" advice false.
+        warnIfProtocolMismatch(status);
+        return;
+      }
+      warnIfDaemonVersionMismatch(status);
+      await stopExistingDaemon(warmInfo.pid);
+    }
+
     daemonReady = false;
     cachedInfo = null;
   }
@@ -327,32 +356,33 @@ export async function ensureDaemon(): Promise<void> {
   // If existing daemon has wrong CDP endpoint, stop it and respawn.
   const cdpEndpointMoved = hasCdpEndpointMoved(info, cdpInfo);
   if (cdpEndpointMoved) {
-    await stopDaemon();
+    await stopExistingDaemon(info?.pid);
     info = null;
     // Fall through to spawn new daemon
   }
 
   // If existing daemon is alive and healthy, reuse it
   if (info) {
+    const activeInfo = info;
     try {
-      const status = await httpJson<ReusableDaemonStatus>("GET", "/status", info, undefined, 2000);
+      const status = await httpJson<ReusableDaemonStatus>("GET", "/status", activeInfo, undefined, 2000);
       if (isReusableDaemonStatus(status)) {
         if (isDaemonVersionMatch(status)) {
           warnIfProtocolMismatch(status);
-          cachedInfo = info;
+          cachedInfo = activeInfo;
           daemonReady = true;
           return;
         }
         warnIfDaemonVersionMismatch(status);
-        await stopDaemon();
+        await stopExistingDaemon(activeInfo.pid);
         info = null;
       } else if (status.running && status.cdpConnected === false && !status.cdpReconnecting) {
-        await stopDaemon();
+        await stopExistingDaemon(activeInfo.pid);
         info = null;
       }
     } catch {
       // Daemon process exists but HTTP not responding — stop and respawn
-      await stopDaemon();
+      await stopExistingDaemon(activeInfo.pid);
       info = null;
     }
   }
@@ -481,7 +511,17 @@ export async function stopDaemon(): Promise<boolean> {
   if (isProcessAlive(info.pid)) {
     try {
       process.kill(info.pid, "SIGKILL");
-    } catch {}
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(
+        `bb-browser: failed to force-stop daemon PID ${info.pid} ` +
+          `(${code ?? "unknown error"}: ${detail}). ` +
+          `The daemon record was kept at ${DAEMON_JSON}; stop the process manually ` +
+          "or run the command from the same user/permission context that started it.",
+      );
+      return false;
+    }
   }
   await deleteDaemonJson();
   return true;

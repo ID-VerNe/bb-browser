@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ReusableDaemonStatus } from "../daemon-manager.js";
@@ -89,6 +89,7 @@ let shutdownCalls = 0;
 let shutdownsTotal = 0;
 let shutdownsAtCaseStart = 0;
 let statusCalls = 0;
+let jsonPresentDuringStatus = false;
 let respawnSimulated = false;
 
 function listen(server: http.Server): Promise<number> {
@@ -151,6 +152,7 @@ function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse
 
   if (req.method === "GET" && req.url === "/status") {
     statusCalls++;
+    jsonPresentDuringStatus = existsSync(DAEMON_JSON);
     send(respawnSimulated
       ? { running: true, cdpConnected: true, cdpReconnecting: false, protocolVersion: protocolVersion, version: buildVersion }
       : statusResponse);
@@ -214,6 +216,7 @@ before(async () => {
 // to register; the kill here is the cheap first pass for anything left over.
 beforeEach(() => {
   shutdownsAtCaseStart = shutdownsTotal;
+  jsonPresentDuringStatus = false;
   stopChildDaemon();
   try { rmSync(path.join(CHILD_HOME, "daemon.json"), { force: true }); } catch {}
 });
@@ -430,6 +433,52 @@ describe("daemon build version (#194)", () => {
     assert.match(warnings[0], /2026\.1201\.1/);
     assert.match(warnings[0], /正在重启 daemon/);
     assert.ok(statusCalls >= 2, "a replacement daemon should be polled");
+  });
+
+  it("keeps daemon.json when signal 0 fails with EPERM and still restarts a mismatched daemon (#206)", async () => {
+    statusResponse = {
+      running: true,
+      protocolVersion,
+      version: "2026.1201.1",
+      cdpConnected: true,
+    };
+    respawnSimulated = false;
+    shutdownCalls = 0;
+    statusCalls = 0;
+    jsonPresentDuringStatus = false;
+
+    // The previous respawn case leaves the warm-cache flag set. This case
+    // specifically exercises the cold PID-liveness probe, so reset the cache
+    // and recreate the fixture record before entering ensureDaemon().
+    manager.resetDaemonCacheForTests();
+    writeFileSync(DAEMON_JSON, JSON.stringify(baseInfo));
+
+    const originalKill = process.kill;
+    let signalZeroCalls = 0;
+    process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
+      if (signal === 0) {
+        signalZeroCalls++;
+        const error = new Error(`kill EPERM: ${pid}`) as NodeJS.ErrnoException;
+        error.code = "EPERM";
+        throw error;
+      }
+      return originalKill(pid, signal);
+    }) as unknown as typeof process.kill;
+
+    try {
+      await manager.ensureDaemon();
+    } finally {
+      process.kill = originalKill;
+    }
+
+    assert.ok(signalZeroCalls >= 1, "the initial PID liveness probe must run");
+    assert.equal(
+      jsonPresentDuringStatus,
+      true,
+      "EPERM must be treated as alive and must not delete daemon.json before /status",
+    );
+    assert.equal(shutdownCalls, 1, "the old build must still be stopped through the version-mismatch path");
+    assert.ok(statusCalls >= 2, "the replacement daemon must be polled");
   });
 
   it("treats a missing version as a stale daemon predating #194", async () => {

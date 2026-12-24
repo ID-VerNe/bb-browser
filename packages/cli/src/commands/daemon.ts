@@ -1,4 +1,5 @@
-import { readDaemonJson } from "@bb-browser/shared";
+import { existsSync } from "node:fs";
+import { DAEMON_JSON, readDaemonJson } from "@bb-browser/shared";
 import { ensureDaemon, getDaemonStatus, stopDaemon } from "../daemon-manager.js";
 
 export interface DaemonOptions {
@@ -191,8 +192,12 @@ export async function shutdownCommand(
   const ok = await stopDaemon();
   if (options.json) {
     console.log(JSON.stringify({ stopped: ok }));
+  } else if (ok) {
+    console.log("Daemon stopped");
+  } else if (existsSync(DAEMON_JSON)) {
+    console.error("Daemon stop failed; the daemon record was preserved.");
   } else {
-    console.log(ok ? "Daemon stopped" : "Daemon was not running");
+    console.log("Daemon was not running");
   }
 }
 
