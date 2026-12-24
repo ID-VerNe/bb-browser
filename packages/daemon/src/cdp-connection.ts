@@ -13,6 +13,10 @@ import { COMMAND_TIMEOUT } from "@bb-browser/shared";
 import { TabStateManager, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
 import { serializeRemoteObject, type RawRemoteObject } from "./eval-serialize.js";
+import {
+  describeChromeUnavailable,
+  type ManagedChromeStatus,
+} from "./chrome-supervisor.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -341,6 +345,14 @@ export function nextReconnectDelay(
   return delays[index];
 }
 
+export interface CdpUnavailableDescription {
+  context: string;
+  hint: string;
+  connectionState: "never-connected" | "lost";
+  chromeState: string | null;
+  launchCommand: string | null;
+}
+
 export interface CdpConnectionOptions {
   /** Reconnect automatically after an unexpected socket close. Default true. */
   autoReconnect?: boolean;
@@ -363,6 +375,12 @@ export interface CdpConnectionOptions {
    * blocked-renderer timeout without waiting seconds.
    */
   attachEnableTimeoutMs?: number;
+  /** Current managed-Chrome lifecycle state, used for actionable 503 hints. */
+  chromeStatus?: () => ManagedChromeStatus | null;
+  /** Called after a successful connect/reconnect. */
+  onConnectionSuccess?: () => void;
+  /** Called after a failed connect attempt; `everConnected` is pre-failure state. */
+  onConnectionFailure?: (error: unknown, everConnected: boolean) => void;
 }
 
 export class CdpConnection {
@@ -407,6 +425,9 @@ export class CdpConnection {
 
   private readonly autoReconnect: boolean;
   private readonly reconnectDelays: readonly number[];
+  private readonly chromeStatus?: () => ManagedChromeStatus | null;
+  private readonly onConnectionSuccess?: () => void;
+  private readonly onConnectionFailure?: (error: unknown, everConnected: boolean) => void;
 
   /** Explicit `disconnect()`: do not reconnect. */
   private stopped = false;
@@ -452,6 +473,9 @@ export class CdpConnection {
     this.connectAttemptTimeoutMs = options.connectAttemptTimeoutMs ?? CONNECT_ATTEMPT_TIMEOUT_MS;
     this.commandTimeoutMs = options.commandTimeoutMs ?? COMMAND_TIMEOUT;
     this.attachEnableTimeoutMs = options.attachEnableTimeoutMs ?? ATTACH_ENABLE_TIMEOUT_MS;
+    this.chromeStatus = options.chromeStatus;
+    this.onConnectionSuccess = options.onConnectionSuccess;
+    this.onConnectionFailure = options.onConnectionFailure;
   }
 
   get connected(): boolean {
@@ -485,17 +509,25 @@ export class CdpConnection {
    * answered. Telling someone "a Chrome restart was detected" when the daemon
    * has not reached a browser even once sends them looking for the wrong thing.
    */
-  describeUnavailable(): { context: string; hint: string } {
+  describeUnavailable(): CdpUnavailableDescription {
     const context = `${this.host}:${this.port}${this.lastError ? `, reason: ${this.lastError}` : ""}`;
-    const attempt = this.attemptsSinceConnect;
-    const hint =
-      this.hasEverConnected && this.reconnecting
-        ? `A Chrome restart was detected; the daemon keeps reconnecting (attempt ${attempt}). ` +
-          "Retry in a moment, or check 'bb-browser daemon status'."
-        : this.reconnecting
-          ? `Chrome has not answered yet; still trying (attempt ${attempt}). Retry in a moment.`
-          : "Make sure Chrome is running. Try: bb-browser daemon shutdown && bb-browser tab list";
-    return { context, hint };
+    const chrome = this.chromeStatus?.() ?? null;
+    const copy = describeChromeUnavailable({
+      everConnected: this.hasEverConnected,
+      reconnecting: this.reconnecting,
+      reconnectAttempts: this.attemptsSinceConnect,
+      chrome,
+      host: this.host,
+      port: this.port,
+      lastError: this.lastError,
+    });
+    return {
+      context,
+      hint: copy.hint,
+      connectionState: copy.connectionState,
+      chromeState: copy.chromeState,
+      launchCommand: copy.launchCommand,
+    };
   }
 
   /** Failed reconnect attempts since the last good connection. */
@@ -561,8 +593,14 @@ export class CdpConnection {
       this.lastError = null;
       this.hasEverConnected = true;
       this.attemptsSinceConnect = 0;
+      this.onConnectionSuccess?.();
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
+      try {
+        this.onConnectionFailure?.(err, this.hasEverConnected);
+      } catch {
+        // Diagnostics must not change the CDP reconnect state machine.
+      }
       // Waiters survive a reconnect so a command issued during a Chrome restart
       // is not thrown away. At boot there is nothing to survive: nobody has ever
       // seen a working connection, so the request is answered with the real
