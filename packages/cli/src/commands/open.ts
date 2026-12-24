@@ -10,6 +10,7 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { normalizeNavigationUrl } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { CliCommandError, type CliErrorContext } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
@@ -90,14 +91,38 @@ export async function openCommand(
 
   const waitTabId = response.result.tab ?? response.result.tabId ?? options.tab;
   if (options.waitFor || options.waitNetworkIdle) {
-    await waitForCommandReadiness({
-      tabId: waitTabId,
-      timeoutMs,
-      send,
-      waitFor: options.waitFor,
-      waitNetworkIdle: options.waitNetworkIdle,
-      retryTransientErrors: true,
-    });
+    try {
+      await waitForCommandReadiness({
+        tabId: waitTabId,
+        timeoutMs,
+        send,
+        waitFor: options.waitFor,
+        waitNetworkIdle: options.waitNetworkIdle,
+        retryTransientErrors: true,
+      });
+    } catch (waitError) {
+      // The open request already created and navigated the tab. Attach its id
+      // to the wait failure so the top-level error renderer can emit it;
+      // otherwise the new tab survives as an orphan the caller cannot close or
+      // keep polling (#208). The wait judgment and message stay unchanged.
+      const shortTab = response.result.tab != null ? String(response.result.tab) : undefined;
+      const resolvedTab = waitTabId != null ? String(waitTabId) : undefined;
+      const fullTargetId =
+        response.result.tabId != null ? String(response.result.tabId) : undefined;
+      const tab = shortTab ?? resolvedTab;
+
+      if (!tab && !fullTargetId) throw waitError;
+
+      const context: CliErrorContext = { tab };
+      if (fullTargetId && fullTargetId !== tab) {
+        context.tabId = fullTargetId;
+      }
+      throw new CliCommandError(
+        waitError instanceof Error ? waitError.message : String(waitError),
+        context,
+        { cause: waitError },
+      );
+    }
   }
 
   // 输出结果

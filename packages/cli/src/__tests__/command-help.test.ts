@@ -38,6 +38,14 @@ describe("per-command help", () => {
     }
   });
 
+  it("documents that an open wait timeout keeps the tab and prints its id (#208)", () => {
+    const help = getCommandHelp("open")!;
+    assert.ok(help.includes("不会自动关闭"), "open help should state the tab is retained");
+    assert.ok(help.includes("error.tab"), "open help should document JSON error.tab");
+    assert.ok(help.includes("tab: <id>"), "open help should document text tab line");
+    assert.ok(help.includes("close --tab <id>"), "open help should give the close recovery");
+  });
+
   it("documents eval --timeout and its default env override", () => {
     const help = getCommandHelp("eval")!;
     assert.match(help, /bb-browser eval "<js>".*--timeout <ms>/);

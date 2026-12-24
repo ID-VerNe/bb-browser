@@ -15,6 +15,8 @@ interface CommandHelpEntry {
   summary: string;
   args?: HelpLine[];
   options?: HelpLine[];
+  /** Optional free-form notes rendered after options (e.g. timeout semantics). */
+  notes?: string[];
 }
 
 const COMMON_OPTIONS: HelpLine[] = [
@@ -36,6 +38,11 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       WAIT_FOR_OPTION,
       WAIT_NETWORK_IDLE_OPTION,
       WAIT_TIMEOUT_OPTION,
+    ],
+    notes: [
+      "等待超时只表示页面条件未在时限内满足：新标签页已创建并保留，不会自动关闭。",
+      "错误输出会带上该标签页 ID：--json 的 error.tab（及不同的完整 target id 时的 error.tabId），文本模式的 tab: <id>。",
+      "可带该 ID 继续等待/检查，或用 bb-browser close --tab <id> 关闭。",
     ],
   },
   goto: {
@@ -393,6 +400,10 @@ export function renderCommandHelp(entry: CommandHelpEntry): string {
   for (const usage of entry.usage) lines.push(`  ${usage}`);
   if (entry.args?.length) lines.push(...renderSection("参数", entry.args));
   if (entry.options?.length) lines.push(...renderSection("选项", entry.options));
+  if (entry.notes?.length) {
+    lines.push("", "说明:");
+    for (const note of entry.notes) lines.push(`  ${note}`);
+  }
   lines.push(...renderSection("通用选项", COMMON_OPTIONS));
   return lines.join("\n");
 }
