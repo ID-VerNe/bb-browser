@@ -447,6 +447,12 @@ describe("daemon build version (#194)", () => {
     statusCalls = 0;
     jsonPresentDuringStatus = false;
 
+    // The previous respawn case leaves the warm-cache flag set. This case
+    // specifically exercises the cold PID-liveness probe, so reset the cache
+    // and recreate the fixture record before entering ensureDaemon().
+    manager.resetDaemonCacheForTests();
+    writeFileSync(DAEMON_JSON, JSON.stringify(baseInfo));
+
     const originalKill = process.kill;
     let signalZeroCalls = 0;
     process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
