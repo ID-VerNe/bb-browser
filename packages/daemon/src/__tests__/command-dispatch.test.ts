@@ -4,7 +4,11 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { COMMAND_TIMEOUT, type Request } from "@bb-browser/shared";
-import { dispatchRequest, resolveRequestTimeoutMs } from "../command-dispatch.js";
+import {
+  dispatchRequest,
+  resolveRequestTimeoutMs,
+  shiftedPrintableKey,
+} from "../command-dispatch.js";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 
@@ -342,6 +346,19 @@ class FakeCdp {
 
 function fakeConnection(): FakeCdp & CdpConnection {
   return new FakeCdp() as unknown as FakeCdp & CdpConnection;
+}
+
+/** Fake connection with a focused textbox ref ("3") and a combobox ("2"). */
+function withInputRefs(): FakeCdp & CdpConnection {
+  const cdp = fakeConnection();
+  const tab = cdp.tabManager.getTab(cdp.target.id)!;
+  tab.refs["2"] = {
+    backendDOMNodeId: 43, role: "combobox", name: "Fruit", tagName: "div",
+  };
+  tab.refs["3"] = {
+    backendDOMNodeId: 44, role: "textbox", name: "Fruit", tagName: "input",
+  };
+  return cdp;
 }
 
 function lastIndexOf(list: RecordedCommand[], predicate: (cmd: RecordedCommand) => boolean): number {
@@ -885,18 +902,6 @@ describe("dispatchRequest input focus", () => {
 });
 
 describe("dispatchRequest fill/type focus", () => {
-  function withInputRefs(): FakeCdp & CdpConnection {
-    const cdp = fakeConnection();
-    const tab = cdp.tabManager.getTab(cdp.target.id)!;
-    tab.refs["2"] = {
-      backendDOMNodeId: 43, role: "combobox", name: "Fruit", tagName: "div",
-    };
-    tab.refs["3"] = {
-      backendDOMNodeId: 44, role: "textbox", name: "Fruit", tagName: "input",
-    };
-    return cdp;
-  }
-
   function focusScript(cdp: FakeCdp): string {
     const cmd = cdp.commands.find(
       (entry) => entry.method === "Runtime.callFunctionOn"
@@ -1163,6 +1168,153 @@ describe("dispatchRequest fill/type focus", () => {
       ],
     );
     assert.equal(events.some((e) => e.params.type === "char"), false);
+  });
+});
+
+describe("dispatchRequest press shifted US characters (#210)", () => {
+  // [physical main key, shifted produced char, physical code, vk]
+  const SHIFTED: Array<[string, string, string, number]> = [
+    ["1", "!", "Digit1", 49],
+    ["2", "@", "Digit2", 50],
+    ["3", "#", "Digit3", 51],
+    ["4", "$", "Digit4", 52],
+    ["5", "%", "Digit5", 53],
+    ["6", "^", "Digit6", 54],
+    ["7", "&", "Digit7", 55],
+    ["8", "*", "Digit8", 56],
+    ["9", "(", "Digit9", 57],
+    ["0", ")", "Digit0", 48],
+    ["`", "~", "Backquote", 192],
+    ["-", "_", "Minus", 189],
+    ["=", "+", "Equal", 187],
+    ["[", "{", "BracketLeft", 219],
+    ["]", "}", "BracketRight", 221],
+    ["\\", "|", "Backslash", 220],
+    [";", ":", "Semicolon", 186],
+    ["'", '"', "Quote", 222],
+    [",", "<", "Comma", 188],
+    [".", ">", "Period", 190],
+    ["/", "?", "Slash", 191],
+  ];
+
+  for (const [physical, shifted, code, vk] of SHIFTED) {
+    it(`Shift+${physical} sends key/text "${shifted}" with physical ${code}/${vk}`, async () => {
+      const cdp = withInputRefs();
+      const response = await dispatchRequest(cdp, {
+        method: "press",
+        key: `Shift+${physical}`,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      const events = keyEvents(cdp);
+      const char = events.find((e) => e.params.type === "char");
+      assert.ok(char, `Shift+${physical} must emit a char event`);
+      assert.equal(char?.params.key, shifted, "char event key is the shifted char");
+      assert.equal(char?.params.text, shifted, "char text is the shifted char");
+      assert.equal(char?.params.modifiers, 8, "char carries the Shift bit");
+
+      const down = events.find(
+        (e) => e.params.type === "keyDown" && e.params.key === shifted,
+      );
+      assert.ok(down, `main keyDown uses shifted key "${shifted}"`);
+      assert.equal(down?.params.code, code, "code stays the physical key");
+      assert.equal(down?.params.windowsVirtualKeyCode, vk);
+      assert.equal(down?.params.nativeVirtualKeyCode, vk);
+      assert.equal(down?.params.modifiers, 8);
+
+      const up = events.find(
+        (e) => e.params.type === "keyUp" && e.params.key === shifted,
+      );
+      assert.ok(up, "keyUp uses the shifted key");
+      assert.equal(up?.params.code, code);
+    });
+  }
+
+  it("Shift+a sends A in both key and char and keeps KeyA/vk65", async () => {
+    const cdp = withInputRefs();
+    await dispatchRequest(cdp, { method: "press", key: "Shift+a" } satisfies Request);
+
+    const events = keyEvents(cdp);
+    const char = events.find((e) => e.params.type === "char");
+    assert.equal(char?.params.key, "A");
+    assert.equal(char?.params.text, "A");
+    const down = events.find(
+      (e) => e.params.type === "keyDown" && e.params.key === "A",
+    );
+    assert.equal(down?.params.code, "KeyA");
+    assert.equal(down?.params.windowsVirtualKeyCode, 65);
+  });
+
+  it("unshifted digits, punctuation and letters keep the original character", async () => {
+    for (const key of ["1", "/", ";", "a"]) {
+      const cdp = withInputRefs();
+      await dispatchRequest(cdp, { method: "press", key } satisfies Request);
+      const char = keyEvents(cdp).find((e) => e.params.type === "char");
+      assert.equal(char?.params.text, key, `plain ${key} inserts itself`);
+      assert.equal(char?.params.key, key);
+      assert.equal(char?.params.modifiers, 0);
+    }
+  });
+
+  it("Shift+/ without the shifted key still resolves the physical Slash code/vk", async () => {
+    const cdp = withInputRefs();
+    await dispatchRequest(cdp, { method: "press", key: "/" } satisfies Request);
+    const down = keyEvents(cdp).find((e) => e.params.type === "keyDown");
+    assert.equal(down?.params.code, "Slash");
+    assert.equal(down?.params.windowsVirtualKeyCode, 191);
+  });
+
+  it("Control+Shift+1 is a shortcut chord: no char event and physical key stays 1", async () => {
+    const cdp = withInputRefs();
+    const response = await dispatchRequest(cdp, {
+      method: "press",
+      key: "Control+Shift+1",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const events = keyEvents(cdp);
+    assert.equal(
+      events.some((e) => e.params.type === "char"),
+      false,
+      "Ctrl/Alt/Meta chords never emit a char event (#201)",
+    );
+    const mainDown = events.find(
+      (e) => e.params.type === "keyDown" && e.params.key === "1",
+    );
+    assert.ok(mainDown, "the physical main key is reported");
+    assert.equal(mainDown?.params.modifiers, 2 | 8, "Ctrl+Shift bits held");
+    assert.equal(mainDown?.params.code, "Digit1");
+    assert.equal(mainDown?.params.windowsVirtualKeyCode, 49);
+  });
+
+  it("Shift alone dispatches only the modifier down/up pair", async () => {
+    const cdp = withInputRefs();
+    await dispatchRequest(cdp, { method: "press", key: "Shift" } satisfies Request);
+
+    const events = keyEvents(cdp);
+    assert.deepEqual(
+      events.map((e) => [e.params.type, e.params.key]),
+      [
+        ["keyDown", "Shift"],
+        ["keyUp", "Shift"],
+      ],
+    );
+    assert.equal(events.some((e) => e.params.type === "char"), false);
+  });
+
+  it("shiftedPrintableKey is a pure US-layout mapper", () => {
+    assert.equal(shiftedPrintableKey("1", ["Shift"]), "!");
+    assert.equal(shiftedPrintableKey("/", ["Shift"]), "?");
+    assert.equal(shiftedPrintableKey(";", ["Shift"]), ":");
+    assert.equal(shiftedPrintableKey("a", ["Shift"]), "A");
+    assert.equal(shiftedPrintableKey("1", []), "1");
+    assert.equal(shiftedPrintableKey("a", []), "a");
+    // Shortcut modifiers keep the physical key (no char is sent anyway).
+    assert.equal(shiftedPrintableKey("1", ["Control", "Shift"]), "1");
+    assert.equal(shiftedPrintableKey("1", ["Alt", "Shift"]), "1");
+    assert.equal(shiftedPrintableKey("1", ["Meta", "Shift"]), "1");
+    // Named/non-printable keys pass through unchanged.
+    assert.equal(shiftedPrintableKey("Tab", ["Shift"]), "Tab");
   });
 });
 
