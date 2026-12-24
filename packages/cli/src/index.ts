@@ -105,7 +105,7 @@ bb-browser - AI Agent 浏览器自动化工具
   check/uncheck <ref>          勾选/取消复选框 (--tab required)
   select <ref> <val>           下拉框选择 (--tab required)
   upload <ref|sel> <files...>  上传本地文件 (--tab required)
-  press <key>                  发送按键 (--tab required)
+  press <key>                  发送按键/组合键（Control+a、Ctrl+V；Ctrl+V 不保证原生粘贴）(--tab required)
   scroll <dir> [px]            滚动页面 (--tab required)
 
 页面信息：

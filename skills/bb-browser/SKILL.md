@@ -163,7 +163,8 @@ bb-browser upload @2 /a.jpg /b.jpg --tab <id>               # 上传多个文件
 bb-browser upload "input[type=file]" /path/file --tab <id>  # 按 CSS 选择器上传（匹配多个默认第 0 个并警告）
 bb-browser upload "input[type=file]" /path/opt.pdf --tab <id> --nth 1  # 选择第 2 个匹配（0 起始）
 bb-browser press Enter --tab <id>          # 按键
-bb-browser press Control+a --tab <id>      # 组合键
+bb-browser press Control+a --tab <id>      # 组合键（Ctrl/Meta/Alt/Shift 别名均可，大小写不敏感）
+bb-browser press Ctrl+V --tab <id>         # 粘贴组合（合成事件不保证原生粘贴，见下方说明）
 bb-browser scroll down --tab <id>          # 向下滚动（默认 300px）
 bb-browser scroll up 500 --tab <id>        # 向上滚动 500px
 ```
@@ -171,6 +172,75 @@ bb-browser scroll up 500 --tab <id>        # 向上滚动 500px
 `check` / `uncheck` 会触发真实页面事件切换状态（原生 `input[type=checkbox|radio]` 与带 `aria-checked` 的 ARIA 控件（如 `role=checkbox/switch/radio`）走 `click()`；非 `input` 且暴露 boolean `.checked` 属性的自定义元素回退赋值；取消勾选 radio 直接清空 `.checked`），随后回读 `checked` / `aria-checked`（最多等约 800ms 兼容 React 等异步更新）。元素不可勾选（如文本框、普通按钮）或状态未变为目标值（受控回弹、disabled、节点被重渲染替换）时报错并返回非零退出码，不会静默报「已勾选」；`--json` 失败时同样非零退出。
 
 `upload` 支持 `ref`、CSS 选择器或 `-s/--selector`。被自定义 Upload 按钮遮挡/隐藏、且无 `id`/`name` 的 `input[type=file]` 不会出现在 `snap -i` 中，直接用选择器即可；同页存在多个匹配时**默认取第 0 个并在 stderr 警告**，用 `--nth <index>`（0 起始）指定其他匹配，例如 `bb-browser upload 'input[type=file]' /path/file.pdf --tab <id> --nth 1` 选第二个上传区。`--nth` 只能与 CSS 选择器一起使用；目标为 label 或包含 `input[type=file]` 的容器时会自动解析到其中的文件输入框。
+
+#### press 组合键与粘贴限制
+
+`press` 支持修饰键组合，修饰键别名大小写不敏感：`Control`/`Ctrl`、`Meta`/`Cmd`/`Command`、`Alt`/`Option`、`Shift`，例如 `Control+a`、`ctrl+shift+p`、`Meta+V`、`Shift+Tab`、`Alt+...`。daemon 会按真实顺序派发修饰键 down/up 并带上 CDP modifiers 位掩码；**带 Ctrl/Alt/Meta 的组合不会再发 `char` 事件**，因此 `Control+V` 不会被当成字面字符 `V` 输入。
+
+但要注意：**CDP 合成按键不保证触发浏览器原生剪贴板粘贴**，离屏/后台窗口下尤其不可靠；页面上下文里的 `navigator.clipboard.readText()` 也常因剪贴板权限或焦点被拒（`NotAllowedError`），不能当作可行的粘贴方案。`press Ctrl+V` 成功时响应可能带 `warning`（CLI 文本模式打印到 stderr，`--json` 下在 `result.warning`）。需要把已知文本可靠写入输入框时：
+
+1. 优先 `bb-browser fill @<ref> "<text>" --tab <id>`（底层 `Input.insertText`，会触发正常输入事件）；
+2. 若目标是 React 等受控组件、`fill` 后值被回弹或框架状态未更新，用下方「native setter + input 事件」在页面内赋值。
+
+#### 敏感值跨 tab 传值（localStorage 中转 + 用后即删）
+
+当 token/密码等敏感值需要从一个同源 tab 搬到另一个 tab 的表单时，**不要把明文写进命令行参数、`eval` 返回值、`get value`、`snap`、截图、network/trace 日志**（这些都会进终端输出或记录）。可行模式：在源 tab 页面内用正则从 `innerHTML` 提取并写入 `localStorage`，**只回传长度等非敏感元数据**；目标 tab 读取后立即删除，并在同一脚本里完成赋值。
+
+源 tab（提取 + 暂存，返回里只有长度）。**正则必须带捕获组**，否则 `m[1]` 是 `undefined`，会把字符串 `"undefined"` 写进存储；不确定分组时用 `m[1] ?? m[0]` 兜底（无捕获组时取整个匹配）：
+
+```bash
+bb-browser eval "(() => {
+  // 把 <TOKEN_PATTERN_WITH_GROUP> 换成带捕获组的正则，例如 /token=([A-Za-z0-9._-]{8,})/
+  const m = document.documentElement.innerHTML.match(/<TOKEN_PATTERN_WITH_GROUP>/);
+  const value = m ? (m[1] ?? m[0]) : null;
+  if (!value) return { found: false };
+  localStorage.setItem('__tmp_token', value);
+  return { found: true, length: value.length };
+})()" --tab <idA>
+```
+
+目标 tab（读取 → native setter 赋值 → 用后即删；返回同样只有长度/状态）：
+
+```bash
+bb-browser eval "(() => {
+  const KEY = '__tmp_token';
+  const value = localStorage.getItem(KEY);
+  if (value === null) return { ok: false, reason: 'missing' };
+  const el = document.querySelector('textarea#target');
+  if (!el) { localStorage.removeItem(KEY); return { ok: false, reason: 'no-element' }; }
+  try {
+    // React 受控组件会在元素上覆盖 value 的 setter，必须取原型上的原生 descriptor。
+    const proto = el.tagName === 'TEXTAREA'
+      ? window.HTMLTextAreaElement.prototype
+      : window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return { ok: true, length: value.length };
+  } finally {
+    localStorage.removeItem(KEY); // 无论赋值成功与否都删除中转值
+  }
+})()" --tab <idB>
+```
+
+如果源 tab 已写入、但目标 tab 中途崩溃/放弃，中转值会残留在 `localStorage`。在任意同源 tab 用下面的命令清理（不回显内容）；也可以给中转值加时间戳，读取时过期即删：
+
+```bash
+bb-browser eval "localStorage.removeItem('__tmp_token'); ({ cleared: true })" --tab <idA>
+```
+
+要点：
+
+- 仅适用于**同源** tab（`localStorage` 按 origin 隔离）；跨源不能用此通道，应走带登录态的页面内请求或其他安全密钥交换。
+- 密钥不要出现在 `eval` 脚本文本里（会进 shell 历史/进程参数/trace）；脚本只包含提取规则，提取到的值留在页面存储中。
+- `finally` 里 `removeItem`，保证赋值失败或脚本异常时中转值也不残留；崩溃遗留用上面的清理命令处理。
+- **不要用 `snap` 或 `get value` 核对密钥。** `get value` 走的是 `getAttribute('value')`（HTML 属性），不是输入框实时 `.value`：native setter 赋值后属性通常仍为空，会误判失败；而且 `get value` 不做密钥脱敏，密钥若写在 `value` 属性里会原样回显。`snap` 会把识别为密码/密钥的字段（password 类型、secret/token 等元数据）脱敏成长度标记，但通用文本框等未命中规则的控件不扫描值、仍可能显示明文，因此也不能当作可靠的长度核对手段。需要确认赋值结果时，只用目标脚本已经返回的 `{ ok, length }`，或在页面内只读取长度/是否非空（不返回明文）：
+
+```bash
+bb-browser eval "(() => {
+  const el = document.querySelector('textarea#target');
+  return el ? { length: el.value.length, nonEmpty: el.value.length > 0 } : { missing: true };
+})()" --tab <idB>
+```
 
 ### 获取信息
 

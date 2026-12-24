@@ -226,10 +226,10 @@ export const COMMANDS: CommandDef[] = [
   },
   {
     method: "press", group: "interact",
-    description: "Press a keyboard key (e.g. Enter, Tab, Control+a)",
+    description: "Press a keyboard key or modifier combo (e.g. Enter, Tab, Control+a, Ctrl+V, Meta+V, Shift+Tab). Ctrl/Cmd+V is a synthetic CDP chord and does not guarantee native clipboard paste; use fill/Input.insertText or a native setter for reliable value assignment.",
     requiresTab: true,
     params: {
-      key: { type: "string", required: true, position: 0, description: "Key name to press, e.g. Enter or Control+a" },
+      key: { type: "string", required: true, position: 0, description: "Key or chord to press, e.g. Enter, Control+a, Ctrl+V (Ctrl/Cmd aliases and case-insensitive); modifiers may also be supplied as a separate modifiers array" },
       tab: { type: "string", required: true, description: "Tab short ID" },
     },
   },

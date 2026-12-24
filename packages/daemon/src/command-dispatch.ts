@@ -12,7 +12,10 @@ import { fileURLToPath } from "node:url";
 import {
   COMMAND_TIMEOUT,
   MAX_TIMEOUT_MS,
+  MODIFIER_BITS,
   formatEvalTimeoutMessage,
+  parseKeyCombo,
+  type ModifierName,
   type Request,
   type Response,
   type ResponseData,
@@ -1280,8 +1283,21 @@ function keyEventDetails(key: string): { code: string; windowsVirtualKeyCode: nu
     PageDown: ["PageDown", 34],
     " ": ["Space", 32],
     Space: ["Space", 32],
+    // Modifiers use the left-side code; CDP still reports the canonical `key`
+    // ("Control") in the event payload.
+    Control: ["ControlLeft", 17],
+    Alt: ["AltLeft", 18],
+    Shift: ["ShiftLeft", 16],
+    Meta: ["MetaLeft", 91],
+    Command: ["MetaLeft", 91],
+    Cmd: ["MetaLeft", 91],
   };
-  const special = named[key];
+  // Named keys are matched case-insensitively so lowercase chords such as
+  // `ctrl+arrowleft` still resolve to the right code/vk (#201).
+  const namedLower = new Map(
+    Object.entries(named).map(([name, details]) => [name.toLowerCase(), details]),
+  );
+  const special = named[key] ?? namedLower.get(key.toLowerCase());
   if (special) return { code: special[0], windowsVirtualKeyCode: special[1] };
   if (/^[0-9]$/.test(key)) {
     return { code: `Digit${key}`, windowsVirtualKeyCode: key.charCodeAt(0) };
@@ -1292,6 +1308,17 @@ function keyEventDetails(key: string): { code: string; windowsVirtualKeyCode: nu
   }
   return { code: key, windowsVirtualKeyCode: 0 };
 }
+
+/**
+ * Attached to Ctrl/Cmd+V responses (#201). CDP-synthesized key events do not
+ * reliably run the browser's native clipboard-paste pipeline, and the page
+ * context's `navigator.clipboard.readText()` is commonly rejected with
+ * NotAllowedError. We still dispatch the chord (a focused real Chrome may
+ * handle it), but never emit a `char` event for a shortcut modifier, and point
+ * callers at the reliable value-setting paths.
+ */
+const PASTE_NOTE_WARNING =
+  "press 的 Ctrl/Cmd+V 是合成按键，浏览器不一定执行原生剪贴板粘贴（页面内 navigator.clipboard.readText() 也常被剪贴板权限拒绝），且不会把字面 V 输入目标框。若目标框没有出现剪贴板内容，请改用 fill <ref> <text>（底层 Input.insertText）；React 等受控组件可用原生 setter 赋值并派发 input 事件，详见 skills/bb-browser/SKILL.md 的「press 组合键与粘贴限制」与「敏感值跨 tab 传值」两节。";
 
 export async function getAttributeValue(
   cdp: CdpConnection,
@@ -2432,27 +2459,107 @@ export async function dispatchRequest(
     }
 
     case "press": {
-      if (!request.key) return fail("Missing key parameter");
+      const rawKey = typeof request.key === "string" ? request.key : "";
+      const explicitModifiers = Array.isArray(request.modifiers)
+        ? request.modifiers
+        : [];
+
+      // The CLI splits "Control+V" into key="V" + modifiers=["Control"]; Hub
+      // callers may send the whole chord in `key`. parseKeyCombo merges both.
+      const combo = parseKeyCombo(rawKey, explicitModifiers);
+
+      // A misspelled modifier (e.g. "Crtl+V") would otherwise be parsed as a
+      // literal main key and silently type a character; abort with a suggestion
+      // instead of dispatching (#201 review).
+      if (combo.modifierTypos.length > 0) {
+        const details = combo.modifierTypos
+          .map((t) => `"${t.token}"（是否想写 ${t.suggestion}？）`)
+          .join("、");
+        return fail(
+          new Error(
+            `无法识别的修饰键：${details}。支持 Control/Ctrl、Meta/Cmd/Command、Alt/Option、Shift（大小写不敏感）。`,
+          ),
+        );
+      }
+
+      // A pure modifier chord ("Control+Shift") has an empty main key but is
+      // still a valid press/release of the modifiers.
+      if (!rawKey.trim() && explicitModifiers.length === 0) {
+        return fail("Missing key parameter");
+      }
+      if (!combo.key && combo.modifiers.length === 0) {
+        return fail("Missing key parameter");
+      }
+
       // Key events are dropped by a frozen/hidden renderer just like mouse
       // events; keep the renderer active without raising the window.
       await ensureSoftFocus(cdp, target.id);
-      const seq = tab.recordAction({ action: 'press', key: request.key });
-      const { code, windowsVirtualKeyCode } = keyEventDetails(request.key);
-      await cdp.sessionCommand(target.id, "Input.dispatchKeyEvent", {
-        type: "keyDown", key: request.key, code,
-        windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode,
-      });
-      if (request.key.length === 1) {
+
+      const seq = tab.recordAction({ action: 'press', key: combo.display });
+
+      const sendKeyEvent = async (
+        type: "keyDown" | "keyUp" | "char",
+        keyToken: string,
+        modifiers: number,
+        extra: Record<string, unknown> = {},
+      ) => {
+        const { code, windowsVirtualKeyCode } = keyEventDetails(keyToken);
         await cdp.sessionCommand(target.id, "Input.dispatchKeyEvent", {
-          type: "char", text: request.key, key: request.key, code,
-          windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode,
+          type,
+          key: keyToken,
+          code,
+          windowsVirtualKeyCode,
+          nativeVirtualKeyCode: windowsVirtualKeyCode,
+          modifiers,
+          ...extra,
         });
+      };
+
+      // Modifier down events first, each carrying the bits already held.
+      const held: ModifierName[] = [];
+      const heldBits = () =>
+        held.reduce((bits, name) => bits | MODIFIER_BITS[name], 0);
+      for (const name of combo.modifiers) {
+        await sendKeyEvent("keyDown", name, heldBits());
+        held.push(name);
       }
-      await cdp.sessionCommand(target.id, "Input.dispatchKeyEvent", {
-        type: "keyUp", key: request.key, code,
-        windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode,
-      });
-      return ok({ tab: shortId, seq });
+
+      // Main key down with the current modifier bitmask. A modifier-only chord
+      // (e.g. "Control+Shift") has no main key; the modifier down/up pairs above
+      // already cover it.
+      if (combo.key) {
+        await sendKeyEvent("keyDown", combo.key, heldBits());
+
+        // A `char` event is what inserts a printable character. Send it only for
+        // an unmodified key, or Shift alone (which changes the produced char,
+        // e.g. Shift+V -> "V"). Ctrl/Alt/Meta chords are browser shortcuts; a
+        // char event there would type a literal letter (the #201 "Control+V
+        // inputs V" bug).
+        const isShortcutModifier = combo.modifiers.some(
+          (name) => name === "Control" || name === "Alt" || name === "Meta",
+        );
+        if (!isShortcutModifier && combo.key.length === 1) {
+          const charText =
+            combo.modifiers.includes("Shift") && /^[a-z]$/.test(combo.key)
+              ? combo.key.toUpperCase()
+              : combo.key;
+          await sendKeyEvent("char", combo.key, heldBits(), { text: charText });
+        }
+
+        await sendKeyEvent("keyUp", combo.key, heldBits());
+      }
+
+      // Release modifiers in reverse order; each keyUp reports the bits that
+      // remain held after this modifier is removed.
+      for (let i = combo.modifiers.length - 1; i >= 0; i--) {
+        const name = combo.modifiers[i];
+        held.pop();
+        await sendKeyEvent("keyUp", name, heldBits());
+      }
+
+      const pressResult: ExtResponseData = { tab: shortId, seq };
+      if (combo.isPaste) pressResult.warning = PASTE_NOTE_WARNING;
+      return ok(pressResult);
     }
 
     case "scroll": {

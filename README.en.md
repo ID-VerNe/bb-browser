@@ -225,6 +225,7 @@ bb-browser dialog accept --tab 8c08       # arm-first; handles an already-open d
 bb-browser dialog accept "text" --tab 8c08 # arm a handler that accepts a prompt with text
 bb-browser press Enter --tab 8c08        # send a key
 bb-browser press Control+a --wait-for "document.readyState==='complete'" --timeout 5000 --tab 8c08
+bb-browser press Ctrl+V --tab 8c08       # chord (Ctrl/Meta/Alt/Shift aliases); native paste is not guaranteed, see note below
 bb-browser eval "document.title" --tab 8c08    # run JS
 bb-browser eval "fetch('/api/me').then(r=>r.json())" --tab 8c08  # authenticated fetch
 bb-browser eval "const t = document.title; t" --tab 8c08 --scoped   # isolated scope, repeatable const
@@ -241,6 +242,8 @@ bb-browser download '@3' ./hero.png --tab 8c08   # download an image by snapshot
 ```
 
 Run `bb-browser <command> --help` to see just that command's arguments and options.
+
+> **Press chords and paste limits**: modifiers `Control`/`Ctrl`, `Meta`/`Cmd`/`Command`, `Alt`/`Option`, and `Shift` are accepted case-insensitively (e.g. `Control+a`, `Ctrl+V`, `Meta+V`, `Shift+Tab`). CDP-synthesized key events do not reliably trigger the browser's native clipboard paste, and `Ctrl/Cmd+V` no longer types a literal `V`; the response may carry a `warning`. To set a value reliably, prefer `fill <ref> <text>` (`Input.insertText`); for React controlled components, use the native value setter plus a dispatched `input` event. The same-origin cross-tab secret relay (`localStorage`, delete-after-use, return only the length) is documented in `skills/bb-browser/SKILL.md`.
 
 ### Command surface
 

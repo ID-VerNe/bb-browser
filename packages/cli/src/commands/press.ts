@@ -4,10 +4,12 @@
  */
 
 import type { Request, Response } from "@bb-browser/shared";
+import { parseKeyCombo } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate } from "../wait-for.js";
+import { printResultWarning } from "../result-warning.js";
 
 export interface PressOptions {
   json?: boolean;
@@ -32,19 +34,14 @@ const DEFAULT_WAIT_TIMEOUT_MS = 5000;
  */
 const MAX_TIMER_MS = MAX_TIMEOUT_MS;
 
+/**
+ * Split a chord into its main key and canonical modifier names. The shared
+ * parser accepts aliases (`Ctrl`, `Cmd`/`Command`, `Option`) and is
+ * case-insensitive (#201); the daemon maps the canonical names to CDP bits.
+ */
 function parseKey(keyString: string): { key: string; modifiers: string[] } {
-  const parts = keyString.split("+");
-  const modifierNames = ["Control", "Alt", "Shift", "Meta"];
-  const modifiers: string[] = [];
-  let key = "";
-  for (const part of parts) {
-    if (modifierNames.includes(part)) {
-      modifiers.push(part);
-    } else {
-      key = part;
-    }
-  }
-  return { key, modifiers };
+  const combo = parseKeyCombo(keyString);
+  return { key: combo.key, modifiers: combo.modifiers };
 }
 
 export async function pressCommand(
@@ -54,7 +51,9 @@ export async function pressCommand(
   if (!keyString) throw new Error("缺少 key 参数");
 
   const { key, modifiers } = parseKey(keyString);
-  if (!key) throw new Error("无效的按键格式");
+  // A modifier-only chord (e.g. "Control+Shift") has no main key but is valid;
+  // only a completely empty parse is rejected.
+  if (!key && modifiers.length === 0) throw new Error("无效的按键格式");
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -90,8 +89,15 @@ export async function pressCommand(
     console.log(JSON.stringify(response, null, 2));
   } else {
     if (response.result) {
-      const displayKey = modifiers.length > 0 ? `${modifiers.join("+")}+${key}` : key;
+      const displayKey = key
+        ? modifiers.length > 0
+          ? `${modifiers.join("+")}+${key}`
+          : key
+        : modifiers.join("+");
       console.log(`已按下: ${displayKey}`);
+      // Paste-limit / other non-fatal daemon notes go to stderr so stdout
+      // stays parseable; --json already includes `result.warning`.
+      printResultWarning(response, { json: options.json });
     } else {
       console.error(`错误: ${response.error?.message}`);
       process.exit(1);
