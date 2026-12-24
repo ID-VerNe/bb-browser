@@ -114,4 +114,37 @@ describe("parseKeyCombo", () => {
     assert.equal(combo.key, "");
     assert.deepEqual(combo.modifiers, []);
   });
+
+  it("detects misspelled modifiers without treating them as a main key", () => {
+    const typo = parseKeyCombo("Crtl+V");
+    assert.equal(typo.key, "V");
+    assert.deepEqual(typo.modifierTypos, [
+      { token: "Crtl", suggestion: "Control" },
+    ]);
+    // The typo is not a recognized modifier, so no paste shortcut is inferred.
+    assert.equal(typo.isPaste, false);
+
+    const explicitTypo = parseKeyCombo("v", ["Cntrl"]);
+    assert.deepEqual(explicitTypo.modifierTypos, [
+      { token: "Cntrl", suggestion: "Control" },
+    ]);
+
+    // Real single-character keys are not flagged as modifier typos.
+    assert.deepEqual(parseKeyCombo("V").modifierTypos, []);
+    assert.deepEqual(parseKeyCombo("Tab").modifierTypos, []);
+    // Exact aliases are not flagged either.
+    assert.deepEqual(parseKeyCombo("Ctrl+V").modifierTypos, []);
+  });
+
+  it("supports modifier-only chords with a clean display", () => {
+    const chord = parseKeyCombo("Control+Shift");
+    assert.equal(chord.key, "");
+    assert.deepEqual(chord.modifiers, ["Control", "Shift"]);
+    assert.equal(chord.display, "Control+Shift");
+
+    const explicit = parseKeyCombo("", ["Control", "Shift"]);
+    assert.equal(explicit.key, "");
+    assert.deepEqual(explicit.modifiers, ["Control", "Shift"]);
+    assert.equal(explicit.display, "Control+Shift");
+  });
 });

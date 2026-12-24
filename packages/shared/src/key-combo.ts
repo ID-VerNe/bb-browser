@@ -9,8 +9,14 @@
 
 export type ModifierName = "Control" | "Alt" | "Shift" | "Meta";
 
+/** A token that is not a known modifier but looks like a misspelled one. */
+export interface ModifierTypo {
+  token: string;
+  suggestion: ModifierName;
+}
+
 export interface ParsedKeyCombo {
-  /** Main (non-modifier) key token, e.g. `"V"` or `"Tab"`. */
+  /** Main (non-modifier) key token, e.g. `"V"` or `"Tab"`; empty for a modifier-only chord. */
   key: string;
   /** Canonical modifier names, deduplicated and in deterministic CDP order. */
   modifiers: ModifierName[];
@@ -18,8 +24,10 @@ export interface ParsedKeyCombo {
   modifierBits: number;
   /** True for a Ctrl/Cmd+V paste chord (including Ctrl+Shift+V). */
   isPaste: boolean;
-  /** Normalized display form, e.g. `"Control+V"`. */
+  /** Normalized display form, e.g. `"Control+V"` or `"Control+Shift"`. */
   display: string;
+  /** Unrecognized tokens that are close to a modifier alias (e.g. `Crtl`). */
+  modifierTypos: ModifierTypo[];
 }
 
 const MODIFIER_ALIASES: Record<string, ModifierName> = {
@@ -48,9 +56,65 @@ function canonicalModifier(token: string): ModifierName | undefined {
   return MODIFIER_ALIASES[token.trim().toLowerCase()];
 }
 
+/**
+ * Damerau–Levenshtein edit distance (adjacent transposition costs 1), used only
+ * to suggest a corrected modifier spelling. `Crtl` -> `ctrl` is therefore 1.
+ */
+function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const d: number[][] = Array.from({ length: m + 1 }, () =>
+    new Array<number>(n + 1).fill(0),
+  );
+  for (let i = 0; i <= m; i++) d[i][0] = i;
+  for (let j = 0; j <= n; j++) d[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
+      d[i][j] = Math.min(
+        d[i - 1][j] + 1,
+        d[i][j - 1] + 1,
+        d[i - 1][j - 1] + cost,
+      );
+      if (
+        i > 1 &&
+        j > 1 &&
+        a[i - 1] === b[j - 2] &&
+        a[i - 2] === b[j - 1]
+      ) {
+        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return d[m][n];
+}
+
+/**
+ * Return the closest known modifier for a token that is not an exact alias,
+ * or undefined when the token is not modifier-like. The threshold keeps real
+ * single/double-character keys (e.g. `V`, `Tab`) from being flagged.
+ */
+function suggestModifier(token: string): ModifierName | undefined {
+  const normalized = token.trim().toLowerCase();
+  if (!normalized) return undefined;
+  let best: { alias: string; name: ModifierName; distance: number } | undefined;
+  for (const [alias, name] of Object.entries(MODIFIER_ALIASES)) {
+    const distance = editDistance(normalized, alias);
+    if (!best || distance < best.distance) best = { alias, name, distance };
+  }
+  if (!best || best.distance === 0 || best.distance > 2) return undefined;
+  // Short modifier names should be only one typo/transposition away; longer
+  // names tolerate up to two dropped/changed letters.
+  if (normalized.length <= 4 && best.distance > 1) return undefined;
+  return best.name;
+}
+
 interface EmbeddedCombo {
   main: string;
   modifiers: ModifierName[];
+  typos: ModifierTypo[];
 }
 
 /**
@@ -61,6 +125,7 @@ interface EmbeddedCombo {
 function parseEmbedded(raw: string): EmbeddedCombo {
   const parts = raw.split("+");
   const modifiers: ModifierName[] = [];
+  const typos: ModifierTypo[] = [];
   let main = "";
 
   for (const part of parts) {
@@ -71,6 +136,11 @@ function parseEmbedded(raw: string): EmbeddedCombo {
       if (!modifiers.includes(canonical)) modifiers.push(canonical);
     } else {
       main = trimmed;
+      const suggestion = suggestModifier(trimmed);
+      if (suggestion) {
+        const typo = { token: trimmed, suggestion };
+        if (!typos.some((t) => t.token === trimmed)) typos.push(typo);
+      }
     }
   }
 
@@ -89,10 +159,10 @@ function parseEmbedded(raw: string): EmbeddedCombo {
   // prefix of another key.
   const mainAsModifier = canonicalModifier(main);
   if (mainAsModifier && modifiers.includes(mainAsModifier)) {
-    return { main, modifiers: modifiers.filter((m) => m !== mainAsModifier) };
+    return { main, modifiers: modifiers.filter((m) => m !== mainAsModifier), typos };
   }
 
-  return { main, modifiers };
+  return { main, modifiers, typos };
 }
 
 /**
@@ -118,10 +188,22 @@ export function parseKeyCombo(
     }
   };
 
+  const typos: ModifierTypo[] = [...embedded.typos];
+  const addTypo = (token: string, suggestion: ModifierName) => {
+    if (!typos.some((t) => t.token === token)) {
+      typos.push({ token, suggestion });
+    }
+  };
+
   for (const name of embedded.modifiers) add(name);
   for (const token of explicitModifiers ?? []) {
     const canonical = canonicalModifier(String(token));
-    if (canonical) add(canonical);
+    if (canonical) {
+      add(canonical);
+    } else {
+      const suggestion = suggestModifier(String(token));
+      if (suggestion) addTypo(String(token).trim(), suggestion);
+    }
   }
 
   modifiers.sort(
@@ -135,9 +217,12 @@ export function parseKeyCombo(
   const isPaste =
     mainIsV(embedded.main) &&
     (modifiers.includes("Control") || modifiers.includes("Meta"));
-  const display = modifiers.length
-    ? `${modifiers.join("+")}+${embedded.main}`
-    : embedded.main;
+  // A modifier-only chord (no main key) displays just the modifiers.
+  const display = embedded.main
+    ? modifiers.length
+      ? `${modifiers.join("+")}+${embedded.main}`
+      : embedded.main
+    : modifiers.join("+");
 
   return {
     key: embedded.main,
@@ -145,6 +230,7 @@ export function parseKeyCombo(
     modifierBits,
     isPaste,
     display,
+    modifierTypos: typos,
   };
 }
 

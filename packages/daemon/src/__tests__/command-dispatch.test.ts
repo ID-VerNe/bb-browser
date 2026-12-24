@@ -1130,6 +1130,40 @@ describe("dispatchRequest fill/type focus", () => {
     assert.equal(char?.params.text, "V");
     assert.equal(char?.params.modifiers, 8);
   });
+
+  it("rejects a misspelled modifier instead of typing the literal main key (#201 review)", async () => {
+    const cdp = withInputRefs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "press", key: "Crtl+V",
+    } satisfies Request);
+
+    assert.ok(response.error, "a typo must produce an error");
+    assert.match(String(response.error?.message ?? ""), /Crtl/);
+    assert.match(String(response.error?.message ?? ""), /Control/);
+    assert.deepEqual(keyEvents(cdp), [], "no key events are dispatched");
+  });
+
+  it("dispatches a modifier-only chord (Control+Shift) without a main key", async () => {
+    const cdp = withInputRefs();
+
+    const response = await dispatchRequest(cdp, {
+      method: "press", key: "Control+Shift",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const events = keyEvents(cdp);
+    assert.deepEqual(
+      events.map((e) => [e.params.type, e.params.key]),
+      [
+        ["keyDown", "Control"],
+        ["keyDown", "Shift"],
+        ["keyUp", "Shift"],
+        ["keyUp", "Control"],
+      ],
+    );
+    assert.equal(events.some((e) => e.params.type === "char"), false);
+  });
 });
 
 describe("dispatchRequest tab_select", () => {

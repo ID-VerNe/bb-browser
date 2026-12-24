@@ -51,7 +51,9 @@ export async function pressCommand(
   if (!keyString) throw new Error("缺少 key 参数");
 
   const { key, modifiers } = parseKey(keyString);
-  if (!key) throw new Error("无效的按键格式");
+  // A modifier-only chord (e.g. "Control+Shift") has no main key but is valid;
+  // only a completely empty parse is rejected.
+  if (!key && modifiers.length === 0) throw new Error("无效的按键格式");
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -87,7 +89,11 @@ export async function pressCommand(
     console.log(JSON.stringify(response, null, 2));
   } else {
     if (response.result) {
-      const displayKey = modifiers.length > 0 ? `${modifiers.join("+")}+${key}` : key;
+      const displayKey = key
+        ? modifiers.length > 0
+          ? `${modifiers.join("+")}+${key}`
+          : key
+        : modifiers.join("+");
       console.log(`已按下: ${displayKey}`);
       // Paste-limit / other non-fatal daemon notes go to stderr so stdout
       // stays parseable; --json already includes `result.warning`.

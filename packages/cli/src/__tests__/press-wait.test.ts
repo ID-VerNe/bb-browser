@@ -345,6 +345,31 @@ describe("press modifier chords (#201)", () => {
     }
   });
 
+  it("accepts a modifier-only chord such as Control+Shift", async () => {
+    const requests: Request[] = [];
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.join(" "));
+    try {
+      await pressCommand("Control+Shift", {
+        ensure: noEnsure,
+        send: async (request) => {
+          requests.push(request);
+          return { result: { tab: "t1", seq: 1 } };
+        },
+      });
+    } finally {
+      console.log = origLog;
+    }
+    const press = requests.find((r) => r.method === "press");
+    assert.equal(press?.key, "");
+    assert.deepEqual(press?.modifiers, ["Control", "Shift"]);
+    assert.ok(
+      logs.some((line) => line.includes("已按下: Control+Shift")),
+      `display must not have a trailing '+': ${logs.join("\n")}`,
+    );
+  });
+
   it("prints the paste warning to stderr in text mode", async () => {
     const errors: string[] = [];
     const logs: string[] = [];

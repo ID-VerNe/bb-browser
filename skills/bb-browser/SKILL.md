@@ -186,14 +186,16 @@ bb-browser scroll up 500 --tab <id>        # 向上滚动 500px
 
 当 token/密码等敏感值需要从一个同源 tab 搬到另一个 tab 的表单时，**不要把明文写进命令行参数、`eval` 返回值、`get value`、`snap`、截图、network/trace 日志**（这些都会进终端输出或记录）。可行模式：在源 tab 页面内用正则从 `innerHTML` 提取并写入 `localStorage`，**只回传长度等非敏感元数据**；目标 tab 读取后立即删除，并在同一脚本里完成赋值。
 
-源 tab（提取 + 暂存，返回里只有长度）：
+源 tab（提取 + 暂存，返回里只有长度）。**正则必须带捕获组**，否则 `m[1]` 是 `undefined`，会把字符串 `"undefined"` 写进存储；不确定分组时用 `m[1] ?? m[0]` 兜底（无捕获组时取整个匹配）：
 
 ```bash
 bb-browser eval "(() => {
-  const m = document.documentElement.innerHTML.match(/<TOKEN_REGEX>/);
-  if (!m) return { found: false };
-  localStorage.setItem('__tmp_token', m[1]);
-  return { found: true, length: m[1].length };
+  // 把 <TOKEN_PATTERN_WITH_GROUP> 换成带捕获组的正则，例如 /token=([A-Za-z0-9._-]{8,})/
+  const m = document.documentElement.innerHTML.match(/<TOKEN_PATTERN_WITH_GROUP>/);
+  const value = m ? (m[1] ?? m[0]) : null;
+  if (!value) return { found: false };
+  localStorage.setItem('__tmp_token', value);
+  return { found: true, length: value.length };
 })()" --tab <idA>
 ```
 
@@ -220,12 +222,25 @@ bb-browser eval "(() => {
 })()" --tab <idB>
 ```
 
+如果源 tab 已写入、但目标 tab 中途崩溃/放弃，中转值会残留在 `localStorage`。在任意同源 tab 用下面的命令清理（不回显内容）；也可以给中转值加时间戳，读取时过期即删：
+
+```bash
+bb-browser eval "localStorage.removeItem('__tmp_token'); ({ cleared: true })" --tab <idA>
+```
+
 要点：
 
 - 仅适用于**同源** tab（`localStorage` 按 origin 隔离）；跨源不能用此通道，应走带登录态的页面内请求或其他安全密钥交换。
 - 密钥不要出现在 `eval` 脚本文本里（会进 shell 历史/进程参数/trace）；脚本只包含提取规则，提取到的值留在页面存储中。
-- `finally` 里 `removeItem`，保证赋值失败或脚本异常时中转值也不残留；确认目标框内容后再继续提交。
-- 赋值后用 `snap`/`get value` 只核对长度或是否非空，避免把明文回显到输出。
+- `finally` 里 `removeItem`，保证赋值失败或脚本异常时中转值也不残留；崩溃遗留用上面的清理命令处理。
+- **不要用 `snap` 或 `get value` 核对密钥。** `get value` 走的是 `getAttribute('value')`（HTML 属性），不是输入框实时 `.value`：native setter 赋值后属性通常仍为空，会误判失败；而一旦页面把密钥写进 `value` 属性，`snap`/`get value` 又会把明文回显到终端。需要确认赋值结果时，只用目标脚本已经返回的 `{ ok, length }`，或在页面内只读取长度/是否非空（不返回明文）：
+
+```bash
+bb-browser eval "(() => {
+  const el = document.querySelector('textarea#target');
+  return el ? { length: el.value.length, nonEmpty: el.value.length > 0 } : { missing: true };
+})()" --tab <idB>
+```
 
 ### 获取信息
 

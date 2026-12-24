@@ -1318,7 +1318,7 @@ function keyEventDetails(key: string): { code: string; windowsVirtualKeyCode: nu
  * callers at the reliable value-setting paths.
  */
 const PASTE_NOTE_WARNING =
-  "press 的 Ctrl/Cmd+V 是合成按键，浏览器不一定执行原生剪贴板粘贴（页面内 navigator.clipboard.readText() 也常被剪贴板权限拒绝），且不会把字面 V 输入目标框。若目标框没有出现剪贴板内容，请改用 fill <ref> <text>（底层 Input.insertText）；React 等受控组件可用原生 setter 赋值并派发 input 事件，详见 skills/bb-browser/SKILL.md 的「敏感值跨 tab 传值」。";
+  "press 的 Ctrl/Cmd+V 是合成按键，浏览器不一定执行原生剪贴板粘贴（页面内 navigator.clipboard.readText() 也常被剪贴板权限拒绝），且不会把字面 V 输入目标框。若目标框没有出现剪贴板内容，请改用 fill <ref> <text>（底层 Input.insertText）；React 等受控组件可用原生 setter 赋值并派发 input 事件，详见 skills/bb-browser/SKILL.md 的「press 组合键与粘贴限制」与「敏感值跨 tab 传值」两节。";
 
 export async function getAttributeValue(
   cdp: CdpConnection,
@@ -2459,15 +2459,42 @@ export async function dispatchRequest(
     }
 
     case "press": {
-      const rawKey = request.key;
-      if (!rawKey) return fail("Missing key parameter");
+      const rawKey = typeof request.key === "string" ? request.key : "";
+      const explicitModifiers = Array.isArray(request.modifiers)
+        ? request.modifiers
+        : [];
+
+      // The CLI splits "Control+V" into key="V" + modifiers=["Control"]; Hub
+      // callers may send the whole chord in `key`. parseKeyCombo merges both.
+      const combo = parseKeyCombo(rawKey, explicitModifiers);
+
+      // A misspelled modifier (e.g. "Crtl+V") would otherwise be parsed as a
+      // literal main key and silently type a character; abort with a suggestion
+      // instead of dispatching (#201 review).
+      if (combo.modifierTypos.length > 0) {
+        const details = combo.modifierTypos
+          .map((t) => `"${t.token}"（是否想写 ${t.suggestion}？）`)
+          .join("、");
+        return fail(
+          new Error(
+            `无法识别的修饰键：${details}。支持 Control/Ctrl、Meta/Cmd/Command、Alt/Option、Shift（大小写不敏感）。`,
+          ),
+        );
+      }
+
+      // A pure modifier chord ("Control+Shift") has an empty main key but is
+      // still a valid press/release of the modifiers.
+      if (!rawKey.trim() && explicitModifiers.length === 0) {
+        return fail("Missing key parameter");
+      }
+      if (!combo.key && combo.modifiers.length === 0) {
+        return fail("Missing key parameter");
+      }
+
       // Key events are dropped by a frozen/hidden renderer just like mouse
       // events; keep the renderer active without raising the window.
       await ensureSoftFocus(cdp, target.id);
 
-      // The CLI splits "Control+V" into key="V" + modifiers=["Control"]; Hub
-      // callers may send the whole chord in `key`. parseKeyCombo merges both.
-      const combo = parseKeyCombo(rawKey, request.modifiers);
       const seq = tab.recordAction({ action: 'press', key: combo.display });
 
       const sendKeyEvent = async (
