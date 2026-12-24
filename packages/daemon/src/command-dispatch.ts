@@ -1314,7 +1314,86 @@ function keyEventDetails(key: string): { code: string; windowsVirtualKeyCode: nu
     const upper = key.toUpperCase();
     return { code: `Key${upper}`, windowsVirtualKeyCode: upper.charCodeAt(0) };
   }
+  // US-layout punctuation keys. The physical `code`/vk stay unshifted even when
+  // Shift produces the shifted character (e.g. Shift+"/" -> key "?" but
+  // code "Slash", vk 191). Without these, Chrome reports an empty `code` and
+  // keyCode 0 for synthetic punctuation events (#210 real-page check).
+  const punctuation: Record<string, [string, number]> = {
+    "`": ["Backquote", 192],
+    "-": ["Minus", 189],
+    "=": ["Equal", 187],
+    "[": ["BracketLeft", 219],
+    "]": ["BracketRight", 221],
+    "\\": ["Backslash", 220],
+    ";": ["Semicolon", 186],
+    "'": ["Quote", 222],
+    ",": ["Comma", 188],
+    ".": ["Period", 190],
+    "/": ["Slash", 191],
+  };
+  const punct = punctuation[key];
+  if (punct) return { code: punct[0], windowsVirtualKeyCode: punct[1] };
   return { code: key, windowsVirtualKeyCode: 0 };
+}
+
+/**
+ * Minimal US-layout Shift map for printable main keys (#210).
+ *
+ * CDP does not derive the produced character from `code` + the Shift modifier
+ * bit the way the real keyboard pipeline does: the page observes the `key`
+ * field and the `char` event's `text` we send. Without this table,
+ * `press "Shift+1"` dispatched `key:"1", text:"1"` and inserted "1".
+ *
+ * Only the US ANSI layout is covered; non-US layouts and IME composition are
+ * intentionally out of scope.
+ */
+const US_SHIFTED_KEYS: Record<string, string> = {
+  "1": "!",
+  "2": "@",
+  "3": "#",
+  "4": "$",
+  "5": "%",
+  "6": "^",
+  "7": "&",
+  "8": "*",
+  "9": "(",
+  "0": ")",
+  "`": "~",
+  "-": "_",
+  "=": "+",
+  "[": "{",
+  "]": "}",
+  "\\": "|",
+  ";": ":",
+  "'": '"',
+  ",": "<",
+  ".": ">",
+  "/": "?",
+};
+
+/**
+ * Return the character a printable main key produces with Shift held on a US
+ * layout. The original key is returned when Shift is not held, when a
+ * Ctrl/Alt/Meta shortcut modifier is also held (those chords keep the physical
+ * key and never emit a `char` event — #201), or when the key has no shift
+ * mapping. Letters are uppercased; digits and punctuation use
+ * {@link US_SHIFTED_KEYS}.
+ */
+export function shiftedPrintableKey(
+  key: string,
+  modifiers: readonly ModifierName[],
+): string {
+  if (!modifiers.includes("Shift")) return key;
+  if (
+    modifiers.some(
+      (name) => name === "Control" || name === "Alt" || name === "Meta",
+    )
+  ) {
+    return key;
+  }
+  if (US_SHIFTED_KEYS[key] !== undefined) return US_SHIFTED_KEYS[key];
+  if (/^[a-z]$/.test(key)) return key.toUpperCase();
+  return key;
 }
 
 /**
@@ -2503,8 +2582,11 @@ export async function dispatchRequest(
         keyToken: string,
         modifiers: number,
         extra: Record<string, unknown> = {},
+        // The `key` payload may be the shifted produced character (e.g. "!"),
+        // while `code`/vk must still describe the physical key (Digit1/49).
+        detailsKey: string = keyToken,
       ) => {
-        const { code, windowsVirtualKeyCode } = keyEventDetails(keyToken);
+        const { code, windowsVirtualKeyCode } = keyEventDetails(detailsKey);
         await cdp.sessionCommand(target.id, "Input.dispatchKeyEvent", {
           type,
           key: keyToken,
@@ -2529,25 +2611,34 @@ export async function dispatchRequest(
       // (e.g. "Control+Shift") has no main key; the modifier down/up pairs above
       // already cover it.
       if (combo.key) {
-        await sendKeyEvent("keyDown", combo.key, heldBits());
-
         // A `char` event is what inserts a printable character. Send it only for
         // an unmodified key, or Shift alone (which changes the produced char,
-        // e.g. Shift+V -> "V"). Ctrl/Alt/Meta chords are browser shortcuts; a
-        // char event there would type a literal letter (the #201 "Control+V
-        // inputs V" bug).
+        // e.g. Shift+1 -> "!" and Shift+V -> "V"). Ctrl/Alt/Meta chords are
+        // browser shortcuts; a char event there would type a literal letter
+        // (the #201 "Control+V inputs V" bug).
         const isShortcutModifier = combo.modifiers.some(
           (name) => name === "Control" || name === "Alt" || name === "Meta",
         );
-        if (!isShortcutModifier && combo.key.length === 1) {
-          const charText =
-            combo.modifiers.includes("Shift") && /^[a-z]$/.test(combo.key)
-              ? combo.key.toUpperCase()
-              : combo.key;
-          await sendKeyEvent("char", combo.key, heldBits(), { text: charText });
+        const printable = !isShortcutModifier && combo.key.length === 1;
+        // The page observes the shifted character in both `key` and the char
+        // `text`; code/vk stay physical via detailsKey (#210 real-page check).
+        const producedKey = printable
+          ? shiftedPrintableKey(combo.key, combo.modifiers)
+          : combo.key;
+
+        await sendKeyEvent("keyDown", producedKey, heldBits(), {}, combo.key);
+
+        if (printable) {
+          await sendKeyEvent(
+            "char",
+            producedKey,
+            heldBits(),
+            { text: producedKey },
+            combo.key,
+          );
         }
 
-        await sendKeyEvent("keyUp", combo.key, heldBits());
+        await sendKeyEvent("keyUp", producedKey, heldBits(), {}, combo.key);
       }
 
       // Release modifiers in reverse order; each keyUp reports the bits that
