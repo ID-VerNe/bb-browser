@@ -1,6 +1,10 @@
-import { existsSync } from "node:fs";
-import { DAEMON_JSON, readDaemonJson } from "@bb-browser/shared";
-import { ensureDaemon, getDaemonStatus, stopDaemon } from "../daemon-manager.js";
+import { readDaemonJson } from "@bb-browser/shared";
+import {
+  ensureDaemon,
+  getDaemonStatus,
+  stopDaemonDetailed,
+  type StopDaemonOptions,
+} from "../daemon-manager.js";
 
 export interface DaemonOptions {
   json?: boolean;
@@ -187,17 +191,42 @@ export async function startCommand(
 }
 
 export async function shutdownCommand(
-  options: DaemonOptions = {}
+  options: DaemonOptions = {},
+  stopOptions?: StopDaemonOptions,
 ): Promise<void> {
-  const ok = await stopDaemon();
+  const result = await stopDaemonDetailed(stopOptions);
+
   if (options.json) {
-    console.log(JSON.stringify({ stopped: ok }));
-  } else if (ok) {
+    if (result.reason === "force-kill-failed") {
+      // Keep the historical `stopped: false` field and append diagnostics.
+      console.log(
+        JSON.stringify({
+          stopped: false,
+          reason: result.reason,
+          ...(typeof result.pid === "number" ? { pid: result.pid } : {}),
+          ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+          message:
+            "The daemon record was preserved; stop the process manually.",
+        }),
+      );
+    } else {
+      // `stopped: true` on success and `stopped: false` with no record both
+      // keep their historical shape.
+      console.log(JSON.stringify({ stopped: result.stopped }));
+    }
+  } else if (result.stopped) {
     console.log("Daemon stopped");
-  } else if (existsSync(DAEMON_JSON)) {
+  } else if (result.reason === "force-kill-failed") {
     console.error("Daemon stop failed; the daemon record was preserved.");
   } else {
     console.log("Daemon was not running");
+  }
+
+  // A denied force-kill (or a surviving process) is a real failure: scripts
+  // keying on the exit code must not see 0 (#216). "No daemon.json" remains a
+  // successful no-op with exit code 0.
+  if (!result.stopped && result.reason === "force-kill-failed") {
+    process.exitCode = 1;
   }
 }
 

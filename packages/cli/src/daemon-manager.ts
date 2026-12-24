@@ -482,15 +482,52 @@ export async function daemonCommand(
 }
 
 /**
+ * Outcome of stopping the daemon.
+ *
+ * - `stopped`: daemon.json was removed (or the process was already gone).
+ * - `not-running`: no daemon.json record existed.
+ * - `force-kill-failed`: SIGKILL was denied or the process survived; the
+ *   record is preserved and the caller should report a non-zero exit.
+ */
+export type StopDaemonReason =
+  | "stopped"
+  | "not-running"
+  | "force-kill-failed";
+
+export interface StopDaemonResult {
+  stopped: boolean;
+  reason: StopDaemonReason;
+  pid?: number;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface StopDaemonOptions {
+  /**
+   * How long to wait for graceful shutdown / daemon.json removal before the
+   * force-kill fallback. Production default is 5000ms; tests shorten it.
+   */
+  gracefulTimeoutMs?: number;
+}
+
+/**
  * Stop the daemon gracefully, with force-kill fallback.
  *
  * 1. Try graceful shutdown via HTTP POST /shutdown
  * 2. Wait for daemon.json to disappear (daemon cleans it up on exit)
  * 3. Force-kill if still alive after timeout
+ *
+ * Unlike {@link stopDaemon}, this distinguishes "no record" from "force-kill
+ * failed" so the `daemon stop` command can set the correct exit code.
  */
-export async function stopDaemon(): Promise<boolean> {
+export async function stopDaemonDetailed(
+  options: StopDaemonOptions = {},
+): Promise<StopDaemonResult> {
+  const gracefulTimeoutMs = options.gracefulTimeoutMs ?? 5000;
   const info = cachedInfo ?? (await readDaemonJson());
-  if (!info) return false;
+  if (!info) {
+    return { stopped: false, reason: "not-running" };
+  }
 
   daemonReady = false;
   cachedInfo = null;
@@ -501,9 +538,11 @@ export async function stopDaemon(): Promise<boolean> {
   } catch {}
 
   // Wait for daemon.json to disappear (daemon cleans it up on shutdown)
-  const deadline = Date.now() + 5000;
+  const deadline = Date.now() + gracefulTimeoutMs;
   while (Date.now() < deadline) {
-    if (!existsSync(DAEMON_JSON)) return true;
+    if (!existsSync(DAEMON_JSON)) {
+      return { stopped: true, reason: "stopped" };
+    }
     await new Promise((r) => setTimeout(r, 200));
   }
 
@@ -514,17 +553,41 @@ export async function stopDaemon(): Promise<boolean> {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
       const detail = error instanceof Error ? error.message : String(error);
+
+      // The process may have exited on its own between the liveness check
+      // and the SIGKILL. ESRCH means it is already gone, so the stale record
+      // can be removed and this is a successful stop (#216).
+      if (code === "ESRCH") {
+        await deleteDaemonJson();
+        return { stopped: true, reason: "stopped" };
+      }
+
       console.error(
         `bb-browser: failed to force-stop daemon PID ${info.pid} ` +
           `(${code ?? "unknown error"}: ${detail}). ` +
           `The daemon record was kept at ${DAEMON_JSON}; stop the process manually ` +
           "or run the command from the same user/permission context that started it.",
       );
-      return false;
+      return {
+        stopped: false,
+        reason: "force-kill-failed",
+        pid: info.pid,
+        errorCode: code,
+        errorMessage: detail,
+      };
     }
   }
   await deleteDaemonJson();
-  return true;
+  return { stopped: true, reason: "stopped" };
+}
+
+/**
+ * Boolean wrapper around {@link stopDaemonDetailed} for existing callers.
+ */
+export async function stopDaemon(
+  options?: StopDaemonOptions,
+): Promise<boolean> {
+  return (await stopDaemonDetailed(options)).stopped;
 }
 
 /**
