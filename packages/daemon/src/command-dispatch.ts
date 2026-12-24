@@ -89,6 +89,12 @@ interface RawDomElementNode {
    */
   rootChain?: RootChainStep[];
   attributes: Record<string, string>;
+  /**
+   * Current DOM `value` property for input/textarea, captured by
+   * buildDomTree. The `value` attribute is only the default value and is
+   * stale for React-controlled fields; this is the live typed value.
+   */
+  liveValue?: string;
   children: string[];
   isVisible?: boolean;
   isInteractive?: boolean;
@@ -357,6 +363,77 @@ function loadBuildDomTreeScript(): string {
 // Snapshot building
 // ---------------------------------------------------------------------------
 
+/**
+ * Metadata keywords that mark a field as a credential/secret. Matched
+ * case-insensitively against the normalized `name`/`id`/`aria-label`/
+ * `placeholder`/`autocomplete`. `pat` needs word boundaries because a
+ * substring match would hit "pattern"/"compatible".
+ */
+const SENSITIVE_FIELD_PATTERN =
+  /password|passwd|passphrase|\bpwd\b|\bpass\b|secret|token|credential|authorization|bearer|\bjwt\b|\bpat\b|\botp\b|one time code|api key|access key|secret key|private key|密码|密钥|令牌|口令|凭证|私钥|访问令牌/i;
+
+function normalizeFieldMetadata(value: string | undefined): string {
+  return (value ?? "")
+    .toLowerCase()
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Whether an editable control is a credential-bearing field whose current
+ * value must never be rendered in the snapshot. Detection is metadata-only
+ * (the value itself is not scanned); when uncertain we prefer masking.
+ */
+function isSensitiveControl(node: RawDomElementNode): boolean {
+  const tagName = node.tagName?.toLowerCase();
+  if (tagName !== "input" && tagName !== "textarea") return false;
+  const attrs = node.attributes || {};
+
+  if (normalizeFieldMetadata(attrs.type) === "password") return true;
+  // data-1p-ignore marks fields password managers skip; treat them as
+  // sensitive too (conservative, per #201 review).
+  if (attrs["data-1p-ignore"] !== undefined) return true;
+
+  const metadata = [
+    attrs.name,
+    attrs.id,
+    attrs["aria-label"],
+    attrs.placeholder,
+    attrs.autocomplete,
+  ]
+    .map(normalizeFieldMetadata)
+    .join(" ");
+  return SENSITIVE_FIELD_PATTERN.test(metadata);
+}
+
+/**
+ * Current value to render for an input/textarea. The live DOM property wins
+ * over the default `value` attribute; empty/unset values return no display so
+ * getName can fall back to the placeholder. Sensitive fields never return the
+ * raw value — only a length marker (e.g. `••••••••（93 chars）`).
+ */
+function resolveControlValue(node: RawDomElementNode): { display?: string; sensitive: boolean } {
+  const sensitive = isSensitiveControl(node);
+  const attrs = node.attributes || {};
+  let raw: string | undefined;
+  if (node.liveValue !== undefined) {
+    // The page captured the current property, including "" (user cleared
+    // the field). An empty current value must not fall back to the stale
+    // default `value` attribute.
+    raw = node.liveValue;
+  } else if (attrs.value && attrs.value.length > 0) {
+    // Older buildDomTree did not capture liveValue: use the attribute.
+    raw = attrs.value;
+  }
+  if (!raw) return { sensitive };
+
+  if (sensitive) {
+    return { sensitive, display: `••••••••（${raw.length} chars）` };
+  }
+  return { sensitive, display: raw };
+}
+
 export function convertBuildDomTreeResult(
   result: BuildDomTreeResult,
   options: { interactiveOnly: boolean; compact: boolean; maxDepth?: number },
@@ -406,7 +483,22 @@ export function convertBuildDomTreeResult(
 
   const getName = (node: RawDomElementNode): string | undefined => {
     const attrs = node.attributes || {};
-    return attrs["aria-label"] || attrs.title || attrs.placeholder || attrs.alt || attrs.value || collectTextContent(node, map) || attrs.name || undefined;
+    // A filled control value (masked for sensitive fields) must beat the
+    // placeholder (#201). When empty, the placeholder still applies. `alt`
+    // keeps its original precedence for image inputs.
+    const control = resolveControlValue(node);
+    const explicitLabel = attrs["aria-label"] || attrs.title;
+    if (explicitLabel) {
+      // A filled sensitive control keeps its accessible label but appends
+      // the masked length, so a filled secret is distinguishable from an
+      // empty field without exposing the value (#201).
+      if (control.sensitive && control.display) {
+        return `${explicitLabel} ${control.display}`;
+      }
+      return explicitLabel;
+    }
+    const placeholder = control.display ? undefined : attrs.placeholder;
+    return placeholder || attrs.alt || control.display || collectTextContent(node, map) || attrs.name || undefined;
   };
 
   const truncateText = (text: string, length = 50): string =>

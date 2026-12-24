@@ -69,12 +69,13 @@ URL: https://example.com/
   - textbox [ref=2] "请输入姓名" <input>
 ```
 
-说明（`packages/daemon/src/command-dispatch.ts:360-484` `convertBuildDomTreeResult`）：
+说明（`packages/daemon/src/command-dispatch.ts` 的 `convertBuildDomTreeResult`）：
 - ref 编号从 `0` 开始，在输出里以 `[ref=<n>]` 显示。
 - `-i` 只输出带 ref 的可交互节点，每行格式为 `role [ref=<n>] "<name>"`。
 - 完整模式每行格式为 `- role [ref=<n>] "<name>" <tag>`；加 `-c` 时省略 `<tag>`，并把文本截断长度缩短（名称 80→50、文本 120→80）。
-- `<name>` 依次取 `aria-label`、`title`、`placeholder`、`alt`、`value`、子文本、`name`，超长会以 `...` 截断。
-- `--json` 返回 `{ "result": { "title", "url", "snapshotData": { "snapshot", "refs" }, "tab" } }`，其中 `refs` 以 ref 编号为键。
+- `<name>` 优先取 `aria-label`、`title`；对 `input`/`textarea`，**已填的当前值**（live `el.value`，回退 `value` 属性）优先于 `placeholder`，只有空值才显示 `placeholder`；之后是 `alt`、子文本、`name`，超长会以 `...` 截断。
+- 密码/密钥类字段不回显原文：`input[type=password]`、`name/id/aria-label/placeholder/autocomplete` 命中 `password/secret/token/pat/api key/密码/密钥/令牌` 等关键词、或带 `data-1p-ignore` 的输入框，已填时值只显示 `••••••••（N chars）`（N 为字符数）；若同时有 `aria-label`/`title`，保留标签并在其后附加该打码长度，空值仍显示 placeholder。普通文本框显示真实值。
+- `--json` 返回 `{ "result": { "title", "url", "snapshotData": { "snapshot", "refs" }, "tab" } }`，其中 `refs` 以 ref 编号为键，`refs[].name` 与快照文本使用同一套取值/打码规则。
 
 ## 使用 Ref
 
@@ -176,7 +177,7 @@ sleep 1 && bb-browser snap -i --tab 8c08   # 再看新内容的 ref
 ```
 - button [ref=0] "提交" <button>
 │  │      │       │      └─ HTML 标签（-c 或 -i 模式下不显示）
-│  │      │       └─ 元素名称（aria-label/title/placeholder/alt/value/文本）
+│  │      │       └─ 元素名称（aria-label/title/已填值或 placeholder/alt/文本；敏感值打码）
 │  │      └─ 从 0 开始的唯一 ref 编号（命令行使用 @0 或 0）
 │  └─ 可访问性 role
 └─ 树层级缩进（仅完整模式）

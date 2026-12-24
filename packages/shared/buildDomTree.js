@@ -1533,6 +1533,23 @@ window.buildDomTree = (
         const value = node.getAttribute(name);
         nodeData.attributes[name] = value;
       }
+
+      // The `value` attribute only holds the default value; React-controlled
+      // inputs/textarea update the live DOM property instead, so after typing
+      // the attribute can be absent/stale and the snapshot would otherwise
+      // show the placeholder (#201). Capture the current property separately;
+      // the daemon decides whether to display or mask it. `undefined` (old
+      // script / inaccessible node) leaves the attribute fallback intact.
+      if (nodeData.tagName === 'input' || nodeData.tagName === 'textarea') {
+        try {
+          if (typeof node.value === 'string') {
+            nodeData.liveValue = node.value;
+          }
+        } catch {
+          // Reading the value can throw for a detached/cross-origin node;
+          // fall back to the copied attributes.
+        }
+      }
     }
 
     let nodeWasHighlighted = false;
