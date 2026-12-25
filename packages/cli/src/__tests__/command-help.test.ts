@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 
 const CLI_COMMANDS = [
-  "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
+  "open", "goto", "snap", "click", "dblclick", "drag", "hover", "mouse", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
@@ -90,6 +90,24 @@ describe("per-command help", () => {
     assert.match(help, /bb-browser config set update-interval <duration>/);
     assert.match(help, /默认 6h/);
     assert.match(help, /BB_BROWSER_UPDATE_INTERVAL/);
+  });
+
+  it("documents dblclick, drag, and mouse subcommands", () => {
+    const dblclickHelp = getCommandHelp("dblclick")!;
+    assert.match(dblclickHelp, /bb-browser dblclick <ref>/);
+    assert.ok(dblclickHelp.includes("--button <btn>"));
+    assert.ok(dblclickHelp.includes("--tab <tabId>"));
+
+    const dragHelp = getCommandHelp("drag")!;
+    assert.match(dragHelp, /bb-browser drag <sourceRef> <targetRef>/);
+    assert.ok(dragHelp.includes("--tab <tabId>"));
+
+    const mouseHelp = getCommandHelp("mouse")!;
+    assert.match(mouseHelp, /bb-browser mouse move <x> <y>/);
+    assert.match(mouseHelp, /bb-browser mouse down/);
+    assert.match(mouseHelp, /bb-browser mouse up/);
+    assert.match(mouseHelp, /bb-browser mouse wheel <deltaY>/);
+    assert.ok(mouseHelp.includes("--tab <tabId>"));
   });
 
   it("resolves aliases and returns null for unknown commands", () => {

@@ -58,6 +58,8 @@ export interface ParsedArgs {
     scoped?: boolean;
     /** --no-auto-update: disable background self-update for this invocation. */
     noAutoUpdate?: boolean;
+    /** Mouse button for dblclick / mouse down / mouse up. */
+    button?: string;
     method?: string;
     status?: string;
     body?: string;
@@ -113,6 +115,7 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--nth": { field: "nth", parse: parseNonNegativeIndex },
   "--args": { field: "args" },
   "--since": { field: "since" },
+  "--button": { field: "button" },
   "--method": { field: "method" },
   "--status": { field: "status" },
   "--type": { field: "type" },

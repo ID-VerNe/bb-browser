@@ -7,7 +7,10 @@ import { openCommand } from "./commands/open.js";
 import { gotoCommand } from "./commands/goto.js";
 import { snapshotCommand } from "./commands/snapshot.js";
 import { clickCommand } from "./commands/click.js";
+import { dblclickCommand } from "./commands/dblclick.js";
+import { dragCommand } from "./commands/drag.js";
 import { hoverCommand } from "./commands/hover.js";
+import { mouseCommand } from "./commands/mouse.js";
 import { fillCommand } from "./commands/fill.js";
 import { typeCommand } from "./commands/type.js";
 import { closeCommand } from "./commands/close.js";
@@ -66,7 +69,7 @@ const VERSION = BUILD_VERSION;
 // Commands that require --tab
 const TAB_REQUIRED_COMMANDS = new Set([
   "snap", "screenshot", "get", "download",
-  "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
+  "click", "dblclick", "drag", "hover", "mouse", "fill", "type", "check", "uncheck", "select", "upload",
   "press", "scroll", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
   "goto", "cookies", "source",
@@ -100,7 +103,10 @@ bb-browser - AI Agent 浏览器自动化工具
   goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文）
   snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot；支持等待选项)
   click <ref>                  点击元素 (--tab required；支持导航后等待选项)
+  dblclick <ref> [button]      双击元素 (--tab required)
+  drag <srcRef> <dstRef>       拖拽元素到目标元素 (--tab required)
   hover <ref>                  悬停元素 (--tab required)
+  mouse <move|down|up|wheel>   底层鼠标坐标/按键/滚轮操作 (--tab required)
   fill <ref> <text>            填充输入框 (--tab required)
   type <ref> <text>            逐字符输入 (--tab required)
   check/uncheck <ref>          勾选/取消复选框 (--tab required)
@@ -356,6 +362,48 @@ async function main(): Promise<void> {
           throw new CliUsageError("错误：缺少 ref 参数");
         }
         await hoverCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
+        break;
+      }
+
+      case "dblclick": {
+        const ref = parsed.args[0];
+        if (!ref) {
+          throw new CliUsageError(
+            "错误：缺少 ref 参数",
+            "用法：bb-browser dblclick <ref> [button] --tab <tabId>",
+          );
+        }
+        await dblclickCommand(ref, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          button: parsed.flags.button ?? parsed.args[1],
+        });
+        break;
+      }
+
+      case "drag": {
+        const ref = parsed.args[0];
+        const targetRef = parsed.args[1];
+        if (!ref || !targetRef) {
+          throw new CliUsageError(
+            "错误：缺少 ref 或 targetRef 参数",
+            "用法：bb-browser drag <sourceRef> <targetRef> --tab <tabId>",
+          );
+        }
+        await dragCommand(ref, targetRef, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+        });
+        break;
+      }
+
+      case "mouse": {
+        const action = parsed.args[0];
+        await mouseCommand(action, parsed.args.slice(1), {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          button: parsed.flags.button,
+        });
         break;
       }
 

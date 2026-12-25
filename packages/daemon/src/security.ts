@@ -49,7 +49,10 @@ export const REMOTE_ALLOWED_COMMANDS = [
   "get",
   // interaction
   "click",
+  "dblclick",
+  "drag",
   "hover",
+  "mouse",
   "fill",
   "type",
   "press",

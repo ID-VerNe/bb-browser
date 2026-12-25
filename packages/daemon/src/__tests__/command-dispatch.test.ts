@@ -120,6 +120,8 @@ class FakeCdp {
   ) => Promise<{ data: string }>;
   /** Result returned by Page.getLayoutMetrics. */
   layoutMetrics: Record<string, unknown> = {};
+  /** Optional per-backendNodeId coordinates returned by getInteractablePoint. */
+  readonly pointByBackendNodeId = new Map<number, { x: number; y: number }>();
   private pressCount = 0;
 
   constructor() {
@@ -263,7 +265,8 @@ class FakeCdp {
       }
     }
     if (method === "DOM.resolveNode") {
-      return { object: { objectId: "object-1" } } as T;
+      const id = params.backendNodeId !== undefined ? `object-${params.backendNodeId}` : "object-1";
+      return { object: { objectId: id } } as T;
     }
     if (method === "Page.captureScreenshot") {
       const callIndex = this.screenshotCalls.length;
@@ -323,9 +326,17 @@ class FakeCdp {
           },
         } as T;
       }
+      const objId = String(params.objectId ?? "");
+      const nodeId = objId.startsWith("object-") ? Number(objId.slice("object-".length)) : NaN;
+      const customPoint = Number.isFinite(nodeId) ? this.pointByBackendNodeId.get(nodeId) : undefined;
       return {
         result: {
-          value: { x: 100, y: 200, topFrame: this.topFrame, hitIsContent: this.hitTopDocument },
+          value: {
+            x: customPoint?.x ?? 100,
+            y: customPoint?.y ?? 200,
+            topFrame: this.topFrame,
+            hitIsContent: this.hitTopDocument,
+          },
         },
       } as T;
     }
@@ -2236,3 +2247,224 @@ describe("dispatchRequest eval scope (#181)", () => {
     assert.equal(cdp.evalTimeouts.length, 0, "no Runtime.evaluate may be sent for invalid scoped");
   });
 });
+
+describe("dispatchRequest pointer commands (dblclick, drag, mouse)", () => {
+  it("dblclick dispatches clickCount 1 and 2 press/release pairs with default left button", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "dblclick",
+      ref: "1",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.tab, "ound");
+
+    const mouseEvents = cdp.commands
+      .filter((cmd) => cmd.method === "Input.dispatchMouseEvent")
+      .map((cmd) => cmd.params);
+
+    assert.deepEqual(mouseEvents, [
+      { type: "mouseMoved", x: 100, y: 200, button: "none" },
+      { type: "mousePressed", x: 100, y: 200, button: "left", clickCount: 1 },
+      { type: "mouseReleased", x: 100, y: 200, button: "left", clickCount: 1 },
+      { type: "mousePressed", x: 100, y: 200, button: "left", clickCount: 2 },
+      { type: "mouseReleased", x: 100, y: 200, button: "left", clickCount: 2 },
+    ]);
+    assert.deepEqual(cdp.tabManager.getTab(cdp.target.id)?.lastPointer, { x: 100, y: 200 });
+  });
+
+  it("dblclick supports right/middle buttons and rejects invalid button", async () => {
+    const cdp = fakeConnection();
+    const okResp = await dispatchRequest(cdp, {
+      method: "dblclick",
+      ref: "1",
+      button: "right",
+    } satisfies Request);
+    assert.equal(okResp.error, undefined);
+    const pressed = presses(cdp);
+    assert.equal(pressed.length, 2);
+    assert.equal(pressed[0].params.button, "right");
+    assert.equal(pressed[1].params.clickCount, 2);
+
+    const badResp = await dispatchRequest(cdp, {
+      method: "dblclick",
+      ref: "1",
+      button: "back" as unknown as "left",
+    } satisfies Request);
+    assert.match(badResp.error?.message ?? "", /Invalid button parameter/);
+  });
+
+  it("dblclick replays with focus emulation when initial press is dropped on a hidden tab", async () => {
+    const cdp = fakeConnection();
+    cdp.probeQueue.push(
+      { seen: false, visibility: "hidden" },
+      { seen: true, visibility: "visible" },
+    );
+
+    const response = await dispatchRequest(cdp, {
+      method: "dblclick",
+      ref: "1",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.replay, "delivered");
+    assert.equal(emulationToggles(cdp).length, 2);
+    assert.equal(presses(cdp).length, 4);
+  });
+
+  it("drag dispatches press, intermediate mouseMoved steps, and release from source to target", async () => {
+    const cdp = fakeConnection();
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.refs["2"] = {
+      backendDOMNodeId: 99,
+      role: "region",
+      name: "Dropzone",
+      tagName: "div",
+    };
+    cdp.pointByBackendNodeId.set(42, { x: 100, y: 200 });
+    cdp.pointByBackendNodeId.set(99, { x: 300, y: 400 });
+
+    const response = await dispatchRequest(cdp, {
+      method: "drag",
+      ref: "1",
+      targetRef: "2",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const mouseEvents = cdp.commands
+      .filter((cmd) => cmd.method === "Input.dispatchMouseEvent")
+      .map((cmd) => cmd.params);
+
+    // Move to source -> press at source -> 5 intermediate moves -> release at target
+    assert.equal(mouseEvents.length, 8);
+    assert.deepEqual(mouseEvents[0], { type: "mouseMoved", x: 100, y: 200, button: "none" });
+    assert.deepEqual(mouseEvents[1], { type: "mousePressed", x: 100, y: 200, button: "left", buttons: 1, clickCount: 1 });
+    assert.deepEqual(mouseEvents[2], { type: "mouseMoved", x: 140, y: 240, button: "left", buttons: 1 });
+    assert.deepEqual(mouseEvents[6], { type: "mouseMoved", x: 300, y: 400, button: "left", buttons: 1 });
+    assert.deepEqual(mouseEvents[7], { type: "mouseReleased", x: 300, y: 400, button: "left", buttons: 0, clickCount: 1 });
+    assert.deepEqual(tab.lastPointer, { x: 300, y: 400 });
+  });
+
+  it("drag validates missing refs and replays on hidden tab", async () => {
+    const cdp = fakeConnection();
+    const missingTarget = await dispatchRequest(cdp, {
+      method: "drag",
+      ref: "1",
+    } satisfies Request);
+    assert.match(missingTarget.error?.message ?? "", /Missing targetRef parameter/);
+
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.refs["2"] = { backendDOMNodeId: 99, role: "region", name: "Dropzone", tagName: "div" };
+    cdp.probeQueue.push(
+      { seen: false, visibility: "hidden" },
+      { seen: true, visibility: "visible" },
+    );
+
+    const replayResp = await dispatchRequest(cdp, {
+      method: "drag",
+      ref: "1",
+      targetRef: "2",
+    } satisfies Request);
+    assert.equal(replayResp.error, undefined);
+    assert.equal(replayResp.result?.replay, "delivered");
+    assert.equal(emulationToggles(cdp).length, 2);
+  });
+
+  it("mouse move/down/up/wheel reuse lastPointer coordinates", async () => {
+    const cdp = fakeConnection();
+
+    const moveResp = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "move",
+      x: 250,
+      y: 350,
+    } satisfies Request);
+    assert.equal(moveResp.error, undefined);
+
+    const downResp = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "down",
+      button: "middle",
+    } satisfies Request);
+    assert.equal(downResp.error, undefined);
+
+    const upResp = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "up",
+      button: "middle",
+    } satisfies Request);
+    assert.equal(upResp.error, undefined);
+
+    const wheelResp = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "wheel",
+      deltaX: 15,
+      deltaY: -120,
+    } satisfies Request);
+    assert.equal(wheelResp.error, undefined);
+
+    const mouseEvents = cdp.commands
+      .filter((cmd) => cmd.method === "Input.dispatchMouseEvent")
+      .map((cmd) => cmd.params);
+
+    assert.deepEqual(mouseEvents, [
+      { type: "mouseMoved", x: 250, y: 350, button: "none" },
+      { type: "mousePressed", x: 250, y: 350, button: "middle", buttons: 4, clickCount: 1 },
+      { type: "mouseReleased", x: 250, y: 350, button: "middle", buttons: 0, clickCount: 1 },
+      { type: "mouseWheel", x: 250, y: 350, deltaX: 15, deltaY: -120 },
+    ]);
+  });
+
+  it("mouse validates action, finite coordinates/deltas, and button", async () => {
+    const cdp = fakeConnection();
+
+    const badAction = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "teleport",
+    } satisfies Request);
+    assert.match(badAction.error?.message ?? "", /Invalid mouse action/);
+
+    const badCoords = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "move",
+      x: Number.NaN,
+      y: 10,
+    } satisfies Request);
+    assert.match(badCoords.error?.message ?? "", /Invalid coordinates/);
+
+    const infCoords = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "move",
+      x: Number.POSITIVE_INFINITY,
+      y: 10,
+    } satisfies Request);
+    assert.match(infCoords.error?.message ?? "", /Invalid coordinates/);
+
+    const badButton = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "down",
+      button: "side" as unknown as "left",
+    } satisfies Request);
+    assert.match(badButton.error?.message ?? "", /Invalid button parameter/);
+
+    const missingWheel = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "wheel",
+    } satisfies Request);
+    assert.match(missingWheel.error?.message ?? "", /Missing deltaY parameter/);
+
+    const badWheel = await dispatchRequest(cdp, {
+      method: "mouse",
+      action: "wheel",
+      deltaY: Number.NaN,
+    } satisfies Request);
+    assert.match(badWheel.error?.message ?? "", /Invalid wheel delta/);
+
+    assert.equal(
+      cdp.commands.filter((cmd) => cmd.method === "Input.dispatchMouseEvent").length,
+      0,
+      "invalid mouse requests must not dispatch CDP events",
+    );
+  });
+});
+

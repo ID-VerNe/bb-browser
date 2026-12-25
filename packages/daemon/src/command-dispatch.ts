@@ -17,6 +17,7 @@ import {
   formatModifierTypoError,
   parseKeyCombo,
   type ModifierName,
+  type MouseButton,
   type Request,
   type Response,
   type ResponseData,
@@ -1105,23 +1106,80 @@ async function getInteractablePoint(
  * re-asserting the pointer position after that toggle is a cheap, once-per-
  * -fallback safety net (#36).
  */
+const VALID_MOUSE_BUTTONS = new Set<MouseButton>(["left", "middle", "right"]);
+const MOUSE_BUTTON_MASK: Record<MouseButton, number> = {
+  left: 1,
+  right: 2,
+  middle: 4,
+};
+const DEFAULT_DRAG_STEPS = 5;
+
+function parseMouseButton(raw: unknown): MouseButton | null {
+  if (raw === undefined) return "left";
+  if (typeof raw === "string" && VALID_MOUSE_BUTTONS.has(raw as MouseButton)) {
+    return raw as MouseButton;
+  }
+  return null;
+}
+
+function parseFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
 async function mouseClick(
   cdp: CdpConnection,
   targetId: string,
   x: number,
   y: number,
-  opts?: { pointerAlreadyMoved?: boolean },
+  opts?: { pointerAlreadyMoved?: boolean; button?: MouseButton; clickCount?: number },
 ): Promise<void> {
+  const button = opts?.button ?? "left";
+  const clickCount = opts?.clickCount ?? 1;
   if (!opts?.pointerAlreadyMoved) {
     await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
       type: "mouseMoved", x, y, button: "none",
     });
   }
+  for (let count = 1; count <= clickCount; count++) {
+    await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+      type: "mousePressed", x, y, button, clickCount: count,
+    });
+    await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+      type: "mouseReleased", x, y, button, clickCount: count,
+    });
+  }
+}
+
+async function mouseDrag(
+  cdp: CdpConnection,
+  targetId: string,
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  opts?: { pointerAlreadyMoved?: boolean; steps?: number },
+): Promise<void> {
+  const steps = Math.max(1, opts?.steps ?? DEFAULT_DRAG_STEPS);
+  if (!opts?.pointerAlreadyMoved) {
+    await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: from.x, y: from.y, button: "none",
+    });
+  }
   await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
-    type: "mousePressed", x, y, button: "left", clickCount: 1,
+    type: "mousePressed", x: from.x, y: from.y, button: "left", buttons: 1, clickCount: 1,
   });
+  for (let step = 1; step <= steps; step++) {
+    const x = from.x + ((to.x - from.x) * step) / steps;
+    const y = from.y + ((to.y - from.y) * step) / steps;
+    await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved", x, y, button: "left", buttons: 1,
+    });
+  }
   await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
-    type: "mouseReleased", x, y, button: "left", clickCount: 1,
+    type: "mouseReleased", x: to.x, y: to.y, button: "left", buttons: 0, clickCount: 1,
   });
 }
 
@@ -2091,8 +2149,13 @@ export async function dispatchRequest(
     // Element interaction
     // -----------------------------------------------------------------------
     case "click":
+    case "dblclick":
     case "hover": {
       if (!request.ref) return fail("Missing ref parameter");
+      const button = request.method === "dblclick" ? parseMouseButton(request.button) : "left";
+      if (!button) {
+        return fail(`Invalid button parameter: ${String(request.button)}. Expected left, middle, or right.`);
+      }
       const refInfo = tab.refs[request.ref];
       const seq = tab.recordAction({
         action: request.method,
@@ -2122,7 +2185,8 @@ export async function dispatchRequest(
       // covered by a nested frame, routes the press elsewhere, and without a
       // probe there is no replay (and no double click).
       const probeScope = refInfo?.rootChain ?? [];
-      const canProbe = request.method === "click" && point.hitIsContent;
+      const canProbe = (request.method === "click" || request.method === "dblclick") && point.hitIsContent;
+      const clickCount = request.method === "dblclick" ? 2 : 1;
 
       const movePointer = () =>
         cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
@@ -2131,6 +2195,7 @@ export async function dispatchRequest(
 
       if (request.method === "hover") {
         await movePointer();
+        tab.lastPointer = { x: point.x, y: point.y };
         return ok({ tab: shortId, seq });
       }
 
@@ -2144,11 +2209,16 @@ export async function dispatchRequest(
           ? await armInputProbe(cdp, target.id, "mousedown", probeScope)
           : null;
         await movePointer();
+        tab.lastPointer = { x: point.x, y: point.y };
         try {
           // The pointer is already on the point: sending the second
           // `mouseMoved` inside `mouseClick` costs another ~5s on a hidden
           // renderer and changes nothing (#47).
-          await mouseClick(cdp, target.id, point.x, point.y, { pointerAlreadyMoved: true });
+          await mouseClick(cdp, target.id, point.x, point.y, {
+            pointerAlreadyMoved: true,
+            button,
+            clickCount,
+          });
         } catch (err) {
           // Clear the probe even when the press failed, otherwise the guard and
           // its capture listener stay in the page until the next click.
@@ -2164,7 +2234,7 @@ export async function dispatchRequest(
         return await replayWithFocusEmulation(cdp, target.id, () =>
           // Probe said nothing arrived in the target document, so replaying
           // cannot click twice there.
-          mouseClick(cdp, target.id, point.x, point.y),
+          mouseClick(cdp, target.id, point.x, point.y, { button, clickCount }),
           probeScope,
         );
       });
@@ -2174,6 +2244,146 @@ export async function dispatchRequest(
         seq,
         ...(replayStatus ? { replay: replayStatus } : {}),
       });
+    }
+
+    case "drag": {
+      if (!request.ref) return fail("Missing ref parameter");
+      if (!request.targetRef) return fail("Missing targetRef parameter");
+      const sourceRefInfo = tab.refs[request.ref];
+      const targetRefInfo = tab.refs[request.targetRef];
+      const seq = tab.recordAction({
+        action: "drag",
+        ref: Number(request.ref),
+        text: sourceRefInfo?.name?.slice(0, 80),
+        role: sourceRefInfo?.role,
+        tag: sourceRefInfo?.tagName,
+      });
+      await ensureSoftFocus(cdp, target.id);
+      const sourceBackendNodeId = await parseRef(cdp, target.id, tab, request.ref);
+      const targetBackendNodeId = await parseRef(cdp, target.id, tab, request.targetRef);
+      const sourcePoint = await getInteractablePoint(
+        cdp,
+        target.id,
+        sourceBackendNodeId,
+        sourceRefInfo?.rootChain ?? [],
+      );
+      const targetPoint = await getInteractablePoint(
+        cdp,
+        target.id,
+        targetBackendNodeId,
+        targetRefInfo?.rootChain ?? [],
+      );
+      const probeScope = sourceRefInfo?.rootChain ?? [];
+      const canProbe = sourcePoint.hitIsContent;
+
+      const replayStatus = await withTargetInputLock(target.id, async () => {
+        const probeToken = canProbe
+          ? await armInputProbe(cdp, target.id, "mousedown", probeScope)
+          : null;
+        await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+          type: "mouseMoved", x: sourcePoint.x, y: sourcePoint.y, button: "none",
+        });
+        try {
+          await mouseDrag(cdp, target.id, sourcePoint, targetPoint, { pointerAlreadyMoved: true });
+          tab.lastPointer = { x: targetPoint.x, y: targetPoint.y };
+        } catch (err) {
+          if (probeToken) await readInputProbe(cdp, target.id, probeToken, probeScope);
+          throw err;
+        }
+        const probe = probeToken ? await readInputProbe(cdp, target.id, probeToken, probeScope) : null;
+        if (!needsHardActivation(probe)) return undefined;
+        return await replayWithFocusEmulation(
+          cdp,
+          target.id,
+          async () => {
+            await mouseDrag(cdp, target.id, sourcePoint, targetPoint);
+            tab.lastPointer = { x: targetPoint.x, y: targetPoint.y };
+          },
+          probeScope,
+        );
+      });
+
+      return ok({
+        tab: shortId,
+        seq,
+        ...(replayStatus ? { replay: replayStatus } : {}),
+      });
+    }
+
+    case "mouse": {
+      const action = request.action;
+      if (action !== "move" && action !== "down" && action !== "up" && action !== "wheel") {
+        return fail(
+          `Invalid mouse action: ${String(action ?? "")}. Expected move, down, up, or wheel.`,
+        );
+      }
+
+      if (action === "move") {
+        const x = parseFiniteNumber(request.x);
+        const y = parseFiniteNumber(request.y);
+        if (x === null || y === null) {
+          return fail("Invalid coordinates: x and y must be finite numbers.");
+        }
+        const seq = tab.recordAction({ action: "mouse_move" });
+        await ensureSoftFocus(cdp, target.id);
+        await withTargetInputLock(target.id, async () => {
+          await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+            type: "mouseMoved", x, y, button: "none",
+          });
+          tab.lastPointer = { x, y };
+        });
+        return ok({ tab: shortId, seq });
+      }
+
+      if (action === "down" || action === "up") {
+        const button = parseMouseButton(request.button);
+        if (!button) {
+          return fail(`Invalid button parameter: ${String(request.button)}. Expected left, middle, or right.`);
+        }
+        const x = request.x !== undefined ? parseFiniteNumber(request.x) : tab.lastPointer.x;
+        const y = request.y !== undefined ? parseFiniteNumber(request.y) : tab.lastPointer.y;
+        if (x === null || y === null) {
+          return fail("Invalid coordinates: x and y must be finite numbers.");
+        }
+        const seq = tab.recordAction({ action: `mouse_${action}` });
+        await ensureSoftFocus(cdp, target.id);
+        await withTargetInputLock(target.id, async () => {
+          await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+            type: action === "down" ? "mousePressed" : "mouseReleased",
+            x,
+            y,
+            button,
+            buttons: action === "down" ? MOUSE_BUTTON_MASK[button] : 0,
+            clickCount: 1,
+          });
+          tab.lastPointer = { x, y };
+        });
+        return ok({ tab: shortId, seq });
+      }
+
+      // action === "wheel"
+      if (request.deltaX === undefined && request.deltaY === undefined) {
+        return fail("Missing deltaY parameter for mouse wheel.");
+      }
+      const deltaX = request.deltaX !== undefined ? parseFiniteNumber(request.deltaX) : 0;
+      const deltaY = request.deltaY !== undefined ? parseFiniteNumber(request.deltaY) : 0;
+      if (deltaX === null || deltaY === null) {
+        return fail("Invalid wheel delta: deltaX and deltaY must be finite numbers.");
+      }
+      const x = request.x !== undefined ? parseFiniteNumber(request.x) : tab.lastPointer.x;
+      const y = request.y !== undefined ? parseFiniteNumber(request.y) : tab.lastPointer.y;
+      if (x === null || y === null) {
+        return fail("Invalid coordinates: x and y must be finite numbers.");
+      }
+      const seq = tab.recordAction({ action: "mouse_wheel" });
+      await ensureSoftFocus(cdp, target.id);
+      await withTargetInputLock(target.id, async () => {
+        await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+          type: "mouseWheel", x, y, deltaX, deltaY,
+        });
+        tab.lastPointer = { x, y };
+      });
+      return ok({ tab: shortId, seq });
     }
 
     case "fill":

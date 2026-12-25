@@ -82,6 +82,46 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     args: [["ref", "快照中的元素 ref"]],
     options: [TAB_OPTION],
   },
+  dblclick: {
+    usage: ["bb-browser dblclick <ref> [button] [--button <left|middle|right>] --tab <tabId>"],
+    summary: "双击快照 ref 对应的元素。",
+    args: [
+      ["ref", "快照中的元素 ref（如 @3）"],
+      ["button", "鼠标按键：left（默认）/ middle / right"],
+    ],
+    options: [
+      ["--button <btn>", "指定鼠标按键（left / middle / right，默认 left）"],
+      TAB_OPTION,
+    ],
+  },
+  drag: {
+    usage: ["bb-browser drag <sourceRef> <targetRef> --tab <tabId>"],
+    summary: "将源元素拖拽到目标元素（通过 CDP 按下、分段移动并释放）。",
+    args: [
+      ["sourceRef", "源元素 ref"],
+      ["targetRef", "目标元素 ref"],
+    ],
+    options: [TAB_OPTION],
+  },
+  mouse: {
+    usage: [
+      "bb-browser mouse move <x> <y> --tab <tabId>",
+      "bb-browser mouse down [button] [--button <left|middle|right>] --tab <tabId>",
+      "bb-browser mouse up [button] [--button <left|middle|right>] --tab <tabId>",
+      "bb-browser mouse wheel <deltaY> [deltaX] --tab <tabId>",
+    ],
+    summary: "通过 CDP 派发底层鼠标移动、按下、释放与滚轮事件；down/up/wheel 复用当前指针坐标。",
+    args: [
+      ["move <x> <y>", "将鼠标移动到视口坐标 (x, y)"],
+      ["down [button]", "在当前坐标按下鼠标按键（默认 left）"],
+      ["up [button]", "在当前坐标释放鼠标按键（默认 left）"],
+      ["wheel <deltaY> [deltaX]", "在当前坐标派发滚轮事件（deltaX 默认 0）"],
+    ],
+    options: [
+      ["--button <btn>", "down/up 时指定鼠标按键（left / middle / right，默认 left）"],
+      TAB_OPTION,
+    ],
+  },
   fill: {
     usage: ["bb-browser fill <ref> <text> --tab <tabId>"],
     summary: "清空输入框并填入新文本。",

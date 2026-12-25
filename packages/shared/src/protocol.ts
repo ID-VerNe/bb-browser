@@ -7,7 +7,10 @@ export type ActionType =
   | "open"
   | "snap"
   | "click"
+  | "dblclick"
+  | "drag"
   | "hover"
+  | "mouse"
   | "fill"
   | "type"
   | "check"
@@ -42,14 +45,29 @@ export type ActionType =
   | "upload"
   | "download";
 
+/** 支持的鼠标按键 */
+export type MouseButton = "left" | "middle" | "right";
+
 /** 请求类型 */
 export interface Request {
   /** 操作类型 */
   method: ActionType;
   /** 目标 URL（open 操作时必填） */
   url?: string;
-  /** 元素引用（click, fill, get 操作时使用） */
+  /** 元素引用（click, dblclick, drag, fill, get 操作时使用） */
   ref?: string;
+  /** 目标元素引用（drag 操作时使用） */
+  targetRef?: string;
+  /** 鼠标按键（dblclick, mouse down/up 使用，默认 left） */
+  button?: MouseButton;
+  /** 视口 X 坐标（mouse move/down/up/wheel 使用） */
+  x?: number;
+  /** 视口 Y 坐标（mouse move/down/up/wheel 使用） */
+  y?: number;
+  /** 水平滚轮增量（mouse wheel 使用） */
+  deltaX?: number;
+  /** 垂直滚轮增量（mouse wheel 使用） */
+  deltaY?: number;
   /** 输入文本（fill 操作时使用） */
   text?: string;
   /** 获取属性类型（get 操作时使用） */

@@ -192,6 +192,40 @@ export const COMMANDS: CommandDef[] = [
     },
   },
   {
+    method: "dblclick", group: "interact",
+    description: "Double-click an element by ref number from snapshot",
+    requiresTab: true,
+    params: {
+      ref: { type: "string", required: true, position: 0, description: "Element ref from snapshot" },
+      button: { type: "string", required: false, description: "Mouse button (left/middle/right)", default: "left" },
+      tab: { type: "string", required: true, description: "Tab short ID" },
+    },
+  },
+  {
+    method: "drag", group: "interact",
+    description: "Drag from a source element ref to a target element ref",
+    requiresTab: true,
+    params: {
+      ref: { type: "string", required: true, position: 0, description: "Source element ref from snapshot" },
+      targetRef: { type: "string", required: true, position: 1, description: "Target element ref from snapshot" },
+      tab: { type: "string", required: true, description: "Tab short ID" },
+    },
+  },
+  {
+    method: "mouse", group: "interact",
+    description: "Dispatch low-level mouse actions (move, down, up, wheel) via CDP",
+    requiresTab: true,
+    params: {
+      action: { type: "string", required: true, position: 0, description: "Mouse action (move/down/up/wheel)" },
+      x: { type: "number", required: false, description: "Viewport X coordinate (required for move; optional for down/up/wheel)" },
+      y: { type: "number", required: false, description: "Viewport Y coordinate (required for move; optional for down/up/wheel)" },
+      button: { type: "string", required: false, description: "Mouse button for down/up (left/middle/right)", default: "left" },
+      deltaX: { type: "number", required: false, description: "Horizontal wheel delta in pixels (for wheel)", default: 0 },
+      deltaY: { type: "number", required: false, description: "Vertical wheel delta in pixels (for wheel)" },
+      tab: { type: "string", required: true, description: "Tab short ID" },
+    },
+  },
+  {
     method: "fill", group: "interact",
     description: "Clear an input field and fill it with new text",
     requiresTab: true,

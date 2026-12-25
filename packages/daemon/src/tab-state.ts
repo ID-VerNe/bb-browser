@@ -112,6 +112,9 @@ export class TabState {
   /** Active frame ID for iframe navigation, null = main frame. */
   activeFrameId: string | null = null;
 
+  /** Last known viewport pointer position for raw mouse commands. */
+  lastPointer: { x: number; y: number } = { x: 0, y: 0 };
+
   /** Dialog auto-handler config. */
   dialogHandler: { accept: boolean; promptText?: string } | null = null;
 
