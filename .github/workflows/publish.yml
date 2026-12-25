@@ -326,6 +326,50 @@ jobs:
           fi
           npm publish "$TARBALL" --provenance --access public --tag latest
 
+  promote-latest:
+    # OIDC `npm publish` records the version but does not move `latest` on its
+    # own: changing a dist-tag is a separate registry operation, authorised by
+    # the trusted publisher's "Allow npm dist-tag" permission (npm >= 11.21).
+    # Kept as its own job so a tag-permission failure does not hide the npm
+    # version or the GitHub Release that already went out.
+    needs: [prepare-and-build, publish-npm]
+    runs-on: ubuntu-latest
+    if: ${{ needs.publish-npm.result == 'success' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Set up Node.js
+        # Same toolchain as publish-npm: OIDC dist-tag needs npm >= 11.21.0.
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Point latest at the published version
+        env:
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+        run: |
+          set -euo pipefail
+          npm --version
+          PKG="@id-verne/bb-browser"
+          SPEC="${PKG}@${VERSION}"
+          # A freshly published version can take a while to appear in the
+          # registry document, and `dist-tag add` 404s until it does. Wait for
+          # it (up to 10 minutes) instead of racing the publish.
+          for attempt in $(seq 1 30); do
+            if npm view "$SPEC" version >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              echo "::error::$SPEC is still not visible on the registry after 10 minutes"
+              exit 1
+            fi
+            echo "Attempt $attempt: $SPEC not visible on the registry yet; retrying in 20s"
+            sleep 20
+          done
+          npm dist-tag add "$SPEC" latest
+          npm dist-tag ls "$PKG"
+
   github-release:
     needs: [prepare-and-build, publish-npm]
     runs-on: ubuntu-latest
