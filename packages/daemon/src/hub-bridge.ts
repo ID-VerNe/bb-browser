@@ -5,16 +5,27 @@
  * dispatchRequest() directly instead of HTTP round-tripping to daemon.
  */
 
-import { readFileSync, existsSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
+import {
+  readFileSync,
+  existsSync,
+  mkdirSync,
+  writeFileSync,
+  chmodSync,
+  renameSync,
+  rmSync,
+  createWriteStream,
+  statSync,
+  readdirSync as readdirSyncNative,
+  unlinkSync,
+} from "node:fs";
 import { readFile as readFileAsync } from "node:fs/promises";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { createWriteStream } from "node:fs";
 import { join, dirname, resolve, extname } from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { homedir, platform, arch } from "node:os";
-import { statSync, readdirSync as readdirSyncNative, unlinkSync } from "node:fs";
 import { create } from "@bufbuild/protobuf";
 import { createClient, type CallOptions } from "@connectrpc/connect";
 import { createGrpcTransport } from "@connectrpc/connect-node";
@@ -40,6 +51,12 @@ import type { Request } from "@bb-browser/shared";
 import { DAEMON_DIR as SHARED_DAEMON_DIR } from "@bb-browser/shared";
 
 import { CdpConnection } from "./cdp-connection.js";
+import {
+  BB_VIEWER_MANIFEST,
+  getExpectedStreamerSha256,
+  type StreamerReleaseManifest,
+  type ViewerPlatformKey,
+} from "./streamer-manifest.js";
 import { dispatchRequest } from "./command-dispatch.js";
 import {
   assertDataCommandTokenUnsupported,
@@ -113,12 +130,138 @@ const CLIP_VERSION = readPackageVersion();
 // ---------------------------------------------------------------------------
 
 let streamerProcess: ChildProcess | null = null;
+let streamerCredCleanup: (() => void) | null = null;
 let activeHubUrl: string | null = null;
 
-interface TurnCredentials {
+export interface TurnCredentials {
   url: string;
   username: string;
   password: string;
+}
+
+export type TurnCredMode = "file" | "env:BB_VIEWER_TURN_CRED" | "env:TURN_CRED" | "argv";
+
+export interface StreamerSpawnConfig {
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  credFilePath?: string;
+  cleanup: () => void;
+}
+
+const REDACTED = "<redacted>";
+
+/**
+ * Redact TURN password values from streamer argv before logging to stderr.
+ * Handles both `--turn-cred <value>` / `-turn-cred <value>` and inline
+ * `--turn-cred=<value>` / `-turn-cred=<value>` forms.
+ */
+export function redactStreamerArgs(args: readonly string[]): string[] {
+  const redacted: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--turn-cred" || arg === "-turn-cred") {
+      redacted.push(arg);
+      if (i + 1 < args.length) {
+        redacted.push(REDACTED);
+        i++;
+      }
+      continue;
+    }
+    if (arg.startsWith("--turn-cred=")) {
+      redacted.push(`--turn-cred=${REDACTED}`);
+      continue;
+    }
+    if (arg.startsWith("-turn-cred=")) {
+      redacted.push(`-turn-cred=${REDACTED}`);
+      continue;
+    }
+    redacted.push(arg);
+  }
+  return redacted;
+}
+
+/**
+ * Inspect `bb-viewer --help` output to determine whether the binary supports
+ * receiving TURN credentials outside of argv.
+ */
+export function parseStreamerHelpForTurnCredMode(helpText: string): TurnCredMode {
+  if (/--?turn-cred-file\b/.test(helpText)) return "file";
+  if (/\bBB_VIEWER_TURN_CRED\b/.test(helpText)) return "env:BB_VIEWER_TURN_CRED";
+  if (/\bTURN_CRED\b/.test(helpText)) return "env:TURN_CRED";
+  return "argv";
+}
+
+function detectStreamerTurnCredMode(bin: string): TurnCredMode {
+  let helpText = "";
+  try {
+    helpText = execFileSync(bin, ["--help"], {
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  } catch (err) {
+    // Go's flag package prints usage to stderr and exits non-zero (code 2).
+    const e = err as { stdout?: string | Buffer; stderr?: string | Buffer };
+    helpText = `${e.stdout ?? ""}\n${e.stderr ?? ""}`;
+  }
+  return parseStreamerHelpForTurnCredMode(helpText);
+}
+
+/**
+ * Build streamer spawn arguments and environment, avoiding `--turn-cred` argv
+ * whenever the streamer binary supports a `0o600` credential file or env var.
+ */
+export function buildStreamerSpawnConfig(
+  bin: string,
+  turnCreds: TurnCredentials | null,
+  options: {
+    turnCredMode?: TurnCredMode;
+    credDir?: string;
+    baseEnv?: NodeJS.ProcessEnv;
+  } = {},
+): StreamerSpawnConfig {
+  // Streamer no longer needs --cdp-port; daemon provides CDP WebSocket URLs
+  // via the /command endpoint.
+  const args = ["--api-only", "--port", STREAMER_PORT];
+  const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) };
+  let credFilePath: string | undefined;
+  let cleaned = false;
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (credFilePath) {
+      try {
+        unlinkSync(credFilePath);
+      } catch {}
+    }
+  };
+
+  if (turnCreds) {
+    args.push("--turn-url", turnCreds.url, "--turn-user", turnCreds.username);
+    const mode = options.turnCredMode ?? detectStreamerTurnCredMode(bin);
+    if (mode === "file") {
+      const credDir = options.credDir ?? SHARED_DAEMON_DIR;
+      mkdirSync(credDir, { recursive: true });
+      credFilePath = join(credDir, `turn-cred-${process.pid}-${randomBytes(8).toString("hex")}`);
+      writeFileSync(credFilePath, turnCreds.password, { mode: 0o600, flag: "wx" });
+      if (process.platform !== "win32") {
+        try {
+          chmodSync(credFilePath, 0o600);
+        } catch {}
+      }
+      args.push("--turn-cred-file", credFilePath);
+    } else if (mode === "env:BB_VIEWER_TURN_CRED") {
+      env.BB_VIEWER_TURN_CRED = turnCreds.password;
+    } else if (mode === "env:TURN_CRED") {
+      env.TURN_CRED = turnCreds.password;
+    } else {
+      args.push("--turn-cred", turnCreds.password);
+    }
+  }
+
+  return { args, env, credFilePath, cleanup };
 }
 
 async function fetchTurnCredentials(): Promise<TurnCredentials | null> {
@@ -145,9 +288,7 @@ async function fetchTurnCredentials(): Promise<TurnCredentials | null> {
   return null;
 }
 
-const BB_VIEWER_COS_BASE = "https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/bb-viewer/latest";
-
-function viewerPlatformKey(): string | null {
+export function viewerPlatformKey(): ViewerPlatformKey | null {
   const p = platform();
   const a = arch();
   if (p === "darwin" && a === "arm64") return "darwin-arm64";
@@ -156,40 +297,106 @@ function viewerPlatformKey(): string | null {
   return null;
 }
 
-async function downloadStreamerBinary(destPath: string): Promise<void> {
-  const key = viewerPlatformKey();
+export function isStreamerDownloadDisabled(flag?: boolean): boolean {
+  return flag === true || process.env.BB_NO_STREAMER_DOWNLOAD === "1";
+}
+
+export interface DownloadStreamerOptions {
+  platformKey?: ViewerPlatformKey | null;
+  manifest?: StreamerReleaseManifest;
+}
+
+export async function downloadStreamerBinary(
+  destPath: string,
+  options?: DownloadStreamerOptions,
+): Promise<void> {
+  const key = options && "platformKey" in options ? options.platformKey : viewerPlatformKey();
   if (!key) throw new Error(`No pre-built bb-viewer for ${platform()}/${arch()}`);
 
-  const url = `${BB_VIEWER_COS_BASE}/bb-viewer-${key}`;
-  console.error(`${LOG_PREFIX} Downloading bb-viewer from ${url}...`);
+  const manifest = options?.manifest ?? BB_VIEWER_MANIFEST;
+  const expectedSha256 = getExpectedStreamerSha256(key, manifest);
+
+  const url = `${manifest.baseUrl}/bb-viewer-${key}`;
+  console.error(`${LOG_PREFIX} Downloading bb-viewer ${manifest.version} from ${url}...`);
 
   const resp = await fetch(url, { signal: AbortSignal.timeout(60000) });
   if (!resp.ok || !resp.body) throw new Error(`Failed to download bb-viewer: ${resp.status}`);
 
   mkdirSync(dirname(destPath), { recursive: true });
-  const tmpPath = destPath + ".tmp";
-  await pipeline(resp.body, createWriteStream(tmpPath));
+  const tmpPath = `${destPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
 
-  const { renameSync } = await import("node:fs");
-  renameSync(tmpPath, destPath);
-  chmodSync(destPath, 0o755);
-  console.error(`${LOG_PREFIX} bb-viewer installed at ${destPath}`);
+  try {
+    const hash = createHash("sha256");
+    const hasher = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+
+    await pipeline(
+      resp.body,
+      hasher,
+      createWriteStream(tmpPath, { mode: 0o600, flags: "wx" }),
+    );
+
+    const actualSha256 = hash.digest("hex").toLowerCase();
+    const actualBuf = Buffer.from(actualSha256, "hex");
+    const expectedBuf = Buffer.from(expectedSha256, "hex");
+    if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+      throw new Error(
+        `SHA-256 mismatch for bb-viewer-${key} (${manifest.version}): ` +
+          `expected ${expectedSha256}, got ${actualSha256}`,
+      );
+    }
+
+    renameSync(tmpPath, destPath);
+    chmodSync(destPath, 0o755);
+    console.error(`${LOG_PREFIX} bb-viewer ${manifest.version} installed at ${destPath} (sha256: ${actualSha256})`);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
-async function ensureStreamerBinary(): Promise<string> {
-  // 1. Check local install
-  const localPath = join(SHARED_DAEMON_DIR, "bin", "bb-viewer");
-  if (existsSync(localPath)) return localPath;
+export interface EnsureStreamerBinaryOptions {
+  noStreamerDownload?: boolean;
+  localPath?: string;
+  findInPath?: () => string | null;
+  downloadOptions?: DownloadStreamerOptions;
+}
 
-  // 2. Check PATH
+async function defaultFindStreamerInPath(): Promise<string | null> {
   try {
     const { execSync } = await import("node:child_process");
     const which = execSync("which bb-viewer 2>/dev/null", { encoding: "utf8", timeout: 3000 }).trim();
     if (which && existsSync(which)) return which;
   } catch {}
+  return null;
+}
 
-  // 3. Auto-download
-  await downloadStreamerBinary(localPath);
+export async function ensureStreamerBinary(options?: EnsureStreamerBinaryOptions): Promise<string> {
+  // 1. Check local install
+  const localPath = options?.localPath ?? join(SHARED_DAEMON_DIR, "bin", "bb-viewer");
+  if (existsSync(localPath)) return localPath;
+
+  // 2. Check PATH
+  const fromPath = options?.findInPath
+    ? options.findInPath()
+    : await defaultFindStreamerInPath();
+  if (fromPath && existsSync(fromPath)) return fromPath;
+
+  // 3. Respect opt-out before making any network request
+  if (isStreamerDownloadDisabled(options?.noStreamerDownload)) {
+    throw new Error(
+      `bb-viewer binary not found at ${localPath} or on PATH, and automatic download is disabled ` +
+        `(--no-streamer-download or BB_NO_STREAMER_DOWNLOAD=1). ` +
+        `Install bb-viewer manually to ${localPath} (chmod 0755) or place it on PATH.`,
+    );
+  }
+
+  // 4. Auto-download pinned release with SHA-256 verification
+  await downloadStreamerBinary(localPath, options?.downloadOptions);
   return localPath;
 }
 
@@ -200,7 +407,11 @@ function generateTurnCredentials(secret: string, ttlSeconds = 86400): { username
   return { username, password };
 }
 
-async function ensureStreamer(): Promise<void> {
+export interface EnsureStreamerOptions extends EnsureStreamerBinaryOptions {
+  spawnImpl?: typeof spawn;
+}
+
+export async function ensureStreamer(options?: EnsureStreamerOptions): Promise<void> {
   if (streamerProcess && !streamerProcess.killed) {
     try {
       const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
@@ -208,39 +419,59 @@ async function ensureStreamer(): Promise<void> {
     } catch {}
     try { streamerProcess.kill(); } catch {}
     streamerProcess = null;
+    streamerCredCleanup?.();
+    streamerCredCleanup = null;
   }
 
-  const bin = await ensureStreamerBinary();
-
-  // Streamer no longer needs --cdp-port; daemon provides CDP WebSocket URLs
-  // via the /command endpoint.
-  const args = ["--api-only", "--port", STREAMER_PORT];
+  const bin = await ensureStreamerBinary(options);
 
   // TURN relay for WebRTC NAT traversal.
   // Fetch temporary credentials from Hub API (secret stays server-side).
   // Fall back to env vars for standalone (no-hub) mode.
   const turnCreds = await fetchTurnCredentials();
-  if (turnCreds) {
-    args.push("--turn-url", turnCreds.url, "--turn-user", turnCreds.username, "--turn-cred", turnCreds.password);
-  }
+  const spawnConfig = buildStreamerSpawnConfig(bin, turnCreds);
+  const loggedArgs = redactStreamerArgs(spawnConfig.args);
 
-  console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${args.join(" ")}`);
-  const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${loggedArgs.join(" ")}`);
+  const spawnFn = options?.spawnImpl ?? spawn;
+  let child: ChildProcess;
+  try {
+    child = spawnFn(bin, spawnConfig.args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      env: spawnConfig.env,
+    });
+  } catch (err) {
+    spawnConfig.cleanup();
+    throw err;
+  }
   streamerProcess = child;
+  streamerCredCleanup = spawnConfig.cleanup;
+
+  const redactOutput = (line: string): string =>
+    turnCreds?.password ? line.split(turnCreds.password).join(REDACTED) : line;
 
   child.on("error", (err) => {
     console.error(`${LOG_PREFIX} [streamer] spawn error: ${err.message}`);
-    if (streamerProcess === child) streamerProcess = null;
+    spawnConfig.cleanup();
+    if (streamerProcess === child) {
+      streamerProcess = null;
+      streamerCredCleanup = null;
+    }
   });
   child.stdout?.on("data", (d: Buffer) => {
-    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${line}`);
+    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
   });
   child.stderr?.on("data", (d: Buffer) => {
-    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${line}`);
+    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
   });
   child.on("exit", (code) => {
     console.error(`${LOG_PREFIX} [streamer] exited with code ${code}`);
-    if (streamerProcess === child) streamerProcess = null;
+    spawnConfig.cleanup();
+    if (streamerProcess === child) {
+      streamerProcess = null;
+      streamerCredCleanup = null;
+    }
   });
 
   const deadline = Date.now() + 10000;
@@ -277,6 +508,8 @@ export function stopStreamer(): void {
     try { streamerProcess.kill(); } catch {}
     streamerProcess = null;
   }
+  streamerCredCleanup?.();
+  streamerCredCleanup = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -285,11 +518,17 @@ export function stopStreamer(): void {
 
 const BROWSER_COMMANDS = COMMANDS.filter((c) => c.group !== "site");
 
-const STREAM_COMMANDS = [
+export const STREAM_COMMANDS = [
   {
     name: "stream.start",
     description: "Start remote viewing: creates a WebRTC peer and returns offer SDP + ICE candidates",
-    inputSchema: JSON.stringify({ type: "object", properties: {}, additionalProperties: true }),
+    inputSchema: JSON.stringify({
+      type: "object",
+      properties: {
+        tab: { type: "string", description: "Optional short tab ID to stream" },
+      },
+      additionalProperties: true,
+    }),
   },
   {
     name: "stream.answer",
@@ -484,6 +723,10 @@ class AsyncMessageQueue<T> implements AsyncIterable<T>, AsyncIterator<T> {
   private closed = false;
   private failed: Error | null = null;
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   push(value: T): void {
     if (this.closed) throw new Error("queue is closed");
     if (this.failed) throw this.failed;
@@ -530,6 +773,8 @@ export interface HubBridgeOptions {
   cdp: CdpConnection;
   /** @deprecated No longer used by streamer; kept for backward compat. */
   cdpPort?: number;
+  /** Disable automatic download of the `bb-viewer` streamer binary. */
+  noStreamerDownload?: boolean;
 }
 
 export class HubBridge {
@@ -539,11 +784,13 @@ export class HubBridge {
   private readonly hubUrl: string;
   private readonly hubToken: string | undefined;
   private readonly cdp: CdpConnection;
+  private readonly noStreamerDownload: boolean;
 
   constructor(options: HubBridgeOptions) {
     this.hubUrl = options.hubUrl;
     this.hubToken = options.hubToken;
     this.cdp = options.cdp;
+    this.noStreamerDownload = options.noStreamerDownload ?? false;
     activeHubUrl = options.hubUrl;
   }
 
@@ -565,12 +812,16 @@ export class HubBridge {
     });
   }
 
-  private async runStream(): Promise<void> {
-    console.error(`${LOG_PREFIX} Connecting to ${this.hubUrl}`);
+  private createProviderClient(): ProviderClient {
     // createGrpcTransport speaks HTTP/2 internally; httpVersion is not part of
     // its options type.
     const transport = createGrpcTransport({ baseUrl: this.hubUrl });
-    const client = createClient(HubService, transport) as unknown as ProviderClient;
+    return createClient(HubService, transport) as unknown as ProviderClient;
+  }
+
+  private async runStream(): Promise<void> {
+    console.error(`${LOG_PREFIX} Connecting to ${this.hubUrl}`);
+    const client = this.createProviderClient();
 
     const ac = new AbortController();
     this.abortController = ac;
@@ -622,17 +873,29 @@ export class HubBridge {
             break;
           }
           case "invokeCommand": {
-            void this.handleInvoke(queue, msg.payload.value);
+            void this.handleInvoke(queue, msg.payload.value).catch((err) => {
+              if (!this.stopped) {
+                console.error(`${LOG_PREFIX} Unhandled invokeCommand error: ${err instanceof Error ? err.message : err}`);
+              }
+            });
             break;
           }
           case "dataCommand": {
-            void this.handleData(queue, msg.payload.value);
+            void this.handleData(queue, msg.payload.value).catch((err) => {
+              if (!this.stopped) {
+                console.error(`${LOG_PREFIX} Unhandled dataCommand error: ${err instanceof Error ? err.message : err}`);
+              }
+            });
             break;
           }
           case "invokeInput": break;
           case "pong": break;
           case "getClipWebCommand": {
-            void this.handleGetClipWeb(queue, msg.payload.value);
+            void this.handleGetClipWeb(queue, msg.payload.value).catch((err) => {
+              if (!this.stopped) {
+                console.error(`${LOG_PREFIX} Unhandled getClipWebCommand error: ${err instanceof Error ? err.message : err}`);
+              }
+            });
             break;
           }
           default: break;
@@ -672,8 +935,8 @@ export class HubBridge {
       // stream.* commands → streamer sidecar (Protocol 2: /command)
       // Streamer returns {result: {...}} — unwrap to pass the inner result to Hub.
       if (clipName === BROWSER_CLIP_ALIAS && command === "stream.start") {
-        await ensureStreamer();
-        const cdpUrl = await this.getCurrentTabCdpUrl();
+await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
+        const cdpUrl = await this.resolveStreamStartCdpUrl(input);
         const resp = await streamerCommand("/command", {
           method: "connect",
           params: { cdpUrl },
@@ -717,13 +980,42 @@ export class HubBridge {
   }
 
   /**
+   * Ensure CDP is connected before serving a Hub request. When the reconnect
+   * window expires, enrich the thrown error with `describeUnavailable()` so
+   * remote callers see the real disconnect reason and recovery guidance.
+   */
+  private async ensureCdpConnected(): Promise<void> {
+    if (this.cdp.connected) return;
+    try {
+      await this.cdp.waitForCommandWindow();
+    } catch {
+      const unavailable = this.cdp.describeUnavailable();
+      const parts = [`Chrome not connected (CDP at ${unavailable.context})`];
+      if (unavailable.hint) parts.push(unavailable.hint);
+      if (unavailable.launchCommand) parts.push(`Launch: ${unavailable.launchCommand}`);
+      throw new Error(parts.join("\n"));
+    }
+  }
+
+  /**
+   * Resolve the target tab CDP URL for stream.start.
+   * Uses the requested tab when provided, falling back to the current tab otherwise.
+   */
+  private async resolveStreamStartCdpUrl(input: InputObject): Promise<string> {
+    const rawTab = input.tab;
+    const tabRef = rawTab !== undefined && rawTab !== null ? String(rawTab).trim() : "";
+    if (tabRef) {
+      return this.getTabCdpUrl(tabRef);
+    }
+    return this.getCurrentTabCdpUrl();
+  }
+
+  /**
    * Build the CDP WebSocket URL for the current (or first) page target.
    * Used by stream.start to tell the streamer which tab to connect to.
    */
   private async getCurrentTabCdpUrl(): Promise<string> {
-    if (!this.cdp.connected) {
-      await this.cdp.waitForCommandWindow();
-    }
+    await this.ensureCdpConnected();
     const targets = await this.cdp.getTargets();
     const current = this.cdp.currentTargetId
       ? targets.find((t) => t.id === this.cdp.currentTargetId && t.type === "page")
@@ -738,9 +1030,7 @@ export class HubBridge {
    * Used by stream.switch to tell the streamer which tab to connect to.
    */
   private async getTabCdpUrl(tabRef: string): Promise<string> {
-    if (!this.cdp.connected) {
-      await this.cdp.waitForCommandWindow();
-    }
+    await this.ensureCdpConnected();
     // Resolve short ID to full target ID
     const resolvedId = this.cdp.tabManager.resolveShortId(tabRef);
     const targetId = resolvedId || tabRef;
@@ -760,15 +1050,23 @@ export class HubBridge {
     if (!cmd) throw new Error(`Unknown browser command: ${cmdName}`);
 
     // Wait for CDP to be ready
-    if (!this.cdp.connected) {
-      await this.cdp.waitForCommandWindow();
-    }
+    await this.ensureCdpConnected();
 
     const { tab, ...rest } = input;
+    const mapped: Record<string, unknown> = { ...rest };
+    if (cmd.method === "network" && mapped.httpMethod === undefined && mapped.method !== undefined) {
+      mapped.httpMethod = mapped.method;
+    }
+    if (cmd.method === "trace") {
+      if (mapped.traceType === undefined && mapped.type !== undefined) {
+        mapped.traceType = mapped.type;
+      }
+      delete mapped.type;
+    }
     const request: Request = {
-      method: cmd.method as Request["method"],
-      ...rest,
+      ...mapped,
       ...(tab !== undefined ? { tabId: tab } : {}),
+      method: cmd.method as Request["method"],
     } as Request;
 
     const response = await dispatchRequest(this.cdp, request, { source: "hub" });
@@ -801,6 +1099,28 @@ export class HubBridge {
   // ---------------------------------------------------------------------------
   // GetClipWeb handling — serve files from web/ directory
   // ---------------------------------------------------------------------------
+
+  private readWebFile(fullPath: string): Promise<Buffer> {
+    return readFileAsync(fullPath);
+  }
+
+  private isClosedQueueError(err: unknown): boolean {
+    return err instanceof Error && err.message === "queue is closed";
+  }
+
+  private safePush(queue: AsyncMessageQueue<ProviderMessage>, message: ProviderMessage): boolean {
+    if (queue.isClosed) return false;
+    try {
+      queue.push(message);
+      return true;
+    } catch (err) {
+      if (this.isClosedQueueError(err)) return false;
+      if (!this.stopped) {
+        console.error(`${LOG_PREFIX} Failed to push message: ${err instanceof Error ? err.message : err}`);
+      }
+      return false;
+    }
+  }
 
   private async handleGetClipWeb(queue: AsyncMessageQueue<ProviderMessage>, cmd: GetClipWebCommand): Promise<void> {
     const requestId = cmd.requestId?.trim();
@@ -841,7 +1161,8 @@ export class HubBridge {
 
       const fullPath = resolveWithinRoot(webDir, filePath);
 
-      const content = await readFileAsync(fullPath);
+      const content = await this.readWebFile(fullPath);
+      if (queue.isClosed) return;
 
       const ext = extname(filePath).toLowerCase();
       const MIME_MAP: Record<string, string> = {
@@ -865,7 +1186,7 @@ export class HubBridge {
       const etag = `"${content.length.toString(16)}"`;
 
       if (cmd.ifNoneMatch && cmd.ifNoneMatch === etag) {
-        queue.push(create(ProviderMessageSchema, {
+        this.safePush(queue, create(ProviderMessageSchema, {
           payload: {
             case: "getClipWebResult",
             value: {
@@ -890,7 +1211,7 @@ export class HubBridge {
         slice = new Uint8Array(content);
       }
 
-      queue.push(create(ProviderMessageSchema, {
+      this.safePush(queue, create(ProviderMessageSchema, {
         payload: {
           case: "getClipWebResult",
           value: {
@@ -903,9 +1224,10 @@ export class HubBridge {
         },
       }));
     } catch (err) {
+      if (queue.isClosed || this.isClosedQueueError(err)) return;
       const message = err instanceof Error ? err.message : String(err);
       const code = message === "Invalid path" ? "invalid_argument" : "not_found";
-      queue.push(create(ProviderMessageSchema, {
+      this.safePush(queue, create(ProviderMessageSchema, {
         payload: {
           case: "getClipWebResult",
           value: {
@@ -979,7 +1301,11 @@ export class HubBridge {
   }
 
   private getCallOptions(signal: AbortSignal): CallOptions {
-    const token = this.hubToken || process.env.PINIX_HUB_TOKEN?.trim() || process.env.PINIX_TOKEN?.trim();
+    const token =
+      this.hubToken ||
+      process.env.BB_BROWSER_HUB_TOKEN?.trim() ||
+      process.env.PINIX_HUB_TOKEN?.trim() ||
+      process.env.PINIX_TOKEN?.trim();
     const opts: CallOptions = { signal, timeoutMs: 0 };
     if (token) opts.headers = { Authorization: `Bearer ${token}` };
     return opts;

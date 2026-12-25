@@ -19,7 +19,8 @@
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist",
     "lint": "eslint src tsup.config.ts",
-    "test": "tsx --test src/__tests__/*.test.ts"
+    "test": "tsx --test src/__tests__/*.test.ts",
+    "test:unit": "pnpm test"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

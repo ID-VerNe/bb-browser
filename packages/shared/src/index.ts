@@ -57,9 +57,11 @@ export {
 } from "./key-combo.js";
 
 export {
+  type DaemonHttpErrorDetails,
   type DaemonInfo,
   DAEMON_DIR,
   DAEMON_JSON,
+  DaemonHttpError,
   DaemonTimeoutError,
   readDaemonJson,
   isProcessAlive,
@@ -85,3 +87,33 @@ export {
   parseUrlScheme,
   stripUrlIgnoredChars,
 } from "./url-normalization.js";
+
+export {
+  type PinixSiteResultCarrier,
+  isPinixSiteResultCarrier,
+  unwrapPinixSiteResult,
+} from "./pinix-carrier.js";
+
+export {
+  SITE_SCAN_CONCURRENCY,
+  type SiteArgDef,
+  type SiteMeta,
+  type SiteCatalogDirs,
+  type ResolvedSiteCatalogDirs,
+  type FindSiteOptions,
+  resolveSiteCatalogDirs,
+  mapWithConcurrency,
+  parseSiteMetaContent,
+  parseSiteMeta,
+  scanSites,
+  getAllSites,
+  isValidDirectSiteName,
+  resolveDirectSitePath,
+  findSite,
+} from "./site-catalog.js";
+
+export {
+  type SiteWrapperOptions,
+  buildSiteAdapterScript,
+  buildOpenClawAdapterFn,
+} from "./site-wrapper.js";

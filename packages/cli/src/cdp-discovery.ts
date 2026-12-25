@@ -1,7 +1,7 @@
 import { execFile, execSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -12,8 +12,12 @@ const DEFAULT_CDP_PORT = 9222;
 const MANAGED_BROWSER_DIR = path.join(os.homedir(), ".bb-browser", "browser");
 const MANAGED_USER_DATA_DIR = path.join(MANAGED_BROWSER_DIR, "user-data");
 const MANAGED_PORT_FILE = path.join(MANAGED_BROWSER_DIR, "cdp-port");
-const CDP_CACHE_FILE = path.join(os.tmpdir(), "bb-browser-cdp-cache.json");
 const CACHE_TTL_MS = 30000; // 缓存有效期 30 秒
+const MAX_FUTURE_CLOCK_SKEW_MS = 5000;
+
+export function getCdpCacheFile(): string {
+  return path.join(os.homedir(), ".bb-browser", "cdp-cache.json");
+}
 
 export interface CdpEndpoint {
   host: string;
@@ -35,6 +39,8 @@ export interface DiscoverCdpOptions {
   launchBrowser?: () => Promise<CdpEndpoint | null>;
   /** Sink for one-line warnings; tests capture it instead of stderr. */
   warn?: (message: string) => void;
+  /** Override CDP cache file path; defaults to `~/.bb-browser/cdp-cache.json`. */
+  cacheFile?: string;
 }
 
 /**
@@ -75,6 +81,97 @@ function getArgValue(flag: string): string | undefined {
   return process.argv[index + 1];
 }
 
+export async function writeCdpCache(
+  endpoint: CdpEndpoint,
+  cacheFile: string = getCdpCacheFile(),
+): Promise<void> {
+  const cacheDir = path.dirname(cacheFile);
+  await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    try {
+      await chmod(cacheDir, 0o700);
+    } catch {}
+  }
+
+  const tmpFile = path.join(
+    cacheDir,
+    `.cdp-cache.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  const payload = JSON.stringify({
+    host: endpoint.host,
+    port: endpoint.port,
+    timestamp: Date.now(),
+  });
+
+  try {
+    await writeFile(tmpFile, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    if (process.platform !== "win32") {
+      try {
+        await chmod(tmpFile, 0o600);
+      } catch {}
+    }
+    await rename(tmpFile, cacheFile);
+  } catch (err) {
+    try {
+      await unlink(tmpFile);
+    } catch {}
+    throw err;
+  }
+}
+
+export async function readCdpCache(
+  cacheFile: string = getCdpCacheFile(),
+): Promise<CdpEndpoint | null> {
+  try {
+    const stat = await lstat(cacheFile);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return null;
+    }
+    if (typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid()) {
+        return null;
+      }
+      if ((stat.mode & 0o022) !== 0) {
+        return null;
+      }
+    }
+
+    const cacheRaw = await readFile(cacheFile, "utf8");
+    const cache = JSON.parse(cacheRaw) as {
+      host?: unknown;
+      port?: unknown;
+      timestamp?: unknown;
+    };
+
+    if (typeof cache.host !== "string" || !isLocalHost(cache.host)) {
+      return null;
+    }
+    if (
+      typeof cache.port !== "number" ||
+      !Number.isInteger(cache.port) ||
+      cache.port < 1 ||
+      cache.port > 65535
+    ) {
+      return null;
+    }
+    if (typeof cache.timestamp !== "number" || !Number.isFinite(cache.timestamp)) {
+      return null;
+    }
+
+    const now = Date.now();
+    if (cache.timestamp > now + MAX_FUTURE_CLOCK_SKEW_MS) {
+      return null;
+    }
+    if (now - cache.timestamp >= CACHE_TTL_MS) {
+      return null;
+    }
+
+    return { host: cache.host, port: cache.port };
+  } catch {
+    return null;
+  }
+}
+
 async function tryOpenClaw(): Promise<CdpEndpoint | null> {
   try {
     const raw = await execFileAsync("npx", ["openclaw", "browser", "status", "--json"], 30000);
@@ -107,7 +204,7 @@ async function tryOpenClaw(): Promise<CdpEndpoint | null> {
     // 成功后写入缓存
     if (result) {
       try {
-        await writeFile(CDP_CACHE_FILE, JSON.stringify({ ...result, timestamp: Date.now() }), "utf8");
+        await writeCdpCache(result);
       } catch {}
     }
 
@@ -228,18 +325,17 @@ export async function canUpgradeWebSocket(
   return new Promise<boolean>((resolve) => {
     let settled = false;
     let buffer = "";
-    let timer: NodeJS.Timeout | undefined;
     const socket = net.connect({ host, port });
 
     const done = (ok: boolean) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       socket.destroy();
       resolve(ok);
     };
 
-    timer = setTimeout(() => done(false), timeoutMs);
+    const timer = setTimeout(() => done(false), timeoutMs);
 
     socket.setEncoding("utf8");
     socket.on("connect", () => {
@@ -460,13 +556,10 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
   }
 
   // 优先级3: 文件缓存（避免重复执行 npx openclaw）
-  try {
-    const cacheRaw = await readFile(CDP_CACHE_FILE, "utf8");
-    const cache = JSON.parse(cacheRaw) as { host: string; port: number; timestamp: number };
-    if (Date.now() - cache.timestamp < CACHE_TTL_MS && await canConnect(cache.host, cache.port)) {
-      return { host: cache.host, port: cache.port };
-    }
-  } catch {}
+  const cached = await readCdpCache(options.cacheFile);
+  if (cached && await canConnect(cached.host, cached.port)) {
+    return cached;
+  }
 
   // 优先级4: OpenClaw
   if (process.argv.includes("--openclaw")) {

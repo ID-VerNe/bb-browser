@@ -6,41 +6,28 @@
  * for tab_list/tab_new/eval.
  */
 
-import { readFileSync, readdirSync, existsSync } from "node:fs";
-import { join, relative } from "node:path";
-import { homedir } from "node:os";
+import { stat as statCallback, type Stats } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import {
+  SITE_SCAN_CONCURRENCY,
+  buildSiteAdapterScript,
+  isValidDirectSiteName,
+  mapWithConcurrency,
+  parseSiteMeta,
+  resolveDirectSitePath,
+  resolveSiteCatalogDirs,
+  unwrapPinixSiteResult,
+  type SiteCatalogDirs,
+  type SiteMeta,
+} from "@bb-browser/shared";
 import type { CdpConnection } from "./cdp-connection.js";
-
-// ---------------------------------------------------------------------------
-// Paths
-// ---------------------------------------------------------------------------
-
-const BB_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
-const LOCAL_SITES_DIR = join(BB_DIR, "sites");
-const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-interface ArgDef {
-  required?: boolean;
-  description?: string;
-}
-
-export interface SiteMeta {
-  name: string;
-  description: string;
-  domain: string;
-  /** Optional same-origin path used to establish the page context when creating a tab. */
-  startPath?: string;
-  args: Record<string, ArgDef>;
-  capabilities?: string[];
-  readOnly?: boolean;
-  example?: string;
-  filePath: string;
-  source: "local" | "community";
-}
+export type { SiteMeta };
 
 export interface SiteRunResult {
   tab?: string;
@@ -54,6 +41,8 @@ export interface ExecuteSiteAdapterOptions {
   readyTimeoutMs?: number;
   /** Override the page-ready poll interval (tests). */
   pollMs?: number;
+  /** Preserve raw __pinix_site_result carrier instead of unwrapping `data`. */
+  rawEnvelope?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -182,114 +171,415 @@ export async function waitForSiteReady(
 }
 
 // ---------------------------------------------------------------------------
-// Scanning & parsing
+// Async catalog & mtime-validated in-memory cache
 // ---------------------------------------------------------------------------
 
-/**
- * Parse @meta JSON block from a site adapter JS file.
- * Falls back to legacy // @tag format.
- */
-function parseSiteMeta(filePath: string, source: "local" | "community"): SiteMeta | null {
-  let content: string;
-  try {
-    content = readFileSync(filePath, "utf-8");
-  } catch {
-    return null;
-  }
-
-  const sitesDir = source === "local" ? LOCAL_SITES_DIR : COMMUNITY_SITES_DIR;
-  const relPath = relative(sitesDir, filePath);
-  const defaultName = relPath.replace(/\.js$/, "").replace(/\\/g, "/");
-
-  // Parse /* @meta { ... } */ block
-  const metaMatch = content.match(/\/\*\s*@meta\s*\n([\s\S]*?)\*\//);
-  if (metaMatch) {
-    try {
-      const metaJson = JSON.parse(metaMatch[1]);
-      return {
-        name: metaJson.name || defaultName,
-        description: metaJson.description || "",
-        domain: metaJson.domain || "",
-        startPath: typeof metaJson.startPath === "string" ? metaJson.startPath : undefined,
-        args: metaJson.args || {},
-        capabilities: metaJson.capabilities,
-        readOnly: metaJson.readOnly,
-        example: metaJson.example,
-        filePath,
-        source,
-      };
-    } catch {
-      // JSON parse failed, fall through to @tag mode
-    }
-  }
-
-  // Fallback: parse // @tag format (legacy)
-  const meta: SiteMeta = {
-    name: defaultName,
-    description: "",
-    domain: "",
-    args: {},
-    filePath,
-    source,
-  };
-
-  const tagPattern = /\/\/\s*@(\w+)[ \t]+(.*)/g;
-  let match;
-  while ((match = tagPattern.exec(content)) !== null) {
-    const [, key, value] = match;
-    switch (key) {
-      case "name": meta.name = value.trim(); break;
-      case "description": meta.description = value.trim(); break;
-      case "domain": meta.domain = value.trim(); break;
-      case "args":
-        for (const arg of value.trim().split(/[,\s]+/).filter(Boolean)) {
-          meta.args[arg] = { required: true };
-        }
-        break;
-      case "example": meta.example = value.trim(); break;
-    }
-  }
-
-  return meta;
+interface FileFingerprint {
+  mtimeMs: number;
+  size: number;
 }
 
-/**
- * Walk a directory tree and collect all .js site adapter files.
- */
-function scanSites(dir: string, source: "local" | "community"): SiteMeta[] {
-  if (!existsSync(dir)) return [];
-  const sites: SiteMeta[] = [];
+interface CachedFileEntry {
+  mtimeMs: number;
+  size: number;
+  source: "local" | "community";
+  sitesDir: string;
+  meta: SiteMeta | null;
+}
 
-  function walk(currentDir: string): void {
+interface CatalogSnapshot {
+  localDir: string;
+  communityDir: string;
+  dirMtimes: Map<string, number | null>;
+  fileFingerprints: Map<string, FileFingerprint>;
+  sites: SiteMeta[];
+}
+
+interface DiscoveredFile {
+  filePath: string;
+  source: "local" | "community";
+  sitesDir: string;
+}
+
+async function collectTreeEntries(
+  rootDir: string,
+  source: "local" | "community",
+  dirMtimes: Map<string, number | null>,
+  files: DiscoveredFile[],
+): Promise<void> {
+  async function walk(currentDir: string): Promise<void> {
+    let dirStat;
+    try {
+      dirStat = await stat(currentDir);
+    } catch {
+      dirMtimes.set(currentDir, null);
+      return;
+    }
+    if (!dirStat.isDirectory()) {
+      dirMtimes.set(currentDir, null);
+      return;
+    }
+    dirMtimes.set(currentDir, dirStat.mtimeMs);
+
     let entries;
-    try { entries = readdirSync(currentDir, { withFileTypes: true }); } catch { return; }
+    try {
+      entries = await readdir(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    const subdirs: string[] = [];
     for (const entry of entries) {
       const fullPath = join(currentDir, entry.name);
       if (entry.isDirectory() && !entry.name.startsWith(".")) {
-        walk(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".js")) {
-        const meta = parseSiteMeta(fullPath, source);
-        if (meta) sites.push(meta);
+        subdirs.push(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith(".js") && entry.name !== "_helper.js") {
+        files.push({ filePath: fullPath, source, sitesDir: rootDir });
       }
+    }
+
+    if (subdirs.length > 0) {
+      await Promise.all(subdirs.map((sub) => walk(sub)));
     }
   }
 
-  walk(dir);
-  return sites;
+  await walk(rootDir);
+}
+
+function snapshotsMatch(
+  prev: CatalogSnapshot | null,
+  localDir: string,
+  communityDir: string,
+  dirMtimes: Map<string, number | null>,
+  fileFingerprints: Map<string, FileFingerprint>,
+): boolean {
+  if (!prev) return false;
+  if (prev.localDir !== localDir || prev.communityDir !== communityDir) return false;
+  if (prev.dirMtimes.size !== dirMtimes.size) return false;
+  for (const [dir, mtime] of dirMtimes) {
+    if (!prev.dirMtimes.has(dir) || prev.dirMtimes.get(dir) !== mtime) return false;
+  }
+  if (prev.fileFingerprints.size !== fileFingerprints.size) return false;
+  for (const [filePath, fp] of fileFingerprints) {
+    const prevFp = prev.fileFingerprints.get(filePath);
+    if (!prevFp || prevFp.mtimeMs !== fp.mtimeMs || prevFp.size !== fp.size) return false;
+  }
+  return true;
 }
 
 /**
- * Get all site adapters. Local sites override community ones on name collision.
+ * In-memory site catalog cache validated asynchronously against directory and
+ * file `mtimeMs` and `size` values across both local and community directories.
+ *
+ * Checking every file's `(mtimeMs, size)` guarantees edits take effect on the
+ * next request even on Windows filesystems where modifying a file updates only
+ * the file's `mtimeMs` and not the parent directory's `mtimeMs`.
  */
-export function getAllSites(): SiteMeta[] {
-  const community = scanSites(COMMUNITY_SITES_DIR, "community");
-  const local = scanSites(LOCAL_SITES_DIR, "local");
+export class SiteCatalogCache {
+  private readonly fileCache = new Map<string, CachedFileEntry>();
+  private catalogSnapshot: CatalogSnapshot | null = null;
 
-  const byName = new Map<string, SiteMeta>();
-  for (const s of community) byName.set(s.name, s);
-  for (const s of local) byName.set(s.name, s);
+  reset(): void {
+    this.fileCache.clear();
+    this.catalogSnapshot = null;
+  }
 
-  return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+  private async probeDirectFile(
+    baseDir: string,
+    name: string,
+    source: "local" | "community",
+    precomputedStat?: { candidate: string; info: Stats | null },
+  ): Promise<SiteMeta | null> {
+    const candidate = precomputedStat?.candidate ?? resolveDirectSitePath(baseDir, name);
+    if (!candidate) return null;
+    if (candidate.split(/[\\/]/).pop() === "_helper.js") return null;
+
+    let info: Stats | null;
+    if (precomputedStat !== undefined) {
+      info = precomputedStat.info;
+    } else {
+      try {
+        info = await stat(candidate);
+      } catch {
+        info = null;
+      }
+    }
+
+    if (!info) {
+      this.fileCache.delete(candidate);
+      return null;
+    }
+    if (!info.isFile()) return null;
+
+    const cached = this.fileCache.get(candidate);
+    if (
+      cached &&
+      cached.mtimeMs === info.mtimeMs &&
+      cached.size === info.size &&
+      cached.source === source &&
+      cached.sitesDir === baseDir
+    ) {
+      return cached.meta && cached.meta.name === name ? cached.meta : null;
+    }
+
+    const meta = await parseSiteMeta(candidate, source, baseDir);
+    this.fileCache.set(candidate, {
+      mtimeMs: info.mtimeMs,
+      size: info.size,
+      source,
+      sitesDir: baseDir,
+      meta,
+    });
+    return meta && meta.name === name ? meta : null;
+  }
+
+  async findSite(name: string, dirs?: SiteCatalogDirs): Promise<SiteMeta | null> {
+    if (!name) return null;
+    const { localDir, communityDir } = resolveSiteCatalogDirs(dirs);
+
+    if (isValidDirectSiteName(name)) {
+      const localCandidate = resolveDirectSitePath(localDir, name);
+      const communityCandidate = resolveDirectSitePath(communityDir, name);
+      const [localInfo, communityInfo] = await Promise.all([
+        localCandidate ? stat(localCandidate).catch(() => null) : Promise.resolve(null),
+        communityCandidate ? stat(communityCandidate).catch(() => null) : Promise.resolve(null),
+      ]);
+
+      if (localCandidate) {
+        const localHit = await this.probeDirectFile(localDir, name, "local", {
+          candidate: localCandidate,
+          info: localInfo,
+        });
+        if (localHit) return localHit;
+      }
+
+      if (communityCandidate) {
+        const communityHit = await this.probeDirectFile(communityDir, name, "community", {
+          candidate: communityCandidate,
+          info: communityInfo,
+        });
+        if (communityHit) return communityHit;
+      }
+    }
+
+    const sites = await this.getAllSites(dirs);
+    return sites.find((s) => s.name === name) ?? null;
+  }
+
+  /**
+   * Fast-path validation for an existing snapshot: verifies all tracked
+   * directory `mtimeMs` values and file `(mtimeMs, size)` fingerprints via
+   * bounded concurrent `stat()` calls without re-walking `readdir()`.
+   *
+   * Any directory whose `mtimeMs` is within 50 ms of `now` forces a full
+   * `readdir` re-walk so rapid same-tick file additions (e.g. in tests or
+   * scripts on coarse-grained filesystems) are never missed.
+   */
+  private async isSnapshotStillFresh(
+    snapshot: CatalogSnapshot,
+    localDir: string,
+    communityDir: string,
+  ): Promise<boolean> {
+    if (snapshot.localDir !== localDir || snapshot.communityDir !== communityDir) {
+      return false;
+    }
+
+    const now = Date.now();
+    type CheckItem =
+      | { kind: "dir"; path: string; expectedMtime: number | null }
+      | { kind: "file"; path: string; expectedFp: FileFingerprint };
+
+    const items: CheckItem[] = [];
+    for (const [path, expectedMtime] of snapshot.dirMtimes) {
+      items.push({ kind: "dir", path, expectedMtime });
+    }
+    for (const [path, expectedFp] of snapshot.fileFingerprints) {
+      items.push({ kind: "file", path, expectedFp });
+    }
+    if (items.length === 0) return true;
+
+    const concurrency = Math.min(16, items.length);
+    return new Promise<boolean>((resolve) => {
+      let idx = 0;
+      let active = 0;
+      let valid = true;
+      let settled = false;
+
+      const finish = (result: boolean): void => {
+        if (!settled) {
+          settled = true;
+          resolve(result);
+        }
+      };
+
+      const pump = (): void => {
+        if (!valid) {
+          if (active === 0) finish(false);
+          return;
+        }
+        if (idx >= items.length) {
+          if (active === 0) finish(true);
+          return;
+        }
+        while (valid && active < concurrency && idx < items.length) {
+          const item = items[idx++];
+          active += 1;
+          statCallback(item.path, (err: NodeJS.ErrnoException | null, info: Stats) => {
+            active -= 1;
+            if (valid) {
+              if (item.kind === "dir") {
+                const currentMtime = !err && info.isDirectory() ? info.mtimeMs : null;
+                if (
+                  currentMtime !== item.expectedMtime ||
+                  (currentMtime !== null && Math.abs(now - currentMtime) < 50)
+                ) {
+                  valid = false;
+                }
+              } else {
+                if (
+                  err ||
+                  !info.isFile() ||
+                  info.mtimeMs !== item.expectedFp.mtimeMs ||
+                  info.size !== item.expectedFp.size
+                ) {
+                  valid = false;
+                }
+              }
+            }
+            pump();
+          });
+        }
+      };
+
+      pump();
+    });
+  }
+
+  async getAllSites(dirs?: SiteCatalogDirs): Promise<SiteMeta[]> {
+    const { localDir, communityDir } = resolveSiteCatalogDirs(dirs);
+
+    if (
+      this.catalogSnapshot &&
+      (await this.isSnapshotStillFresh(this.catalogSnapshot, localDir, communityDir))
+    ) {
+      return this.catalogSnapshot.sites;
+    }
+
+    const dirMtimes = new Map<string, number | null>();
+    const communityFiles: DiscoveredFile[] = [];
+    const localFiles: DiscoveredFile[] = [];
+
+    await Promise.all([
+      collectTreeEntries(communityDir, "community", dirMtimes, communityFiles),
+      collectTreeEntries(localDir, "local", dirMtimes, localFiles),
+    ]);
+
+    const allFiles = [...communityFiles, ...localFiles];
+    const statResults = await mapWithConcurrency(
+      allFiles,
+      SITE_SCAN_CONCURRENCY,
+      async (entry) => {
+        try {
+          const info = await stat(entry.filePath);
+          return info.isFile() ? { entry, mtimeMs: info.mtimeMs, size: info.size } : null;
+        } catch {
+          return null;
+        }
+      },
+    );
+
+    const fileFingerprints = new Map<string, FileFingerprint>();
+    const liveEntries: Array<{ entry: DiscoveredFile; mtimeMs: number; size: number }> = [];
+    for (const item of statResults) {
+      if (!item) continue;
+      fileFingerprints.set(item.entry.filePath, {
+        mtimeMs: item.mtimeMs,
+        size: item.size,
+      });
+      liveEntries.push(item);
+    }
+
+    if (snapshotsMatch(this.catalogSnapshot, localDir, communityDir, dirMtimes, fileFingerprints)) {
+      return this.catalogSnapshot!.sites;
+    }
+
+    // Parse only new or modified files; reuse cached SiteMeta for unchanged files.
+    const parsedEntries = await mapWithConcurrency(
+      liveEntries,
+      SITE_SCAN_CONCURRENCY,
+      async ({ entry, mtimeMs, size }) => {
+        const cached = this.fileCache.get(entry.filePath);
+        if (
+          cached &&
+          cached.mtimeMs === mtimeMs &&
+          cached.size === size &&
+          cached.source === entry.source &&
+          cached.sitesDir === entry.sitesDir
+        ) {
+          return cached.meta;
+        }
+        const meta = await parseSiteMeta(entry.filePath, entry.source, entry.sitesDir);
+        this.fileCache.set(entry.filePath, {
+          mtimeMs,
+          size,
+          source: entry.source,
+          sitesDir: entry.sitesDir,
+          meta,
+        });
+        return meta;
+      },
+    );
+
+    // Prune deleted files from the per-file cache.
+    for (const cachedPath of this.fileCache.keys()) {
+      if (!fileFingerprints.has(cachedPath)) {
+        this.fileCache.delete(cachedPath);
+      }
+    }
+
+    const byName = new Map<string, SiteMeta>();
+    for (const meta of parsedEntries) {
+      if (meta && meta.source === "community") byName.set(meta.name, meta);
+    }
+    for (const meta of parsedEntries) {
+      if (meta && meta.source === "local") byName.set(meta.name, meta);
+    }
+
+    const sites = Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+    this.catalogSnapshot = {
+      localDir,
+      communityDir,
+      dirMtimes,
+      fileFingerprints,
+      sites,
+    };
+    return sites;
+  }
+}
+
+const defaultCatalogCache = new SiteCatalogCache();
+
+/**
+ * Reset the daemon's in-memory site catalog cache (intended for tests).
+ */
+export function resetSiteCatalogCache(): void {
+  defaultCatalogCache.reset();
+}
+
+/**
+ * Get all site adapters asynchronously using the daemon's mtime-validated cache.
+ * Local sites override community ones on name collision.
+ */
+export async function getAllSites(dirs?: SiteCatalogDirs): Promise<SiteMeta[]> {
+  return defaultCatalogCache.getAllSites(dirs);
+}
+
+/**
+ * Find a single site adapter by name using direct file probing + mtime cache,
+ * falling back to the cached full catalog only on a miss.
+ */
+export async function findSite(name: string, dirs?: SiteCatalogDirs): Promise<SiteMeta | null> {
+  return defaultCatalogCache.findSite(name, dirs);
 }
 
 /**
@@ -337,12 +627,14 @@ export async function executeSiteAdapter(
   tabId?: string | number,
   options: ExecuteSiteAdapterOptions = {},
 ): Promise<SiteRunResult> {
-  const sites = options.sites ?? getAllSites();
-  const site = sites.find(s => s.name === name);
+  const site = options.sites
+    ? options.sites.find((s) => s.name === name)
+    : await findSite(name);
 
   if (!site) {
-    const fuzzy = sites.filter(s => s.name.includes(name));
-    const suggestions = fuzzy.slice(0, 5).map(s => s.name);
+    const sites = options.sites ?? (await getAllSites());
+    const fuzzy = sites.filter((s) => s.name.includes(name));
+    const suggestions = fuzzy.slice(0, 5).map((s) => s.name);
     throw new Error(
       `Site adapter "${name}" not found` +
       (suggestions.length > 0 ? `. Did you mean: ${suggestions.join(", ")}` : ""),
@@ -357,7 +649,7 @@ export async function executeSiteAdapter(
         return def.required ? `<${a}>` : `[${a}]`;
       }).join(" ");
       throw new Error(
-        `Missing required argument "${argName}". Usage: site_run ${name} ${usage}`,
+        `Missing required argument "${argName}". Usage: bb-browser site ${name} ${usage}`,
       );
     }
   }
@@ -467,15 +759,19 @@ export async function executeSiteAdapter(
   // Read adapter JS, strip @meta block, compose IIFE.
   // If a _helper.js exists in the same directory, prepend it so that shared
   // functions (e.g. findTransactionIdGenerator for Twitter) are available.
-  const adapterDir = join(site.filePath, "..");
+  const adapterDir = dirname(site.filePath);
   const helperPath = join(adapterDir, "_helper.js");
-  const helperScript = existsSync(helperPath)
-    ? readFileSync(helperPath, "utf-8") + "\n"
-    : "";
-  const jsContent = readFileSync(site.filePath, "utf-8");
+  const [helperContent, jsContent] = await Promise.all([
+    readFile(helperPath, "utf-8").catch(() => null),
+    readFile(site.filePath, "utf-8"),
+  ]);
+  const helperScript = helperContent !== null ? helperContent + "\n" : "";
   const jsBody = jsContent.replace(/\/\*\s*@meta[\s\S]*?\*\//, "").trim();
   const argsJson = JSON.stringify(args);
-  const script = `(async function(){${helperScript}\nreturn (${jsBody})(${argsJson});})()`;
+  const script = buildSiteAdapterScript(jsBody, argsJson, {
+    helperScript,
+    domain: site.domain,
+  });
 
   // Evaluate via CDP (awaitPromise = true). A navigation between the ready
   // probe and Runtime.evaluate can still destroy the context; for read-only
@@ -502,6 +798,6 @@ export async function executeSiteAdapter(
 
   return {
     tab: shortId,
-    result,
+    result: unwrapPinixSiteResult(result, options.rawEnvelope === true),
   };
 }
