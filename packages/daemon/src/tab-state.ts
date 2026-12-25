@@ -21,6 +21,7 @@ import type {
 } from "@bb-browser/shared";
 import { RingBuffer } from "./ring-buffer.js";
 import type { NetworkRoute } from "./network-routes.js";
+import type { TabEmulationState } from "./emulation.js";
 
 // ---------------------------------------------------------------------------
 // Trace session — lives on TabStateManager, spans multiple tabs
@@ -129,6 +130,13 @@ export class TabState {
 
   /** Whether the Fetch domain is currently enabled for this tab. */
   fetchEnabled = false;
+
+  /**
+   * Active CDP emulation overrides (viewport metrics, device preset, touch,
+   * user agent, CSS media). Null when no emulation has been requested on this
+   * tab, so default tabs never emit Emulation.* commands on attach.
+   */
+  emulation: TabEmulationState | null = null;
 
   /** Reference to the manager (set after construction) */
   manager!: TabStateManager;

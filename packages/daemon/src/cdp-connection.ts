@@ -12,6 +12,7 @@ import WebSocket from "ws";
 import { COMMAND_TIMEOUT } from "@bb-browser/shared";
 import { TabStateManager, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
+import { applyEmulationState } from "./emulation.js";
 import { serializeRemoteObject, type RawRemoteObject } from "./eval-serialize.js";
 import {
   describeChromeUnavailable,
@@ -1014,6 +1015,8 @@ export class CdpConnection {
 
             // Fetch rules do not survive the session, so re-install them
             this.reapplyNetworkRoutes(targetId);
+            // Active emulation overrides do not survive session replacement either
+            void this.reapplyEmulation(targetId);
 
             // Re-inject human capture if this tab is being traced
             if (this.tabManager.isTraced(targetId)) {
@@ -1227,6 +1230,24 @@ export class CdpConnection {
       const applied = await syncFetchInterception(send, tab);
       if (applied.error) tab.fetchEnabled = false;
     });
+  }
+
+  /**
+   * Re-apply active CDP emulation overrides (viewport, device preset, touch,
+   * user agent, CSS media) on a freshly created session. No-op when the tab
+   * has no active emulation state so default tabs never emit Emulation.* calls.
+   */
+  private async reapplyEmulation(targetId: string, sessionId?: string): Promise<void> {
+    const tab = this.tabManager.getTab(targetId);
+    if (!tab?.emulation) return;
+    const send = sessionId
+      ? (method: string, params: JsonObject) => this.sendSessionCommand(sessionId, method, params)
+      : (method: string, params: JsonObject) => this.sessionCommand(targetId, method, params);
+    try {
+      await applyEmulationState(send, tab.emulation);
+    } catch {
+      // Session may detach mid-attach; ignore so attach failure is handled by caller.
+    }
   }
 
   private async handleSessionEvent(targetId: string, event: JsonObject): Promise<void> {
@@ -1594,6 +1615,8 @@ export class CdpConnection {
 
     // Re-attaching creates a new session — restore any `network route` rules
     this.reapplyNetworkRoutes(targetId, sessionId);
+    // Restore any explicit per-tab emulation overrides (no-op for default tabs)
+    await this.reapplyEmulation(targetId, sessionId);
 
     // Stealth: only apply to headless Chrome.
     // Full Chrome (headed or --headless=new with system Chrome) should NOT have

@@ -271,6 +271,33 @@ export const COMMANDS: CommandDef[] = [
     },
   },
   {
+    method: "resize", group: "interact",
+    description: "Resize the tab viewport using CDP device metrics emulation",
+    requiresTab: true,
+    params: {
+      width: { type: "number", required: true, position: 0, description: "Viewport width in CSS pixels (positive integer)" },
+      height: { type: "number", required: true, position: 1, description: "Viewport height in CSS pixels (positive integer)" },
+      deviceScaleFactor: { type: "number", required: false, description: "Device scale factor / DPR (positive number, default 1)" },
+      mobile: { type: "boolean", required: false, description: "Emulate mobile viewport behavior" },
+      tab: { type: "string", required: true, description: "Tab short ID" },
+    },
+  },
+  {
+    method: "emulate", group: "interact",
+    description: "Emulate a named device profile, mobile/touch viewport, or CSS media features (color scheme, reduced motion, media type), or reset overrides",
+    requiresTab: true,
+    params: {
+      device: { type: "string", required: false, description: "Named device preset (e.g. 'iPhone 15', 'Pixel 7')" },
+      colorScheme: { type: "string", required: false, description: "Emulate prefers-color-scheme: light, dark, or no-preference" },
+      reducedMotion: { type: "string", required: false, description: "Emulate prefers-reduced-motion: reduce or no-preference" },
+      media: { type: "string", required: false, description: "Emulate CSS media type: screen or print" },
+      mobile: { type: "boolean", required: false, description: "Emulate mobile viewport and touch input" },
+      deviceScaleFactor: { type: "number", required: false, description: "Device scale factor / DPR (positive number)" },
+      reset: { type: "boolean", required: false, description: "Clear all active emulation overrides on this tab" },
+      tab: { type: "string", required: true, description: "Tab short ID" },
+    },
+  },
+  {
     method: "download", group: "observe",
     description: "Download a page image (by URL or element ref) to a local file",
     requiresTab: true,

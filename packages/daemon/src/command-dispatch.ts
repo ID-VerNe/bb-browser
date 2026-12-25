@@ -40,6 +40,19 @@ import {
 import { assertNavigableUrl, assertRemoteUrlPublic, type InvokeSource } from "./security.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
 import {
+  DEFAULT_MOBILE_VIEWPORT,
+  DEVICE_PRESET_NAMES,
+  buildEmulatedMediaParams,
+  resetEmulationState,
+  resolveDevicePreset,
+  validateColorScheme,
+  validateMediaType,
+  validatePositiveInteger,
+  validatePositiveScale,
+  validateReducedMotion,
+  type TabEmulationState,
+} from "./emulation.js";
+import {
   armInputProbe,
   captureWindowBounds,
   ensureSoftFocus,
@@ -3228,6 +3241,227 @@ export async function dispatchRequest(
         default:
           return fail(`Unknown trace subcommand: ${subCommand}`);
       }
+    }
+
+    // -----------------------------------------------------------------------
+    // Resize viewport
+    // -----------------------------------------------------------------------
+    case "resize": {
+      let width: number;
+      let height: number;
+      let deviceScaleFactor = 1;
+      let mobile = false;
+      try {
+        width = validatePositiveInteger(request.width, "width");
+        height = validatePositiveInteger(request.height, "height");
+        if (request.deviceScaleFactor !== undefined) {
+          deviceScaleFactor = validatePositiveScale(request.deviceScaleFactor);
+        }
+        if (request.mobile !== undefined) {
+          if (typeof request.mobile !== "boolean") {
+            throw new Error(`Invalid mobile: expected a boolean, got ${JSON.stringify(request.mobile)}`);
+          }
+          mobile = request.mobile;
+        }
+      } catch (err) {
+        return fail(err);
+      }
+
+      const seq = tab.recordAction({ action: "resize" });
+      await cdp.sessionCommand(target.id, "Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor,
+        mobile,
+      });
+
+      const viewport = { width, height, deviceScaleFactor, mobile };
+      tab.emulation = {
+        ...(tab.emulation ?? {}),
+        viewport,
+      };
+
+      return ok({
+        tab: shortId,
+        seq,
+        viewport,
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // Emulate device / media / touch
+    // -----------------------------------------------------------------------
+    case "emulate": {
+      if (request.reset !== undefined && typeof request.reset !== "boolean") {
+        return fail(`Invalid reset: expected a boolean, got ${JSON.stringify(request.reset)}`);
+      }
+      if (request.mobile !== undefined && typeof request.mobile !== "boolean") {
+        return fail(`Invalid mobile: expected a boolean, got ${JSON.stringify(request.mobile)}`);
+      }
+
+      const hasOverrides =
+        request.device !== undefined ||
+        request.colorScheme !== undefined ||
+        request.reducedMotion !== undefined ||
+        request.media !== undefined ||
+        request.mobile !== undefined ||
+        request.deviceScaleFactor !== undefined;
+
+      if (request.reset === true) {
+        if (hasOverrides) {
+          return fail("Cannot combine --reset with other emulate options");
+        }
+        const seq = tab.recordAction({ action: "emulate" });
+        await resetEmulationState((method, params) =>
+          cdp.sessionCommand(target.id, method, params),
+        );
+        tab.emulation = null;
+        return ok({
+          tab: shortId,
+          seq,
+          emulation: { reset: true },
+        });
+      }
+
+      if (!hasOverrides) {
+        return fail(
+          "emulate requires at least one option (--device, --color-scheme, --reduced-motion, --media, --mobile, --scale, or --reset)",
+        );
+      }
+
+      let preset: ReturnType<typeof resolveDevicePreset>;
+      let scaleOverride: number | undefined;
+      let colorScheme: ReturnType<typeof validateColorScheme> | undefined;
+      let reducedMotion: ReturnType<typeof validateReducedMotion> | undefined;
+      let media: ReturnType<typeof validateMediaType> | undefined;
+
+      try {
+        if (request.device !== undefined) {
+          if (typeof request.device !== "string" || request.device.trim() === "") {
+            throw new Error(
+              `Unknown device: ${JSON.stringify(request.device)}. Available devices: ${DEVICE_PRESET_NAMES.join(", ")}`,
+            );
+          }
+          preset = resolveDevicePreset(request.device);
+          if (!preset) {
+            throw new Error(
+              `Unknown device: "${request.device}". Available devices: ${DEVICE_PRESET_NAMES.join(", ")}`,
+            );
+          }
+        }
+        if (request.deviceScaleFactor !== undefined) {
+          scaleOverride = validatePositiveScale(request.deviceScaleFactor);
+        }
+        if (request.colorScheme !== undefined) {
+          colorScheme = validateColorScheme(request.colorScheme);
+        }
+        if (request.reducedMotion !== undefined) {
+          reducedMotion = validateReducedMotion(request.reducedMotion);
+        }
+        if (request.media !== undefined) {
+          media = validateMediaType(request.media);
+        }
+      } catch (err) {
+        return fail(err);
+      }
+
+      const prev = tab.emulation ?? {};
+      const next: TabEmulationState = { ...prev };
+
+      let updateViewport = false;
+      let updateUserAgent = false;
+      let updateTouch = false;
+      let updateMedia = false;
+
+      if (preset) {
+        next.device = preset.name;
+        next.viewport = {
+          width: preset.width,
+          height: preset.height,
+          deviceScaleFactor: scaleOverride ?? preset.deviceScaleFactor,
+          mobile: request.mobile ?? preset.mobile,
+        };
+        next.userAgent = preset.userAgent;
+        next.hasTouch = request.mobile ?? preset.hasTouch;
+        updateViewport = true;
+        updateUserAgent = true;
+        updateTouch = true;
+      } else {
+        if (request.mobile !== undefined) {
+          next.hasTouch = request.mobile;
+          updateTouch = true;
+          if (next.viewport) {
+            next.viewport = {
+              ...next.viewport,
+              mobile: request.mobile,
+              ...(scaleOverride !== undefined ? { deviceScaleFactor: scaleOverride } : {}),
+            };
+            updateViewport = true;
+          } else if (request.mobile) {
+            next.viewport = {
+              ...DEFAULT_MOBILE_VIEWPORT,
+              ...(scaleOverride !== undefined ? { deviceScaleFactor: scaleOverride } : {}),
+            };
+            updateViewport = true;
+          }
+        } else if (scaleOverride !== undefined) {
+          if (!next.viewport) {
+            return fail("--scale in emulate requires --device, --mobile, or a prior resize on this tab");
+          }
+          next.viewport = {
+            ...next.viewport,
+            deviceScaleFactor: scaleOverride,
+          };
+          updateViewport = true;
+        }
+      }
+
+      if (colorScheme !== undefined) {
+        next.colorScheme = colorScheme;
+        updateMedia = true;
+      }
+      if (reducedMotion !== undefined) {
+        next.reducedMotion = reducedMotion;
+        updateMedia = true;
+      }
+      if (media !== undefined) {
+        next.media = media;
+        updateMedia = true;
+      }
+
+      const seq = tab.recordAction({ action: "emulate" });
+      if (updateViewport && next.viewport) {
+        await cdp.sessionCommand(target.id, "Emulation.setDeviceMetricsOverride", {
+          width: next.viewport.width,
+          height: next.viewport.height,
+          deviceScaleFactor: next.viewport.deviceScaleFactor,
+          mobile: next.viewport.mobile,
+        });
+      }
+      if (updateUserAgent && next.userAgent !== undefined) {
+        await cdp.sessionCommand(target.id, "Emulation.setUserAgentOverride", {
+          userAgent: next.userAgent,
+        });
+      }
+      if (updateTouch && next.hasTouch !== undefined) {
+        await cdp.sessionCommand(target.id, "Emulation.setTouchEmulationEnabled", {
+          enabled: next.hasTouch,
+        });
+      }
+      if (updateMedia) {
+        await cdp.sessionCommand(
+          target.id,
+          "Emulation.setEmulatedMedia",
+          buildEmulatedMediaParams(next),
+        );
+      }
+
+      tab.emulation = next;
+      return ok({
+        tab: shortId,
+        seq,
+        emulation: { ...next },
+      });
     }
 
     // -----------------------------------------------------------------------

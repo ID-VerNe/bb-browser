@@ -200,6 +200,36 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
     options: [TAB_OPTION],
   },
+  resize: {
+    usage: ["bb-browser resize <width> <height> [--scale <n>] [--mobile] --tab <tabId>"],
+    summary: "使用 CDP Emulation 调整当前标签页的视口尺寸。",
+    args: [
+      ["width", "视口宽度（CSS 像素，正整数）"],
+      ["height", "视口高度（CSS 像素，正整数）"],
+    ],
+    options: [
+      ["--scale <n>", "设备像素比 / DPR（正数，默认 1）"],
+      ["--mobile", "启用移动端视口模式"],
+      TAB_OPTION,
+    ],
+  },
+  emulate: {
+    usage: [
+      "bb-browser emulate [--device <name>] [--color-scheme <light|dark|no-preference>] [--reduced-motion <reduce|no-preference>] [--media <screen|print>] [--mobile] [--scale <n>] --tab <tabId>",
+      "bb-browser emulate --reset --tab <tabId>",
+    ],
+    summary: "模拟设备配置（视口/UA/触控）或 CSS 媒体特性，或重置当前标签页的模拟设置。",
+    options: [
+      ["--device <name>", "预设设备名称（如 'iPhone 15'、'Pixel 7'、'iPad Pro 11'）"],
+      ["--color-scheme <mode>", "模拟 prefers-color-scheme：light | dark | no-preference"],
+      ["--reduced-motion <mode>", "模拟 prefers-reduced-motion：reduce | no-preference"],
+      ["--media <type>", "模拟 CSS media 类型：screen | print"],
+      ["--mobile", "启用/关闭移动端视口与触控模拟"],
+      ["--scale <n>", "设备像素比 / DPR（正数）"],
+      ["--reset", "清除当前标签页的所有模拟覆盖（视口、UA、触控、媒体特性）"],
+      TAB_OPTION,
+    ],
+  },
   back: {
     usage: ["bb-browser back --tab <tabId>"],
     summary: "浏览器后退。",

@@ -4,7 +4,7 @@ import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 
 const CLI_COMMANDS = [
   "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
-  "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
+  "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
   "config", "guide", "star",
@@ -90,6 +90,29 @@ describe("per-command help", () => {
     assert.match(help, /bb-browser config set update-interval <duration>/);
     assert.match(help, /默认 6h/);
     assert.match(help, /BB_BROWSER_UPDATE_INTERVAL/);
+  });
+
+  it("documents resize and emulate flags", () => {
+    const resizeHelp = getCommandHelp("resize")!;
+    assert.match(resizeHelp, /bb-browser resize <width> <height>/);
+    for (const flag of ["--scale <n>", "--mobile", "--tab <tabId>"]) {
+      assert.ok(resizeHelp.includes(flag), `resize help missing ${flag}`);
+    }
+
+    const emulateHelp = getCommandHelp("emulate")!;
+    assert.match(emulateHelp, /bb-browser emulate/);
+    for (const flag of [
+      "--device <name>",
+      "--color-scheme <mode>",
+      "--reduced-motion <mode>",
+      "--media <type>",
+      "--mobile",
+      "--scale <n>",
+      "--reset",
+      "--tab <tabId>",
+    ]) {
+      assert.ok(emulateHelp.includes(flag), `emulate help missing ${flag}`);
+    }
   });
 
   it("resolves aliases and returns null for unknown commands", () => {

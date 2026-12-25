@@ -40,7 +40,9 @@ export type ActionType =
   | "cookies"
   | "source"
   | "upload"
-  | "download";
+  | "download"
+  | "resize"
+  | "emulate";
 
 /** 请求类型 */
 export interface Request {
@@ -141,6 +143,24 @@ export interface Request {
   files?: string[] | string;
   /** 选择器命中多个元素时选择第几个（0 起始，upload 操作使用；#182） */
   nth?: number;
+  /** 视口宽度（CSS 像素，resize 操作使用） */
+  width?: number;
+  /** 视口高度（CSS 像素，resize 操作使用） */
+  height?: number;
+  /** 设备像素比 / DPR（resize / emulate 操作使用） */
+  deviceScaleFactor?: number;
+  /** 是否模拟移动端视口/触控（resize / emulate 操作使用） */
+  mobile?: boolean;
+  /** 预设设备名称（emulate 操作使用，如 "iPhone 15"、"Pixel 7"） */
+  device?: string;
+  /** CSS prefers-color-scheme 模拟（emulate 操作使用：light / dark / no-preference） */
+  colorScheme?: string;
+  /** CSS prefers-reduced-motion 模拟（emulate 操作使用：reduce / no-preference） */
+  reducedMotion?: string;
+  /** CSS media type 模拟（emulate 操作使用：screen / print） */
+  media?: string;
+  /** 重置当前 tab 的所有模拟设置（emulate 操作使用） */
+  reset?: boolean;
   // sourceCommand and sourcePattern are declared above with other deprecated aliases
 }
 
@@ -449,6 +469,29 @@ export interface ResponseData {
     x: number;
     /** 被滚动容器的纵向偏移（页面级滚动时即 window.scrollY） */
     y: number;
+  };
+  /** 当前视口尺寸设置（resize 命令返回） */
+  viewport?: {
+    width: number;
+    height: number;
+    deviceScaleFactor: number;
+    mobile: boolean;
+  };
+  /** 当前模拟设置状态（emulate 命令返回） */
+  emulation?: {
+    device?: string;
+    viewport?: {
+      width: number;
+      height: number;
+      deviceScaleFactor: number;
+      mobile: boolean;
+    };
+    userAgent?: string;
+    hasTouch?: boolean;
+    colorScheme?: string;
+    reducedMotion?: string;
+    media?: string;
+    reset?: boolean;
   };
 }
 

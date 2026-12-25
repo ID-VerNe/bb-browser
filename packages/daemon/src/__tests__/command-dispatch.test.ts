@@ -11,6 +11,7 @@ import {
 } from "../command-dispatch.js";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
+import { applyEmulationState } from "../emulation.js";
 
 type RecordedCommand = {
   scope: "browser" | "session";
@@ -2234,5 +2235,253 @@ describe("dispatchRequest eval scope (#181)", () => {
 
     assert.match(response.error?.message ?? "", /--scoped must be a boolean, got "true"/);
     assert.equal(cdp.evalTimeouts.length, 0, "no Runtime.evaluate may be sent for invalid scoped");
+  });
+});
+
+describe("resize and emulate dispatch", () => {
+  it("resizes the viewport via Emulation.setDeviceMetricsOverride and persists on TabState", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "resize",
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.deepEqual(response.result?.viewport, {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    assert.equal(response.result?.tab, cdp.tabManager.getTab(cdp.target.id)?.shortId);
+
+    const metricsCall = cdp.commands.find(
+      (c) => c.method === "Emulation.setDeviceMetricsOverride",
+    );
+    assert.deepEqual(metricsCall?.params, {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    assert.deepEqual(cdp.tabManager.getTab(cdp.target.id)?.emulation?.viewport, {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+  });
+
+  it("defaults resize deviceScaleFactor to 1 and mobile to false", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "resize",
+      width: 1280,
+      height: 720,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const metricsCall = cdp.commands.find(
+      (c) => c.method === "Emulation.setDeviceMetricsOverride",
+    );
+    assert.deepEqual(metricsCall?.params, {
+      width: 1280,
+      height: 720,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+  });
+
+  it("rejects non-positive, non-integer, or invalid resize dimensions before calling CDP", async () => {
+    const invalidCases: Array<Partial<Request>> = [
+      { width: 0, height: 720 },
+      { width: -375, height: 812 },
+      { width: 375.5, height: 812 },
+      { width: 1280, height: 0 },
+      { width: 1280, height: Number.NaN },
+      { width: 1280, height: 720, deviceScaleFactor: 0 },
+      { width: 1280, height: 720, deviceScaleFactor: -2 },
+    ];
+    for (const bad of invalidCases) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(cdp, {
+        method: "resize",
+        ...bad,
+      } as Request);
+      assert.ok(response.error, `expected error for ${JSON.stringify(bad)}`);
+      assert.equal(
+        cdp.commands.filter((c) => c.method.startsWith("Emulation.")).length,
+        0,
+        `must not call CDP for invalid resize ${JSON.stringify(bad)}`,
+      );
+    }
+  });
+
+  it("emulates a named device preset (case-insensitive) with viewport, UA, and touch", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "emulate",
+      device: "iphone 15",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.emulation?.device, "iPhone 15");
+    assert.deepEqual(response.result?.emulation?.viewport, {
+      width: 393,
+      height: 852,
+      deviceScaleFactor: 3,
+      mobile: true,
+    });
+    assert.equal(response.result?.emulation?.hasTouch, true);
+
+    const emuCalls = cdp.commands.filter((c) => c.method.startsWith("Emulation."));
+    assert.deepEqual(
+      emuCalls.map((c) => c.method),
+      [
+        "Emulation.setDeviceMetricsOverride",
+        "Emulation.setUserAgentOverride",
+        "Emulation.setTouchEmulationEnabled",
+      ],
+    );
+    assert.deepEqual(emuCalls[0].params, {
+      width: 393,
+      height: 852,
+      deviceScaleFactor: 3,
+      mobile: true,
+    });
+    assert.match(String(emuCalls[1].params.userAgent), /iPhone/);
+    assert.deepEqual(emuCalls[2].params, { enabled: true });
+
+    const tab = cdp.tabManager.getTab(cdp.target.id);
+    assert.equal(tab?.emulation?.device, "iPhone 15");
+  });
+
+  it("rejects unknown device preset without calling CDP", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "emulate",
+      device: "Nokia 3310",
+    } satisfies Request);
+
+    assert.match(response.error?.message ?? "", /Unknown device: "Nokia 3310"/);
+    assert.match(response.error?.message ?? "", /iPhone 15/);
+    assert.match(response.error?.message ?? "", /Pixel 7/);
+    assert.equal(cdp.commands.filter((c) => c.method.startsWith("Emulation.")).length, 0);
+  });
+
+  it("applies and merges CSS media overrides across sequential emulate calls", async () => {
+    const cdp = fakeConnection();
+
+    const first = await dispatchRequest(cdp, {
+      method: "emulate",
+      colorScheme: "dark",
+    } satisfies Request);
+    assert.equal(first.error, undefined);
+
+    const second = await dispatchRequest(cdp, {
+      method: "emulate",
+      reducedMotion: "reduce",
+      media: "print",
+    } satisfies Request);
+    assert.equal(second.error, undefined);
+
+    const mediaCalls = cdp.commands.filter((c) => c.method === "Emulation.setEmulatedMedia");
+    assert.equal(mediaCalls.length, 2);
+    assert.deepEqual(mediaCalls[0].params, {
+      media: "",
+      features: [{ name: "prefers-color-scheme", value: "dark" }],
+    });
+    assert.deepEqual(mediaCalls[1].params, {
+      media: "print",
+      features: [
+        { name: "prefers-color-scheme", value: "dark" },
+        { name: "prefers-reduced-motion", value: "reduce" },
+      ],
+    });
+  });
+
+  it("re-applies stored TabState.emulation overrides on session re-attach", async () => {
+    const cdp = fakeConnection();
+    await dispatchRequest(cdp, {
+      method: "emulate",
+      device: "Pixel 7",
+      colorScheme: "dark",
+    } satisfies Request);
+
+    const tab = cdp.tabManager.getTab(cdp.target.id);
+    assert.ok(tab?.emulation);
+
+    const replayed: Array<{ method: string; params: Record<string, unknown> }> = [];
+    await applyEmulationState(async (method, params) => {
+      replayed.push({ method, params });
+      return {};
+    }, tab.emulation);
+
+    assert.deepEqual(
+      replayed.map((c) => c.method),
+      [
+        "Emulation.setDeviceMetricsOverride",
+        "Emulation.setUserAgentOverride",
+        "Emulation.setTouchEmulationEnabled",
+        "Emulation.setEmulatedMedia",
+      ],
+    );
+    assert.deepEqual(replayed[0].params, {
+      width: 412,
+      height: 915,
+      deviceScaleFactor: 2.625,
+      mobile: true,
+    });
+    assert.deepEqual(replayed[3].params, {
+      media: "",
+      features: [{ name: "prefers-color-scheme", value: "dark" }],
+    });
+  });
+
+  it("clears all overrides and TabState.emulation on --reset", async () => {
+    const cdp = fakeConnection();
+    await dispatchRequest(cdp, {
+      method: "emulate",
+      device: "iPhone 15",
+      colorScheme: "dark",
+    } satisfies Request);
+    cdp.commands.length = 0;
+
+    const resetRes = await dispatchRequest(cdp, {
+      method: "emulate",
+      reset: true,
+    } satisfies Request);
+    assert.equal(resetRes.error, undefined);
+    assert.deepEqual(resetRes.result?.emulation, { reset: true });
+    assert.equal(cdp.tabManager.getTab(cdp.target.id)?.emulation, null);
+
+    const emuCalls = cdp.commands.filter((c) => c.method.startsWith("Emulation."));
+    assert.deepEqual(
+      emuCalls.map((c) => ({ method: c.method, params: c.params })),
+      [
+        { method: "Emulation.clearDeviceMetricsOverride", params: {} },
+        { method: "Emulation.setUserAgentOverride", params: { userAgent: "" } },
+        { method: "Emulation.setTouchEmulationEnabled", params: { enabled: false } },
+        { method: "Emulation.setEmulatedMedia", params: { media: "", features: [] } },
+      ],
+    );
+  });
+
+  it("rejects empty emulate, invalid media values, and --reset combined with overrides", async () => {
+    for (const req of [
+      { method: "emulate" },
+      { method: "emulate", colorScheme: "sepia" },
+      { method: "emulate", reducedMotion: "fast" },
+      { method: "emulate", media: "braille" },
+      { method: "emulate", reset: true, colorScheme: "dark" },
+    ] as Request[]) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(cdp, req);
+      assert.ok(response.error, `expected error for ${JSON.stringify(req)}`);
+      assert.equal(cdp.commands.filter((c) => c.method.startsWith("Emulation.")).length, 0);
+    }
   });
 });

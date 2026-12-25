@@ -7,6 +7,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { parseArgs } from "../parse-args.js";
 import { scrollCommand } from "../commands/scroll.js";
+import { resizeCommand } from "../commands/resize.js";
+import { emulateCommand } from "../commands/emulate.js";
 
 function parse(...tokens: string[]) {
   return parseArgs(["node", "bb-browser", ...tokens]);
@@ -272,4 +274,82 @@ describe("scroll pixel validation (#158)", () => {
       );
     });
   }
+});
+
+describe("resize and emulate CLI parsing and validation", () => {
+  it("parses resize and emulate value and boolean flags", () => {
+    const resized = parse("resize", "390", "844", "--scale", "2.5", "--mobile", "--tab", "t1");
+    assert.equal(resized.command, "resize");
+    assert.deepEqual(resized.args, ["390", "844"]);
+    assert.equal(resized.flags.scale, 2.5);
+    assert.equal(resized.flags.mobile, true);
+    assert.equal(resized.flags.tab, "t1");
+
+    const emulated = parse(
+      "emulate",
+      "--device=iPhone 15",
+      "--color-scheme", "dark",
+      "--reduced-motion=reduce",
+      "--media", "print",
+      "--mobile=false",
+      "--reset=true",
+      "--tab=t2",
+    );
+    assert.equal(emulated.command, "emulate");
+    assert.deepEqual(emulated.args, []);
+    assert.equal(emulated.flags.device, "iPhone 15");
+    assert.equal(emulated.flags.colorScheme, "dark");
+    assert.equal(emulated.flags.reducedMotion, "reduce");
+    assert.equal(emulated.flags.media, "print");
+    assert.equal(emulated.flags.mobile, false);
+    assert.equal(emulated.flags.reset, true);
+    assert.equal(emulated.flags.tab, "t2");
+  });
+
+  it("rejects invalid --scale and boolean values in parseArgs", () => {
+    for (const bad of ["0", "-1", "abc", "", "Infinity"]) {
+      assert.throws(
+        () => parse("resize", "390", "844", "--scale", bad),
+        /--scale must be a positive number/,
+        `bad=${JSON.stringify(bad)}`,
+      );
+    }
+    assert.throws(
+      () => parse("emulate", "--mobile=maybe"),
+      /Invalid boolean value for --mobile/,
+    );
+    assert.throws(
+      () => parse("emulate", "--reset=1"),
+      /Invalid boolean value for --reset/,
+    );
+  });
+
+  it("rejects invalid resize dimensions before ensuring the daemon", async () => {
+    for (const [w, h] of [["0", "800"], ["-375", "800"], ["375.5", "800"], ["375", "0"], ["abc", "800"]]) {
+      await assert.rejects(
+        resizeCommand(w, h, { tabId: "t1", json: true }),
+        /无效的 (width|height)/,
+      );
+    }
+  });
+
+  it("rejects invalid emulate options before ensuring the daemon", async () => {
+    await assert.rejects(emulateCommand({ tabId: "t1" }), /缺少模拟选项/);
+    await assert.rejects(
+      emulateCommand({ tabId: "t1", reset: true, colorScheme: "dark" }),
+      /--reset 不能与其他 emulate 选项同时使用/,
+    );
+    await assert.rejects(
+      emulateCommand({ tabId: "t1", colorScheme: "sepia" }),
+      /无效的 --color-scheme/,
+    );
+    await assert.rejects(
+      emulateCommand({ tabId: "t1", reducedMotion: "fast" }),
+      /无效的 --reduced-motion/,
+    );
+    await assert.rejects(
+      emulateCommand({ tabId: "t1", media: "braille" }),
+      /无效的 --media/,
+    );
+  });
 });

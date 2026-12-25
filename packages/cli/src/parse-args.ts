@@ -70,6 +70,13 @@ export interface ParsedArgs {
     abort?: boolean;
     withBody?: boolean;
     clear?: boolean;
+    scale?: number;
+    device?: string;
+    colorScheme?: string;
+    reducedMotion?: string;
+    media?: string;
+    mobile?: boolean;
+    reset?: boolean;
   };
 }
 
@@ -91,6 +98,15 @@ function parseNonNegativeIndex(raw: string): number {
   const value = Number(raw);
   if (raw.trim() === "" || !Number.isSafeInteger(value) || value < 0) {
     throw new Error(`--nth must be a non-negative integer, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+/** Strict positive finite number parser for --scale. */
+function parsePositiveScale(raw: string): number {
+  const value = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`--scale must be a positive number, got ${JSON.stringify(raw)}`);
   }
   return value;
 }
@@ -120,6 +136,11 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--limit": { field: "limit", parse: toInt },
   "--request-id": { field: "request-id" },
   "--body": { field: "body" },
+  "--scale": { field: "scale", parse: parsePositiveScale },
+  "--device": { field: "device" },
+  "--color-scheme": { field: "colorScheme" },
+  "--reduced-motion": { field: "reducedMotion" },
+  "--media": { field: "media" },
 };
 
 /** 布尔 flag 表：token → 字段映射。 */
@@ -142,6 +163,8 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--abort": { field: "abort" },
   "--with-body": { field: "withBody" },
   "--clear": { field: "clear" },
+  "--mobile": { field: "mobile" },
+  "--reset": { field: "reset" },
 };
 
 /**

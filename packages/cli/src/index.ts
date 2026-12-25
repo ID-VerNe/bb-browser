@@ -15,6 +15,8 @@ import { getCommand, type GetAttribute } from "./commands/get.js";
 import { screenshotCommand } from "./commands/screenshot.js";
 import { pressCommand } from "./commands/press.js";
 import { scrollCommand } from "./commands/scroll.js";
+import { resizeCommand } from "./commands/resize.js";
+import { emulateCommand } from "./commands/emulate.js";
 import { backCommand, forwardCommand, reloadCommand } from "./commands/nav.js";
 import { checkCommand, uncheckCommand } from "./commands/check.js";
 import { selectCommand } from "./commands/select.js";
@@ -67,7 +69,7 @@ const VERSION = BUILD_VERSION;
 const TAB_REQUIRED_COMMANDS = new Set([
   "snap", "screenshot", "get", "download",
   "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
-  "press", "scroll", "back", "forward", "reload", "close",
+  "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
   "goto", "cookies", "source",
 ]);
@@ -108,6 +110,8 @@ bb-browser - AI Agent 浏览器自动化工具
   upload <ref|sel> <files...>  上传本地文件 (--tab required)
   press <key>                  发送按键/组合键（Control+a、Ctrl+V；Ctrl+V 不保证原生粘贴）(--tab required)
   scroll <dir> [px]            滚动页面 (--tab required)
+  resize <w> <h>               调整标签页视口尺寸 (--tab required；支持 --scale/--mobile)
+  emulate [options]            模拟设备、触控或 CSS 媒体特性 (--tab required；支持 --device/--color-scheme/--reduced-motion/--media/--mobile/--reset)
 
 页面信息：
   get text|url|title|value|html [ref]  获取页面内容 (--tab required)
@@ -174,6 +178,13 @@ Frame / 对话框：
   --wait-for <js>      press/screenshot/snap/open/click 轮询布尔表达式（异步内容就绪等）
   --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
   --full               screenshot 截取整页
+  --scale <n>          设备像素比 / DPR（resize/emulate 命令）
+  --device <name>      预设设备名称（emulate 命令，如 "iPhone 15"、"Pixel 7"）
+  --color-scheme <m>   模拟 prefers-color-scheme：light/dark/no-preference（emulate 命令）
+  --reduced-motion <m> 模拟 prefers-reduced-motion：reduce/no-preference（emulate 命令）
+  --media <type>       模拟 CSS media 类型：screen/print（emulate 命令）
+  --mobile             启用移动端视口/触控模拟（resize/emulate 命令）
+  --reset              重置标签页的所有模拟覆盖（emulate 命令）
   --wait-network-idle  screenshot/snap/open/click 等待网络空闲（连续 500ms 无在途请求）
   --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
   --version, -v        显示版本号
@@ -601,6 +612,38 @@ async function main(): Promise<void> {
           );
         }
         await scrollCommand(direction, pixels, { json: parsed.flags.json, tabId: globalTabId });
+        break;
+      }
+
+      case "resize": {
+        const width = parsed.args[0];
+        const height = parsed.args[1];
+        if (!width || !height) {
+          throw new CliUsageError(
+            "用法：bb-browser resize <width> <height> [--scale <n>] [--mobile] --tab <tabId>",
+          );
+        }
+        await resizeCommand(width, height, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          scale: parsed.flags.scale,
+          mobile: parsed.flags.mobile,
+        });
+        break;
+      }
+
+      case "emulate": {
+        await emulateCommand({
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          device: parsed.flags.device,
+          colorScheme: parsed.flags.colorScheme,
+          reducedMotion: parsed.flags.reducedMotion,
+          media: parsed.flags.media,
+          mobile: parsed.flags.mobile,
+          scale: parsed.flags.scale,
+          reset: parsed.flags.reset,
+        });
         break;
       }
 

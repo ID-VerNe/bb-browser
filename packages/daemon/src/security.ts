@@ -57,6 +57,8 @@ export const REMOTE_ALLOWED_COMMANDS = [
   "check",
   "uncheck",
   "select",
+  "resize",
+  "emulate",
   // tabs / frames / dialogs
   "tab_list",
   "tab_new",
