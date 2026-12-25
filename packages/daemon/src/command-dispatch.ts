@@ -5,6 +5,7 @@
  * CdpConnection + TabStateManager for per-tab state and seq tracking.
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync, mkdirSync, writeFileSync, existsSync, statSync, renameSync, unlinkSync, rmdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -356,9 +357,14 @@ async function resolveImageRef(
 // buildDomTree script loading
 // ---------------------------------------------------------------------------
 
-let cachedBuildDomTreeScript: string | null = null;
+interface BuildDomTreeScriptAsset {
+  script: string;
+  version: string;
+}
 
-function loadBuildDomTreeScript(): string {
+let cachedBuildDomTreeScript: BuildDomTreeScriptAsset | null = null;
+
+function loadBuildDomTreeScript(): BuildDomTreeScriptAsset {
   if (cachedBuildDomTreeScript) return cachedBuildDomTreeScript;
 
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -373,7 +379,9 @@ function loadBuildDomTreeScript(): string {
   ];
   for (const candidate of candidates) {
     try {
-      cachedBuildDomTreeScript = readFileSync(candidate, "utf8");
+      const script = readFileSync(candidate, "utf8");
+      const version = createHash("sha256").update(script).digest("hex").slice(0, 16);
+      cachedBuildDomTreeScript = { script, version };
       return cachedBuildDomTreeScript;
     } catch {}
   }
@@ -462,6 +470,53 @@ function resolveControlValue(node: RawDomElementNode): { display?: string; sensi
   return { sensitive, display: raw };
 }
 
+const INPUT_ROLE_MAP: Record<string, string> = {
+  text: "textbox",
+  password: "textbox",
+  email: "textbox",
+  url: "textbox",
+  tel: "textbox",
+  search: "searchbox",
+  number: "spinbutton",
+  range: "slider",
+  checkbox: "checkbox",
+  radio: "radio",
+  button: "button",
+  submit: "button",
+  reset: "button",
+  file: "button",
+};
+
+const TAG_ROLE_MAP: Record<string, string> = {
+  a: "link",
+  button: "button",
+  select: "combobox",
+  textarea: "textbox",
+  img: "image",
+  nav: "navigation",
+  main: "main",
+  header: "banner",
+  footer: "contentinfo",
+  aside: "complementary",
+  form: "form",
+  table: "table",
+  ul: "list",
+  ol: "list",
+  li: "listitem",
+  h1: "heading",
+  h2: "heading",
+  h3: "heading",
+  h4: "heading",
+  h5: "heading",
+  h6: "heading",
+  dialog: "dialog",
+  article: "article",
+  section: "region",
+  label: "label",
+  details: "group",
+  summary: "button",
+};
+
 export function convertBuildDomTreeResult(
   result: BuildDomTreeResult,
   options: { interactiveOnly: boolean; compact: boolean; maxDepth?: number },
@@ -472,24 +527,14 @@ export function convertBuildDomTreeResult(
   const lines: string[] = [];
 
   const getRole = (node: RawDomElementNode): string => {
-    const tagName = node.tagName.toLowerCase();
     const role = node.attributes?.role;
     if (role) return role;
-    const type = node.attributes?.type?.toLowerCase() || "text";
-    const inputRoleMap: Record<string, string> = {
-      text: "textbox", password: "textbox", email: "textbox", url: "textbox", tel: "textbox",
-      search: "searchbox", number: "spinbutton", range: "slider", checkbox: "checkbox",
-      radio: "radio", button: "button", submit: "button", reset: "button", file: "button",
-    };
-    const roleMap: Record<string, string> = {
-      a: "link", button: "button", input: inputRoleMap[type] || "textbox", select: "combobox",
-      textarea: "textbox", img: "image", nav: "navigation", main: "main", header: "banner",
-      footer: "contentinfo", aside: "complementary", form: "form", table: "table", ul: "list",
-      ol: "list", li: "listitem", h1: "heading", h2: "heading", h3: "heading", h4: "heading",
-      h5: "heading", h6: "heading", dialog: "dialog", article: "article", section: "region",
-      label: "label", details: "group", summary: "button",
-    };
-    return roleMap[tagName] || tagName;
+    const tagName = node.tagName.toLowerCase();
+    if (tagName === "input") {
+      const type = node.attributes?.type?.toLowerCase() || "text";
+      return Object.hasOwn(INPUT_ROLE_MAP, type) ? INPUT_ROLE_MAP[type] : "textbox";
+    }
+    return Object.hasOwn(TAG_ROLE_MAP, tagName) ? TAG_ROLE_MAP[tagName] : tagName;
   };
 
   const collectTextContent = (node: RawDomElementNode, nodeMap: Record<string, RawDomTreeNode>, depthLimit = 5): string => {
@@ -708,7 +753,7 @@ async function buildSnapshot(
   tab: TabState,
   request: Request,
 ): Promise<SnapshotData> {
-  const script = loadBuildDomTreeScript();
+  const { script, version } = loadBuildDomTreeScript();
   const rootSelector = request.selector?.trim() || undefined;
   const buildArgs: Record<string, unknown> = {
     showHighlightElements: true,
@@ -725,8 +770,19 @@ async function buildSnapshot(
   // Scope is resolved in the page with querySelectorAll: only CSS semantics can
   // tell which subtree belongs to the selector (#116).
   if (rootSelector) buildArgs.rootSelector = rootSelector;
-  const expression = `(() => { ${script}; const fn = globalThis.buildDomTree ?? (typeof window !== 'undefined' ? window.buildDomTree : undefined); if (typeof fn !== 'function') { throw new Error('buildDomTree is not available after script injection'); } return fn(${JSON.stringify(buildArgs)}); })()`;
-  const value = await cdp.evaluate<BuildDomTreeResult | null>(targetId, expression, true);
+  const serializedArgs = JSON.stringify(buildArgs);
+  const serializedVersion = JSON.stringify(version);
+  const cachedExpression = `(() => { const cached = globalThis.__bbBuildDomTree; if (cached && cached.version === ${serializedVersion} && typeof cached.fn === 'function') { return { hit: true, value: cached.fn(${serializedArgs}) }; } return { hit: false }; })()`;
+  const cachedProbe = await cdp.evaluate<
+    { hit: true; value: BuildDomTreeResult | null } | { hit: false } | null | undefined
+  >(targetId, cachedExpression, true);
+  let value: BuildDomTreeResult | null;
+  if (cachedProbe && cachedProbe.hit) {
+    value = cachedProbe.value;
+  } else {
+    const injectExpression = `(() => { ${script}; const fn = globalThis.buildDomTree ?? (typeof window !== 'undefined' ? window.buildDomTree : undefined); if (typeof fn !== 'function') { throw new Error('buildDomTree is not available after script injection'); } globalThis.__bbBuildDomTree = { version: ${serializedVersion}, fn }; return fn(${serializedArgs}); })()`;
+    value = await cdp.evaluate<BuildDomTreeResult | null>(targetId, injectExpression, true);
+  }
 
   const rootIds = value?.rootIds?.length ? value.rootIds : value?.rootId ? [value.rootId] : [];
   if (!value || !value.map || rootIds.length === 0) {

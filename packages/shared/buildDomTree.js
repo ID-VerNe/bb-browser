@@ -1,3 +1,186 @@
+(() => {
+  // Hoisted static lookup tables and event lists (allocated once per script load).
+  const HIGHLIGHT_COLORS = [
+    '#FF0000',
+    '#00FF00',
+    '#0000FF',
+    '#FFA500',
+    '#800080',
+    '#008080',
+    '#FF69B4',
+    '#4B0082',
+    '#FF4500',
+    '#2E8B57',
+    '#DC143C',
+    '#4682B4',
+  ];
+
+  // Always accept body and common container elements
+  const ALWAYS_ACCEPT_TAGS = new Set(['body', 'div', 'main', 'article', 'section', 'nav', 'header', 'footer']);
+  const LEAF_ELEMENT_DENY_LIST = new Set(['svg', 'script', 'style', 'link', 'meta', 'noscript', 'template']);
+
+  // Define interactive cursors
+  const INTERACTIVE_CURSORS = new Set([
+    'pointer', // Link/clickable elements
+    'move', // Movable elements
+    'text', // Text selection
+    'grab', // Grabbable elements
+    'grabbing', // Currently grabbing
+    'cell', // Table cell selection
+    'copy', // Copy operation
+    'alias', // Alias creation
+    'all-scroll', // Scrollable content
+    'col-resize', // Column resize
+    'context-menu', // Context menu available
+    'crosshair', // Precise selection
+    'e-resize', // East resize
+    'ew-resize', // East-west resize
+    'help', // Help available
+    'n-resize', // North resize
+    'ne-resize', // Northeast resize
+    'nesw-resize', // Northeast-southwest resize
+    'ns-resize', // North-south resize
+    'nw-resize', // Northwest resize
+    'nwse-resize', // Northwest-southeast resize
+    'row-resize', // Row resize
+    's-resize', // South resize
+    'se-resize', // Southeast resize
+    'sw-resize', // Southwest resize
+    'vertical-text', // Vertical text selection
+    'w-resize', // West resize
+    'zoom-in', // Zoom in
+    'zoom-out', // Zoom out
+  ]);
+
+  // Define non-interactive cursors
+  const NON_INTERACTIVE_CURSORS = new Set([
+    'not-allowed', // Action not allowed
+    'no-drop', // Drop not allowed
+    'wait', // Processing
+    'progress', // In progress
+    'initial', // Initial value
+    'inherit', // Inherited value
+    //? Let's just include all potentially clickable elements that are not specifically blocked
+    // 'none',        // No cursor
+    // 'default',     // Default cursor
+    // 'auto',        // Browser default
+  ]);
+
+  // Kept distinct from INTERACTIVE_CANDIDATE_TAGS and DISTINCT_INTERACTIVE_TAGS
+  const INTERACTIVE_ELEMENT_TAGS = new Set([
+    'a', // Links
+    'button', // Buttons
+    'input', // All input types (text, checkbox, radio, etc.)
+    'select', // Dropdown menus
+    'textarea', // Text areas
+    'details', // Expandable details
+    'summary', // Summary element (clickable part of details)
+    'label', // Form labels (often clickable)
+    'option', // Select options
+    'optgroup', // Option groups
+    'fieldset', // Form fieldsets (can be interactive with legend)
+    'legend', // Fieldset legends
+  ]);
+
+  // Define explicit disable attributes and properties
+  const EXPLICIT_DISABLE_TAGS = new Set([
+    'disabled', // Standard disabled attribute
+    // 'aria-disabled',      // ARIA disabled state
+    'readonly', // Read-only state
+    // 'aria-readonly',     // ARIA read-only state
+    // 'aria-hidden',       // Hidden from accessibility
+    // 'hidden',            // Hidden attribute
+    // 'inert',             // Inert attribute
+    // 'aria-inert',        // ARIA inert state
+    // 'tabindex="-1"',     // Removed from tab order
+    // 'aria-hidden="true"' // Hidden from screen readers
+  ]);
+
+  // Kept distinct from INTERACTIVE_ROLES below (includes menu/menubar, excludes link)
+  const ELEMENT_INTERACTIVE_ROLES = new Set([
+    'button', // Directly clickable element
+    // 'link',            // Clickable link
+    'menu', // Menu container (ARIA menus)
+    'menubar', // Menu bar container
+    'menuitem', // Clickable menu item
+    'menuitemradio', // Radio-style menu item (selectable)
+    'menuitemcheckbox', // Checkbox-style menu item (toggleable)
+    'radio', // Radio button (selectable)
+    'checkbox', // Checkbox (toggleable)
+    'tab', // Tab (clickable to switch content)
+    'switch', // Toggle switch (clickable to change state)
+    'slider', // Slider control (draggable)
+    'spinbutton', // Number input with up/down controls
+    'combobox', // Dropdown with text input
+    'searchbox', // Search input field
+    'textbox', // Text input field
+    'listbox', // Selectable list
+    'option', // Selectable option in a list
+    'scrollbar', // Scrollable control
+  ]);
+
+  const MOUSE_EVENTS = ['click', 'mousedown', 'mouseup', 'dblclick'];
+  const INTERACTION_EVENTS = [
+    'click',
+    'mousedown',
+    'mouseup',
+    'keydown',
+    'keyup',
+    'submit',
+    'change',
+    'input',
+    'focus',
+    'blur',
+  ];
+  const COMMON_MOUSE_ATTRS = ['onclick', 'onmousedown', 'onmouseup', 'ondblclick'];
+
+  // Fast-path for common interactive elements in isInteractiveCandidate
+  const INTERACTIVE_CANDIDATE_TAGS = new Set(['a', 'button', 'input', 'select', 'textarea', 'details', 'summary', 'label']);
+
+  // Constants for distinct interaction check (kept distinct from ELEMENT_INTERACTIVE_ROLES)
+  const DISTINCT_INTERACTIVE_TAGS = new Set([
+    'a',
+    'button',
+    'input',
+    'select',
+    'textarea',
+    'summary',
+    'details',
+    'label',
+    'option',
+  ]);
+  const INTERACTIVE_ROLES = new Set([
+    'button',
+    'link',
+    'menuitem',
+    'menuitemradio',
+    'menuitemcheckbox',
+    'radio',
+    'checkbox',
+    'tab',
+    'switch',
+    'slider',
+    'spinbutton',
+    'combobox',
+    'searchbox',
+    'textbox',
+    'listbox',
+    'option',
+    'scrollbar',
+  ]);
+  const COMMON_EVENT_ATTRS = [
+    'onmousedown',
+    'onmouseup',
+    'onkeydown',
+    'onkeyup',
+    'onsubmit',
+    'onchange',
+    'oninput',
+    'onfocus',
+    'onblur',
+  ];
+  const HEURISTIC_INTERACTIVE_CLASS_RE = /\b(btn|clickable|menu|item|entry|link)\b/i;
+
 window.buildDomTree = (
   args = {
     showHighlightElements: true,
@@ -188,22 +371,8 @@ window.buildDomTree = (
       if (!rects || rects.length === 0) return index; // Exit if no rects
 
       // Generate a color based on the index
-      const colors = [
-        '#FF0000',
-        '#00FF00',
-        '#0000FF',
-        '#FFA500',
-        '#800080',
-        '#008080',
-        '#FF69B4',
-        '#4B0082',
-        '#FF4500',
-        '#2E8B57',
-        '#DC143C',
-        '#4682B4',
-      ];
-      const colorIndex = index % colors.length;
-      const baseColor = colors[colorIndex];
+      const colorIndex = index % HIGHLIGHT_COLORS.length;
+      const baseColor = HIGHLIGHT_COLORS[colorIndex];
       const backgroundColor = baseColor + '1A'; // 10% opacity version of the color
 
       // Get iframe offset if necessary
@@ -649,15 +818,11 @@ window.buildDomTree = (
   function isElementAccepted(element) {
     if (!element || !element.tagName) return false;
 
-    // Always accept body and common container elements
-    const alwaysAccept = new Set(['body', 'div', 'main', 'article', 'section', 'nav', 'header', 'footer']);
     const tagName = element.tagName.toLowerCase();
 
-    if (alwaysAccept.has(tagName)) return true;
+    if (ALWAYS_ACCEPT_TAGS.has(tagName)) return true;
 
-    const leafElementDenyList = new Set(['svg', 'script', 'style', 'link', 'meta', 'noscript', 'template']);
-
-    return !leafElementDenyList.has(tagName);
+    return !LEAF_ELEMENT_DENY_LIST.has(tagName);
   }
 
   /**
@@ -691,112 +856,20 @@ window.buildDomTree = (
     const tagName = element.tagName.toLowerCase();
     const style = getCachedComputedStyle(element);
 
-    // Define interactive cursors
-    const interactiveCursors = new Set([
-      'pointer', // Link/clickable elements
-      'move', // Movable elements
-      'text', // Text selection
-      'grab', // Grabbable elements
-      'grabbing', // Currently grabbing
-      'cell', // Table cell selection
-      'copy', // Copy operation
-      'alias', // Alias creation
-      'all-scroll', // Scrollable content
-      'col-resize', // Column resize
-      'context-menu', // Context menu available
-      'crosshair', // Precise selection
-      'e-resize', // East resize
-      'ew-resize', // East-west resize
-      'help', // Help available
-      'n-resize', // North resize
-      'ne-resize', // Northeast resize
-      'nesw-resize', // Northeast-southwest resize
-      'ns-resize', // North-south resize
-      'nw-resize', // Northwest resize
-      'nwse-resize', // Northwest-southeast resize
-      'row-resize', // Row resize
-      's-resize', // South resize
-      'se-resize', // Southeast resize
-      'sw-resize', // Southwest resize
-      'vertical-text', // Vertical text selection
-      'w-resize', // West resize
-      'zoom-in', // Zoom in
-      'zoom-out', // Zoom out
-    ]);
-
-    // Define non-interactive cursors
-    const nonInteractiveCursors = new Set([
-      'not-allowed', // Action not allowed
-      'no-drop', // Drop not allowed
-      'wait', // Processing
-      'progress', // In progress
-      'initial', // Initial value
-      'inherit', // Inherited value
-      //? Let's just include all potentially clickable elements that are not specifically blocked
-      // 'none',        // No cursor
-      // 'default',     // Default cursor
-      // 'auto',        // Browser default
-    ]);
-
-    /**
-     * Checks if an element has an interactive pointer.
-     *
-     * @param {HTMLElement} element - The element to check.
-     * @returns {boolean} Whether the element has an interactive pointer.
-     */
-    function doesElementHaveInteractivePointer(element) {
-      if (element.tagName.toLowerCase() === 'html') return false;
-
-      if (style?.cursor && interactiveCursors.has(style.cursor)) return true;
-
-      return false;
-    }
-
-    let isInteractiveCursor = doesElementHaveInteractivePointer(element);
-
     // Genius fix for almost all interactive elements
-    if (isInteractiveCursor) {
+    if (tagName !== 'html' && style?.cursor && INTERACTIVE_CURSORS.has(style.cursor)) {
       return true;
     }
 
-    const interactiveElements = new Set([
-      'a', // Links
-      'button', // Buttons
-      'input', // All input types (text, checkbox, radio, etc.)
-      'select', // Dropdown menus
-      'textarea', // Text areas
-      'details', // Expandable details
-      'summary', // Summary element (clickable part of details)
-      'label', // Form labels (often clickable)
-      'option', // Select options
-      'optgroup', // Option groups
-      'fieldset', // Form fieldsets (can be interactive with legend)
-      'legend', // Fieldset legends
-    ]);
-
-    // Define explicit disable attributes and properties
-    const explicitDisableTags = new Set([
-      'disabled', // Standard disabled attribute
-      // 'aria-disabled',      // ARIA disabled state
-      'readonly', // Read-only state
-      // 'aria-readonly',     // ARIA read-only state
-      // 'aria-hidden',       // Hidden from accessibility
-      // 'hidden',            // Hidden attribute
-      // 'inert',             // Inert attribute
-      // 'aria-inert',        // ARIA inert state
-      // 'tabindex="-1"',     // Removed from tab order
-      // 'aria-hidden="true"' // Hidden from screen readers
-    ]);
-
     // handle inputs, select, checkbox, radio, textarea, button and make sure they are not cursor style disabled/not-allowed
-    if (interactiveElements.has(tagName)) {
+    if (INTERACTIVE_ELEMENT_TAGS.has(tagName)) {
       // Check for non-interactive cursor
-      if (style?.cursor && nonInteractiveCursors.has(style.cursor)) {
+      if (style?.cursor && NON_INTERACTIVE_CURSORS.has(style.cursor)) {
         return false;
       }
 
       // Check for explicit disable attributes
-      for (const disableTag of explicitDisableTags) {
+      for (const disableTag of EXPLICIT_DISABLE_TAGS) {
         if (
           element.hasAttribute(disableTag) ||
           element.getAttribute(disableTag) === 'true' ||
@@ -844,33 +917,11 @@ window.buildDomTree = (
       return true;
     }
 
-    const interactiveRoles = new Set([
-      'button', // Directly clickable element
-      // 'link',            // Clickable link
-      'menu', // Menu container (ARIA menus)
-      'menubar', // Menu bar container
-      'menuitem', // Clickable menu item
-      'menuitemradio', // Radio-style menu item (selectable)
-      'menuitemcheckbox', // Checkbox-style menu item (toggleable)
-      'radio', // Radio button (selectable)
-      'checkbox', // Checkbox (toggleable)
-      'tab', // Tab (clickable to switch content)
-      'switch', // Toggle switch (clickable to change state)
-      'slider', // Slider control (draggable)
-      'spinbutton', // Number input with up/down controls
-      'combobox', // Dropdown with text input
-      'searchbox', // Search input field
-      'textbox', // Text input field
-      'listbox', // Selectable list
-      'option', // Selectable option in a list
-      'scrollbar', // Scrollable control
-    ]);
-
     // Basic role/attribute checks
     const hasInteractiveRole =
-      interactiveElements.has(tagName) ||
-      (role && interactiveRoles.has(role)) ||
-      (ariaRole && interactiveRoles.has(ariaRole));
+      INTERACTIVE_ELEMENT_TAGS.has(tagName) ||
+      (role && ELEMENT_INTERACTIVE_ROLES.has(role)) ||
+      (ariaRole && ELEMENT_INTERACTIVE_ROLES.has(ariaRole));
 
     if (hasInteractiveRole) return true;
 
@@ -878,8 +929,7 @@ window.buildDomTree = (
     try {
       if (typeof getEventListeners === 'function') {
         const listeners = getEventListeners(element);
-        const mouseEvents = ['click', 'mousedown', 'mouseup', 'dblclick'];
-        for (const eventType of mouseEvents) {
+        for (const eventType of MOUSE_EVENTS) {
           if (listeners[eventType] && listeners[eventType].length > 0) {
             return true; // Found a mouse interaction listener
           }
@@ -890,19 +940,7 @@ window.buildDomTree = (
         element?.ownerDocument?.defaultView?.getEventListenersForNode || window.getEventListenersForNode;
       if (typeof getEventListenersForNode === 'function') {
         const listeners = getEventListenersForNode(element);
-        const interactionEvents = [
-          'click',
-          'mousedown',
-          'mouseup',
-          'keydown',
-          'keyup',
-          'submit',
-          'change',
-          'input',
-          'focus',
-          'blur',
-        ];
-        for (const eventType of interactionEvents) {
+        for (const eventType of INTERACTION_EVENTS) {
           for (const listener of listeners) {
             if (listener.type === eventType) {
               return true; // Found a common interaction listener
@@ -911,8 +949,7 @@ window.buildDomTree = (
         }
       }
       // Fallback: Check common event attributes if getEventListeners is not available (getEventListeners doesn't work in page.evaluate context)
-      const commonMouseAttrs = ['onclick', 'onmousedown', 'onmouseup', 'ondblclick'];
-      for (const attr of commonMouseAttrs) {
+      for (const attr of COMMON_MOUSE_ATTRS) {
         if (element.hasAttribute(attr) || typeof element[attr] === 'function') {
           return true;
         }
@@ -1040,7 +1077,7 @@ window.buildDomTree = (
       return true;
     }
 
-    const rects = element.getClientRects(); // Use getClientRects
+    const rects = getCachedClientRects(element);
 
     if (!rects || rects.length === 0) {
       // Fallback to getBoundingClientRect if getClientRects is empty,
@@ -1113,9 +1150,7 @@ window.buildDomTree = (
     const tagName = element.tagName.toLowerCase();
 
     // Fast-path for common interactive elements
-    const interactiveElements = new Set(['a', 'button', 'input', 'select', 'textarea', 'details', 'summary', 'label']);
-
-    if (interactiveElements.has(tagName)) return true;
+    if (INTERACTIVE_CANDIDATE_TAGS.has(tagName)) return true;
 
     // Quick attribute checks without getting full lists
     const hasQuickInteractiveAttr =
@@ -1129,38 +1164,6 @@ window.buildDomTree = (
     return hasQuickInteractiveAttr;
   }
 
-  // --- Define constants for distinct interaction check ---
-  const DISTINCT_INTERACTIVE_TAGS = new Set([
-    'a',
-    'button',
-    'input',
-    'select',
-    'textarea',
-    'summary',
-    'details',
-    'label',
-    'option',
-  ]);
-  const INTERACTIVE_ROLES = new Set([
-    'button',
-    'link',
-    'menuitem',
-    'menuitemradio',
-    'menuitemcheckbox',
-    'radio',
-    'checkbox',
-    'tab',
-    'switch',
-    'slider',
-    'spinbutton',
-    'combobox',
-    'searchbox',
-    'textbox',
-    'listbox',
-    'option',
-    'scrollbar',
-  ]);
-
   /**
    * Heuristically determines if an element should be considered as independently interactive,
    * even if it's nested inside another interactive container.
@@ -1169,9 +1172,10 @@ window.buildDomTree = (
    * that may not be picked up by strict interactivity checks.
    *
    * @param {HTMLElement} element - The element to check.
+   * @param {boolean} [isKnownInteractive=false] - Whether the caller already confirmed interactivity.
    * @returns {boolean} Whether the element is heuristically interactive.
    */
-  function isHeuristicallyInteractive(element) {
+  function isHeuristicallyInteractive(element, isKnownInteractive = false) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
 
     // Skip non-visible elements early for performance
@@ -1185,7 +1189,7 @@ window.buildDomTree = (
       typeof element.onclick === 'function';
 
     // Check for semantic class names suggesting interactivity
-    const hasInteractiveClass = /\b(btn|clickable|menu|item|entry|link)\b/i.test(element.className || '');
+    const hasInteractiveClass = HEURISTIC_INTERACTIVE_CLASS_RE.test(element.className || '');
 
     // Determine whether the element is inside a known interactive container
     const isInKnownContainer = Boolean(element.closest('button,a,[role="button"],.menu,.dropdown,.list,.toolbar'));
@@ -1197,7 +1201,7 @@ window.buildDomTree = (
     const isParentBody = element.parentElement && element.parentElement.isSameNode(document.body);
 
     return (
-      (isInteractiveElement(element) || hasInteractiveAttributes || hasInteractiveClass) &&
+      (isKnownInteractive || isInteractiveElement(element) || hasInteractiveAttributes || hasInteractiveClass) &&
       hasVisibleChildren &&
       isInKnownContainer &&
       !isParentBody
@@ -1209,9 +1213,10 @@ window.buildDomTree = (
    * separate from its parent (if the parent is also interactive).
    *
    * @param {HTMLElement} element - The element to check.
+   * @param {boolean} [isKnownInteractive=false] - Whether the caller already confirmed interactivity.
    * @returns {boolean} Whether the element is a distinct interaction.
    */
-  function isElementDistinctInteraction(element) {
+  function isElementDistinctInteraction(element, isKnownInteractive = false) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) {
       return false;
     }
@@ -1253,19 +1258,7 @@ window.buildDomTree = (
         element?.ownerDocument?.defaultView?.getEventListenersForNode || window.getEventListenersForNode;
       if (typeof getEventListenersForNode === 'function') {
         const listeners = getEventListenersForNode(element);
-        const interactionEvents = [
-          'click',
-          'mousedown',
-          'mouseup',
-          'keydown',
-          'keyup',
-          'submit',
-          'change',
-          'input',
-          'focus',
-          'blur',
-        ];
-        for (const eventType of interactionEvents) {
+        for (const eventType of INTERACTION_EVENTS) {
           for (const listener of listeners) {
             if (listener.type === eventType) {
               return true; // Found a common interaction listener
@@ -1274,18 +1267,7 @@ window.buildDomTree = (
         }
       }
       // Fallback: Check common event attributes if getEventListeners is not available (getEventListenersForNode doesn't work in page.evaluate context)
-      const commonEventAttrs = [
-        'onmousedown',
-        'onmouseup',
-        'onkeydown',
-        'onkeyup',
-        'onsubmit',
-        'onchange',
-        'oninput',
-        'onfocus',
-        'onblur',
-      ];
-      if (commonEventAttrs.some(attr => element.hasAttribute(attr))) {
+      if (COMMON_EVENT_ATTRS.some(attr => element.hasAttribute(attr))) {
         return true;
       }
     } catch (e) {
@@ -1294,7 +1276,7 @@ window.buildDomTree = (
     }
 
     // if the element is not strictly interactive but appears clickable based on heuristic signals
-    if (isHeuristicallyInteractive(element)) {
+    if (isHeuristicallyInteractive(element, isKnownInteractive)) {
       return true;
     }
 
@@ -1333,7 +1315,7 @@ window.buildDomTree = (
       shouldHighlight = true;
     } else {
       // Parent *was* highlighted. Only highlight this node if it represents a distinct interaction.
-      if (isElementDistinctInteraction(node)) {
+      if (isElementDistinctInteraction(node, nodeData.isInteractive)) {
         shouldHighlight = true;
       } else {
         // console.log(`Skipping highlight for ${nodeData.tagName} (parent highlighted)`);
@@ -1695,3 +1677,4 @@ window.buildDomTree = (
 
   return { rootId, map: DOM_HASH_MAP };
 };
+})();
