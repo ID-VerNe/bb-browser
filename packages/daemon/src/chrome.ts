@@ -731,7 +731,7 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
       console.error(`${LOG_PREFIX} Launching ${label.trim()} on port ${port}`);
 
       const child = spawn(binary, args, {
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", "ignore", "pipe"],
         detached: false,
         windowsHide: true,
       });
