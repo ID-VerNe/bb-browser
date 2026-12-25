@@ -83,6 +83,18 @@ const NETWORK_CAPACITY = 500;
 const CONSOLE_CAPACITY = 200;
 const ERRORS_CAPACITY = 100;
 
+/**
+ * Positive challenge verdicts expire after a short TTL even without a
+ * navigation event so an in-place Turnstile solve clears promptly on retry.
+ */
+export const POSITIVE_CHALLENGE_CACHE_TTL_MS = 2_000;
+
+export interface ChallengeCacheEntry {
+  epoch: number;
+  warning: string | undefined;
+  checkedAt: number;
+}
+
 export class TabState {
   readonly targetId: string;
   shortId: string;
@@ -129,6 +141,12 @@ export class TabState {
 
   /** Whether the Fetch domain is currently enabled for this tab. */
   fetchEnabled = false;
+
+  /** Monotonic navigation epoch used to invalidate per-tab challenge cache. */
+  navigationEpoch = 0;
+
+  /** Cached bot-challenge verdict for the current navigation epoch. */
+  challengeCache: ChallengeCacheEntry | null = null;
 
   /** Reference to the manager (set after construction) */
   manager!: TabStateManager;
@@ -393,6 +411,48 @@ export class TabState {
 
   clearErrors(): void {
     this.jsErrors.clear();
+  }
+
+  // --------------- Challenge detection cache ---------------
+
+  /** Advance navigation epoch and drop any cached challenge verdict. */
+  invalidateChallengeCache(): void {
+    this.navigationEpoch += 1;
+    this.challengeCache = null;
+  }
+
+  /**
+   * Look up a cached challenge verdict for the current navigation epoch.
+   * Negative verdicts remain valid for the whole epoch; positive verdicts
+   * expire after POSITIVE_CHALLENGE_CACHE_TTL_MS so in-place solves clear.
+   */
+  getCachedChallengeWarning(
+    now = Date.now(),
+  ): { hit: true; warning: string | undefined } | { hit: false } {
+    const cached = this.challengeCache;
+    if (!cached || cached.epoch !== this.navigationEpoch) {
+      return { hit: false };
+    }
+    if (
+      cached.warning !== undefined &&
+      now - cached.checkedAt >= POSITIVE_CHALLENGE_CACHE_TTL_MS
+    ) {
+      return { hit: false };
+    }
+    return { hit: true, warning: cached.warning };
+  }
+
+  /**
+   * Store a challenge verdict if the tab is still on the same navigation epoch
+   * that the probe started on.
+   */
+  setCachedChallengeWarning(
+    epoch: number,
+    warning: string | undefined,
+    now = Date.now(),
+  ): void {
+    if (this.navigationEpoch !== epoch) return;
+    this.challengeCache = { epoch, warning, checkedAt: now };
   }
 }
 

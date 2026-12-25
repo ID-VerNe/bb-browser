@@ -1114,6 +1114,7 @@ export class CdpConnection {
     }
     if (method === "Runtime.executionContextsCleared") {
       this.frameExecutionContexts.delete(targetId);
+      this.tabManager.getTab(targetId)?.invalidateChallengeCache();
       return;
     }
 
@@ -1132,6 +1133,20 @@ export class CdpConnection {
 
     const tab = this.tabManager.getTab(targetId);
     if (!tab) return;
+
+    // Navigation events invalidate per-tab challenge cache
+    if (method === "Page.frameNavigated") {
+      const frame = params.frame as JsonObject | undefined;
+      if (!frame?.parentId) {
+        tab.invalidateChallengeCache();
+      }
+      return;
+    }
+
+    if (method === "Page.navigatedWithinDocument" || method === "Page.loadEventFired") {
+      tab.invalidateChallengeCache();
+      return;
+    }
 
     // Dialog handling
     if (method === "Page.javascriptDialogOpening") {
@@ -1419,6 +1434,7 @@ export class CdpConnection {
       // Re-attaching after a same-tab navigation detach: old-session requests
       // can no longer finish on this session.
       tab.clearPendingNetworkRequests();
+      tab.invalidateChallengeCache();
     }
 
     const isCurrent = () =>
