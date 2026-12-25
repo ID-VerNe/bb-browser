@@ -110,6 +110,12 @@ class SnapCdp {
   readonly expressions: string[] = [];
   /** What the injected `buildDomTree(...)` call returns (or throws, if an Error). */
   buildResult: unknown = { rootId: "root", map: {} };
+  /** Simulated `globalThis.__bbBuildDomTree.version` currently cached in the page. */
+  cachedVersion: string | null = null;
+  /** Number of full script injections observed. */
+  injectCount = 0;
+  /** Number of cached fast-path hits observed. */
+  cacheHitCount = 0;
 
   constructor() {
     this.tabManager.addTab(this.target.id);
@@ -121,7 +127,22 @@ class SnapCdp {
 
   async evaluate<T = unknown>(targetId: string, expression: string): Promise<T> {
     this.expressions.push(expression);
+    if (expression.includes("const cached = globalThis.__bbBuildDomTree")) {
+      const versionMatch = /cached\.version === "([^"]+)"/.exec(expression);
+      const expectedVersion = versionMatch?.[1] ?? null;
+      if (this.cachedVersion !== null && expectedVersion === this.cachedVersion) {
+        this.cacheHitCount++;
+        if (this.buildResult instanceof Error) throw this.buildResult;
+        return { hit: true, value: this.buildResult } as T;
+      }
+      return { hit: false } as T;
+    }
     if (expression.includes("globalThis.buildDomTree")) {
+      this.injectCount++;
+      const versionMatch = /globalThis\.__bbBuildDomTree = \{ version: "([^"]+)", fn \}/.exec(expression);
+      if (versionMatch?.[1]) {
+        this.cachedVersion = versionMatch[1];
+      }
       if (this.buildResult instanceof Error) throw this.buildResult;
       return this.buildResult as T;
     }
@@ -130,11 +151,17 @@ class SnapCdp {
     return undefined as T;
   }
 
-  /** Arguments the daemon passed to the page script. */
+  /** Arguments the daemon passed to the page script (from either cached fast-path or full injection). */
   buildArgs(): Record<string, unknown> {
-    const expression = this.expressions.find((candidate) => candidate.includes("globalThis.buildDomTree"));
+    const expression = [...this.expressions].reverse().find(
+      (candidate) =>
+        candidate.includes("const cached = globalThis.__bbBuildDomTree") ||
+        candidate.includes("globalThis.buildDomTree"),
+    );
     assert.ok(expression, "the page script was never evaluated");
-    const json = /return fn\((\{.*\})\); \}\)\(\)$/.exec(expression)?.[1];
+    const json =
+      /return fn\((\{.*\})\); \}\)\(\)$/.exec(expression)?.[1] ??
+      /cached\.fn\((\{.*?\})\) \};/.exec(expression)?.[1];
     assert.ok(json, "buildDomTree arguments not found in the page expression");
     return JSON.parse(json) as Record<string, unknown>;
   }
@@ -202,5 +229,66 @@ describe("dispatchRequest snap scope", () => {
     const tab = cdp.tabManager.getTab(cdp.target.id);
     assert.ok(tab);
     assert.deepEqual(tab.refs, {}, "a heading has no refs, and `a#link` is out of scope");
+  });
+});
+
+describe("dispatchRequest snap script caching", () => {
+  it("injects buildDomTree once and reuses globalThis.__bbBuildDomTree on subsequent snaps", async () => {
+    const cdp = snapCdp();
+    cdp.buildResult = { rootId: "target", rootIds: ["target"], matched: 1, map: fixtureMap() };
+
+    const first = await dispatchRequest(cdp, { method: "snap" } satisfies Request);
+    assert.equal(first.error, undefined);
+    assert.equal(cdp.injectCount, 1);
+    assert.equal(cdp.cacheHitCount, 0);
+    assert.ok(cdp.cachedVersion, "version tag must be stored on globalThis.__bbBuildDomTree");
+
+    const second = await dispatchRequest(cdp, { method: "snap", selector: "h1" } satisfies Request);
+    assert.equal(second.error, undefined);
+    assert.equal(cdp.injectCount, 1, "subsequent snap must not re-inject the full script");
+    assert.equal(cdp.cacheHitCount, 1, "subsequent snap must use the cached fast-path");
+    assert.equal(cdp.buildArgs().rootSelector, "h1");
+    const cachedFastPath = cdp.expressions
+      .filter((expr) => expr.includes("const cached = globalThis.__bbBuildDomTree"))
+      .at(-1);
+    assert.ok(cachedFastPath, "expected a cached fast-path expression");
+    assert.ok(
+      cachedFastPath.length < 1000,
+      "cached fast-path expression must be small rather than resending 62 KB script",
+    );
+  });
+
+  it("falls back to full injection after navigation clears cache or when version is stale", async () => {
+    const cdp = snapCdp();
+    cdp.buildResult = { rootId: "target", rootIds: ["target"], matched: 1, map: fixtureMap() };
+
+    await dispatchRequest(cdp, { method: "snap" } satisfies Request);
+    assert.equal(cdp.injectCount, 1);
+
+    // Simulate page navigation / reload clearing globalThis.__bbBuildDomTree
+    cdp.cachedVersion = null;
+    await dispatchRequest(cdp, { method: "snap" } satisfies Request);
+    assert.equal(cdp.injectCount, 2, "must re-inject when cache is cleared by navigation");
+
+    // Simulate stale version tag from an older daemon script
+    cdp.cachedVersion = "stale-version-tag";
+    await dispatchRequest(cdp, { method: "snap" } satisfies Request);
+    assert.equal(cdp.injectCount, 3, "must re-inject when cached version is stale");
+    assert.notEqual(cdp.cachedVersion, "stale-version-tag");
+  });
+
+  it("propagates errors from cached fast-path without falling back to re-injection", async () => {
+    const cdp = snapCdp();
+    cdp.buildResult = { rootId: "target", rootIds: ["target"], matched: 1, map: fixtureMap() };
+
+    await dispatchRequest(cdp, { method: "snap" } satisfies Request);
+    assert.equal(cdp.injectCount, 1);
+
+    cdp.buildResult = new Error("SyntaxError: '#[' is not a valid selector");
+    const response = await dispatchRequest(cdp, { method: "snap", selector: "#[" } satisfies Request);
+    assert.equal(response.result, undefined);
+    assert.match(response.error?.message ?? "", /not a valid selector/);
+    assert.equal(cdp.injectCount, 1, "cached execution error must not trigger re-injection");
+    assert.equal(cdp.cacheHitCount, 1);
   });
 });

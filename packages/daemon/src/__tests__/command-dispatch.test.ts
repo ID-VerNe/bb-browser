@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { COMMAND_TIMEOUT, type Request } from "@bb-browser/shared";
 import {
+  convertBuildDomTreeResult,
   dispatchRequest,
   resolveRequestTimeoutMs,
   shiftedPrintableKey,
@@ -2381,5 +2382,54 @@ describe("dispatchRequest source grep", () => {
       cdp.commands.filter((cmd) => cmd.method === "Page.getResourceContent").length,
       0,
     );
+  });
+});
+
+describe("convertBuildDomTreeResult hoisted role mapping", () => {
+  it("maps explicit roles, input types, semantic tags, and unknown tags accurately", () => {
+    const map = {
+      root: {
+        tagName: "div",
+        xpath: "html/body/div",
+        attributes: {},
+        children: ["explicit", "inDefault", "inSearch", "inNumber", "inRange", "inCheck", "inRadio", "inSubmit", "inUnknown", "inProto", "link", "heading", "summary", "custom", "protoTag"],
+      },
+      explicit: { tagName: "div", xpath: "html/body/div/div[1]", attributes: { role: "tab" }, children: [], highlightIndex: 0 },
+      inDefault: { tagName: "INPUT", xpath: "html/body/div/input[1]", attributes: {}, children: [], highlightIndex: 1 },
+      inSearch: { tagName: "input", xpath: "html/body/div/input[2]", attributes: { type: "SEARCH" }, children: [], highlightIndex: 2 },
+      inNumber: { tagName: "input", xpath: "html/body/div/input[3]", attributes: { type: "number" }, children: [], highlightIndex: 3 },
+      inRange: { tagName: "input", xpath: "html/body/div/input[4]", attributes: { type: "range" }, children: [], highlightIndex: 4 },
+      inCheck: { tagName: "input", xpath: "html/body/div/input[5]", attributes: { type: "checkbox" }, children: [], highlightIndex: 5 },
+      inRadio: { tagName: "input", xpath: "html/body/div/input[6]", attributes: { type: "radio" }, children: [], highlightIndex: 6 },
+      inSubmit: { tagName: "input", xpath: "html/body/div/input[7]", attributes: { type: "submit" }, children: [], highlightIndex: 7 },
+      inUnknown: { tagName: "input", xpath: "html/body/div/input[8]", attributes: { type: "date" }, children: [], highlightIndex: 8 },
+      inProto: { tagName: "input", xpath: "html/body/div/input[9]", attributes: { type: "toString" }, children: [], highlightIndex: 9 },
+      link: { tagName: "a", xpath: "html/body/div/a", attributes: { href: "/" }, children: [], highlightIndex: 10 },
+      heading: { tagName: "h3", xpath: "html/body/div/h3", attributes: {}, children: [], highlightIndex: 11 },
+      summary: { tagName: "summary", xpath: "html/body/div/summary", attributes: {}, children: [], highlightIndex: 12 },
+      custom: { tagName: "my-widget", xpath: "html/body/div/my-widget", attributes: {}, children: [], highlightIndex: 13 },
+      protoTag: { tagName: "constructor", xpath: "html/body/div/constructor", attributes: {}, children: [], highlightIndex: 14 },
+    };
+
+    const { refs } = convertBuildDomTreeResult(
+      { rootId: "root", map } as never,
+      { interactiveOnly: true, compact: false },
+    );
+
+    assert.equal(refs["0"].role, "tab");
+    assert.equal(refs["1"].role, "textbox");
+    assert.equal(refs["2"].role, "searchbox");
+    assert.equal(refs["3"].role, "spinbutton");
+    assert.equal(refs["4"].role, "slider");
+    assert.equal(refs["5"].role, "checkbox");
+    assert.equal(refs["6"].role, "radio");
+    assert.equal(refs["7"].role, "button");
+    assert.equal(refs["8"].role, "textbox");
+    assert.equal(refs["9"].role, "textbox");
+    assert.equal(refs["10"].role, "link");
+    assert.equal(refs["11"].role, "heading");
+    assert.equal(refs["12"].role, "button");
+    assert.equal(refs["13"].role, "my-widget");
+    assert.equal(refs["14"].role, "constructor");
   });
 });
