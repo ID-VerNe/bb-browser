@@ -22,10 +22,12 @@ import {
   assertHubCommandAllowed,
   assertNavigableUrl,
   assertRemoteUrlPublic,
+  isPathInside,
   isPrivateHost,
   parseHostname,
   REMOTE_ALLOWED_COMMANDS,
   REMOTE_SENSITIVE_COMMANDS,
+  resolveWithExistingAncestor,
   resolveWithinRoot,
   sanitizeClipName,
   timingSafeStringEqual,
@@ -110,6 +112,67 @@ describe("resolveWithinRoot", () => {
         return;
       }
       assert.throws(() => resolveWithinRoot(root, "link", "secret.txt"), /escapes/);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("isPathInside & resolveWithExistingAncestor", () => {
+  it("checks path containment on segment boundaries", () => {
+    const root = join(tmpdir(), "bb-home");
+    assert.equal(isPathInside(root, root), true);
+    assert.equal(isPathInside(root, join(root, "daemon.json")), true);
+    assert.equal(isPathInside(root, join(root, "sub", "nested.png")), true);
+    assert.equal(isPathInside(root, join(tmpdir(), "bb-home-other", "ok.png")), false);
+    assert.equal(isPathInside(root, tmpdir()), false);
+  });
+
+  it("walks upward to the deepest existing ancestor through symlinks", (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-sec-ancestor-"));
+    const home = join(base, "bb-home");
+    const link = join(base, "link-to-home");
+    mkdirSync(home, { recursive: true });
+    try {
+      try {
+        symlinkSync(home, link, "dir");
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+
+      const canonicalHome = resolveWithExistingAncestor(home);
+      const singleMissing = resolveWithExistingAncestor(join(link, "new-subdir", "canary.png"));
+      const deepMissing = resolveWithExistingAncestor(join(link, "a", "b", "c", "canary.png"));
+
+      assert.equal(singleMissing, join(canonicalHome, "new-subdir", "canary.png"));
+      assert.equal(deepMissing, join(canonicalHome, "a", "b", "c", "canary.png"));
+      assert.equal(isPathInside(canonicalHome, singleMissing), true);
+      assert.equal(isPathInside(canonicalHome, deepMissing), true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("canonicalizes non-existent home under a symlinked parent", (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-sec-home-parent-"));
+    const realParent = join(base, "real-parent");
+    const linkParent = join(base, "link-parent");
+    mkdirSync(realParent, { recursive: true });
+    try {
+      try {
+        symlinkSync(realParent, linkParent, "dir");
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+
+      const canonicalHome = resolveWithExistingAncestor(join(realParent, "future-home"));
+      const canonicalViaLink = resolveWithExistingAncestor(
+        join(linkParent, "future-home", "nested", "canary.png"),
+      );
+
+      assert.equal(isPathInside(canonicalHome, canonicalViaLink), true);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

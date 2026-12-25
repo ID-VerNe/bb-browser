@@ -10,7 +10,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { realpathSync } from "node:fs";
-import { resolve as resolvePath, sep } from "node:path";
+import { basename, dirname, join as joinPath, resolve as resolvePath, sep } from "node:path";
 import {
   ALLOWED_SCHEMES_ANY_SOURCE,
   ALLOWED_SCHEMES_LOCAL_ONLY,
@@ -221,12 +221,41 @@ function normalizeForCompare(value: string): string {
   return process.platform === "win32" ? value.toLowerCase() : value;
 }
 
-function isInside(root: string, candidate: string): boolean {
+export function isPathInside(root: string, candidate: string): boolean {
   const rootCmp = normalizeForCompare(root);
   const cand = normalizeForCompare(candidate);
   if (cand === rootCmp) return true;
   const prefix = rootCmp.endsWith(sep) ? rootCmp : rootCmp + sep;
   return cand.startsWith(prefix);
+}
+
+/**
+ * Canonicalize `targetPath` by resolving the deepest existing ancestor with
+ * `realpathSync` and re-joining any non-existent trailing segments onto it.
+ *
+ * Unlike checking `existsSync(dirname(targetPath))` once, this follows symlinks
+ * anywhere in the ancestor chain even when multiple trailing directories do not
+ * exist yet, and works when the target root itself resides under a symlinked
+ * parent (such as `/var` -> `/private/var` on macOS) or has not been created yet.
+ */
+export function resolveWithExistingAncestor(targetPath: string): string {
+  const resolved = resolvePath(targetPath);
+  let current = resolved;
+  const trailing: string[] = [];
+
+  for (;;) {
+    try {
+      const realAncestor = realpathSync(current);
+      return trailing.length === 0 ? realAncestor : joinPath(realAncestor, ...trailing);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      trailing.unshift(basename(current));
+      current = parent;
+    }
+  }
 }
 
 /**
@@ -243,7 +272,7 @@ export function resolveWithinRoot(root: string, ...segments: string[]): string {
   const rootResolved = resolvePath(root);
   const target = resolvePath(rootResolved, ...segments);
 
-  if (!isInside(rootResolved, target)) {
+  if (!isPathInside(rootResolved, target)) {
     throw new Error(`Path escapes root: "${segments.join("/")}"`);
   }
 
@@ -258,7 +287,7 @@ export function resolveWithinRoot(root: string, ...segments: string[]): string {
       } catch {
         realRoot = null;
       }
-      if (realRoot && !isInside(realRoot, realTarget)) {
+      if (realRoot && !isPathInside(realRoot, realTarget)) {
         throw new Error(`Path escapes root via symlink: "${segments.join("/")}"`);
       }
       break;

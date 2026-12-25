@@ -41,6 +41,8 @@ import {
   assertHubCommandAllowed,
   assertNavigableUrl,
   assertRemoteUrlPublic,
+  isPathInside,
+  resolveWithExistingAncestor,
   type InvokeSource,
 } from "./security.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
@@ -2114,22 +2116,13 @@ export async function dispatchRequest(
         return fail(`Output path is a directory: ${absolutePath}`);
       }
       // Refuse the whole daemon home, not just two filenames: win32 paths are
-      // case-insensitive, and a symlinked parent can spell a protected file
-      // differently while resolving to the same place. Compare realpaths of
-      // the existing ancestors on both sides.
+      // case-insensitive, and a symlinked ancestor can spell a protected path
+      // differently even when trailing subdirectories do not exist yet.
+      // Canonicalize the deepest existing ancestor on both sides.
       const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
-      const fold = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
-      const homeRoot = path.resolve(browserHome);
-      const normalizedHome = fold(existsSync(homeRoot) ? realpathSync(homeRoot) : homeRoot);
-      const parentDir = path.dirname(absolutePath);
-      const outputForCheck = existsSync(parentDir)
-        ? path.join(realpathSync(parentDir), path.basename(absolutePath))
-        : absolutePath;
-      const normalizedOutput = fold(path.resolve(outputForCheck));
-      if (
-        normalizedOutput === normalizedHome ||
-        normalizedOutput.startsWith(`${normalizedHome}${path.sep}`)
-      ) {
+      const canonicalHome = resolveWithExistingAncestor(browserHome);
+      const canonicalOutput = resolveWithExistingAncestor(absolutePath);
+      if (isPathInside(canonicalHome, canonicalOutput)) {
         return fail(`Refusing to write inside daemon home: ${absolutePath}`);
       }
 
@@ -2144,6 +2137,14 @@ export async function dispatchRequest(
         if (!existsSync(parent)) {
           mkdirSync(parent, { recursive: true });
           createdDirectory = true;
+        }
+        const resolvedParent = realpathSync(parent);
+        const currentCanonicalHome = resolveWithExistingAncestor(browserHome);
+        if (
+          isPathInside(currentCanonicalHome, resolvedParent) ||
+          isPathInside(currentCanonicalHome, path.join(resolvedParent, path.basename(absolutePath)))
+        ) {
+          throw new Error(`Refusing to write inside daemon home: ${absolutePath}`);
         }
         writeFileSync(temporaryPath, buffer);
         renameSync(temporaryPath, absolutePath);
