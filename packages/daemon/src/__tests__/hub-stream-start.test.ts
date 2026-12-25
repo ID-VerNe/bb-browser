@@ -1,0 +1,115 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { HubBridge, STREAM_COMMANDS } from "../hub-bridge.js";
+import type { CdpConnection } from "../cdp-connection.js";
+
+interface FakeCdp {
+  connected: boolean;
+  host: string;
+  port: number;
+  currentTargetId: string | null;
+  tabManager: {
+    resolveShortId(shortId: string): string | undefined;
+  };
+  waitForCommandWindow(): Promise<void>;
+  getTargets(): Promise<Array<{ id: string; type: string; url: string; title: string }>>;
+}
+
+function makeBridge(cdp: FakeCdp): {
+  resolveStreamStartCdpUrl(input: Record<string, unknown>): Promise<string>;
+} {
+  const bridge = new HubBridge({
+    hubUrl: "https://127.0.0.1:1/none",
+    cdp: cdp as unknown as CdpConnection,
+  });
+  return bridge as unknown as {
+    resolveStreamStartCdpUrl(input: Record<string, unknown>): Promise<string>;
+  };
+}
+
+describe("stream.start tab targeting", () => {
+  it("publishes an optional tab property in stream.start inputSchema", () => {
+    const startCmd = STREAM_COMMANDS.find((cmd) => cmd.name === "stream.start");
+    assert.ok(startCmd, "stream.start command must be registered");
+    const schema = JSON.parse(startCmd.inputSchema) as {
+      type: string;
+      properties?: Record<string, { type: string; description?: string }>;
+      required?: string[];
+      additionalProperties?: boolean;
+    };
+    assert.equal(schema.type, "object");
+    assert.equal(schema.properties?.tab?.type, "string");
+    assert.ok(!schema.required?.includes("tab"), "tab must remain optional for backward compatibility");
+    assert.equal(schema.additionalProperties, true);
+  });
+
+  it("resolves the requested tab via getTabCdpUrl when tab is provided", async () => {
+    const fakeCdp: FakeCdp = {
+      connected: true,
+      host: "127.0.0.1",
+      port: 9222,
+      currentTargetId: "TARGET_DEFAULT",
+      tabManager: {
+        resolveShortId: (ref) => (ref === "b2c3" ? "TARGET_SECOND" : undefined),
+      },
+      waitForCommandWindow: async () => {},
+      getTargets: async () => [
+        { id: "TARGET_DEFAULT", type: "page", url: "https://example.com/1", title: "Tab 1" },
+        { id: "TARGET_SECOND", type: "page", url: "https://example.com/2", title: "Tab 2" },
+      ],
+    };
+
+    const internals = makeBridge(fakeCdp);
+    const url = await internals.resolveStreamStartCdpUrl({ tab: "b2c3" });
+    assert.equal(url, "ws://127.0.0.1:9222/devtools/page/TARGET_SECOND");
+  });
+
+  it("falls back to getCurrentTabCdpUrl when tab is omitted or blank", async () => {
+    const fakeCdp: FakeCdp = {
+      connected: true,
+      host: "127.0.0.1",
+      port: 9222,
+      currentTargetId: "TARGET_DEFAULT",
+      tabManager: {
+        resolveShortId: () => undefined,
+      },
+      waitForCommandWindow: async () => {},
+      getTargets: async () => [
+        { id: "TARGET_DEFAULT", type: "page", url: "https://example.com/1", title: "Tab 1" },
+        { id: "TARGET_SECOND", type: "page", url: "https://example.com/2", title: "Tab 2" },
+      ],
+    };
+
+    const internals = makeBridge(fakeCdp);
+    assert.equal(
+      await internals.resolveStreamStartCdpUrl({}),
+      "ws://127.0.0.1:9222/devtools/page/TARGET_DEFAULT",
+    );
+    assert.equal(
+      await internals.resolveStreamStartCdpUrl({ tab: "   " }),
+      "ws://127.0.0.1:9222/devtools/page/TARGET_DEFAULT",
+    );
+  });
+
+  it("throws when an unknown tab is requested", async () => {
+    const fakeCdp: FakeCdp = {
+      connected: true,
+      host: "127.0.0.1",
+      port: 9222,
+      currentTargetId: "TARGET_DEFAULT",
+      tabManager: {
+        resolveShortId: () => undefined,
+      },
+      waitForCommandWindow: async () => {},
+      getTargets: async () => [
+        { id: "TARGET_DEFAULT", type: "page", url: "https://example.com/1", title: "Tab 1" },
+      ],
+    };
+
+    const internals = makeBridge(fakeCdp);
+    await assert.rejects(
+      () => internals.resolveStreamStartCdpUrl({ tab: "missing" }),
+      /Tab not found: missing/,
+    );
+  });
+});
