@@ -62,6 +62,7 @@ export interface DaemonOptions {
   hubUrl?: string;
   hubToken?: string;
   noChrome: boolean;
+  noStreamerDownload: boolean;
 }
 
 export function parseOptions(
@@ -111,6 +112,10 @@ export function parseOptions(
         type: "boolean",
         default: false,
       },
+      "no-streamer-download": {
+        type: "boolean",
+        default: false,
+      },
       help: {
         type: "boolean",
         short: "h",
@@ -140,6 +145,8 @@ Options:
       --no-chrome            Skip auto Chrome management (use external Chrome)
                              (also honours BB_BROWSER_NO_CHROME=1, for spawns that
                              cannot pass flags — e.g. the CLI's ensureDaemon)
+      --no-streamer-download Disable automatic download of the bb-viewer binary
+                             (also honours BB_NO_STREAMER_DOWNLOAD=1)
   -h, --help                 Show this help message
 
 Endpoints:
@@ -194,7 +201,9 @@ Hub mode:
     // starts a real browser now that discovery works on win32 (#81).
     // The flag has `default: false`, so `??` would never reach the env: it has
     // to be an explicit OR.
-    noChrome: values["no-chrome"] === true || env.BB_BROWSER_NO_CHROME === "1",
+noChrome: values["no-chrome"] === true || env.BB_BROWSER_NO_CHROME === "1",
+    noStreamerDownload:
+      values["no-streamer-download"] === true || env.BB_NO_STREAMER_DOWNLOAD === "1",
   };
 }
 
@@ -366,6 +375,11 @@ async function main(): Promise<void> {
     // Say it out loud: this can now come from the environment rather than a
     // flag, and a browserless daemon is otherwise indistinguishable in the log.
     console.error("[Daemon] Chrome management disabled (--no-chrome or BB_BROWSER_NO_CHROME=1)");
+  }
+  if (options.noStreamerDownload) {
+    console.error(
+      "[Daemon] Automatic bb-viewer download disabled (--no-streamer-download or BB_NO_STREAMER_DOWNLOAD=1)",
+    );
   }
 
   // A remote --cdp-host can never be served by a locally launched Chrome, so
@@ -555,6 +569,7 @@ async function main(): Promise<void> {
       hubToken: options.hubToken,
       cdp,
       cdpPort: cdpEndpoint.port,
+      noStreamerDownload: options.noStreamerDownload,
     });
     console.error(`[Daemon] Starting Hub bridge to ${options.hubUrl}`);
     // The Hub does not authenticate callers (Pinix protocol §3.2), so without a

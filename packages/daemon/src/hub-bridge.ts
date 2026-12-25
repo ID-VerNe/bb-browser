@@ -5,16 +5,27 @@
  * dispatchRequest() directly instead of HTTP round-tripping to daemon.
  */
 
-import { readFileSync, existsSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
+import {
+  readFileSync,
+  existsSync,
+  mkdirSync,
+  writeFileSync,
+  chmodSync,
+  renameSync,
+  rmSync,
+  createWriteStream,
+  statSync,
+  readdirSync as readdirSyncNative,
+  unlinkSync,
+} from "node:fs";
 import { readFile as readFileAsync } from "node:fs/promises";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { createWriteStream } from "node:fs";
 import { join, dirname, resolve, extname } from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { homedir, platform, arch } from "node:os";
-import { statSync, readdirSync as readdirSyncNative, unlinkSync } from "node:fs";
 import { create } from "@bufbuild/protobuf";
 import { createClient, type CallOptions } from "@connectrpc/connect";
 import { createGrpcTransport } from "@connectrpc/connect-node";
@@ -40,6 +51,12 @@ import type { Request } from "@bb-browser/shared";
 import { DAEMON_DIR as SHARED_DAEMON_DIR } from "@bb-browser/shared";
 
 import { CdpConnection } from "./cdp-connection.js";
+import {
+  BB_VIEWER_MANIFEST,
+  getExpectedStreamerSha256,
+  type StreamerReleaseManifest,
+  type ViewerPlatformKey,
+} from "./streamer-manifest.js";
 import { dispatchRequest } from "./command-dispatch.js";
 import {
   assertDataCommandTokenUnsupported,
@@ -271,9 +288,7 @@ async function fetchTurnCredentials(): Promise<TurnCredentials | null> {
   return null;
 }
 
-const BB_VIEWER_COS_BASE = "https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/bb-viewer/latest";
-
-function viewerPlatformKey(): string | null {
+export function viewerPlatformKey(): ViewerPlatformKey | null {
   const p = platform();
   const a = arch();
   if (p === "darwin" && a === "arm64") return "darwin-arm64";
@@ -282,40 +297,106 @@ function viewerPlatformKey(): string | null {
   return null;
 }
 
-async function downloadStreamerBinary(destPath: string): Promise<void> {
-  const key = viewerPlatformKey();
+export function isStreamerDownloadDisabled(flag?: boolean): boolean {
+  return flag === true || process.env.BB_NO_STREAMER_DOWNLOAD === "1";
+}
+
+export interface DownloadStreamerOptions {
+  platformKey?: ViewerPlatformKey | null;
+  manifest?: StreamerReleaseManifest;
+}
+
+export async function downloadStreamerBinary(
+  destPath: string,
+  options?: DownloadStreamerOptions,
+): Promise<void> {
+  const key = options && "platformKey" in options ? options.platformKey : viewerPlatformKey();
   if (!key) throw new Error(`No pre-built bb-viewer for ${platform()}/${arch()}`);
 
-  const url = `${BB_VIEWER_COS_BASE}/bb-viewer-${key}`;
-  console.error(`${LOG_PREFIX} Downloading bb-viewer from ${url}...`);
+  const manifest = options?.manifest ?? BB_VIEWER_MANIFEST;
+  const expectedSha256 = getExpectedStreamerSha256(key, manifest);
+
+  const url = `${manifest.baseUrl}/bb-viewer-${key}`;
+  console.error(`${LOG_PREFIX} Downloading bb-viewer ${manifest.version} from ${url}...`);
 
   const resp = await fetch(url, { signal: AbortSignal.timeout(60000) });
   if (!resp.ok || !resp.body) throw new Error(`Failed to download bb-viewer: ${resp.status}`);
 
   mkdirSync(dirname(destPath), { recursive: true });
-  const tmpPath = destPath + ".tmp";
-  await pipeline(resp.body, createWriteStream(tmpPath));
+  const tmpPath = `${destPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
 
-  const { renameSync } = await import("node:fs");
-  renameSync(tmpPath, destPath);
-  chmodSync(destPath, 0o755);
-  console.error(`${LOG_PREFIX} bb-viewer installed at ${destPath}`);
+  try {
+    const hash = createHash("sha256");
+    const hasher = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+
+    await pipeline(
+      resp.body,
+      hasher,
+      createWriteStream(tmpPath, { mode: 0o600, flags: "wx" }),
+    );
+
+    const actualSha256 = hash.digest("hex").toLowerCase();
+    const actualBuf = Buffer.from(actualSha256, "hex");
+    const expectedBuf = Buffer.from(expectedSha256, "hex");
+    if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+      throw new Error(
+        `SHA-256 mismatch for bb-viewer-${key} (${manifest.version}): ` +
+          `expected ${expectedSha256}, got ${actualSha256}`,
+      );
+    }
+
+    renameSync(tmpPath, destPath);
+    chmodSync(destPath, 0o755);
+    console.error(`${LOG_PREFIX} bb-viewer ${manifest.version} installed at ${destPath} (sha256: ${actualSha256})`);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
-async function ensureStreamerBinary(): Promise<string> {
-  // 1. Check local install
-  const localPath = join(SHARED_DAEMON_DIR, "bin", "bb-viewer");
-  if (existsSync(localPath)) return localPath;
+export interface EnsureStreamerBinaryOptions {
+  noStreamerDownload?: boolean;
+  localPath?: string;
+  findInPath?: () => string | null;
+  downloadOptions?: DownloadStreamerOptions;
+}
 
-  // 2. Check PATH
+async function defaultFindStreamerInPath(): Promise<string | null> {
   try {
     const { execSync } = await import("node:child_process");
     const which = execSync("which bb-viewer 2>/dev/null", { encoding: "utf8", timeout: 3000 }).trim();
     if (which && existsSync(which)) return which;
   } catch {}
+  return null;
+}
 
-  // 3. Auto-download
-  await downloadStreamerBinary(localPath);
+export async function ensureStreamerBinary(options?: EnsureStreamerBinaryOptions): Promise<string> {
+  // 1. Check local install
+  const localPath = options?.localPath ?? join(SHARED_DAEMON_DIR, "bin", "bb-viewer");
+  if (existsSync(localPath)) return localPath;
+
+  // 2. Check PATH
+  const fromPath = options?.findInPath
+    ? options.findInPath()
+    : await defaultFindStreamerInPath();
+  if (fromPath && existsSync(fromPath)) return fromPath;
+
+  // 3. Respect opt-out before making any network request
+  if (isStreamerDownloadDisabled(options?.noStreamerDownload)) {
+    throw new Error(
+      `bb-viewer binary not found at ${localPath} or on PATH, and automatic download is disabled ` +
+        `(--no-streamer-download or BB_NO_STREAMER_DOWNLOAD=1). ` +
+        `Install bb-viewer manually to ${localPath} (chmod 0755) or place it on PATH.`,
+    );
+  }
+
+  // 4. Auto-download pinned release with SHA-256 verification
+  await downloadStreamerBinary(localPath, options?.downloadOptions);
   return localPath;
 }
 
@@ -326,7 +407,11 @@ function generateTurnCredentials(secret: string, ttlSeconds = 86400): { username
   return { username, password };
 }
 
-async function ensureStreamer(): Promise<void> {
+export interface EnsureStreamerOptions extends EnsureStreamerBinaryOptions {
+  spawnImpl?: typeof spawn;
+}
+
+export async function ensureStreamer(options?: EnsureStreamerOptions): Promise<void> {
   if (streamerProcess && !streamerProcess.killed) {
     try {
       const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
@@ -338,7 +423,7 @@ async function ensureStreamer(): Promise<void> {
     streamerCredCleanup = null;
   }
 
-  const bin = await ensureStreamerBinary();
+  const bin = await ensureStreamerBinary(options);
 
   // TURN relay for WebRTC NAT traversal.
   // Fetch temporary credentials from Hub API (secret stays server-side).
@@ -348,9 +433,10 @@ async function ensureStreamer(): Promise<void> {
   const loggedArgs = redactStreamerArgs(spawnConfig.args);
 
   console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${loggedArgs.join(" ")}`);
+  const spawnFn = options?.spawnImpl ?? spawn;
   let child: ChildProcess;
   try {
-    child = spawn(bin, spawnConfig.args, {
+    child = spawnFn(bin, spawnConfig.args, {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       env: spawnConfig.env,
@@ -681,6 +767,8 @@ export interface HubBridgeOptions {
   cdp: CdpConnection;
   /** @deprecated No longer used by streamer; kept for backward compat. */
   cdpPort?: number;
+  /** Disable automatic download of the `bb-viewer` streamer binary. */
+  noStreamerDownload?: boolean;
 }
 
 export class HubBridge {
@@ -690,11 +778,13 @@ export class HubBridge {
   private readonly hubUrl: string;
   private readonly hubToken: string | undefined;
   private readonly cdp: CdpConnection;
+  private readonly noStreamerDownload: boolean;
 
   constructor(options: HubBridgeOptions) {
     this.hubUrl = options.hubUrl;
     this.hubToken = options.hubToken;
     this.cdp = options.cdp;
+    this.noStreamerDownload = options.noStreamerDownload ?? false;
     activeHubUrl = options.hubUrl;
   }
 
@@ -839,7 +929,7 @@ export class HubBridge {
       // stream.* commands → streamer sidecar (Protocol 2: /command)
       // Streamer returns {result: {...}} — unwrap to pass the inner result to Hub.
       if (clipName === BROWSER_CLIP_ALIAS && command === "stream.start") {
-        await ensureStreamer();
+        await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
         const cdpUrl = await this.getCurrentTabCdpUrl();
         const resp = await streamerCommand("/command", {
           method: "connect",
