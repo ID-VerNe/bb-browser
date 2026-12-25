@@ -299,6 +299,40 @@ export function getDaemonPath(): string {
   return resolve(currentDir, "../../daemon/dist/index.js");
 }
 
+export interface DaemonSpawnSpec {
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+/**
+ * Build argv and env for spawning the daemon process.
+ *
+ * Hub auth tokens stay in the child environment instead of being appended as
+ * `--hub-token` argv entries so they are not exposed in process listings.
+ */
+export function buildDaemonSpawnSpec(
+  daemonPath: string,
+  cdpInfo: Pick<CdpEndpoint, "host" | "port" | "browserWebSocketUrl">,
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonSpawnSpec {
+  const args = [daemonPath, "--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port)];
+  if (cdpInfo.browserWebSocketUrl) {
+    args.push("--cdp-ws-url", cdpInfo.browserWebSocketUrl);
+  }
+
+  // Forward --hub URL from environment variables; Hub tokens remain in env and
+  // are read by the daemon's parseOptions() directly.
+  const hubUrl = env.BB_BROWSER_HUB_URL || env.PINIX_HUB_URL;
+  if (hubUrl) {
+    args.push("--hub", hubUrl);
+  }
+
+  return {
+    args,
+    env: { ...env },
+  };
+}
+
 /**
  * Ensure the daemon is running and ready to accept commands.
  * - Reads ~/.bb-browser/daemon.json for pid, host, port, token
@@ -415,23 +449,13 @@ export async function ensureDaemon(): Promise<void> {
   }
 
   const daemonPath = getDaemonPath();
-  const daemonArgs = [daemonPath, "--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port)];
-  if (cdpInfo.browserWebSocketUrl) {
-    daemonArgs.push("--cdp-ws-url", cdpInfo.browserWebSocketUrl);
-  }
+  const spawnSpec = buildDaemonSpawnSpec(daemonPath, cdpInfo, process.env);
 
-  // Forward --hub flags from environment variables
-  const hubUrl = process.env.BB_BROWSER_HUB_URL || process.env.PINIX_HUB_URL;
-  const hubToken = process.env.BB_BROWSER_HUB_TOKEN || process.env.PINIX_HUB_TOKEN || process.env.PINIX_TOKEN;
-  if (hubUrl) {
-    daemonArgs.push("--hub", hubUrl);
-    if (hubToken) daemonArgs.push("--hub-token", hubToken);
-  }
-
-  const child = spawn(process.execPath, daemonArgs, {
+  const child = spawn(process.execPath, spawnSpec.args, {
     detached: true,
     stdio: "ignore",
     windowsHide: true,
+    env: spawnSpec.env,
   });
   child.unref();
 

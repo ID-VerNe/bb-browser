@@ -123,6 +123,38 @@ export async function isMonitorRunning(): Promise<boolean> {
   }
 }
 
+export interface MonitorSpawnSpec {
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+/**
+ * Build argv and env for spawning the CDP monitor process without placing
+ * the bearer token in child command-line arguments.
+ */
+export function buildMonitorSpawnSpec(
+  monitorScript: string,
+  cdp: { host: string; port: number },
+  monitorPort: number,
+  token: string,
+  tokenFile: string = TOKEN_FILE,
+  env: NodeJS.ProcessEnv = process.env,
+): MonitorSpawnSpec {
+  return {
+    args: [
+      monitorScript,
+      "--cdp-host", cdp.host,
+      "--cdp-port", String(cdp.port),
+      "--monitor-port", String(monitorPort),
+    ],
+    env: {
+      ...env,
+      BB_BROWSER_MONITOR_TOKEN: token,
+      BB_BROWSER_MONITOR_TOKEN_FILE: tokenFile,
+    },
+  };
+}
+
 export async function ensureMonitorRunning(): Promise<{ port: number; token: string }> {
   // Check if already running
   const existingPort = await readPortFile();
@@ -155,19 +187,22 @@ export async function ensureMonitorRunning(): Promise<{ port: number; token: str
   const monitorScript = findMonitorScript();
 
   await mkdir(MONITOR_DIR, { recursive: true });
-  // Pre-write token so the CLI can read it immediately after spawn
+  // Pre-write token so both the CLI and monitor can read it from the mode 0600 file
   await writeFile(TOKEN_FILE, token, { mode: 0o600 });
 
-  const child = spawn(process.execPath, [
+  const spawnSpec = buildMonitorSpawnSpec(
     monitorScript,
-    "--cdp-host", cdp.host,
-    "--cdp-port", String(cdp.port),
-    "--monitor-port", String(monitorPort),
-    "--token", token,
-  ], {
+    cdp,
+    monitorPort,
+    token,
+    TOKEN_FILE,
+    process.env,
+  );
+  const child = spawn(process.execPath, spawnSpec.args, {
     detached: true,
     stdio: "ignore",
     windowsHide: true,
+    env: spawnSpec.env,
   });
   child.unref();
 

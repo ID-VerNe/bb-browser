@@ -200,6 +200,35 @@ function generateTurnCredentials(secret: string, ttlSeconds = 86400): { username
   return { username, password };
 }
 
+const REDACTED_ARG_VALUE = "<redacted>";
+const REDACTED_STREAMER_FLAGS = new Set(["--turn-user", "--turn-cred"]);
+
+/**
+ * Redact sensitive TURN credential values from bb-viewer CLI arguments before
+ * logging them to stderr.
+ */
+export function redactStreamerArgs(args: readonly string[]): string[] {
+  const redacted: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (REDACTED_STREAMER_FLAGS.has(arg)) {
+      redacted.push(arg);
+      if (i + 1 < args.length) {
+        redacted.push(REDACTED_ARG_VALUE);
+        i++;
+      }
+      continue;
+    }
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 0 && REDACTED_STREAMER_FLAGS.has(arg.slice(0, eqIdx))) {
+      redacted.push(`${arg.slice(0, eqIdx)}=${REDACTED_ARG_VALUE}`);
+      continue;
+    }
+    redacted.push(arg);
+  }
+  return redacted;
+}
+
 async function ensureStreamer(): Promise<void> {
   if (streamerProcess && !streamerProcess.killed) {
     try {
@@ -224,7 +253,7 @@ async function ensureStreamer(): Promise<void> {
     args.push("--turn-url", turnCreds.url, "--turn-user", turnCreds.username, "--turn-cred", turnCreds.password);
   }
 
-  console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${args.join(" ")}`);
+  console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${redactStreamerArgs(args).join(" ")}`);
   const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   streamerProcess = child;
 
@@ -979,7 +1008,11 @@ export class HubBridge {
   }
 
   private getCallOptions(signal: AbortSignal): CallOptions {
-    const token = this.hubToken || process.env.PINIX_HUB_TOKEN?.trim() || process.env.PINIX_TOKEN?.trim();
+    const token =
+      this.hubToken ||
+      process.env.BB_BROWSER_HUB_TOKEN?.trim() ||
+      process.env.PINIX_HUB_TOKEN?.trim() ||
+      process.env.PINIX_TOKEN?.trim();
     const opts: CallOptions = { signal, timeoutMs: 0 };
     if (token) opts.headers = { Authorization: `Bearer ${token}` };
     return opts;

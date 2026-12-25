@@ -130,7 +130,8 @@ Options:
       --cdp-ws-url <url>     Browser-level CDP WebSocket URL
       --token <token>        Bearer auth token (auto-generated if empty)
       --hub <url>            Pinix Hub gRPC URL (enables Hub mode)
-      --hub-token <token>    Pinix Hub auth token
+      --hub-token <token>    Pinix Hub auth token (or BB_BROWSER_HUB_TOKEN /
+                             PINIX_HUB_TOKEN / PINIX_TOKEN)
       --no-chrome            Skip auto Chrome management (use external Chrome)
                              (also honours BB_BROWSER_NO_CHROME=1, for spawns that
                              cannot pass flags — e.g. the CLI's ensureDaemon)
@@ -167,6 +168,13 @@ Hub mode:
     hubUrl = url.toString().replace(/\/$/, "");
   }
 
+  const hubToken =
+    values["hub-token"]?.trim() ||
+    process.env.BB_BROWSER_HUB_TOKEN?.trim() ||
+    process.env.PINIX_HUB_TOKEN?.trim() ||
+    process.env.PINIX_TOKEN?.trim() ||
+    undefined;
+
   return {
     host: values.host ?? DAEMON_HOST,
     port: parseInt(values.port ?? String(DAEMON_PORT), 10),
@@ -176,7 +184,7 @@ Hub mode:
     cdpWsUrl: values["cdp-ws-url"]?.trim() || undefined,
     token,
     hubUrl,
-    hubToken: values["hub-token"]?.trim() || undefined,
+    hubToken,
     // `--no-chrome` wins; the env fallback exists because `ensureDaemon()`
     // spawns this daemon itself and callers cannot add flags to that spawn
     // (tests, embedding hosts). Without it a spawn meant to run browserless
@@ -517,7 +525,7 @@ async function main(): Promise<void> {
   console.error(
     `[Daemon] HTTP server listening on http://${options.host}:${boundPort}`,
   );
-  console.error(`[Daemon] Auth token: ${options.token}`);
+  console.error(`[Daemon] Auth configured (credentials stored in ${DAEMON_JSON})`);
 
   // Phase 2: Connect to CDP asynchronously
   console.error(
