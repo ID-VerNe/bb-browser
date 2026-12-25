@@ -730,18 +730,24 @@ describe("dispatchRequest url policy", () => {
       "127.1",
     ];
     for (const source of ["cli", "hub"] as const) {
-      for (const domain of injectedDomains) {
-        const cdp = fakeConnection();
-        const response = await dispatchRequest(
-          cdp,
-          { method: "eval", domain, script: "1+1" } as Request,
-          { source },
-        );
-        assert.ok(response.error, `${source} accepted injected domain ${JSON.stringify(domain)}`);
-        assert.match(response.error!.message, /Invalid domain/);
-        assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `${source}/${domain} called Target.createTarget`);
-        assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${source}/${domain} reached page CDP`);
-      }
+      const check = async () => {
+        for (const domain of injectedDomains) {
+          const cdp = fakeConnection();
+          const response = await dispatchRequest(
+            cdp,
+            { method: "eval", domain, script: "1+1" } as Request,
+            { source },
+          );
+          assert.ok(response.error, `${source} accepted injected domain ${JSON.stringify(domain)}`);
+          assert.match(response.error!.message, /Invalid domain/);
+          assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `${source}/${domain} called Target.createTarget`);
+          assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${source}/${domain} reached page CDP`);
+        }
+      };
+      // Hub eval is refused before dispatch unless the operator opts into
+      // sensitive remote commands; opt in here so domain validation is exercised.
+      if (source === "hub") await withSensitiveRemote("1", check);
+      else await check();
     }
   });
 
@@ -749,17 +755,19 @@ describe("dispatchRequest url policy", () => {
     const previous = process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
     delete process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
     try {
-      for (const domain of ["127.0.0.1", "localhost", "localhost.", "LOCALHOST"]) {
-        const cdp = fakeConnection();
-        const response = await dispatchRequest(
-          cdp,
-          { method: "eval", domain, script: "1+1" } as Request,
-          { source: "hub" },
-        );
-        assert.ok(response.error, `hub eval accepted private domain ${domain}`);
-        assert.match(response.error!.message, /Host not allowed for remote/);
-        assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `hub eval ${domain} called Target.createTarget`);
-      }
+      await withSensitiveRemote("1", async () => {
+        for (const domain of ["127.0.0.1", "localhost", "localhost.", "LOCALHOST"]) {
+          const cdp = fakeConnection();
+          const response = await dispatchRequest(
+            cdp,
+            { method: "eval", domain, script: "1+1" } as Request,
+            { source: "hub" },
+          );
+          assert.ok(response.error, `hub eval accepted private domain ${domain}`);
+          assert.match(response.error!.message, /Host not allowed for remote/);
+          assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `hub eval ${domain} called Target.createTarget`);
+        }
+      });
     } finally {
       if (previous === undefined) delete process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
       else process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE = previous;
