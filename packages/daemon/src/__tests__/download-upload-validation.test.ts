@@ -8,6 +8,9 @@
 
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Request } from "@bb-browser/shared";
 import { TabStateManager, type TabState } from "../tab-state.js";
 import { dispatchRequest } from "../command-dispatch.js";
@@ -108,5 +111,194 @@ describe("upload invalid parameters (#160)", () => {
     assert.match(res.error.message, /File not found/);
     assert.doesNotMatch(res.error.message, /TypeError|path\.resolve/);
     assert.equal(recorded.length, 0);
+  });
+});
+
+// 1x1 transparent PNG
+const SAMPLE_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+  "base64",
+);
+
+function createDownloadMockCdp(
+  tabManager: TabStateManager,
+  recorded: RecordedCall[],
+  onFetch?: () => void,
+): CdpConnection {
+  return {
+    tabManager,
+    ensurePageTarget: async () => ({
+      id: "target-1234",
+      type: "page",
+      title: "Test",
+      url: "http://example.com",
+    }),
+    sessionCommand: async <T = unknown>(
+      _targetId: string,
+      method: string,
+      params: any = {},
+    ): Promise<T> => {
+      recorded.push({ method, params });
+      if (method === "Page.getFrameTree") {
+        onFetch?.();
+        return { frameTree: { frame: { id: "frame-1" } } } as T;
+      }
+      if (method === "Network.loadNetworkResource") {
+        return {
+          resource: {
+            success: true,
+            httpStatusCode: 200,
+            mimeType: "image/png",
+            stream: "stream-1",
+          },
+        } as T;
+      }
+      if (method === "IO.read") {
+        return { data: SAMPLE_PNG.toString("base64"), eof: true } as T;
+      }
+      return {} as T;
+    },
+    browserCommand: async <T = unknown>(): Promise<T> => ({} as T),
+  } as unknown as CdpConnection;
+}
+
+describe("download daemon home symlink protection", () => {
+  it("rejects symlinked ancestor pointing to BB_BROWSER_HOME with non-existent subdirectories", async (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-dl-symlink-"));
+    const home = join(base, "bb-home");
+    const link = join(base, "link-to-home");
+    mkdirSync(home, { recursive: true });
+    const prevHome = process.env.BB_BROWSER_HOME;
+    try {
+      try {
+        symlinkSync(home, link, "dir");
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+      process.env.BB_BROWSER_HOME = home;
+      const downloadCdp = createDownloadMockCdp(tabManager, recorded);
+
+      const targets = [
+        join(home, "daemon.json"),
+        join(link, "new-subdir", "canary.png"),
+        join(link, "a", "b", "c", "canary.png"),
+      ];
+
+      for (const targetPath of targets) {
+        const res = await dispatchRequest(
+          downloadCdp,
+          makeRequest({ url: "http://127.0.0.1:8080/marker.png", path: targetPath }),
+        );
+        assert.ok(res.error, `expected error for ${targetPath}`);
+        assert.match(res.error.message, /Refusing to write inside daemon home/);
+        assert.equal(recorded.length, 0, "refused path must not issue CDP calls");
+      }
+
+      assert.equal(existsSync(join(home, "new-subdir")), false);
+      assert.equal(existsSync(join(home, "a")), false);
+      assert.equal(existsSync(join(home, "daemon.json")), false);
+    } finally {
+      if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevHome;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects target inside non-existent BB_BROWSER_HOME via symlinked parent", async (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-dl-nonexistent-home-"));
+    const realParent = join(base, "real-parent");
+    const linkParent = join(base, "link-parent");
+    const home = join(realParent, "bb-home");
+    mkdirSync(realParent, { recursive: true });
+    const prevHome = process.env.BB_BROWSER_HOME;
+    try {
+      try {
+        symlinkSync(realParent, linkParent, "dir");
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+      process.env.BB_BROWSER_HOME = home;
+      const downloadCdp = createDownloadMockCdp(tabManager, recorded);
+
+      const targetPath = join(linkParent, "bb-home", "nested", "canary.png");
+      const res = await dispatchRequest(
+        downloadCdp,
+        makeRequest({ url: "http://127.0.0.1:8080/marker.png", path: targetPath }),
+      );
+      assert.ok(res.error);
+      assert.match(res.error.message, /Refusing to write inside daemon home/);
+      assert.equal(recorded.length, 0);
+      assert.equal(existsSync(home), false);
+    } finally {
+      if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevHome;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("re-verifies resolved parent after mkdirSync if a symlink is swapped mid-download", async (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-dl-toctou-"));
+    const home = join(base, "bb-home");
+    const stageDir = join(base, "stage");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(stageDir, { recursive: true });
+    const prevHome = process.env.BB_BROWSER_HOME;
+    try {
+      // Probe symlink permission up front.
+      const probe = join(base, "probe-link");
+      try {
+        symlinkSync(home, probe, "dir");
+        rmSync(probe, { force: true });
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+
+      process.env.BB_BROWSER_HOME = home;
+      const targetPath = join(stageDir, "sub", "canary.png");
+      const downloadCdp = createDownloadMockCdp(tabManager, recorded, () => {
+        // Swap stageDir -> symlink to home while the image fetch is in flight.
+        rmSync(stageDir, { recursive: true, force: true });
+        symlinkSync(home, stageDir, "dir");
+      });
+
+      const res = await dispatchRequest(
+        downloadCdp,
+        makeRequest({ url: "http://127.0.0.1:8080/marker.png", path: targetPath }),
+      );
+      assert.ok(res.error);
+      assert.match(res.error.message, /Refusing to write inside daemon home/);
+      assert.equal(existsSync(join(home, "sub", "canary.png")), false);
+    } finally {
+      if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevHome;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("allows valid downloads to new subdirectories outside BB_BROWSER_HOME", async () => {
+    const base = mkdtempSync(join(tmpdir(), "bb-dl-outside-"));
+    const home = join(base, "bb-home");
+    mkdirSync(home, { recursive: true });
+    const prevHome = process.env.BB_BROWSER_HOME;
+    try {
+      process.env.BB_BROWSER_HOME = home;
+      const downloadCdp = createDownloadMockCdp(tabManager, recorded);
+
+      const outputPath = join(base, "bb-home-outside", "nested", "ok.png");
+      const res = await dispatchRequest(
+        downloadCdp,
+        makeRequest({ url: "http://127.0.0.1:8080/marker.png", path: outputPath }),
+      );
+      assert.equal(res.error, undefined, `expected success, got: ${res.error?.message}`);
+      assert.equal(res.result?.downloadedImage?.path, outputPath);
+      assert.deepEqual(readFileSync(outputPath), SAMPLE_PNG);
+    } finally {
+      if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevHome;
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });
