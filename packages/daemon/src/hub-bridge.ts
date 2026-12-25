@@ -513,6 +513,10 @@ class AsyncMessageQueue<T> implements AsyncIterable<T>, AsyncIterator<T> {
   private closed = false;
   private failed: Error | null = null;
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   push(value: T): void {
     if (this.closed) throw new Error("queue is closed");
     if (this.failed) throw this.failed;
@@ -594,12 +598,16 @@ export class HubBridge {
     });
   }
 
-  private async runStream(): Promise<void> {
-    console.error(`${LOG_PREFIX} Connecting to ${this.hubUrl}`);
+  private createProviderClient(): ProviderClient {
     // createGrpcTransport speaks HTTP/2 internally; httpVersion is not part of
     // its options type.
     const transport = createGrpcTransport({ baseUrl: this.hubUrl });
-    const client = createClient(HubService, transport) as unknown as ProviderClient;
+    return createClient(HubService, transport) as unknown as ProviderClient;
+  }
+
+  private async runStream(): Promise<void> {
+    console.error(`${LOG_PREFIX} Connecting to ${this.hubUrl}`);
+    const client = this.createProviderClient();
 
     const ac = new AbortController();
     this.abortController = ac;
@@ -651,17 +659,29 @@ export class HubBridge {
             break;
           }
           case "invokeCommand": {
-            void this.handleInvoke(queue, msg.payload.value);
+            void this.handleInvoke(queue, msg.payload.value).catch((err) => {
+              if (!this.stopped) {
+                console.error(`${LOG_PREFIX} Unhandled invokeCommand error: ${err instanceof Error ? err.message : err}`);
+              }
+            });
             break;
           }
           case "dataCommand": {
-            void this.handleData(queue, msg.payload.value);
+            void this.handleData(queue, msg.payload.value).catch((err) => {
+              if (!this.stopped) {
+                console.error(`${LOG_PREFIX} Unhandled dataCommand error: ${err instanceof Error ? err.message : err}`);
+              }
+            });
             break;
           }
           case "invokeInput": break;
           case "pong": break;
           case "getClipWebCommand": {
-            void this.handleGetClipWeb(queue, msg.payload.value);
+            void this.handleGetClipWeb(queue, msg.payload.value).catch((err) => {
+              if (!this.stopped) {
+                console.error(`${LOG_PREFIX} Unhandled getClipWebCommand error: ${err instanceof Error ? err.message : err}`);
+              }
+            });
             break;
           }
           default: break;
@@ -794,10 +814,20 @@ export class HubBridge {
     }
 
     const { tab, ...rest } = input;
+    const mapped: Record<string, unknown> = { ...rest };
+    if (cmd.method === "network" && mapped.httpMethod === undefined && mapped.method !== undefined) {
+      mapped.httpMethod = mapped.method;
+    }
+    if (cmd.method === "trace") {
+      if (mapped.traceType === undefined && mapped.type !== undefined) {
+        mapped.traceType = mapped.type;
+      }
+      delete mapped.type;
+    }
     const request: Request = {
-      method: cmd.method as Request["method"],
-      ...rest,
+      ...mapped,
       ...(tab !== undefined ? { tabId: tab } : {}),
+      method: cmd.method as Request["method"],
     } as Request;
 
     const response = await dispatchRequest(this.cdp, request, { source: "hub" });
@@ -830,6 +860,28 @@ export class HubBridge {
   // ---------------------------------------------------------------------------
   // GetClipWeb handling — serve files from web/ directory
   // ---------------------------------------------------------------------------
+
+  private readWebFile(fullPath: string): Promise<Buffer> {
+    return readFileAsync(fullPath);
+  }
+
+  private isClosedQueueError(err: unknown): boolean {
+    return err instanceof Error && err.message === "queue is closed";
+  }
+
+  private safePush(queue: AsyncMessageQueue<ProviderMessage>, message: ProviderMessage): boolean {
+    if (queue.isClosed) return false;
+    try {
+      queue.push(message);
+      return true;
+    } catch (err) {
+      if (this.isClosedQueueError(err)) return false;
+      if (!this.stopped) {
+        console.error(`${LOG_PREFIX} Failed to push message: ${err instanceof Error ? err.message : err}`);
+      }
+      return false;
+    }
+  }
 
   private async handleGetClipWeb(queue: AsyncMessageQueue<ProviderMessage>, cmd: GetClipWebCommand): Promise<void> {
     const requestId = cmd.requestId?.trim();
@@ -870,7 +922,8 @@ export class HubBridge {
 
       const fullPath = resolveWithinRoot(webDir, filePath);
 
-      const content = await readFileAsync(fullPath);
+      const content = await this.readWebFile(fullPath);
+      if (queue.isClosed) return;
 
       const ext = extname(filePath).toLowerCase();
       const MIME_MAP: Record<string, string> = {
@@ -894,7 +947,7 @@ export class HubBridge {
       const etag = `"${content.length.toString(16)}"`;
 
       if (cmd.ifNoneMatch && cmd.ifNoneMatch === etag) {
-        queue.push(create(ProviderMessageSchema, {
+        this.safePush(queue, create(ProviderMessageSchema, {
           payload: {
             case: "getClipWebResult",
             value: {
@@ -919,7 +972,7 @@ export class HubBridge {
         slice = new Uint8Array(content);
       }
 
-      queue.push(create(ProviderMessageSchema, {
+      this.safePush(queue, create(ProviderMessageSchema, {
         payload: {
           case: "getClipWebResult",
           value: {
@@ -932,9 +985,10 @@ export class HubBridge {
         },
       }));
     } catch (err) {
+      if (queue.isClosed || this.isClosedQueueError(err)) return;
       const message = err instanceof Error ? err.message : String(err);
       const code = message === "Invalid path" ? "invalid_argument" : "not_found";
-      queue.push(create(ProviderMessageSchema, {
+      this.safePush(queue, create(ProviderMessageSchema, {
         payload: {
           case: "getClipWebResult",
           value: {

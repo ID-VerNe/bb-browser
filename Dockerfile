@@ -23,19 +23,21 @@ WORKDIR /app
 
 # Pre-install bb-viewer (pre-compiled binary from COS)
 RUN mkdir -p /data/bin && \
-    curl -sL -o /data/bin/bb-viewer \
+    curl -fsSL -o /data/bin/bb-viewer \
     "https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/bb-viewer/latest/bb-viewer-linux-amd64" && \
-    chmod 755 /data/bin/bb-viewer
+    chmod 755 /data/bin/bb-viewer && \
+    test -x /data/bin/bb-viewer && test -s /data/bin/bb-viewer
 
 # Pre-install Chrome for Testing (avoids runtime download).
 # Try COS mirror first, fall back to Google CDN.
 RUN mkdir -p /data/browser && \
-    (curl -sL -o /tmp/chrome.zip \
+    (curl -fsSL -o /tmp/chrome.zip \
       "https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/chrome/chrome-linux64.zip" || \
-     curl -sL -o /tmp/chrome.zip \
+     curl -fsSL -o /tmp/chrome.zip \
       "https://storage.googleapis.com/chrome-for-testing-public/149.0.7827.22/linux64/chrome-linux64.zip") && \
     unzip -q /tmp/chrome.zip -d /data/browser && \
     chmod 755 /data/browser/chrome-linux64/chrome && \
+    test -x /data/browser/chrome-linux64/chrome && test -s /data/browser/chrome-linux64/chrome && \
     echo "149.0.7827.22" > /data/browser/version && \
     rm /tmp/chrome.zip
 
@@ -43,7 +45,8 @@ RUN mkdir -p /data/browser && \
 COPY dist/ ./dist/
 COPY web/ ./web/
 COPY package.json ./
-RUN npm install --omit=dev --ignore-scripts --registry=https://registry.npmmirror.com 2>/dev/null || true
+RUN npm install --omit=dev --ignore-scripts --registry=https://registry.npmmirror.com || \
+    npm install --omit=dev --ignore-scripts
 
 ENV NODE_ENV=production
 ENV BB_BROWSER_HOME=/data
