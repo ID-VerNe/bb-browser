@@ -55,6 +55,10 @@ jobs:
     runs-on: ubuntu-latest
     # `workflow_run` fires for failures too; only a green CI may ship.
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     outputs:
       mode: ${{ steps.prepare.outputs.mode }}
       skip: ${{ steps.decide.outputs.skip }}
@@ -242,36 +246,48 @@ jobs:
             exit 1
           fi
           COMMIT="$(git rev-parse HEAD)"
+          (cd "$RUNNER_TEMP" && sha256sum "$TARBALL" > "$TARBALL.sha256")
+          CHECKSUM="$RUNNER_TEMP/$TARBALL.sha256"
           echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+          echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
           echo "tarball_name=$TARBALL" >> "$GITHUB_OUTPUT"
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          echo "Packed $TARBALL for commit $COMMIT"
+          echo "Packed $TARBALL and $(basename "$CHECKSUM") for commit $COMMIT"
 
       - name: Print repair dry-run plan
         if: ${{ steps.prepare.outputs.mode == 'repair' && inputs.dry_run == true }}
         env:
           TAG: ${{ steps.prepare.outputs.tag }}
           ASSET: ${{ steps.pack.outputs.asset }}
+          CHECKSUM: ${{ steps.pack.outputs.checksum }}
           COMMIT: ${{ steps.pack.outputs.commit }}
         run: |
           set -euo pipefail
           NOTES_FILE="$RUNNER_TEMP/release-notes-$TAG.md"
           # Dry run: do not call GitHub at all. Print the plan for both cases
-          # (missing release vs. release missing the asset); a live run decides
+          # (missing release vs. release missing assets); a live run decides
           # which one applies.
           echo "::group::dry run: planned GitHub release commands (not executed)"
           echo "If the release does not exist:"
-          echo "  gh release create \"$TAG\" \"$ASSET\" --target \"$COMMIT\" --title \"$TAG\" --notes-file \"$NOTES_FILE\""
-          echo "If the release exists but the asset is missing:"
-          echo "  gh release upload \"$TAG\" \"$ASSET\" --clobber"
+          echo "  gh release create \"$TAG\" \"$ASSET\" \"$CHECKSUM\" --target \"$COMMIT\" --title \"$TAG\" --notes-file \"$NOTES_FILE\""
+          echo "If the release exists but assets are missing:"
+          echo "  gh release upload \"$TAG\" \"$ASSET\" \"$CHECKSUM\" --clobber"
           echo "::endgroup::"
+
+      - name: Attest build provenance
+        if: ${{ !inputs.dry_run && (steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true') }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.pack.outputs.asset }}
 
       - name: Upload tarball artifact
         if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: release-tarball
-          path: ${{ steps.pack.outputs.asset }}
+          path: |
+            ${{ steps.pack.outputs.asset }}
+            ${{ steps.pack.outputs.checksum }}
           if-no-files-found: error
 
   publish-npm:
@@ -392,8 +408,10 @@ jobs:
         run: |
           set -euo pipefail
           ASSET="${RUNNER_TEMP}/release/${TARBALL_NAME}"
-          if [ ! -f "$ASSET" ]; then
-            echo "::error::expected tarball $ASSET not found"
+          CHECKSUM_NAME="${TARBALL_NAME}.sha256"
+          CHECKSUM="${RUNNER_TEMP}/release/${CHECKSUM_NAME}"
+          if [ ! -f "$ASSET" ] || [ ! -f "$CHECKSUM" ]; then
+            echo "::error::expected release assets not found: $ASSET $CHECKSUM"
             ls -la "${RUNNER_TEMP}/release"
             exit 1
           fi
@@ -406,21 +424,22 @@ jobs:
             echo "- Commit: $COMMIT"
           } > "$NOTES_FILE"
 
-          # Idempotent: an existing release with the asset attached is a green
-          # no-op; a release missing the asset gets it uploaded with --clobber.
+          # Idempotent: an existing release with both assets attached is a green
+          # no-op; a release missing either asset gets both uploaded with --clobber.
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $TAG already exists"
-            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx "$TARBALL_NAME"; then
-              echo "Asset $TARBALL_NAME already attached; nothing to do"
+            ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            if grep -qxF "$TARBALL_NAME" <<< "$ASSETS" && grep -qxF "$CHECKSUM_NAME" <<< "$ASSETS"; then
+              echo "Assets $TARBALL_NAME and $CHECKSUM_NAME already attached; nothing to do"
               exit 0
             fi
-            echo "Release exists but asset missing; uploading with --clobber"
-            gh release upload "$TAG" "$ASSET" --clobber --repo "$GITHUB_REPOSITORY"
+            echo "Release exists but assets missing; uploading with --clobber"
+            gh release upload "$TAG" "$ASSET" "$CHECKSUM" --clobber --repo "$GITHUB_REPOSITORY"
             exit 0
           fi
 
           echo "Creating release $TAG for $COMMIT"
-          gh release create "$TAG" "$ASSET" \
+          gh release create "$TAG" "$ASSET" "$CHECKSUM" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$COMMIT" \
             --title "$TAG" \
