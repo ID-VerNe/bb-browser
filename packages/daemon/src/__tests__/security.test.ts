@@ -28,6 +28,7 @@ import {
   REMOTE_SENSITIVE_COMMANDS,
   resolveWithinRoot,
   sanitizeClipName,
+  timingSafeStringEqual,
   verifyClipToken,
 } from "../security.js";
 import { HubBridge } from "../hub-bridge.js";
@@ -161,6 +162,27 @@ describe("assertHubCommandAllowed", () => {
       assert.ok((REMOTE_ALLOWED_COMMANDS as readonly string[]).includes(command), `${command} missing from the allowlist`);
       assert.doesNotThrow(() => assertHubCommandAllowed(command, {}));
     }
+  });
+});
+
+describe("timingSafeStringEqual", () => {
+  it("returns true for exact matches", () => {
+    assert.equal(timingSafeStringEqual("s3cret-token", "s3cret-token"), true);
+    assert.equal(timingSafeStringEqual("", ""), true);
+    assert.equal(timingSafeStringEqual("Bearer tokén-🔑-中文", "Bearer tokén-🔑-中文"), true);
+  });
+
+  it("returns false for empty strings, prefix matches, different lengths, and Unicode mismatches", () => {
+    assert.equal(timingSafeStringEqual("", "s3cret"), false);
+    assert.equal(timingSafeStringEqual("s3cret", ""), false);
+    assert.equal(timingSafeStringEqual("s3c", "s3cret"), false);
+    assert.equal(timingSafeStringEqual("s3cret", "s3c"), false);
+    assert.equal(timingSafeStringEqual("short", "much-longer-token-value"), false);
+    assert.equal(timingSafeStringEqual("s3cret1", "s3cret2"), false);
+    assert.equal(timingSafeStringEqual("Bearer s3cret ", "Bearer s3cret"), false);
+    assert.equal(timingSafeStringEqual("tokén-🔑", "token-🔑"), false);
+    assert.equal(timingSafeStringEqual("🔑", "🔐"), false);
+    assert.equal(timingSafeStringEqual("中文", "中"), false);
   });
 });
 
@@ -895,6 +917,90 @@ describe("daemon http server CORS", () => {
 
       const noOrigin = await fetch(`${base}/status`);
       assert.equal(noOrigin.status, 200, "local CLI requests must keep working");
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+describe("daemon http server auth", () => {
+  it("accepts valid bearer tokens and rejects missing or invalid tokens with 401", async () => {
+    const token = "test-secret-token-123";
+    const server = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      cdp: fakeConnection(),
+      portFallback: false,
+    });
+    await server.start();
+    const base = `http://127.0.0.1:${server.boundPort}`;
+    try {
+      const valid = await fetch(`${base}/status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(valid.status, 200);
+
+      const preflight = await fetch(`${base}/status`, {
+        method: "OPTIONS",
+        headers: { Origin: "http://localhost:3000" },
+      });
+      assert.equal(preflight.status, 204);
+
+      const missing = await fetch(`${base}/status`);
+      assert.equal(missing.status, 401);
+      assert.deepEqual(await missing.json(), { error: "Unauthorized" });
+
+      const invalidHeaders = [
+        "",
+        "Bearer ",
+        `Bearer ${token.slice(0, 6)}`,
+        `Bearer ${token}-extra`,
+        `Bearer  ${token}`,
+        `Basic ${token}`,
+        "Bearer wrong-token",
+      ];
+      for (const header of invalidHeaders) {
+        const res = await fetch(`${base}/status`, {
+          headers: { Authorization: header },
+        });
+        assert.equal(res.status, 401, `expected 401 for Authorization=${JSON.stringify(header)}`);
+        assert.deepEqual(await res.json(), { error: "Unauthorized" });
+      }
+
+      const unauthedCommand = await fetch(`${base}/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer wrong" },
+        body: JSON.stringify({ method: "tab_list" }),
+      });
+      assert.equal(unauthedCommand.status, 401);
+
+      const authedCommand = await fetch(`${base}/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ method: "tab_list" }),
+      });
+      assert.equal(authedCommand.status, 200);
+
+      const unauthedShutdown = await fetch(`${base}/shutdown`, { method: "POST" });
+      assert.equal(unauthedShutdown.status, 401);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("allows unauthenticated requests when no token is configured", async () => {
+    const server = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      cdp: fakeConnection(),
+      portFallback: false,
+    });
+    await server.start();
+    const base = `http://127.0.0.1:${server.boundPort}`;
+    try {
+      const res = await fetch(`${base}/status`);
+      assert.equal(res.status, 200);
     } finally {
       await server.stop();
     }

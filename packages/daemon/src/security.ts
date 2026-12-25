@@ -142,6 +142,14 @@ function digest(value: string): Buffer {
 }
 
 /**
+ * Constant-time string comparison via SHA-256 digests so differing UTF-8 byte
+ * lengths never short-circuit or throw a RangeError from `timingSafeEqual`.
+ */
+export function timingSafeStringEqual(a: string, b: string): boolean {
+  return timingSafeEqual(digest(a), digest(b));
+}
+
+/**
  * Verify the token accompanying a Hub invoke. Returns silently when no token is
  * configured (policy-only mode) or when the token matches.
  */
@@ -152,7 +160,7 @@ export function verifyClipToken(
   const expected = expectedClipToken(env);
   if (!expected) return;
   const candidate = (provided ?? "").trim();
-  if (!candidate || !timingSafeEqual(digest(candidate), digest(expected))) {
+  if (!candidate || !timingSafeStringEqual(candidate, expected)) {
     throw new Error("Invalid clip token");
   }
 }
