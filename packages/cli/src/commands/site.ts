@@ -30,7 +30,7 @@ import {
 import { resolveSiteErrorHint } from "../site-errors.js";
 import { join, relative } from "node:path";
 import { homedir } from "node:os";
-import { execSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 
 const BB_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
 const LOCAL_SITES_DIR = join(BB_DIR, "sites");
@@ -701,6 +701,27 @@ export function startSilentUpdate(
   return true;
 }
 
+export interface CloneCommunitySitesDeps {
+  execFile?: (
+    file: string,
+    args: readonly string[],
+    options: { stdio: "pipe" },
+  ) => unknown;
+}
+
+export function getCommunitySitesCloneArgs(communityRepo: string, targetDir: string): string[] {
+  return ["clone", "--", communityRepo, targetDir];
+}
+
+export function cloneCommunitySites(
+  communityRepo: string,
+  targetDir: string = COMMUNITY_SITES_DIR,
+  deps: CloneCommunitySitesDeps = {},
+): void {
+  const run = deps.execFile ?? execFileSync;
+  run("git", getCommunitySitesCloneArgs(communityRepo, targetDir), { stdio: "pipe" });
+}
+
 function siteUpdate(options: SiteOptions = {}): void {
   mkdirSync(BB_DIR, { recursive: true });
   const communityRepo = getCommunityRepo();
@@ -763,7 +784,7 @@ function siteUpdate(options: SiteOptions = {}): void {
       console.log(`克隆社区 adapter 库: ${communityRepo}`);
     }
     try {
-      execSync(`git clone ${communityRepo} ${COMMUNITY_SITES_DIR}`, { stdio: "pipe" });
+      cloneCommunitySites(communityRepo, COMMUNITY_SITES_DIR);
       if (!options.json) {
         console.log("克隆完成。");
         console.log("");
