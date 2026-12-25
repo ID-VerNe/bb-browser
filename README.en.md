@@ -129,7 +129,18 @@ bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[] | {name, changePerc
 
 Skill on ClawHub: [bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
 
-### Agent integration (Claude Code / Cursor)
+### Agent integration (Claude Code / Cursor / Codex)
+
+Install the bundled, version-matched agent skill into your workspace or home directory in one command (runs offline without starting the daemon or Chrome):
+
+```bash
+bb-browser skills install                           # installs into .agents/skills/bb-browser
+bb-browser skills install --target claude           # installs into .claude/skills/bb-browser
+bb-browser skills install --global --target claude  # installs into ~/.claude/skills/bb-browser
+bb-browser skills list                              # list bundled skills
+bb-browser skills get bb-browser                    # print SKILL.md to stdout
+bb-browser skills get bb-browser --ref site-system.md
+```
 
 bb-browser does **not** ship an MCP server — it was removed upstream before 0.14, and
 the `--mcp` flag still documented in the upstream README does not exist

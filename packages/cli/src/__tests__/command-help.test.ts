@@ -7,7 +7,7 @@ const CLI_COMMANDS = [
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
-  "config", "guide", "star",
+  "config", "skills", "guide", "star",
 ];
 
 describe("per-command help", () => {
@@ -92,8 +92,19 @@ describe("per-command help", () => {
     assert.match(help, /BB_BROWSER_UPDATE_INTERVAL/);
   });
 
+  it("documents skills subcommands and flags", () => {
+    const help = getCommandHelp("skills")!;
+    assert.match(help, /bb-browser skills \[list\]/);
+    assert.match(help, /bb-browser skills get <name>/);
+    assert.match(help, /bb-browser skills install/);
+    for (const flag of ["--ref <file>", "--target <agents|claude|all>", "--global", "--dir <path>", "--force"]) {
+      assert.ok(help.includes(flag), `skills help missing ${flag}`);
+    }
+  });
+
   it("resolves aliases and returns null for unknown commands", () => {
     assert.equal(getCommandHelp("snapshot"), getCommandHelp("snap"));
+    assert.equal(getCommandHelp("skill"), getCommandHelp("skills"));
     assert.equal(getCommandHelp("nope"), null);
     assert.equal(getCommandHelp(null), null);
   });

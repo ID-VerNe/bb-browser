@@ -376,6 +376,25 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
     options: COMMON_OPTIONS,
   },
+  skills: {
+    usage: [
+      "bb-browser skills [list]",
+      "bb-browser skills get <name> [--ref <file>]",
+      "bb-browser skills install [name|all] [--target <agents|claude|all>] [--global] [--dir <path>] [--force]",
+    ],
+    summary:
+      "离线查看或安装内置 AI Agent skills（别名：skill），与当前 CLI 版本严格匹配，不启动 daemon 或 Chrome。",
+    args: [
+      ["name", "skill 名称（如 bb-browser、bb-browser-openclaw；install 默认 bb-browser，支持 all）"],
+    ],
+    options: [
+      ["--ref <file>", "get：读取 references/ 下的指定参考文件（如 site-system.md）"],
+      ["--target <agents|claude|all>", "install：安装目标目录类型（默认 agents -> .agents/skills）"],
+      ["--global", "install：安装到用户主目录（~/.agents/skills 或 ~/.claude/skills）"],
+      ["--dir <path>", "install：自定义安装根目录（不可与 --target / --global 同用）"],
+      ["--force", "install：目标目录已存在且与内置版本不同时强制覆盖"],
+    ],
+  },
   guide: {
     usage: ["bb-browser guide"],
     summary: "查看如何把任意网站封装成 site adapter。",

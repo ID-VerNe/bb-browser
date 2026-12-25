@@ -70,6 +70,11 @@ export interface ParsedArgs {
     abort?: boolean;
     withBody?: boolean;
     clear?: boolean;
+    target?: string;
+    dir?: string;
+    ref?: string;
+    global?: boolean;
+    force?: boolean;
   };
 }
 
@@ -120,6 +125,9 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--limit": { field: "limit", parse: toInt },
   "--request-id": { field: "request-id" },
   "--body": { field: "body" },
+  "--target": { field: "target" },
+  "--dir": { field: "dir" },
+  "--ref": { field: "ref" },
 };
 
 /** 布尔 flag 表：token → 字段映射。 */
@@ -142,6 +150,8 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--abort": { field: "abort" },
   "--with-body": { field: "withBody" },
   "--clear": { field: "clear" },
+  "--global": { field: "global" },
+  "--force": { field: "force" },
 };
 
 /**

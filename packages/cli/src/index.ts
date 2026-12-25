@@ -32,6 +32,7 @@ import { cookiesCommand } from "./commands/cookies.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
+import { skillsCommand } from "./commands/skills.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
@@ -154,6 +155,12 @@ Frame / 对话框：
   config set update-interval <duration>  设置更新检查间隔（30m/6h/1d，范围 1m~30d）
   config unset update-interval 恢复默认 6h
 
+Agent Skills：
+  skills list                  列出内置 Agent skills（别名 skill）
+  skills get <name> [--ref <file>]  输出内置 SKILL.md 或 references/<file>
+  skills install [name|all] [--target <agents|claude|all>] [--global] [--dir <path>] [--force]
+                               安装内置 skill 到 Agent 目录（默认 .agents/skills/bb-browser）
+
 选项：
   --json               以 JSON 格式输出
   --port <n>           指定 Chrome CDP 端口
@@ -175,6 +182,11 @@ Frame / 对话框：
   --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
   --full               screenshot 截取整页
   --wait-network-idle  screenshot/snap/open/click 等待网络空闲（连续 500ms 无在途请求）
+  --target <t>         skills install 目标目录类型（agents/claude/all，默认 agents）
+  --dir <path>         skills install 自定义安装目录
+  --ref <file>         skills get 指定 references/ 下的参考文件
+  --global             skills install 安装到用户主目录（~/.agents/skills 或 ~/.claude/skills）
+  --force              skills install 强制覆盖已存在且内容不同的 skill 目录
   --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
   --version, -v        显示版本号
   --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
@@ -710,6 +722,18 @@ async function main(): Promise<void> {
 
       case "config": {
         configCommand(parsed.args, { json: parsed.flags.json });
+        break;
+      }
+
+      case "skills": {
+        skillsCommand(parsed.args, {
+          json: parsed.flags.json,
+          target: parsed.flags.target,
+          dir: parsed.flags.dir,
+          ref: parsed.flags.ref,
+          global: parsed.flags.global,
+          force: parsed.flags.force,
+        });
         break;
       }
 

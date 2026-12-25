@@ -118,7 +118,18 @@ bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[] | {name, changePerc
 
 ClawHub Skill：[bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
 
-### Agent 接入（Claude Code / Cursor）
+### Agent 接入（Claude Code / Cursor / Codex）
+
+可一条命令安装与当前 CLI 版本匹配的内置 Agent skill 到项目或用户主目录（纯离线执行，不启动 daemon 或 Chrome）：
+
+```bash
+bb-browser skills install                           # 安装到 .agents/skills/bb-browser
+bb-browser skills install --target claude           # 安装到 .claude/skills/bb-browser
+bb-browser skills install --global --target claude  # 安装到 ~/.claude/skills/bb-browser
+bb-browser skills list                              # 列出内置 skills
+bb-browser skills get bb-browser                    # 输出 SKILL.md 到 stdout
+bb-browser skills get bb-browser --ref site-system.md
+```
 
 bb-browser **不提供** MCP server —— 上游在 0.14 之前就已移除，上游 README 里仍在写的
 `--mcp` 参数并不存在（上游 [#233](https://github.com/epiral/bb-browser/issues/233)、

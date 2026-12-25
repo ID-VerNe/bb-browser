@@ -6,6 +6,7 @@
  */
 export const COMMAND_ALIASES: Record<string, string> = {
   snapshot: "snap",
+  skill: "skills",
 };
 
 export function normalizeCommand(command: string): string {

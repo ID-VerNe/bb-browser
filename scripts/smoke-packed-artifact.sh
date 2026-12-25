@@ -86,6 +86,10 @@ BIN="$WORK/consumer/node_modules/@id-verne/bb-browser/dist"
 
 VERSION="$(node "$BIN/cli.js" --version)" || fail "packed cli.js exited non-zero"
 echo "smoke: packed cli.js reports $VERSION"
+SKILLS_JSON="$(node "$BIN/cli.js" skills list --json)" || fail "packed cli.js skills list --json failed"
+echo "$SKILLS_JSON" | grep -q '"name":"bb-browser"' || fail "packed cli.js skills list missing bb-browser"
+echo "$SKILLS_JSON" | grep -q '"name":"bb-browser-openclaw"' || fail "packed cli.js skills list missing bb-browser-openclaw"
+echo "smoke: packed cli.js lists bundled skills"
 node "$BIN/daemon.js" --help > /dev/null 2>&1 || fail "packed daemon.js cannot print its help text"
 echo "smoke: packed daemon.js starts"
 

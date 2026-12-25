@@ -11,6 +11,7 @@
   "files": [
     "dist",
     "web",
+    "skills",
     "packages/shared/buildDomTree.js",
     "README.md",
     "LICENSE"

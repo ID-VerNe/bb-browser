@@ -92,6 +92,29 @@ describe("parseArgs (#158)", () => {
     );
   });
 
+  it("parses skills flags (--target, --dir, --ref, --global, --force) and skill alias", () => {
+    const install = parse(
+      "skill",
+      "install",
+      "bb-browser",
+      "--target",
+      "claude",
+      "--global",
+      "--force",
+    );
+    assert.equal(install.command, "skills");
+    assert.deepEqual(install.args, ["install", "bb-browser"]);
+    assert.equal(install.flags.target, "claude");
+    assert.equal(install.flags.global, true);
+    assert.equal(install.flags.force, true);
+
+    const getRef = parse("skills", "get", "bb-browser", "--ref=site-system.md", "--dir=/tmp/out");
+    assert.equal(getRef.command, "skills");
+    assert.deepEqual(getRef.args, ["get", "bb-browser"]);
+    assert.equal(getRef.flags.ref, "site-system.md");
+    assert.equal(getRef.flags.dir, "/tmp/out");
+  });
+
   it("maps every known value flag to its existing field", () => {
     const parsed = parse(
       "snap",

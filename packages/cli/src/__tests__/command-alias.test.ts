@@ -14,10 +14,12 @@ import path from "node:path";
 import { normalizeCommand } from "../command-alias.js";
 
 describe("command aliases", () => {
-  it("resolves snapshot to snap and leaves other commands alone", () => {
+  it("resolves snapshot to snap, skill to skills, and leaves other commands alone", () => {
     assert.equal(normalizeCommand("snapshot"), "snap");
     assert.equal(normalizeCommand("snap"), "snap");
     assert.equal(normalizeCommand("snapshott"), "snapshott");
+    assert.equal(normalizeCommand("skill"), "skills");
+    assert.equal(normalizeCommand("skills"), "skills");
     assert.equal(normalizeCommand(""), "");
   });
 
