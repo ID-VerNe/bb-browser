@@ -4,10 +4,13 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DaemonHttpError, PROTOCOL_VERSION } from "@bb-browser/shared";
 import {
   CliCommandError,
   CliUsageError,
@@ -18,6 +21,7 @@ import {
   renderCliFailureLines,
   renderCliUsageText,
   reportCommandFailure,
+  unwrapCommandResponse,
 } from "../cli-errors.js";
 import { parseArgs } from "../parse-args.js";
 
@@ -263,5 +267,297 @@ describe("command failure tab context (#208)", () => {
     } finally {
       console.error = originalError;
     }
+  });
+});
+
+describe("DaemonHttpError and unwrapCommandResponse rendering", () => {
+  it("renders DaemonHttpError as clean multiline recovery lines in text mode without raw JSON or escaped newlines", () => {
+    const httpErr = DaemonHttpError.fromResponse(
+      503,
+      JSON.stringify({
+        error: {
+          message: "Chrome not connected (CDP at 127.0.0.1:9222)\nManaged Chrome exited; daemon is restarting it.",
+          hint: "Managed Chrome exited; daemon is restarting it.",
+          connectionState: "lost",
+          chromeState: "backoff",
+          launchCommand: 'chrome --remote-debugging-port=9222',
+        },
+      }),
+    );
+
+    const lines = renderCliFailureLines(httpErr.message, extractCliErrorContext(httpErr));
+    assert.deepEqual(lines, [
+      "错误：Chrome not connected (CDP at 127.0.0.1:9222)",
+      "Hint: Managed Chrome exited; daemon is restarting it.",
+      "Launch: chrome --remote-debugging-port=9222",
+    ]);
+    assert.equal(lines.join("\n").includes("\\n"), false);
+    assert.equal(lines.join("\n").includes("Daemon HTTP"), false);
+  });
+
+  it("renders DaemonHttpError as flat non-double-encoded JSON under --json", () => {
+    const httpErr = DaemonHttpError.fromResponse(
+      503,
+      JSON.stringify({
+        error: {
+          message: "Chrome not connected (CDP at 127.0.0.1:9222)",
+          hint: "Start Chrome with remote debugging.",
+          connectionState: "never_connected",
+          chromeState: "failed",
+          launchCommand: "chrome --remote-debugging-port=9222",
+        },
+      }),
+    );
+
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const originalLog = console.log;
+    const originalError = console.error;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+    try {
+      const code = reportCommandFailure(httpErr, true);
+      assert.equal(code, 1);
+      assert.deepEqual(errors, []);
+      assert.equal(logs.length, 1);
+      const parsed = JSON.parse(logs[0]);
+      assert.deepEqual(parsed, {
+        error: {
+          message: "Chrome not connected (CDP at 127.0.0.1:9222)",
+          hint: "Start Chrome with remote debugging.",
+          connectionState: "never_connected",
+          chromeState: "failed",
+          launchCommand: "chrome --remote-debugging-port=9222",
+        },
+      });
+      assert.equal("success" in parsed, false);
+    } finally {
+      console.log = originalLog;
+      console.error = originalError;
+    }
+  });
+
+  it("unwrapCommandResponse returns result on success and throws CliCommandError with structured fields on error", () => {
+    const ok = unwrapCommandResponse({ result: { tab: "ab12", title: "Home" } });
+    assert.equal(ok.tab, "ab12");
+
+    assert.throws(
+      () =>
+        unwrapCommandResponse(
+          {
+            error: {
+              message: "Tab not found",
+              hint: "Run tab list",
+              action: "bb-browser tab list",
+            },
+          },
+          "fallback",
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof CliCommandError);
+        assert.equal(err.message, "Tab not found");
+        assert.equal(err.context.hint, "Run tab list");
+        assert.equal(err.context.action, "bb-browser tab list");
+        return true;
+      },
+    );
+
+    assert.throws(
+      () => unwrapCommandResponse({}, "missing result"),
+      (err: unknown) => err instanceof CliCommandError && err.message === "missing result",
+    );
+  });
+
+  it("guarantees zero files under packages/cli/src/commands/ call process.exit(1) directly", () => {
+    const commandsDir = path.resolve(import.meta.dirname, "../commands");
+    const files = readdirSync(commandsDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"));
+    assert.ok(files.length >= 20, "expected CLI command files");
+    for (const file of files) {
+      const content = readFileSync(path.join(commandsDir, file), "utf8");
+      assert.equal(
+        /\bprocess\.exit\s*\(/.test(content),
+        false,
+        `${file} must not call process.exit() directly`,
+      );
+    }
+  });
+});
+
+describe("CLI end-to-end daemon error handling (built artifact only)", () => {
+  const entry = path.resolve(import.meta.dirname, "../../dist/index.js");
+
+  function getBuiltVersion(): string {
+    const res = spawnSync(process.execPath, [entry, "--version"], { encoding: "utf8" });
+    return res.stdout.trim();
+  }
+
+  function spawnCliAsync(argv: string[], home: string): Promise<{ status: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [entry, ...argv], {
+        env: {
+          ...process.env,
+          BB_BROWSER_HOME: home,
+          BB_BROWSER_NO_AUTO_UPDATE: "1",
+          BB_BROWSER_NO_CHROME: "1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (d) => { stdout += d; });
+      child.stderr.on("data", (d) => { stderr += d; });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+  }
+
+  async function withMockDaemon(
+    commandHandler: (reqBody: Record<string, unknown>, res: import("node:http").ServerResponse) => void,
+    runTest: (home: string) => Promise<void>,
+  ) {
+    const token = "test-daemon-token";
+    const builtVersion = getBuiltVersion();
+    const dummy = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 60000)"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    const server = createServer((req, res) => {
+      if (req.url === "/status") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            running: true,
+            cdpConnected: true,
+            cdpReconnecting: false,
+            uptime: 10,
+            protocolVersion: PROTOCOL_VERSION,
+            version: builtVersion,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/command") {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(Buffer.from(c)));
+        req.on("end", () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+          commandHandler(parsed, res);
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const home = mkdtempSync(path.join(tmpdir(), "bb-cli-mock-daemon-"));
+    writeFileSync(
+      path.join(home, "daemon.json"),
+      JSON.stringify({
+        pid: dummy.pid,
+        host: "127.0.0.1",
+        port,
+        token,
+        cdpHost: "127.0.0.1",
+        cdpPort: 9222,
+      }),
+    );
+    try {
+      await runTest(home);
+    } finally {
+      dummy.kill();
+      rmSync(home, { recursive: true, force: true });
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  it("formats simulated HTTP 503 cleanly in both text and --json modes", async (t) => {
+    if (!existsSync(entry)) {
+      t.skip("build the CLI to run this end-to-end check");
+      return;
+    }
+
+    await withMockDaemon(
+      (_body, res) => {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: "Chrome not connected (CDP at 127.0.0.1:9222)\nManaged Chrome exited; daemon is restarting it.",
+              hint: "Managed Chrome exited; daemon is restarting it.",
+              connectionState: "lost",
+              chromeState: "backoff",
+              launchCommand: "chrome --remote-debugging-port=9222",
+            },
+          }),
+        );
+      },
+      async (home) => {
+        const textRes = await spawnCliAsync(["snap", "--tab", "t1"], home);
+        assert.equal(textRes.status, 1);
+        assert.equal(textRes.stdout.trim(), "");
+        assert.match(textRes.stderr, /错误：Chrome not connected \(CDP at 127\.0\.0\.1:9222\)/);
+        assert.match(textRes.stderr, /Hint: Managed Chrome exited; daemon is restarting it\./);
+        assert.match(textRes.stderr, /Launch: chrome --remote-debugging-port=9222/);
+        assert.equal(textRes.stderr.includes("\\n"), false);
+        assert.equal(textRes.stderr.includes("Daemon HTTP"), false);
+
+        const jsonRes = await spawnCliAsync(["snap", "--tab", "t1", "--json"], home);
+        assert.equal(jsonRes.status, 1);
+        assert.equal(jsonRes.stderr.trim(), "");
+        const payload = JSON.parse(jsonRes.stdout.trim());
+        assert.equal(payload.error.hint, "Managed Chrome exited; daemon is restarting it.");
+        assert.equal(payload.error.launchCommand, "chrome --remote-debugging-port=9222");
+        assert.equal(payload.error.connectionState, "lost");
+        assert.equal(payload.error.chromeState, "backoff");
+        assert.equal("success" in payload, false);
+      },
+    );
+  });
+
+  it("exits 1 with unified { error: { message } } JSON and empty stderr for command errors under --json", async (t) => {
+    if (!existsSync(entry)) {
+      t.skip("build the CLI to run this end-to-end check");
+      return;
+    }
+
+    await withMockDaemon(
+      (body, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: `Simulated failure for ${String(body.method)}` } }));
+      },
+      async (home) => {
+        const cases: string[][] = [
+          ["snap", "--tab", "t1", "--json"],
+          ["open", "https://example.com", "--json"],
+          ["click", "1", "--tab", "t1", "--json"],
+          ["eval", "1+1", "--tab", "t1", "--json"],
+          ["close", "--tab", "t1", "--json"],
+          ["network", "requests", "--tab", "t1", "--json"],
+          ["console", "--tab", "t1", "--json"],
+          ["cookies", "--tab", "t1", "--json"],
+          ["errors", "--tab", "t1", "--json"],
+          ["source", "grep", "foo", "--tab", "t1", "--json"],
+          ["trace", "status", "--json"],
+          ["tab", "list", "--json"],
+          ["site", "list", "--json"],
+          ["site", "search", "reddit", "--json"],
+          ["site", "info", "reddit/thread", "--json"],
+          ["site", "run", "reddit/thread", "--json"],
+        ];
+
+        for (const argv of cases) {
+          const result = await spawnCliAsync(argv, home);
+          assert.equal(result.status, 1, `${argv.join(" ")} must exit with code 1`);
+          assert.equal(result.stderr.trim(), "", `${argv.join(" ")} must not write to stderr under --json`);
+          const payload = JSON.parse(result.stdout.trim());
+          assert.equal(typeof payload.error?.message, "string", `${argv.join(" ")} must output error.message`);
+          assert.equal("success" in payload, false, `${argv.join(" ")} must not include success: false`);
+        }
+      },
+    );
   });
 });

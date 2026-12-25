@@ -9,6 +9,7 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 
 export interface CookiesOptions {
   json?: boolean;
@@ -29,17 +30,13 @@ export async function cookiesCommand(
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  const data = unwrapCommandResponse(response, "Cookies command failed");
 
   if (options.json) {
     emitJsonResponse(response);
     return;
   }
 
-  if (response.error) {
-    throw new Error(response.error.message || "Cookies command failed");
-  }
-
-  const data = response.result;
   const cookies = (data as any)?.cookies || [];
 
   if (cookies.length === 0) {

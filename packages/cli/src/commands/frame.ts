@@ -4,6 +4,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 
@@ -23,20 +24,16 @@ export async function frameCommand(selector: string, options: FrameOptions = {})
   const request: Request = { method: "frame", selector, tabId: options.tabId };
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  const result = unwrapCommandResponse(response, "frame failed");
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      const frameInfo = response.result?.frameInfo;
-      if (frameInfo?.url) {
-        console.log(`已切换到 frame: ${selector} (${frameInfo.url})`);
-      } else {
-        console.log(`已切换到 frame: ${selector}`);
-      }
+    const frameInfo = result.frameInfo;
+    if (frameInfo?.url) {
+      console.log(`已切换到 frame: ${selector} (${frameInfo.url})`);
     } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
+      console.log(`已切换到 frame: ${selector}`);
     }
   }
 }
@@ -48,15 +45,11 @@ export async function frameMainCommand(options: FrameOptions = {}): Promise<void
   const request: Request = { method: "frame_main", tabId: options.tabId };
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  unwrapCommandResponse(response, "frame main failed");
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      console.log("已返回主 frame");
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
-    }
+    console.log("已返回主 frame");
   }
 }

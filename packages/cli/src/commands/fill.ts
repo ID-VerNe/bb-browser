@@ -5,6 +5,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 
@@ -40,15 +41,11 @@ export async function fillCommand(
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  unwrapCommandResponse(response, "fill failed");
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      console.log(`已填充内容: "${text}"`);
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
-    }
+    console.log(`已填充内容: "${text}"`);
   }
 }

@@ -5,6 +5,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 
@@ -27,20 +28,16 @@ export async function closeCommand(options: CloseOptions = {}): Promise<void> {
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  const result = unwrapCommandResponse(response, "close failed");
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      const title = response.result?.title ?? "";
-      if (title) {
-        console.log(`已关闭: "${title}"`);
-      } else {
-        console.log("已关闭标签页");
-      }
+    const title = result.title ?? "";
+    if (title) {
+      console.log(`已关闭: "${title}"`);
     } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
+      console.log("已关闭标签页");
     }
   }
 }

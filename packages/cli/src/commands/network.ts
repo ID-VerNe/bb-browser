@@ -4,6 +4,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { CliCommandError, unwrapCommandResponse } from "../cli-errors.js";
 
 /** Text mode previews only the head of a body; the rest needs `--json`. */
 export const BODY_PREVIEW_CHARS = 200;
@@ -70,27 +71,12 @@ export async function networkCommand(
   const response = await send(request);
 
   // Failures first — `--json` must not turn a failed command into exit code 0.
-  if (response.error) {
-    if (options.json) {
-      console.log(JSON.stringify(response));
-      process.exitCode = 1;
-      return;
-    }
-    throw new Error(response.error.message || "Network command failed");
-  }
+  const data = unwrapCommandResponse(response, "Network command failed");
 
-  const data = response.result;
-
-  if (subCommand === "route" && Number(data?.routeCount ?? 0) < 1) {
-    const message =
-      `规则未生效：daemon 返回规则数 0（pattern: ${urlOrFilter}）。`;
-    if (options.json) {
-      console.error(message);
-      console.log(JSON.stringify(response));
-      process.exitCode = 1;
-      return;
-    }
-    throw new Error(`${message}请确认 tab 仍然存活，或查看 daemon 日志。`);
+  if (subCommand === "route" && Number(data.routeCount ?? 0) < 1) {
+    throw new CliCommandError(
+      `规则未生效：daemon 返回规则数 0（pattern: ${urlOrFilter}）。请确认 tab 仍然存活，或查看 daemon 日志。`,
+    );
   }
 
   if (options.json) {

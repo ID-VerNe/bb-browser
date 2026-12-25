@@ -5,6 +5,7 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 
 export interface ConsoleOptions {
   json?: boolean;
@@ -32,14 +33,11 @@ export async function consoleCommand(options: ConsoleOptions = {}): Promise<void
   };
   const send = options.send ?? sendCommand;
   const response = await send(request);
+  const result = unwrapCommandResponse(response, "Console command failed");
 
   if (options.json) {
     emitJsonResponse(response);
     return;
-  }
-
-  if (response.error) {
-    throw new Error(response.error.message || "Console command failed");
   }
 
   if (options.clear) {
@@ -47,7 +45,7 @@ export async function consoleCommand(options: ConsoleOptions = {}): Promise<void
     return;
   }
 
-  const messages = response.result?.consoleMessages || [];
+  const messages = result.consoleMessages || [];
   
   if (messages.length === 0) {
     console.log("没有控制台消息");

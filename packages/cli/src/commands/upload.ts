@@ -7,6 +7,7 @@ import path from "node:path";
 import { existsSync, statSync } from "node:fs";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface UploadOptions {
@@ -81,29 +82,24 @@ export async function uploadCommand(
   }
 
   const response: Response = await sendCommand(request);
+  const result = unwrapCommandResponse(response, "upload failed");
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
-    if (!response.result && response.error) process.exitCode = 1;
   } else {
-    if (response.result) {
-      const fileList = absoluteFiles.map((f) => path.basename(f)).join(", ");
-      const matches = response.result.selectorMatches;
-      const selectedIndex = response.result.selectorIndex ?? 0;
-      if (matches !== undefined && matches > 1 && options.nth === undefined) {
-        console.error(
-          `警告: 选择器 "${request.selector}" 匹配到 ${matches} 个元素，默认使用第 0 个（索引从 0 开始）；` +
-            "可用 --nth <index> 选择其他匹配。",
-        );
-      }
-      let targetDesc = request.ref ? `@${request.ref}` : request.selector;
-      if (matches !== undefined && (matches > 1 || options.nth !== undefined)) {
-        targetDesc = `${targetDesc}#${selectedIndex}`;
-      }
-      console.log(`已上传文件至 [${targetDesc}]: ${fileList}`);
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
+    const fileList = absoluteFiles.map((f) => path.basename(f)).join(", ");
+    const matches = result.selectorMatches;
+    const selectedIndex = result.selectorIndex ?? 0;
+    if (matches !== undefined && matches > 1 && options.nth === undefined) {
+      console.error(
+        `警告: 选择器 "${request.selector}" 匹配到 ${matches} 个元素，默认使用第 0 个（索引从 0 开始）；` +
+          "可用 --nth <index> 选择其他匹配。",
+      );
     }
+    let targetDesc = request.ref ? `@${request.ref}` : request.selector;
+    if (matches !== undefined && (matches > 1 || options.nth !== undefined)) {
+      targetDesc = `${targetDesc}#${selectedIndex}`;
+    }
+    console.log(`已上传文件至 [${targetDesc}]: ${fileList}`);
   }
 }

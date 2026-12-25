@@ -10,6 +10,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
@@ -50,17 +51,13 @@ export async function getCommand(
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  const result = unwrapCommandResponse(response, "get failed");
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      const value = response.result?.value ?? "";
-      console.log(value);
-      printResultWarning(response);
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
-    }
+    const value = result.value ?? "";
+    console.log(value);
+    printResultWarning(response);
   }
 }
