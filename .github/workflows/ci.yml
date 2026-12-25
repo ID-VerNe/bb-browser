@@ -9,8 +9,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check:
+  static:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -19,6 +23,35 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
+      - uses: actions/cache@v4
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-
+            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            turbo-${{ runner.os }}-
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+
+  build-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - uses: actions/cache@v4
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-
+            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            turbo-${{ runner.os }}-
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       # `npm pack --dry-run` in the publish workflow only lists files, and the
@@ -27,12 +60,74 @@ jobs:
       # printing its help text (#56); this step runs the artifacts instead.
       - name: Smoke-test the packed artifact
         run: bash scripts/smoke-packed-artifact.sh
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - name: Run tests
-        run: pnpm test
+
+  test-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - uses: actions/cache@v4
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-
+            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            turbo-${{ runner.os }}-
+      - run: pnpm install --frozen-lockfile
+      - name: Run unit tests
+        run: pnpm test:unit
+
+  test-browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - uses: actions/cache@v4
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-
+            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            turbo-${{ runner.os }}-
+      - run: pnpm install --frozen-lockfile
+      - name: Run browser tests
+        run: pnpm test:browser
         env:
           # Cold-start budgets for the real-browser suites (#96); the helper's
           # floor is 20 s and CI can raise it without a code change.
           BB_FIXTURE_READY_TIMEOUT_MS: "60000"
           BB_PAGE_READY_TIMEOUT_MS: "60000"
+
+  check:
+    runs-on: ubuntu-latest
+    needs: [static, build-smoke, test-unit, test-browser]
+    if: always()
+    steps:
+      - name: Verify all CI jobs succeeded
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
+          BUILD_SMOKE_RESULT: ${{ needs.build-smoke.result }}
+          TEST_UNIT_RESULT: ${{ needs.test-unit.result }}
+          TEST_BROWSER_RESULT: ${{ needs.test-browser.result }}
+        run: |
+          set -euo pipefail
+          echo "static: $STATIC_RESULT"
+          echo "build-smoke: $BUILD_SMOKE_RESULT"
+          echo "test-unit: $TEST_UNIT_RESULT"
+          echo "test-browser: $TEST_BROWSER_RESULT"
+          for result in "$STATIC_RESULT" "$BUILD_SMOKE_RESULT" "$TEST_UNIT_RESULT" "$TEST_BROWSER_RESULT"; do
+            if [ "$result" != "success" ]; then
+              echo "::error::One or more CI jobs did not succeed."
+              exit 1
+            fi
+          done

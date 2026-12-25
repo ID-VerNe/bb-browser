@@ -20,6 +20,8 @@
     "build:release": "tsup",
     "dev": "turbo run dev",
     "test": "turbo run test",
+    "test:unit": "turbo run test:unit",
+    "test:browser": "turbo run test:browser",
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "clean": "turbo run clean && rm -rf node_modules dist",
