@@ -15,6 +15,7 @@ export type ActionType =
   | "select"
   | "get"
   | "screenshot"
+  | "pdf"
   | "close"
   | "press"
   | "scroll"
@@ -41,6 +42,9 @@ export type ActionType =
   | "source"
   | "upload"
   | "download";
+
+/** 支持的截图格式 */
+export type ScreenshotFormat = "png" | "jpeg" | "webp";
 
 /** 请求类型 */
 export interface Request {
@@ -131,10 +135,38 @@ export interface Request {
   siteArgs?: Record<string, string>;
   /** 搜索查询字符串（site_search 命令使用） */
   query?: string;
-  /** 是否包含 base64 数据（screenshot 命令使用） */
+  /** 是否包含 base64 数据（screenshot / pdf 命令使用） */
   includeBase64?: boolean;
   /** 是否截取整页（screenshot 命令使用） */
   fullPage?: boolean;
+  /** 截图输出格式（screenshot 命令使用，默认 png） */
+  format?: ScreenshotFormat;
+  /** 有损格式压缩质量 0-100（screenshot 命令，仅 jpeg / webp 使用） */
+  quality?: number;
+  /** PDF 横向排版（pdf 命令使用，默认 false） */
+  landscape?: boolean;
+  /** PDF 显示页眉页脚（pdf 命令使用，默认 false） */
+  displayHeaderFooter?: boolean;
+  /** PDF 打印背景图形（pdf 命令使用，默认 false） */
+  printBackground?: boolean;
+  /** PDF 渲染缩放比例（pdf 命令使用，默认 1） */
+  scale?: number;
+  /** PDF 纸张宽度（英寸，pdf 命令使用，默认 8.5） */
+  paperWidth?: number;
+  /** PDF 纸张高度（英寸，pdf 命令使用，默认 11） */
+  paperHeight?: number;
+  /** PDF 上边距（英寸，pdf 命令使用，默认 0.4） */
+  marginTop?: number;
+  /** PDF 下边距（英寸，pdf 命令使用，默认 0.4） */
+  marginBottom?: number;
+  /** PDF 左边距（英寸，pdf 命令使用，默认 0.4） */
+  marginLeft?: number;
+  /** PDF 右边距（英寸，pdf 命令使用，默认 0.4） */
+  marginRight?: number;
+  /** PDF 打印页码范围（pdf 命令使用，例如 "1-5, 8"） */
+  pageRanges?: string;
+  /** PDF 优先采用 CSS @page 尺寸（pdf 命令使用，默认 false） */
+  preferCSSPageSize?: boolean;
   /** 排除静态资源（trace events / network requests 使用） */
   excludeStatic?: boolean;
   /** 本地文件物理绝对路径列表（upload 操作时使用，支持数组、逗号分隔字符串或单个路径） */
@@ -354,8 +386,12 @@ export interface ResponseData {
   screenshotPath?: string;
   /** 截图在 pinix 数据区的 URI（screenshot 操作返回，`pinix://…`） */
   path?: string;
-  /** 截图 data URL（screenshot 操作返回） */
+  /** 截图 / PDF data URL（screenshot / pdf 操作返回） */
   dataUrl?: string;
+  /** 原始 base64 数据（pdf 操作在 includeBase64 为 true 时返回） */
+  data?: string;
+  /** 截图格式（screenshot 操作返回） */
+  format?: ScreenshotFormat;
   /** 是否为整页截图（screenshot 操作返回；供 --full 检测旧 daemon） */
   fullPage?: boolean;
   /** eval 执行结果 */

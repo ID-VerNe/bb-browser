@@ -22,6 +22,7 @@ import {
   type ResponseData,
   type RefInfo,
   type RootChainStep,
+  type ScreenshotFormat,
   type SnapshotData,
   type TraceEntry,
   type TraceStatus,
@@ -612,9 +613,17 @@ const SCREENSHOT_HIDDEN_RETRY_DELAY_MS = 250;
  */
 const MAX_SCREENSHOT_DIMENSION = 16384;
 
+const VALID_SCREENSHOT_FORMATS = new Set<ScreenshotFormat>(["png", "jpeg", "webp"]);
+
 interface ScreenshotClipSize {
   width: number;
   height: number;
+}
+
+interface ScreenshotClip extends ScreenshotClipSize {
+  x: number;
+  y: number;
+  scale: number;
 }
 
 /** Error for a full-page clip whose width or height exceeds Chrome's ceiling. */
@@ -625,6 +634,14 @@ function screenshotTooLargeError(clip: ScreenshotClipSize): string {
     `size or zoom out so the page fits within ${MAX_SCREENSHOT_DIMENSION}px, or capture the ` +
     `page in parts (viewport screenshots without --full); screenshot --full cannot capture ` +
     `this page as a single image.`
+  );
+}
+
+/** Error for an element clip whose width or height exceeds Chrome's ceiling. */
+function elementScreenshotTooLargeError(clip: ScreenshotClipSize): string {
+  return (
+    `Element screenshot is ${clip.width}x${clip.height}px, which exceeds Chrome's maximum ` +
+    `screenshot dimension of ${MAX_SCREENSHOT_DIMENSION}px per side.`
   );
 }
 
@@ -996,6 +1013,123 @@ async function frameViewportOffset(
   const value = evaluated.result?.value;
   if (!value || typeof value.x !== "number" || typeof value.y !== "number") return null;
   return { x: value.x, y: value.y };
+}
+
+async function getElementScreenshotClip(
+  cdp: CdpConnection,
+  targetId: string,
+  backendNodeId: number,
+  steps: RootChainStep[] = [],
+): Promise<ScreenshotClip> {
+  const resolved = await cdp.sessionCommand<{ object?: { objectId?: string } }>(
+    targetId,
+    "DOM.resolveNode",
+    { backendNodeId },
+  );
+  const objectId = resolved.object?.objectId;
+  if (!objectId) {
+    throw new Error("Element could not be resolved (stale ref). Run snapshot again.");
+  }
+
+  const call = await cdp.sessionCommand<{
+    result?: {
+      value?: {
+        x?: number;
+        y?: number;
+        width?: number;
+        height?: number;
+        scrollX?: number;
+        scrollY?: number;
+        topFrame?: boolean;
+      };
+    };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  }>(targetId, "Runtime.callFunctionOn", {
+    objectId,
+    functionDeclaration: `function() {
+      if (!(this instanceof Element)) {
+        throw new Error('Ref does not resolve to an element');
+      }
+      if (!this.isConnected) {
+        throw new Error('Element is detached from the DOM');
+      }
+      const view = this.ownerDocument && this.ownerDocument.defaultView;
+      const style = view ? view.getComputedStyle(this) : null;
+      if (style && (style.display === 'none' || style.visibility === 'hidden')) {
+        throw new Error('Element is hidden');
+      }
+      this.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+      const rect = this.getBoundingClientRect();
+      if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+        throw new Error('Element has zero size or is not visible');
+      }
+      const topFrame = window === window.top;
+      let scrollX = 0;
+      let scrollY = 0;
+      try {
+        const topWin = topFrame ? window : window.top;
+        scrollX = (topWin && topWin.scrollX) || 0;
+        scrollY = (topWin && topWin.scrollY) || 0;
+      } catch {}
+      return {
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+        scrollX,
+        scrollY,
+        topFrame,
+      };
+    }`,
+    returnByValue: true,
+  });
+
+  if (call.exceptionDetails) {
+    const desc = call.exceptionDetails.exception?.description?.split("\n")[0];
+    throw new Error(desc || call.exceptionDetails.text || "Failed to resolve element bounds");
+  }
+
+  const bounds = call.result?.value;
+  if (
+    !bounds ||
+    typeof bounds.x !== "number" ||
+    typeof bounds.y !== "number" ||
+    typeof bounds.width !== "number" ||
+    typeof bounds.height !== "number" ||
+    !Number.isFinite(bounds.x) ||
+    !Number.isFinite(bounds.y) ||
+    !Number.isFinite(bounds.width) ||
+    !Number.isFinite(bounds.height) ||
+    bounds.width <= 0 ||
+    bounds.height <= 0
+  ) {
+    throw new Error("Element has zero size or is not visible");
+  }
+
+  const scrollX = typeof bounds.scrollX === "number" && Number.isFinite(bounds.scrollX) ? bounds.scrollX : 0;
+  const scrollY = typeof bounds.scrollY === "number" && Number.isFinite(bounds.scrollY) ? bounds.scrollY : 0;
+  let x = bounds.x + scrollX;
+  let y = bounds.y + scrollY;
+  const topFrame = bounds.topFrame === true;
+  if (!topFrame && steps.some((step) => step.kind === "frame")) {
+    const offset = await frameViewportOffset(cdp, targetId, steps);
+    if (!offset) {
+      throw new Error(
+        "Element is inside a frame that cannot be reached from the top document " +
+          "(cross-origin or detached). Run snapshot again, or drive that frame directly.",
+      );
+    }
+    x += offset.x;
+    y += offset.y;
+  }
+
+  return {
+    x,
+    y,
+    width: bounds.width,
+    height: bounds.height,
+    scale: 1,
+  };
 }
 
 async function getInteractablePoint(
@@ -1955,11 +2089,59 @@ export async function dispatchRequest(
     }
 
     case "screenshot": {
+      const hasRef = request.ref !== undefined;
+      if (request.fullPage && hasRef) {
+        return fail("Cannot combine fullPage with ref; choose either a full-page screenshot or an element screenshot.");
+      }
+
+      const rawFormat = request.format ?? "png";
+      if (typeof rawFormat !== "string" || !VALID_SCREENSHOT_FORMATS.has(rawFormat as ScreenshotFormat)) {
+        return fail(`Invalid format: expected one of png, jpeg, webp, got ${describeInvalidValue(request.format)}`);
+      }
+      const format = rawFormat as ScreenshotFormat;
+
+      if (request.quality !== undefined) {
+        if (format === "png") {
+          return fail("quality is only supported for jpeg and webp formats, not png");
+        }
+        if (typeof request.quality !== "number" || !Number.isFinite(request.quality) || request.quality < 0 || request.quality > 100) {
+          return fail(`Invalid quality: expected a number between 0 and 100, got ${describeInvalidValue(request.quality)}`);
+        }
+      }
+
+      const captureParams: Record<string, unknown> = { format, fromSurface: true };
+      if (request.quality !== undefined) {
+        captureParams.quality = Math.round(request.quality);
+      }
+
+      let clipSize: ScreenshotClipSize | undefined;
+      if (hasRef) {
+        const refStr = typeof request.ref === "string" ? request.ref.trim().replace(/^@/, "") : "";
+        if (!refStr) {
+          return fail(`Invalid ref: expected a non-empty string, got ${describeInvalidValue(request.ref)}`);
+        }
+        let clip: ScreenshotClip;
+        try {
+          const backendNodeId = await parseRef(cdp, target.id, tab, refStr);
+          const steps = tab.refs[refStr]?.rootChain ?? [];
+          clip = await getElementScreenshotClip(cdp, target.id, backendNodeId, steps);
+        } catch (error) {
+          return fail(error);
+        }
+        const width = Math.ceil(clip.width);
+        const height = Math.ceil(clip.height);
+        if (width > MAX_SCREENSHOT_DIMENSION || height > MAX_SCREENSHOT_DIMENSION) {
+          return fail(elementScreenshotTooLargeError({ width, height }));
+        }
+        captureParams.captureBeyondViewport = true;
+        captureParams.clip = clip;
+        clipSize = { width, height };
+      }
+
       const visibilityState = await cdp
         .evaluate<string>(target.id, CLEANUP_HIGHLIGHTS_SCRIPT, true)
         .catch(() => undefined);
-      const captureParams: Record<string, unknown> = { format: "png", fromSurface: true };
-      let clipSize: ScreenshotClipSize | undefined;
+
       if (request.fullPage) {
         const metrics = await cdp.sessionCommand<{
           cssContentSize?: { width: number; height: number };
@@ -2000,15 +2182,76 @@ export async function dispatchRequest(
       }
       const dataDir = path.join(process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"), "data", "browser", "screenshots");
       mkdirSync(dataDir, { recursive: true });
-      const filename = `${Date.now()}.png`;
+      const filename = `${Date.now()}.${format}`;
       writeFileSync(path.join(dataDir, filename), Buffer.from(result.data, "base64"));
       const data: Record<string, unknown> = {
         path: `pinix://browser/screenshots/${filename}`,
         fullPage: Boolean(request.fullPage),
+        format,
         tab: shortId,
       };
       if (request.includeBase64) {
-        data.dataUrl = `data:image/png;base64,${result.data}`;
+        data.dataUrl = `data:image/${format};base64,${result.data}`;
+      }
+      return ok(data);
+    }
+
+    case "pdf": {
+      const pdfParams: Record<string, unknown> = {};
+      if (request.landscape !== undefined) pdfParams.landscape = Boolean(request.landscape);
+      if (request.displayHeaderFooter !== undefined) pdfParams.displayHeaderFooter = Boolean(request.displayHeaderFooter);
+      if (request.printBackground !== undefined) pdfParams.printBackground = Boolean(request.printBackground);
+      if (request.preferCSSPageSize !== undefined) pdfParams.preferCSSPageSize = Boolean(request.preferCSSPageSize);
+      if (request.pageRanges !== undefined) pdfParams.pageRanges = String(request.pageRanges);
+
+      for (const [key, value] of [
+        ["scale", request.scale],
+        ["paperWidth", request.paperWidth],
+        ["paperHeight", request.paperHeight],
+      ] as const) {
+        if (value !== undefined) {
+          if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+            return fail(`Invalid ${key}: expected a positive number, got ${describeInvalidValue(value)}`);
+          }
+          pdfParams[key] = value;
+        }
+      }
+      for (const [key, value] of [
+        ["marginTop", request.marginTop],
+        ["marginBottom", request.marginBottom],
+        ["marginLeft", request.marginLeft],
+        ["marginRight", request.marginRight],
+      ] as const) {
+        if (value !== undefined) {
+          if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+            return fail(`Invalid ${key}: expected a non-negative number, got ${describeInvalidValue(value)}`);
+          }
+          pdfParams[key] = value;
+        }
+      }
+
+      let result: { data: string };
+      try {
+        result = await cdp.sessionCommand<{ data: string }>(
+          target.id,
+          "Page.printToPDF",
+          pdfParams,
+        );
+      } catch (error) {
+        return fail(error);
+      }
+
+      const dataDir = path.join(process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"), "data", "browser", "pdfs");
+      mkdirSync(dataDir, { recursive: true });
+      const filename = `${Date.now()}.pdf`;
+      writeFileSync(path.join(dataDir, filename), Buffer.from(result.data, "base64"));
+      const data: Record<string, unknown> = {
+        path: `pinix://browser/pdfs/${filename}`,
+        tab: shortId,
+      };
+      if (request.includeBase64) {
+        data.dataUrl = `data:application/pdf;base64,${result.data}`;
+        data.data = result.data;
       }
       return ok(data);
     }

@@ -118,6 +118,23 @@ class FakeCdp {
     params: Record<string, unknown>,
     callIndex: number,
   ) => Promise<{ data: string }>;
+  /** Raw base64 returned by Page.printToPDF. */
+  pdfData = "JVBERi0xLjQ=";
+  /** Every Page.printToPDF request, in call order. */
+  readonly pdfCalls: Array<Record<string, unknown>> = [];
+  /** Optional Page.printToPDF override. */
+  pdfHandler?: (params: Record<string, unknown>) => Promise<{ data: string }>;
+  /** Bounds returned by Runtime.callFunctionOn for element screenshot clip. */
+  elementBounds: { x: number; y: number; width: number; height: number; scrollX?: number; scrollY?: number } | null = {
+    x: 10,
+    y: 20,
+    width: 120,
+    height: 60,
+  };
+  /** Optional exception message returned by Runtime.callFunctionOn for element screenshot clip. */
+  elementBoundsError: string | null = null;
+  /** Simulate DOM.resolveNode returning no objectId (stale ref). */
+  failResolveNode = false;
   /** Result returned by Page.getLayoutMetrics. */
   layoutMetrics: Record<string, unknown> = {};
   private pressCount = 0;
@@ -263,6 +280,7 @@ class FakeCdp {
       }
     }
     if (method === "DOM.resolveNode") {
+      if (this.failResolveNode) return { object: {} } as T;
       return { object: { objectId: "object-1" } } as T;
     }
     if (method === "Page.captureScreenshot") {
@@ -272,6 +290,13 @@ class FakeCdp {
         return (await this.screenshotHandler(params, callIndex)) as T;
       }
       return { data: this.screenshotData } as T;
+    }
+    if (method === "Page.printToPDF") {
+      this.pdfCalls.push(params);
+      if (this.pdfHandler) {
+        return (await this.pdfHandler(params)) as T;
+      }
+      return { data: this.pdfData } as T;
     }
     if (method === "Page.getLayoutMetrics") {
       return this.layoutMetrics as T;
@@ -320,6 +345,23 @@ class FakeCdp {
               state: this.checkModel.kind === "none" ? null : this.checkModel.state,
               connected: this.checkModel.connected,
             },
+          },
+        } as T;
+      }
+      if (fn.includes("Element is hidden")) {
+        if (this.elementBoundsError) {
+          return {
+            exceptionDetails: {
+              text: "Uncaught",
+              exception: { description: `Error: ${this.elementBoundsError}` },
+            },
+          } as T;
+        }
+        return {
+          result: {
+            value: this.elementBounds
+              ? { ...this.elementBounds, topFrame: this.topFrame }
+              : null,
           },
         } as T;
       }
@@ -1826,6 +1868,192 @@ describe("dispatchRequest screenshot", () => {
         /capture failed/,
       );
       assert.equal(cdp.screenshotCalls.length, 1);
+    });
+  });
+
+  it("captures an element clip by ref with format, quality, and document scroll offset", async () => {
+    const cdp = fakeConnection();
+    cdp.elementBounds = { x: 25, y: 40, width: 200, height: 80, scrollX: 5, scrollY: 700 };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        ref: "@1",
+        format: "jpeg",
+        quality: 85,
+        includeBase64: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(response.result?.format, "jpeg");
+      assert.equal(response.result?.dataUrl, "data:image/jpeg;base64,Zm9v");
+      assert.match(response.result?.path ?? "", /^pinix:\/\/browser\/screenshots\/\d+\.jpeg$/);
+      assert.equal(cdp.screenshotCalls.length, 1);
+      assert.deepEqual(cdp.screenshotCalls[0], {
+        format: "jpeg",
+        quality: 85,
+        fromSurface: true,
+        captureBeyondViewport: true,
+        clip: { x: 30, y: 740, width: 200, height: 80, scale: 1 },
+      });
+    });
+  });
+
+  it("adds frameViewportOffset when capturing an element inside an iframe", async () => {
+    const cdp = fakeConnection();
+    cdp.topFrame = false;
+    cdp.elementBounds = { x: 15, y: 25, width: 100, height: 50 };
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.refs["9"] = {
+      backendDOMNodeId: 99,
+      role: "button",
+      rootChain: [
+        { kind: "frame", path: "html[1]/body[1]/iframe[1]" },
+        { path: "html[1]/body[1]/button[1]" },
+      ],
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        ref: "9",
+        format: "webp",
+        quality: 70,
+        includeBase64: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(response.result?.format, "webp");
+      assert.equal(response.result?.dataUrl, "data:image/webp;base64,Zm9v");
+      assert.deepEqual(cdp.screenshotCalls[0], {
+        format: "webp",
+        quality: 70,
+        fromSurface: true,
+        captureBeyondViewport: true,
+        // frameViewportOffset in FakeCdp returns { x: 10, y: 20 }
+        clip: { x: 25, y: 45, width: 100, height: 50, scale: 1 },
+      });
+    });
+  });
+
+  it("rejects invalid screenshot options and stale/hidden/zero-size/oversized element refs", async () => {
+    const cdp = fakeConnection();
+
+    await withPinixHome(async () => {
+      const combined = await dispatchRequest(cdp, {
+        method: "screenshot",
+        fullPage: true,
+        ref: "1",
+      } satisfies Request);
+      assert.match(combined.error?.message ?? "", /Cannot combine fullPage with ref/);
+
+      const badFormat = await dispatchRequest(cdp, {
+        method: "screenshot",
+        format: "bmp" as unknown as "png",
+      } satisfies Request);
+      assert.match(badFormat.error?.message ?? "", /Invalid format/);
+
+      const pngQuality = await dispatchRequest(cdp, {
+        method: "screenshot",
+        format: "png",
+        quality: 80,
+      } satisfies Request);
+      assert.match(pngQuality.error?.message ?? "", /quality is only supported for jpeg and webp/);
+
+      const badQuality = await dispatchRequest(cdp, {
+        method: "screenshot",
+        format: "jpeg",
+        quality: 120,
+      } satisfies Request);
+      assert.match(badQuality.error?.message ?? "", /Invalid quality/);
+
+      const unknownRef = await dispatchRequest(cdp, {
+        method: "screenshot",
+        ref: "999",
+      } satisfies Request);
+      assert.match(unknownRef.error?.message ?? "", /Unknown ref/);
+
+      cdp.failResolveNode = true;
+      const staleRef = await dispatchRequest(cdp, {
+        method: "screenshot",
+        ref: "1",
+      } satisfies Request);
+      assert.match(staleRef.error?.message ?? "", /stale ref/i);
+      cdp.failResolveNode = false;
+
+      cdp.elementBoundsError = "Element is hidden";
+      const hiddenRef = await dispatchRequest(cdp, {
+        method: "screenshot",
+        ref: "1",
+      } satisfies Request);
+      assert.match(hiddenRef.error?.message ?? "", /Element is hidden/);
+      cdp.elementBoundsError = null;
+
+      cdp.elementBounds = { x: 0, y: 0, width: 0, height: 50 };
+      const zeroSized = await dispatchRequest(cdp, {
+        method: "screenshot",
+        ref: "1",
+      } satisfies Request);
+      assert.match(zeroSized.error?.message ?? "", /zero size/i);
+
+      cdp.elementBounds = { x: 0, y: 0, width: 20000, height: 100 };
+      const oversized = await dispatchRequest(cdp, {
+        method: "screenshot",
+        ref: "1",
+      } satisfies Request);
+      assert.match(oversized.error?.message ?? "", /16384/);
+
+      assert.equal(cdp.screenshotCalls.length, 0);
+    });
+  });
+
+  it("exports page as PDF under pinix://browser/pdfs/ and forwards print options", async () => {
+    const cdp = fakeConnection();
+
+    await withPinixHome(async (home) => {
+      const response = await dispatchRequest(cdp, {
+        method: "pdf",
+        landscape: true,
+        printBackground: true,
+        scale: 0.9,
+        paperWidth: 8.5,
+        paperHeight: 11,
+        marginTop: 0.5,
+        pageRanges: "1-2",
+        includeBase64: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.match(response.result?.path ?? "", /^pinix:\/\/browser\/pdfs\/\d+\.pdf$/);
+      assert.equal(response.result?.dataUrl, "data:application/pdf;base64,JVBERi0xLjQ=");
+      assert.equal(response.result?.data, "JVBERi0xLjQ=");
+      assert.ok(existsSync(path.join(home, "data", "browser", "pdfs")));
+      assert.equal(cdp.pdfCalls.length, 1);
+      assert.deepEqual(cdp.pdfCalls[0], {
+        landscape: true,
+        printBackground: true,
+        scale: 0.9,
+        paperWidth: 8.5,
+        paperHeight: 11,
+        marginTop: 0.5,
+        pageRanges: "1-2",
+      });
+    });
+  });
+
+  it("omits base64 data from pdf response when includeBase64 is not set", async () => {
+    const cdp = fakeConnection();
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "pdf",
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.match(response.result?.path ?? "", /^pinix:\/\/browser\/pdfs\/\d+\.pdf$/);
+      assert.equal(response.result?.dataUrl, undefined);
+      assert.equal(response.result?.data, undefined);
+      assert.deepEqual(cdp.pdfCalls[0], {});
     });
   });
 

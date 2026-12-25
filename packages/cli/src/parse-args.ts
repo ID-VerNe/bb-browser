@@ -49,6 +49,12 @@ export interface ParsedArgs {
     timeoutRaw?: string;
     /** Capture the full scrollable page (screenshot). */
     full?: boolean;
+    /** Element ref from snapshot (screenshot --ref). */
+    ref?: string;
+    /** Screenshot image format: png, jpeg, or webp. */
+    format?: string;
+    /** Screenshot lossy compression quality: 0-100 (jpeg/webp). */
+    quality?: number;
     /** Wait for network idle before taking a screenshot. */
     waitNetworkIdle?: boolean;
     /** 0-based index among selector matches (upload, #182). */
@@ -95,6 +101,15 @@ function parseNonNegativeIndex(raw: string): number {
   return value;
 }
 
+/** Strict numeric parser for --quality (0-100 validated by the command). */
+function parseQuality(raw: string): number {
+  const value = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(value)) {
+    throw new Error(`--quality must be a number between 0 and 100, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
 /** 带值 flag 表：token → 字段映射（保留既有映射）。 */
 const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--jq": { field: "jq", alsoJson: true },
@@ -110,6 +125,9 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--domain": { field: "domain" },
   "--wait-for": { field: "waitFor" },
   "--timeout": { field: "timeoutRaw" },
+  "--ref": { field: "ref" },
+  "--format": { field: "format" },
+  "--quality": { field: "quality", parse: parseQuality },
   "--nth": { field: "nth", parse: parseNonNegativeIndex },
   "--args": { field: "args" },
   "--since": { field: "since" },

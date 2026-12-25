@@ -13,6 +13,7 @@ import { typeCommand } from "./commands/type.js";
 import { closeCommand } from "./commands/close.js";
 import { getCommand, type GetAttribute } from "./commands/get.js";
 import { screenshotCommand } from "./commands/screenshot.js";
+import { pdfCommand } from "./commands/pdf.js";
 import { pressCommand } from "./commands/press.js";
 import { scrollCommand } from "./commands/scroll.js";
 import { backCommand, forwardCommand, reloadCommand } from "./commands/nav.js";
@@ -65,7 +66,7 @@ const VERSION = BUILD_VERSION;
 
 // Commands that require --tab
 const TAB_REQUIRED_COMMANDS = new Set([
-  "snap", "screenshot", "get", "download",
+  "snap", "screenshot", "pdf", "get", "download",
   "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
   "press", "scroll", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
@@ -111,7 +112,8 @@ bb-browser - AI Agent 浏览器自动化工具
 
 页面信息：
   get text|url|title|value|html [ref]  获取页面内容 (--tab required)
-  screenshot [path] [--full]   截图 (--tab required；支持 --wait-for/--wait-network-idle)
+  screenshot [path] [options]  截图 (--tab required；支持 --full/--ref/--format/--quality/--wait-for/--wait-network-idle)
+  pdf [path] [options]         导出页面为 PDF (--tab required；支持 --wait-for/--wait-network-idle)
   download <url|ref> <path>    下载页面图片到本地 (--tab required)
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
 
@@ -171,10 +173,13 @@ Frame / 对话框：
   --exclude-static     排除静态资源（trace events/network requests）
   --limit <n>          限制返回条数
   --request-id <id>    请求 ID（trace body）
-  --wait-for <js>      press/screenshot/snap/open/click 轮询布尔表达式（异步内容就绪等）
+  --wait-for <js>      press/screenshot/pdf/snap/open/click 轮询布尔表达式（异步内容就绪等）
   --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
   --full               screenshot 截取整页
-  --wait-network-idle  screenshot/snap/open/click 等待网络空闲（连续 500ms 无在途请求）
+  --ref <ref>          screenshot 按快照 ref 截取单个元素（不可与 --full 同时使用）
+  --format <fmt>       screenshot 图片格式：png（默认）、jpeg、webp
+  --quality <0-100>    screenshot 压缩质量（仅 jpeg / webp）
+  --wait-network-idle  screenshot/pdf/snap/open/click 等待网络空闲（连续 500ms 无在途请求）
   --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
   --version, -v        显示版本号
   --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
@@ -565,6 +570,24 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           tabId: globalTabId,
           full: parsed.flags.full,
+          ref: parsed.flags.ref,
+          format: parsed.flags.format,
+          quality: parsed.flags.quality,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
+        });
+        break;
+      }
+
+      case "pdf": {
+        const outputPath = parsed.args[0];
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await pdfCommand(outputPath, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
           timeoutMs,

@@ -6,7 +6,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
@@ -407,5 +407,115 @@ describe("screenshot command", () => {
     await run;
     assert.equal(done, true);
     assert.ok(polls > 1);
+  });
+
+  it("forwards --ref (stripping @), --format, and --quality and strips any image/* data URL prefix", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      return {
+        result: {
+          dataUrl: "data:image/jpeg;base64,aGVsbG8=",
+          path: "pinix://browser/screenshots/test.jpeg",
+          fullPage: false,
+        },
+      };
+    };
+
+    await withTempOutput(async (outputPath) => {
+      const jpgPath = outputPath.replace(/\.png$/, ".jpeg");
+      await screenshotCommand(jpgPath, {
+        tabId: "ab12",
+        json: true,
+        ref: "@3",
+        format: "jpeg",
+        quality: 80,
+        ensure: noEnsure,
+        send,
+      });
+      assert.equal(readFileSync(jpgPath, "utf8"), "hello");
+    });
+
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].ref, "3");
+    assert.equal(requests[0].format, "jpeg");
+    assert.equal(requests[0].quality, 80);
+  });
+
+  it("strips data:image/webp;base64, prefix and uses matching default extension when path is omitted", async () => {
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    let savedPath: string | undefined;
+    try {
+      const send = async (): Promise<Response> => ({
+        result: {
+          dataUrl: "data:image/webp;base64,d2VicA==",
+          path: "pinix://browser/screenshots/test.webp",
+          fullPage: false,
+        },
+      });
+      await screenshotCommand(undefined, {
+        tabId: "ab12",
+        json: true,
+        format: "webp",
+        quality: 0,
+        ensure: noEnsure,
+        send,
+      });
+      const parsed = JSON.parse(logs[0] ?? "{}") as { path?: string };
+      savedPath = parsed.path;
+      assert.ok(savedPath?.endsWith(".webp"), `expected .webp default path, got ${savedPath}`);
+      assert.equal(readFileSync(savedPath!, "utf8"), "webp");
+    } finally {
+      console.log = origLog;
+      if (savedPath && existsSync(savedPath)) rmSync(savedPath, { force: true });
+    }
+  });
+
+  it("rejects --full + --ref, --quality with png, invalid format, and out-of-range quality before ensure()", async () => {
+    let ensured = 0;
+    const ensure = async () => {
+      ensured += 1;
+    };
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      return screenshotResponse();
+    };
+
+    await assert.rejects(
+      screenshotCommand(undefined, { tabId: "ab12", full: true, ref: "@1", ensure, send }),
+      /Cannot combine --full with --ref/,
+    );
+    await assert.rejects(
+      screenshotCommand(undefined, { tabId: "ab12", quality: 80, ensure, send }),
+      /--quality is only supported for jpeg and webp formats/,
+    );
+    await assert.rejects(
+      screenshotCommand(undefined, { tabId: "ab12", format: "png", quality: 50, ensure, send }),
+      /--quality is only supported for jpeg and webp formats/,
+    );
+    await assert.rejects(
+      screenshotCommand(undefined, { tabId: "ab12", format: "gif", ensure, send }),
+      /--format must be one of png, jpeg, webp/,
+    );
+    await assert.rejects(
+      screenshotCommand(undefined, { tabId: "ab12", format: "jpeg", quality: 101, ensure, send }),
+      /--quality must be between 0 and 100/,
+    );
+    await assert.rejects(
+      screenshotCommand(undefined, { tabId: "ab12", format: "webp", quality: -1, ensure, send }),
+      /--quality must be between 0 and 100/,
+    );
+    await assert.rejects(
+      screenshotCommand(undefined, { tabId: "ab12", ref: " @ ", ensure, send }),
+      /--ref must be a non-empty element ref/,
+    );
+
+    assert.equal(ensured, 0);
+    assert.deepEqual(requests, []);
   });
 });

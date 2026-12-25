@@ -46,6 +46,7 @@ export const REMOTE_ALLOWED_COMMANDS = [
   // observation that does not evaluate attacker-supplied code
   "snap",
   "screenshot",
+  "pdf",
   "get",
   // interaction
   "click",

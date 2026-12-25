@@ -5,19 +5,26 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import type { Request, Response } from "@bb-browser/shared";
+import type { Request, Response, ScreenshotFormat } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate, waitForNetworkIdle } from "../wait-for.js";
 
 const DEFAULT_WAIT_TIMEOUT_MS = 5000;
+const VALID_FORMATS = new Set<ScreenshotFormat>(["png", "jpeg", "webp"]);
 
 export interface ScreenshotOptions {
   json?: boolean;
   tabId?: string | number;
   /** Capture the whole scrollable page instead of just the viewport. */
   full?: boolean;
+  /** Element ref from snapshot to capture a clipped element screenshot. */
+  ref?: string;
+  /** Image format: png (default), jpeg, or webp. */
+  format?: string;
+  /** Compression quality (0-100) for jpeg or webp screenshots. */
+  quality?: number;
   /** Boolean JS expression polled before the screenshot is taken. */
   waitFor?: string;
   /** Wait until the tab has no in-flight network requests for a short window. */
@@ -28,14 +35,14 @@ export interface ScreenshotOptions {
   ensure?: () => Promise<void>;
 }
 
-function getDefaultPath(): string {
+function getDefaultPath(format: ScreenshotFormat): string {
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const filename = `bb-screenshot-${timestamp}.png`;
+  const filename = `bb-screenshot-${timestamp}.${format}`;
   return path.join(os.tmpdir(), filename);
 }
 
 function saveBase64Image(dataUrl: string, filePath: string): void {
-  const base64Data = dataUrl.replace(/^data:image\/png;base64,/, "");
+  const base64Data = dataUrl.replace(/^data:image\/[^;]+;base64,/, "");
   const buffer = Buffer.from(base64Data, "base64");
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) {
@@ -59,6 +66,33 @@ export async function screenshotCommand(
     );
   }
 
+  let normalizedRef: string | undefined;
+  if (options.ref !== undefined) {
+    normalizedRef = options.ref.trim().replace(/^@/, "");
+    if (!normalizedRef) {
+      throw new Error("--ref must be a non-empty element ref");
+    }
+  }
+
+  if (options.full && normalizedRef !== undefined) {
+    throw new Error("Cannot combine --full with --ref; choose either a full-page screenshot or an element screenshot.");
+  }
+
+  const rawFormat = options.format ?? "png";
+  if (!VALID_FORMATS.has(rawFormat as ScreenshotFormat)) {
+    throw new Error(`--format must be one of png, jpeg, webp, got ${JSON.stringify(options.format)}`);
+  }
+  const format = rawFormat as ScreenshotFormat;
+
+  if (options.quality !== undefined) {
+    if (format === "png") {
+      throw new Error("--quality is only supported for jpeg and webp formats, not png");
+    }
+    if (!Number.isFinite(options.quality) || options.quality < 0 || options.quality > 100) {
+      throw new Error(`--quality must be between 0 and 100, got ${options.quality}`);
+    }
+  }
+
   // Validation happens before ensure(): a request that can never run must not
   // spawn a daemon (and, on first use, a managed Chrome).
   const send = options.send ?? sendCommand;
@@ -75,13 +109,16 @@ export async function screenshotCommand(
     }
   }
 
-  const filePath = outputPath ? path.resolve(outputPath) : getDefaultPath();
+  const filePath = outputPath ? path.resolve(outputPath) : getDefaultPath(format);
 
   const request: Request = {
     method: "screenshot",
     tabId: options.tabId,
     includeBase64: true,
     ...(options.full ? { fullPage: true } : {}),
+    ...(normalizedRef !== undefined ? { ref: normalizedRef } : {}),
+    ...(options.format !== undefined ? { format } : {}),
+    ...(options.quality !== undefined ? { quality: options.quality } : {}),
   };
 
   const response: Response = await send(request);

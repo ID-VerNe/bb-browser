@@ -207,6 +207,23 @@ describe("parseArgs (#158)", () => {
     assert.equal(parsed.flags.json, true);
   });
 
+  it("parses --ref, --format, and --quality for screenshot", () => {
+    const parsed = parse("screenshot", "out.jpg", "--ref", "@3", "--format", "jpeg", "--quality", "80", "--tab", "t1");
+    assert.equal(parsed.command, "screenshot");
+    assert.deepEqual(parsed.args, ["out.jpg"]);
+    assert.equal(parsed.flags.ref, "@3");
+    assert.equal(parsed.flags.format, "jpeg");
+    assert.equal(parsed.flags.quality, 80);
+    assert.equal(parsed.flags.tab, "t1");
+
+    const inline = parse("screenshot", "--ref=@5", "--format=webp", "--quality=0", "--tab=t1");
+    assert.equal(inline.flags.ref, "@5");
+    assert.equal(inline.flags.format, "webp");
+    assert.equal(inline.flags.quality, 0);
+
+    assert.throws(() => parse("screenshot", "--quality", "abc"), /--quality must be a number/);
+  });
+
   it("supports --flag=true|false for boolean flags", () => {
     const on = parse("screenshot", "--full=true", "--json=true", "--tab", "t1");
     assert.equal(on.flags.full, true);

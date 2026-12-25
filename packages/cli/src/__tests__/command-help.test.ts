@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 
 const CLI_COMMANDS = [
-  "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
+  "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot", "pdf",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
@@ -23,10 +23,18 @@ describe("per-command help", () => {
   it("documents screenshot flags without dumping the global manual", () => {
     const help = getCommandHelp("screenshot")!;
     assert.match(help, /bb-browser screenshot \[path\]/);
-    for (const flag of ["--full", "--wait-for <js>", "--wait-network-idle", "--timeout <ms>", "--tab <tabId>"]) {
+    for (const flag of ["--full", "--ref <ref>", "--format <fmt>", "--quality <0-100>", "--wait-for <js>", "--wait-network-idle", "--timeout <ms>", "--tab <tabId>"]) {
       assert.ok(help.includes(flag), `screenshot help missing ${flag}`);
     }
     assert.ok(!help.includes("bb-browser - AI Agent 浏览器自动化工具"), "must not print global help");
+  });
+
+  it("documents pdf command and wait flags", () => {
+    const help = getCommandHelp("pdf")!;
+    assert.match(help, /bb-browser pdf \[path\]/);
+    for (const flag of ["--wait-for <js>", "--wait-network-idle", "--timeout <ms>", "--tab <tabId>"]) {
+      assert.ok(help.includes(flag), `pdf help missing ${flag}`);
+    }
   });
 
   it("documents wait flags for navigation and snapshot commands (#201)", () => {
