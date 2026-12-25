@@ -43,6 +43,7 @@ import {
   assertRemoteUrlPublic,
   isPathInside,
   resolveWithExistingAncestor,
+  type AddressResolver,
   type InvokeSource,
 } from "./security.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
@@ -81,6 +82,8 @@ function tabSender(cdp: CdpConnection, tab: TabState) {
 export interface DispatchOptions {
   /** Origin of the request: local CLI (trusted) or Hub provider stream. */
   source?: InvokeSource;
+  /** Optional DNS resolver override for remote host checks (tests). */
+  resolveAddresses?: AddressResolver;
 }
 
 interface RawDomTextNode {
@@ -1630,11 +1633,15 @@ async function resolveTabByDomain(
  * callers additionally get their host resolved so a name pointing at loopback or
  * the LAN is refused before CDP ever sees it. Returns the normalized URL to navigate.
  */
-async function guardNavigationUrl(rawUrl: unknown, source: InvokeSource): Promise<string> {
+async function guardNavigationUrl(
+  rawUrl: unknown,
+  source: InvokeSource,
+  resolveAddresses?: AddressResolver,
+): Promise<string> {
   const url = typeof rawUrl === "string" ? normalizeNavigationUrl(rawUrl) : rawUrl;
   assertNavigableUrl(url, source);
   if (source !== "hub" || typeof url !== "string") return url as string;
-  await assertRemoteUrlPublic(url);
+  await assertRemoteUrlPublic(url, process.env, resolveAddresses);
   return url;
 }
 
@@ -1880,7 +1887,7 @@ export async function dispatchRequest(
   if (request.method === "tab_new") {
     let url = request.url ?? "about:blank";
     try {
-      url = await guardNavigationUrl(url, source);
+      url = await guardNavigationUrl(url, source, options.resolveAddresses);
     } catch (error) {
       return fail(error);
     }
@@ -1929,7 +1936,7 @@ export async function dispatchRequest(
       if (!request.url) return fail("Missing url parameter");
       let url: string;
       try {
-        url = await guardNavigationUrl(request.url, source);
+        url = await guardNavigationUrl(request.url, source, options.resolveAddresses);
       } catch (error) {
         return fail(error);
       }
@@ -1972,7 +1979,7 @@ export async function dispatchRequest(
       if (!request.url) return fail("Missing url");
       let url: string;
       try {
-        url = await guardNavigationUrl(request.url, source);
+        url = await guardNavigationUrl(request.url, source, options.resolveAddresses);
       } catch (error) {
         return fail(error);
       }
@@ -2106,6 +2113,9 @@ export async function dispatchRequest(
         const scheme = new URL(imageUrl).protocol;
         if (scheme !== "http:" && scheme !== "https:") {
           throw new Error("Only http/https image URLs are allowed");
+        }
+        if (source === "hub") {
+          await assertRemoteUrlPublic(imageUrl, process.env, options.resolveAddresses);
         }
       } catch (error) {
         return fail(error);
