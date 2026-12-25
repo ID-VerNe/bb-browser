@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { Request, Response } from "@bb-browser/shared";
 import { emitJsonResponse } from "../json-output.js";
+import { CliCommandError } from "../cli-errors.js";
 import { consoleCommand } from "../commands/console.js";
 import { errorsCommand } from "../commands/errors.js";
 import { cookiesCommand } from "../commands/cookies.js";
@@ -235,21 +236,27 @@ const MIGRATED_COMMANDS: MigratedCommandCase[] = [
   },
 ];
 
-describe("migrated CLI commands --json exit code contract", () => {
+describe("migrated CLI commands --json error contract", () => {
   for (const cmd of MIGRATED_COMMANDS) {
-    it(`${cmd.name}: sets process.exitCode = 1 and preserves JSON payload on daemon error`, async () => {
+    it(`${cmd.name}: throws a typed CliCommandError on daemon error instead of printing success`, async () => {
       const errorResponse: Response = {
         error: { message: `${cmd.name} failed` },
       };
       const send = async (): Promise<Response> => errorResponse;
 
-      const { logs, exitCode } = await captureJsonCall(() => cmd.invoke(send));
+      const { logs, exitCode } = await captureJsonCall(async () => {
+        await assert.rejects(
+          () => cmd.invoke(send),
+          (err: unknown) => {
+            assert.ok(err instanceof CliCommandError);
+            assert.equal(err.message, `${cmd.name} failed`);
+            return true;
+          },
+        );
+      });
 
-      const expected = cmd.pretty
-        ? JSON.stringify(errorResponse, null, 2)
-        : JSON.stringify(errorResponse);
-      assert.deepEqual(logs, [expected]);
-      assert.equal(exitCode, 1);
+      assert.deepEqual(logs, []);
+      assert.equal(exitCode, undefined);
     });
 
     it(`${cmd.name}: leaves process.exitCode unchanged and preserves JSON payload on success`, async () => {

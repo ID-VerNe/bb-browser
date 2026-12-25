@@ -391,12 +391,15 @@ describe("CLI end-to-end daemon error handling (built artifact only)", () => {
     return res.stdout.trim();
   }
 
+  const mockCdpWsUrl = "ws://127.0.0.1:9222/devtools/browser/mock";
+
   function spawnCliAsync(argv: string[], home: string): Promise<{ status: number | null; stdout: string; stderr: string }> {
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [entry, ...argv], {
         env: {
           ...process.env,
           BB_BROWSER_HOME: home,
+          BB_BROWSER_CDP_URL: mockCdpWsUrl,
           BB_BROWSER_NO_AUTO_UPDATE: "1",
           BB_BROWSER_NO_CHROME: "1",
         },
@@ -463,6 +466,7 @@ describe("CLI end-to-end daemon error handling (built artifact only)", () => {
         token,
         cdpHost: "127.0.0.1",
         cdpPort: 9222,
+        cdpWsUrl: mockCdpWsUrl,
       }),
     );
     try {
@@ -555,6 +559,11 @@ describe("CLI end-to-end daemon error handling (built artifact only)", () => {
           assert.equal(result.stderr.trim(), "", `${argv.join(" ")} must not write to stderr under --json`);
           const payload = JSON.parse(result.stdout.trim());
           assert.equal(typeof payload.error?.message, "string", `${argv.join(" ")} must output error.message`);
+          assert.match(
+            payload.error.message,
+            /^Simulated failure for /,
+            `${argv.join(" ")} must propagate the mock daemon error`,
+          );
           assert.equal("success" in payload, false, `${argv.join(" ")} must not include success: false`);
         }
       },

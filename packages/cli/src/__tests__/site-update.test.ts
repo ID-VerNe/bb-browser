@@ -939,9 +939,9 @@ describe("site update 克隆命令注入回归（CLI 端到端）", () => {
       assert.notEqual(res.status, 0);
       assert.equal(existsSync(canary), false, `canary should not exist for payload ${i}`);
       const parsed = JSON.parse(res.stdout);
-      assert.equal(parsed.success, false);
-      assert.equal(parsed.updateMode, "clone");
-      assert.match(parsed.action, /^git clone -- /);
+      assert.ok(parsed.error, "expected unified error payload");
+      assert.equal(parsed.error.updateMode, "clone");
+      assert.match(parsed.error.action, /^git clone -- /);
     }
   });
 
@@ -969,8 +969,9 @@ describe("site update 克隆命令注入回归（CLI 端到端）", () => {
       assert.notEqual(res.status, 0);
       assert.equal(existsSync(canary), false, `canary should not exist for rejected payload ${i}`);
       const parsed = JSON.parse(res.stdout);
-      assert.equal(parsed.success, false);
-      assert.equal(parsed.updateMode, "clone");
+      assert.ok(parsed.error, "expected unified error payload");
+      assert.equal(parsed.error.updateMode, "clone");
+      assert.match(parsed.error.message, /无效的社区库地址/);
     }
   });
 

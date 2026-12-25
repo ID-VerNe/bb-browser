@@ -746,11 +746,7 @@ function siteUpdate(options: SiteOptions = {}): void {
     communityRepo = getCommunityRepo();
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    if (options.json) {
-      exitJsonError(message, { updateMode });
-    }
-    console.error(`[error] ${message}`);
-    process.exit(1);
+    throw new CliCommandError(message, { updateMode }, { cause: e });
   }
   mkdirSync(BB_DIR, { recursive: true });
   let sourceMigration: RemoteMigrationResult | null = null;
