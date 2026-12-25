@@ -714,11 +714,14 @@ export interface ChromeManagerDeps {
    * machine that has one.
    */
   findSystemChrome?: () => string | null;
+  /** Test seam for spawning the browser process. */
+  spawn?: typeof spawn;
 }
 
 export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager {
   const platform = detectPlatform();
   const findSystem = deps.findSystemChrome ?? findSystemChrome;
+  const spawnProcess = deps.spawn ?? spawn;
   // Cache the resolved binary path after ensureBinary()
   let resolvedBinary: string | null = null;
   // Whether that cached path came from system discovery. Remembered instead of
@@ -790,15 +793,22 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
         "--window-position=-3200,-3200",
         "--no-first-run",
         "--disable-default-apps",
-        "--no-sandbox",
-        "about:blank",
       ];
+
+      if (process.env.BB_CHROME_NO_SANDBOX === "1") {
+        console.error(
+          `${LOG_PREFIX} WARNING: Chrome sandbox disabled via BB_CHROME_NO_SANDBOX=1`,
+        );
+        args.push("--no-sandbox");
+      }
+
+      args.push("about:blank");
 
       const isSystem = resolvedBinary ? resolvedIsSystem : binary === systemChrome;
       const label = isSystem ? "system Chrome" : `managed Chrome ${installedVersion() ?? ""}`;
       console.error(`${LOG_PREFIX} Launching ${label.trim()} on port ${port}`);
 
-      const child = spawn(binary, args, {
+const child = spawnProcess(binary, args, {
         stdio: ["ignore", "ignore", "pipe"],
         detached: false,
         windowsHide: true,
