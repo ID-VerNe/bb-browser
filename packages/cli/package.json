@@ -11,6 +11,7 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch",
+    "lint": "eslint src tsup.config.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test src/openclaw-json.test.ts src/openclaw-bridge.test.ts src/commands/open.test.ts src/__tests__/cdp-discovery.test.ts src/__tests__/daemon-startup.test.ts src/__tests__/daemon-reuse.test.ts src/__tests__/daemon-stop-permission.test.ts src/__tests__/upload.test.ts src/__tests__/download.test.ts src/__tests__/site-args.test.ts src/__tests__/site-errors.test.ts src/__tests__/site-update.test.ts src/__tests__/tab-command.test.ts src/__tests__/command-alias.test.ts src/__tests__/press-wait.test.ts src/__tests__/command-wait.test.ts src/__tests__/screenshot.test.ts src/__tests__/command-help.test.ts src/__tests__/daemon-cli.test.ts src/__tests__/click-replay.test.ts src/__tests__/update-check.test.ts src/__tests__/auto-update.test.ts src/__tests__/timeout-parse.test.ts src/__tests__/eval.test.ts src/__tests__/parse-args.test.ts src/__tests__/cli-errors.test.ts src/__tests__/network.test.ts src/__tests__/result-warning.test.ts src/__tests__/settings.test.ts src/__tests__/config-command.test.ts"
   },

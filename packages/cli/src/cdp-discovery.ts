@@ -228,18 +228,17 @@ export async function canUpgradeWebSocket(
   return new Promise<boolean>((resolve) => {
     let settled = false;
     let buffer = "";
-    let timer: NodeJS.Timeout | undefined;
     const socket = net.connect({ host, port });
 
     const done = (ok: boolean) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
       socket.destroy();
       resolve(ok);
     };
 
-    timer = setTimeout(() => done(false), timeoutMs);
+    const timer = setTimeout(() => done(false), timeoutMs);
 
     socket.setEncoding("utf8");
     socket.on("connect", () => {
