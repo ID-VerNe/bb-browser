@@ -10,7 +10,7 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { normalizeNavigationUrl } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { CliCommandError, type CliErrorContext } from "../cli-errors.js";
+import { CliCommandError, unwrapCommandResponse, type CliErrorContext } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
@@ -84,12 +84,9 @@ export async function openCommand(
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
 
-  if (!response.result) {
-    console.error(`错误: ${response.error?.message}`);
-    process.exit(1);
-  }
+  const result = unwrapCommandResponse(response, "open failed");
 
-  const waitTabId = response.result.tab ?? response.result.tabId ?? options.tab;
+  const waitTabId = result.tab ?? result.tabId ?? options.tab;
   if (options.waitFor || options.waitNetworkIdle) {
     try {
       await waitForCommandReadiness({
@@ -105,10 +102,10 @@ export async function openCommand(
       // to the wait failure so the top-level error renderer can emit it;
       // otherwise the new tab survives as an orphan the caller cannot close or
       // keep polling (#208). The wait judgment and message stay unchanged.
-      const shortTab = response.result.tab != null ? String(response.result.tab) : undefined;
+      const shortTab = result.tab != null ? String(result.tab) : undefined;
       const resolvedTab = waitTabId != null ? String(waitTabId) : undefined;
       const fullTargetId =
-        response.result.tabId != null ? String(response.result.tabId) : undefined;
+        result.tabId != null ? String(result.tabId) : undefined;
       const tab = shortTab ?? resolvedTab;
 
       if (!tab && !fullTargetId) throw waitError;
@@ -129,20 +126,20 @@ export async function openCommand(
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
   } else {
-    const tab = response.result.tab ?? response.result.tabId;
+    const tab = result.tab ?? result.tabId;
     if (tab) {
       console.log(`tab: ${tab}`);
     }
-    console.log(`url: ${response.result.url ?? normalizedUrl}`);
-    if (response.result.title) {
-      console.log(`title: ${response.result.title}`);
+    console.log(`url: ${result.url ?? normalizedUrl}`);
+    if (result.title) {
+      console.log(`title: ${result.title}`);
     }
     printResultWarning(response);
-    if (response.result.tab && response.result.tabId && response.result.tab !== response.result.tabId) {
-      console.log(`targetId: ${response.result.tabId}`);
+    if (result.tab && result.tabId && result.tab !== result.tabId) {
+      console.log(`targetId: ${result.tabId}`);
     }
     // 提示：如果该域名有 site adapter，引导使用
-    const siteHint = getSiteHintForDomain(normalizedUrl);
+    const siteHint = await getSiteHintForDomain(normalizedUrl);
     if (siteHint) {
       console.log(`\nhint: ${siteHint}`);
     }

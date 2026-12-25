@@ -29,7 +29,7 @@ import {
 } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import type { TabState } from "./tab-state.js";
-import { getAllSites, executeSiteAdapter } from "./site-adapter.js";
+import { findSite, getAllSites, executeSiteAdapter } from "./site-adapter.js";
 import {
   createRoute,
   removeRoute,
@@ -37,7 +37,14 @@ import {
   upsertRoute,
   withRouteLock,
 } from "./network-routes.js";
-import { assertNavigableUrl, assertRemoteUrlPublic, type InvokeSource } from "./security.js";
+import {
+  assertHubCommandAllowed,
+  assertNavigableUrl,
+  assertRemoteUrlPublic,
+  isPathInside,
+  resolveWithExistingAncestor,
+  type InvokeSource,
+} from "./security.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
 import {
   armInputProbe,
@@ -1485,12 +1492,69 @@ function isStaticAsset(url: string): boolean {
 // Domain-based tab routing
 // ---------------------------------------------------------------------------
 
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Validate and normalize a bare hostname passed to `eval --domain`.
+ * Rejects URL components (scheme, credentials, port, path, query, fragment),
+ * whitespace/control characters, and non-canonical host spellings so untrusted
+ * input cannot inject arbitrary URLs into `Target.createTarget`.
+ */
+function normalizeAndValidateDomain(rawDomain: unknown): string {
+  if (typeof rawDomain !== "string") {
+    throw new Error(`Invalid domain: expected a bare hostname, got ${describeInvalidValue(rawDomain)}`);
+  }
+  const trimmed = rawDomain.trim();
+  if (!trimmed || /[\s@:/?#\\]/.test(trimmed) || hasAsciiControlChar(trimmed)) {
+    throw new Error(`Invalid domain: ${JSON.stringify(rawDomain)}. Expected a bare hostname without scheme, port, path, query, or fragment.`);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(`https://${trimmed}`);
+  } catch {
+    throw new Error(`Invalid domain: ${JSON.stringify(rawDomain)}. Expected a valid hostname.`);
+  }
+
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.port !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    parsed.pathname !== "/"
+  ) {
+    throw new Error(`Invalid domain: ${JSON.stringify(rawDomain)}. Expected a bare hostname without credentials, port, path, query, or fragment.`);
+  }
+
+  // Normalize case and a single trailing FQDN root dot consistently with parseHostname.
+  const normalizedInput = trimmed.toLowerCase().replace(/\.$/, "");
+  const normalizedHost = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (
+    !normalizedInput ||
+    normalizedInput.startsWith(".") ||
+    normalizedInput.endsWith(".") ||
+    normalizedInput.includes("..") ||
+    normalizedHost !== normalizedInput
+  ) {
+    throw new Error(`Invalid domain: ${JSON.stringify(rawDomain)}. Expected a valid bare hostname.`);
+  }
+
+  return normalizedHost;
+}
+
 /**
  * Check if a tab's URL hostname matches a domain (exact or subdomain).
  */
 function matchTabDomain(tabUrl: string, domain: string): boolean {
   try {
-    const hostname = new URL(tabUrl).hostname;
+    const hostname = new URL(tabUrl).hostname.toLowerCase().replace(/\.$/, "");
     return hostname === domain || hostname.endsWith("." + domain);
   } catch {
     return false;
@@ -1504,11 +1568,14 @@ function matchTabDomain(tabUrl: string, domain: string): boolean {
 async function resolveTabByDomain(
   cdp: CdpConnection,
   domain: string,
+  source: InvokeSource,
 ): Promise<{ targetId: string; shortId: string; tab: TabState }> {
+  const validatedDomain = normalizeAndValidateDomain(domain);
+
   // Search existing tabs for a hostname match
   const targets = (await cdp.getTargets()).filter(t => t.type === "page");
   for (const t of targets) {
-    if (matchTabDomain(t.url, domain)) {
+    if (matchTabDomain(t.url, validatedDomain)) {
       await cdp.attachAndEnable(t.id);
       const tabState = cdp.tabManager.getTab(t.id);
       if (tabState) {
@@ -1517,10 +1584,11 @@ async function resolveTabByDomain(
     }
   }
 
-  // No matching tab — create one and wait for initial load
+  // No matching tab — guard URL before creating a new target and waiting for initial load
+  const url = await guardNavigationUrl(`https://${validatedDomain}`, source);
   const created = await cdp.browserCommand<{ targetId: string }>(
     "Target.createTarget",
-    { url: `https://${domain}`, background: true },
+    { url, background: true },
   );
   await cdp.attachAndEnable(created.targetId);
 
@@ -1796,6 +1864,13 @@ export async function dispatchRequest(
   // Where the request came from. Remote (Hub) invokes are untrusted and get a
   // narrower URL policy; local CLI traffic keeps full capability.
   const source: InvokeSource = options.source ?? "cli";
+  if (source === "hub") {
+    try {
+      assertHubCommandAllowed(request.method);
+    } catch (error) {
+      return fail(error);
+    }
+  }
   // Resolve target from request.tabId (supports short IDs)
   const tabRef = request.tabId;
   const useCurrentTab = tabRef === "current";
@@ -1828,7 +1903,7 @@ export async function dispatchRequest(
   if (request.method === "eval" && request.domain && tabRef === undefined) {
     if (!request.script) return fail("Missing script parameter");
     try {
-      const resolved = await resolveTabByDomain(cdp, request.domain);
+      const resolved = await resolveTabByDomain(cdp, request.domain, source);
       const seq = resolved.tab.recordAction({ action: 'eval', url: request.domain });
 
       const result = await runEvalScript(cdp, resolved.targetId, resolved.tab, request);
@@ -2041,22 +2116,13 @@ export async function dispatchRequest(
         return fail(`Output path is a directory: ${absolutePath}`);
       }
       // Refuse the whole daemon home, not just two filenames: win32 paths are
-      // case-insensitive, and a symlinked parent can spell a protected file
-      // differently while resolving to the same place. Compare realpaths of
-      // the existing ancestors on both sides.
+      // case-insensitive, and a symlinked ancestor can spell a protected path
+      // differently even when trailing subdirectories do not exist yet.
+      // Canonicalize the deepest existing ancestor on both sides.
       const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
-      const fold = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
-      const homeRoot = path.resolve(browserHome);
-      const normalizedHome = fold(existsSync(homeRoot) ? realpathSync(homeRoot) : homeRoot);
-      const parentDir = path.dirname(absolutePath);
-      const outputForCheck = existsSync(parentDir)
-        ? path.join(realpathSync(parentDir), path.basename(absolutePath))
-        : absolutePath;
-      const normalizedOutput = fold(path.resolve(outputForCheck));
-      if (
-        normalizedOutput === normalizedHome ||
-        normalizedOutput.startsWith(`${normalizedHome}${path.sep}`)
-      ) {
+      const canonicalHome = resolveWithExistingAncestor(browserHome);
+      const canonicalOutput = resolveWithExistingAncestor(absolutePath);
+      if (isPathInside(canonicalHome, canonicalOutput)) {
         return fail(`Refusing to write inside daemon home: ${absolutePath}`);
       }
 
@@ -2071,6 +2137,14 @@ export async function dispatchRequest(
         if (!existsSync(parent)) {
           mkdirSync(parent, { recursive: true });
           createdDirectory = true;
+        }
+        const resolvedParent = realpathSync(parent);
+        const currentCanonicalHome = resolveWithExistingAncestor(browserHome);
+        if (
+          isPathInside(currentCanonicalHome, resolvedParent) ||
+          isPathInside(currentCanonicalHome, path.join(resolvedParent, path.basename(absolutePath)))
+        ) {
+          throw new Error(`Refusing to write inside daemon home: ${absolutePath}`);
         }
         writeFileSync(temporaryPath, buffer);
         renameSync(temporaryPath, absolutePath);
@@ -3328,7 +3402,7 @@ export async function dispatchRequest(
     // Site adapters
     // -----------------------------------------------------------------------
     case "site_list": {
-      const sites = getAllSites();
+      const sites = await getAllSites();
       return ok({
         sites: sites.map(s => ({
           name: s.name, description: s.description, domain: s.domain, source: s.source,
@@ -3339,8 +3413,7 @@ export async function dispatchRequest(
     case "site_info": {
       const name = request.siteName;
       if (!name) return fail("Missing siteName");
-      const sites = getAllSites();
-      const site = sites.find(s => s.name === name);
+      const site = await findSite(name);
       if (!site) return fail(`Site adapter "${name}" not found`);
       return ok({
         name: site.name, description: site.description, domain: site.domain,
@@ -3351,7 +3424,7 @@ export async function dispatchRequest(
 
     case "site_search": {
       const query = (request.query || "").toLowerCase();
-      const sites = getAllSites();
+      const sites = await getAllSites();
       const matches = sites.filter(s =>
         s.name.toLowerCase().includes(query) ||
         s.description?.toLowerCase().includes(query) ||
@@ -3369,7 +3442,9 @@ export async function dispatchRequest(
       const args = request.siteArgs || {};
       if (!name) return fail("Missing siteName");
       try {
-        const result = await executeSiteAdapter(cdp, name, args, request.tabId);
+        const result = await executeSiteAdapter(cdp, name, args, request.tabId, {
+          rawEnvelope: request.rawEnvelope,
+        });
         return ok({
           tab: result.tab,
           result: result.result,

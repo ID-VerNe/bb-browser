@@ -20,6 +20,8 @@
     "build:release": "tsup",
     "dev": "turbo run dev",
     "test": "turbo run test",
+    "test:unit": "turbo run test:unit",
+    "test:browser": "turbo run test:browser",
     "lint": "turbo run lint",
     "typecheck": "turbo run typecheck",
     "clean": "turbo run clean && rm -rf node_modules dist",
@@ -60,8 +62,6 @@
     "@connectrpc/connect": "^2.1.1",
     "@connectrpc/connect-node": "^2.1.1",
     "@pinixai/hub-client": "^0.2.0",
-    "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1",
     "ws": "^8.18.0"
   },
   "devDependencies": {

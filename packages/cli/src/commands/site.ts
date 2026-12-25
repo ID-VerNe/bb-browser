@@ -17,42 +17,99 @@
  *   ~/.bb-browser/bb-sites/    社区 adapter（bb-browser site update 拉取）
  */
 
-import type { Request, Response } from "@bb-browser/shared";
+import {
+  buildOpenClawAdapterFn,
+  findSite,
+  getAllSites,
+  scanSites,
+  unwrapPinixSiteResult,
+  type Request,
+  type Response,
+  type SiteMeta,
+} from "@bb-browser/shared";
 import { handleJqResponse, sendCommand } from "../client.js";
+import {
+  CliCommandError,
+  CliUsageError,
+  cliErrorFromResponseError,
+  unwrapCommandResponse,
+} from "../cli-errors.js";
+import { tryDaemonCommand } from "../daemon-manager.js";
 import { getHistoryDomains } from "../history-sqlite.js";
 import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
-  readdirSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { resolveSiteErrorHint } from "../site-errors.js";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { homedir } from "node:os";
-import { execSync, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 const BB_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
 const LOCAL_SITES_DIR = join(BB_DIR, "sites");
 const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
 /** 维护中的社区 adapter 库；上游 `epiral/bb-sites` 已停更（#136） */
 const COMMUNITY_REPO = "https://github.com/ID-VerNe/bb-sites.git";
-/** 提示 / issue 命令里用的 owner/repo 短路径 */
+/** 社区 adapter 仓库 owner/repo 短路径（用于 git 迁移与贡献链接） */
 const COMMUNITY_REPO_SLUG = "ID-VerNe/bb-sites";
+/** 问题追踪仓库（ID-VerNe/bb-sites 已关闭 Issues，adapter 与运行时问题统一报到 bb-browser） */
+const ISSUE_REPO_SLUG = "ID-VerNe/bb-browser";
 /** 已停更的旧上游：**只有** origin 指向它时才自动迁移，其它 origin 一律不动 */
 const LEGACY_COMMUNITY_REPO = "https://github.com/epiral/bb-sites.git";
 const LEGACY_COMMUNITY_REPO_SLUG = "epiral/bb-sites";
 /** 人读提示里用的短路径（和原来一致） */
 const COMMUNITY_SITES_DISPLAY = "~/.bb-browser/bb-sites";
 
-/** 社区库地址：默认维护 fork，`BB_SITES_REPO` 可覆盖到企业镜像 / 自建源 */
-export function getCommunityRepo(env: NodeJS.ProcessEnv = process.env): string {
-  return env.BB_SITES_REPO?.trim() || COMMUNITY_REPO;
+const UNSAFE_GIT_HELPER_PATTERN = /^(?:ext|fd)::/i;
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
 }
 
-/** adapter 报错时给出的 issue 提交方式（指向维护 fork，#136） */
+/**
+ * 校验社区库地址（`BB_SITES_REPO` 或显式传入的 targetUrl）。
+ *
+ * 允许 HTTPS / SSH（`git@host:owner/repo.git`、`ssh://...`）/ 本地路径 / `file://`，
+ * 拒绝控制字符与 NUL 字节、前导 `-`（git 选项注入）以及不安全的 git remote helper（`ext::`、`fd::`）。
+ */
+export function validateCommunityRepoUrl(rawUrl: string): string {
+  if (hasControlCharacters(rawUrl)) {
+    throw new Error("无效的社区库地址（BB_SITES_REPO）：不能包含控制字符或 NUL 字节");
+  }
+  const url = rawUrl.trim();
+  if (!url) {
+    throw new Error("无效的社区库地址（BB_SITES_REPO）：地址不能为空");
+  }
+  if (url.startsWith("-")) {
+    throw new Error(`无效的社区库地址（BB_SITES_REPO）：不能以 "-" 开头（${url}）`);
+  }
+  if (UNSAFE_GIT_HELPER_PATTERN.test(url)) {
+    throw new Error(`无效的社区库地址（BB_SITES_REPO）：禁止使用不安全的 git remote helper（${url}）`);
+  }
+  return url;
+}
+
+/** 社区库地址：默认维护 fork，`BB_SITES_REPO` 可覆盖到企业镜像 / 自建源 */
+export function getCommunityRepo(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = env.BB_SITES_REPO;
+  if (raw === undefined) return COMMUNITY_REPO;
+  if (hasControlCharacters(raw)) {
+    return validateCommunityRepoUrl(raw);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return COMMUNITY_REPO;
+  return validateCommunityRepoUrl(trimmed);
+}
+
+/** adapter 报错时给出的 issue 提交方式（指向开启 Issues 的 bb-browser 仓库） */
 export function getAdapterReportHint(name: string): string {
-  return `If this is an adapter bug, report via: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[${name}] <description>" OR: bb-browser site github/issue-create ${COMMUNITY_REPO_SLUG} --title "[${name}] <description>"`;
+  return `If this is an adapter bug, report via: gh issue create --repo ${ISSUE_REPO_SLUG} --title "[${name}] <description>" OR: bb-browser site github/issue-create ${ISSUE_REPO_SLUG} --title "[${name}] <description>"`;
 }
 
 /** detached HEAD 时无法确定要更新的分支 */
@@ -63,29 +120,29 @@ export interface SiteOptions {
   tabId?: string | number;
   days?: number;
   jq?: string;
+  rawEnvelope?: boolean;
   openclaw?: boolean;
   /** 原始 argv（不含 node 与脚本路径）。全局 parseArgs 会丢弃未识别的 --flag，adapter 参数必须从这里取 */
   rawArgs?: string[];
 }
 
-/** Adapter 参数定义 */
-interface ArgDef {
-  required?: boolean;
-  description?: string;
-}
-
-/** Adapter 元数据 */
-interface SiteMeta {
-  name: string;
-  description: string;
-  domain: string;
-  startPath?: string;
-  args: Record<string, ArgDef>;
-  capabilities?: string[];
-  readOnly?: boolean;
-  example?: string;
-  filePath: string;
-  source: "local" | "community";
+/**
+ * Normalize `--jq` expressions for site results.
+ * Only strip a legacy leading `.data.` prefix when the payload itself does NOT
+ * contain an own `data` property (e.g. unwrapped results vs. `--raw-envelope`
+ * carriers or payloads with their own `data` key).
+ */
+export function normalizeSiteJqExpr(parsed: unknown, jqExpr: string): string {
+  if (
+    jqExpr.startsWith(".data.") &&
+    (parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      !Object.hasOwn(parsed as Record<string, unknown>, "data"))
+  ) {
+    return jqExpr.replace(/^\.data\./, ".");
+  }
+  return jqExpr;
 }
 
 interface HistoryDomain {
@@ -103,115 +160,60 @@ interface SiteRecommendation {
     example: string;
   }>;
 }
-
-function exitJsonError(error: string, extra: Record<string, unknown> = {}): never {
-  console.log(JSON.stringify({ success: false, error, ...extra }, null, 2));
-  process.exit(1);
-}
-
-/**
- * 从 JS 文件的 /* @meta JSON * / 块解析元数据
- */
-function parseSiteMeta(filePath: string, source: "local" | "community"): SiteMeta | null {
-  let content: string;
-  try {
-    content = readFileSync(filePath, "utf-8");
-  } catch {
-    return null;
-  }
-
-  // 从文件路径推断默认 name
-  const sitesDir = source === "local" ? LOCAL_SITES_DIR : COMMUNITY_SITES_DIR;
-  const relPath = relative(sitesDir, filePath);
-  const defaultName = relPath.replace(/\.js$/, "").replace(/\\/g, "/");
-
-  // 解析 /* @meta { ... } */ 块
-  const metaMatch = content.match(/\/\*\s*@meta\s*\n([\s\S]*?)\*\//);
-  if (metaMatch) {
-    try {
-      const metaJson = JSON.parse(metaMatch[1]);
-      return {
-        name: metaJson.name || defaultName,
-        description: metaJson.description || "",
-        domain: metaJson.domain || "",
-        startPath: typeof metaJson.startPath === "string" ? metaJson.startPath : undefined,
-        args: metaJson.args || {},
-        capabilities: metaJson.capabilities,
-        readOnly: metaJson.readOnly,
-        example: metaJson.example,
-        filePath,
-        source,
-      };
-    } catch {
-      // JSON 解析失败，回退到 @tag 模式
-    }
-  }
-
-  // 回退：解析 // @tag 格式（兼容旧格式）
-  const meta: SiteMeta = {
-    name: defaultName,
-    description: "",
-    domain: "",
-    args: {},
-    filePath,
-    source,
-  };
-
-  const tagPattern = /\/\/\s*@(\w+)[ \t]+(.*)/g;
-  let match;
-  while ((match = tagPattern.exec(content)) !== null) {
-    const [, key, value] = match;
-    switch (key) {
-      case "name": meta.name = value.trim(); break;
-      case "description": meta.description = value.trim(); break;
-      case "domain": meta.domain = value.trim(); break;
-      case "args":
-        for (const arg of value.trim().split(/[,\s]+/).filter(Boolean)) {
-          meta.args[arg] = { required: true };
-        }
-        break;
-      case "example": meta.example = value.trim(); break;
-    }
-  }
-
-  return meta;
-}
-
-/**
- * 扫描目录下所有 .js 文件
- */
-function scanSites(dir: string, source: "local" | "community"): SiteMeta[] {
-  if (!existsSync(dir)) return [];
-  const sites: SiteMeta[] = [];
-
-  function walk(currentDir: string): void {
-    let entries;
-    try { entries = readdirSync(currentDir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const fullPath = join(currentDir, entry.name);
-      if (entry.isDirectory() && !entry.name.startsWith(".")) {
-        walk(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".js")) {
-        const meta = parseSiteMeta(fullPath, source);
-        if (meta) sites.push(meta);
-      }
-    }
-  }
-
-  walk(dir);
-  return sites;
+export interface SiteHintOptions {
+  /** Override daemon query transport (tests). */
+  queryDaemon?: (request: Request) => Promise<Response | null>;
+  /** Override local async catalog loader fallback (tests). */
+  loadLocalSites?: () => Promise<SiteMeta[]>;
 }
 
 /**
  * 根据 URL 检查是否有对应的 site adapter，返回提示文本
+ * 优先查询运行中的 daemon 内存缓存，daemon 不可用时回退到共享异步加载器。
  */
-export function getSiteHintForDomain(url: string): string | null {
+export async function getSiteHintForDomain(
+  url: string,
+  options: SiteHintOptions = {},
+): Promise<string | null> {
+  let hostname: string;
   try {
-    const hostname = new URL(url).hostname;
-    const sites = getAllSites();
-    const matched = sites.filter(s => s.domain && (hostname === s.domain || hostname.endsWith("." + s.domain)));
+    hostname = new URL(url).hostname;
+  } catch {
+    return null;
+  }
+  if (!hostname) return null;
+
+  const queryDaemon = options.queryDaemon ?? tryDaemonCommand;
+  try {
+    const listResp = await queryDaemon({ method: "site_list" } as Request);
+    const daemonSites = (listResp?.result as { sites?: Array<{ name: string; domain?: string }> } | undefined)?.sites;
+    if (Array.isArray(daemonSites)) {
+      const matched = daemonSites.filter(
+        (s) => s.domain && (hostname === s.domain || hostname.endsWith("." + s.domain)),
+      );
+      if (matched.length === 0) return null;
+      let example = `bb-browser site ${matched[0].name}`;
+      const infoResp = await queryDaemon({
+        method: "site_info",
+        siteName: matched[0].name,
+      } as Request);
+      const infoExample = (infoResp?.result as { example?: string } | undefined)?.example;
+      if (typeof infoExample === "string" && infoExample.length > 0) {
+        example = infoExample;
+      }
+      return `该网站有 ${matched.length} 个 site adapter 可直接获取数据，无需手动操作浏览器。试试: ${example}`;
+    }
+  } catch {
+    // Fall back to shared async catalog loader below.
+  }
+
+  try {
+    const sites = options.loadLocalSites ? await options.loadLocalSites() : await getAllSites();
+    const matched = sites.filter(
+      (s) => s.domain && (hostname === s.domain || hostname.endsWith("." + s.domain)),
+    );
     if (matched.length === 0) return null;
-    const names = matched.map(s => s.name);
+    const names = matched.map((s) => s.name);
     const example = matched[0].example || `bb-browser site ${names[0]}`;
     return `该网站有 ${names.length} 个 site adapter 可直接获取数据，无需手动操作浏览器。试试: ${example}`;
   } catch {
@@ -220,28 +222,16 @@ export function getSiteHintForDomain(url: string): string | null {
 }
 
 /**
- * 获取所有 adapter（私有优先）
- */
-function getAllSites(): SiteMeta[] {
-  const community = scanSites(COMMUNITY_SITES_DIR, "community");
-  const local = scanSites(LOCAL_SITES_DIR, "local");
-
-  const byName = new Map<string, SiteMeta>();
-  for (const s of community) byName.set(s.name, s);
-  for (const s of local) byName.set(s.name, s);
-
-  return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
-}
-
-/**
  * Find a site adapter JS file locally by name (for openclaw fallback).
+ * Uses direct file lookup before falling back to a full async scan.
  */
-function findLocalSiteFile(name: string): string | null {
-  const sites = getAllSites();
-  const site = sites.find(s => s.name === name);
+export async function findLocalSiteFile(
+  name: string,
+  dirs?: { localDir?: string; communityDir?: string },
+): Promise<string | null> {
+  const site = await findSite(name, dirs);
   return site?.filePath ?? null;
 }
-
 // ── 子命令 ──────────────────────────────────────────────────────
 
 async function siteList(options: SiteOptions): Promise<void> {
@@ -249,16 +239,10 @@ async function siteList(options: SiteOptions): Promise<void> {
     method: "site_list",
   } as Request);
 
-  if (resp.error) {
-    if (options.json) {
-      exitJsonError(resp.error.message || "site_list failed");
-    }
-    console.error(`[error] site list: ${resp.error.message || "failed"}`);
-    process.exit(1);
-  }
+  const result = unwrapCommandResponse(resp, "site_list failed");
 
   const sites: Array<{ name: string; description: string; domain: string; source: string }> =
-    (resp.result as any)?.sites || [];
+    (result as any)?.sites || [];
 
   if (sites.length === 0) {
     if (options.json) {
@@ -301,16 +285,10 @@ async function siteSearch(query: string, options: SiteOptions): Promise<void> {
     query,
   } as Request);
 
-  if (resp.error) {
-    if (options.json) {
-      exitJsonError(resp.error.message || "site_search failed");
-    }
-    console.error(`[error] site search: ${resp.error.message || "failed"}`);
-    process.exit(1);
-  }
+  const result = unwrapCommandResponse(resp, "site_search failed");
 
   const matches: Array<{ name: string; description: string; domain: string; source: string }> =
-    (resp.result as any)?.sites || [];
+    (result as any)?.sites || [];
 
   if (matches.length === 0) {
     if (options.json) {
@@ -336,6 +314,11 @@ async function siteSearch(query: string, options: SiteOptions): Promise<void> {
 /** 把 git argv 拼成可读也可直接执行的一行命令 */
 function formatGitCommand(args: string[]): string {
   return `git ${args.join(" ")}`;
+}
+
+/** `site update` 首次克隆社区 adapter 库要执行的 git argv（带 `--` 防止选项注入） */
+export function getSiteUpdateCloneArgs(repo: string, targetDir: string): string[] {
+  return ["clone", "--", validateCommunityRepoUrl(repo), targetDir];
 }
 
 /**
@@ -572,9 +555,13 @@ export function migrateCommunitySitesRemote(
     previous = null;
   }
 
+  const targetUrl = options.targetUrl !== undefined
+    ? validateCommunityRepoUrl(options.targetUrl)
+    : getCommunityRepo();
+
   const decision = planRemoteMigration(
     previous ?? "",
-    options.targetUrl ?? getCommunityRepo(),
+    targetUrl,
     options.legacyUrl ?? LEGACY_COMMUNITY_REPO,
   );
   if (!decision.args) {
@@ -701,10 +688,16 @@ export function startSilentUpdate(
   return true;
 }
 
-function siteUpdate(options: SiteOptions = {}): void {
-  mkdirSync(BB_DIR, { recursive: true });
-  const communityRepo = getCommunityRepo();
+async function siteUpdate(options: SiteOptions = {}): Promise<void> {
   const updateMode = existsSync(join(COMMUNITY_SITES_DIR, ".git")) ? "pull" : "clone";
+  let communityRepo: string;
+  try {
+    communityRepo = getCommunityRepo();
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    throw new CliCommandError(message, { updateMode }, { cause: e });
+  }
+  mkdirSync(BB_DIR, { recursive: true });
   let sourceMigration: RemoteMigrationResult | null = null;
 
   if (updateMode === "pull") {
@@ -728,12 +721,7 @@ function siteUpdate(options: SiteOptions = {}): void {
         ? e.args
         : ["remote", "set-url", "origin", communityRepo];
       const action = `cd ${COMMUNITY_SITES_DISPLAY} && ${formatGitCommand(migrationArgs)}`;
-      if (options.json) {
-        exitJsonError(`切换社区库源失败: ${message}`, { action, updateMode });
-      }
-      console.error(`切换社区库源失败: ${message}`);
-      console.error(`  手动修复: ${action}`);
-      process.exit(1);
+      throw new CliCommandError(`切换社区库源失败: ${message}`, { action, updateMode }, { cause: e });
     }
     // 默认给 main 的两条命令：detached HEAD 时 action 仍是可执行的修复步骤
     let commands = getSiteUpdatePullCommands("main");
@@ -751,19 +739,15 @@ function siteUpdate(options: SiteOptions = {}): void {
       const action = message.includes(DETACHED_HEAD_ERROR)
         ? `cd ${COMMUNITY_SITES_DISPLAY} && git checkout main && ${steps}`
         : `cd ${COMMUNITY_SITES_DISPLAY} && ${steps}`;
-      if (options.json) {
-        exitJsonError(`更新失败: ${message}`, { action, updateMode });
-      }
-      console.error(`更新失败: ${message}`);
-      console.error(`  手动修复: ${action}`);
-      process.exit(1);
+      throw new CliCommandError(`更新失败: ${message}`, { action, updateMode }, { cause: e });
     }
   } else {
     if (!options.json) {
       console.log(`克隆社区 adapter 库: ${communityRepo}`);
     }
+    const cloneArgs = getSiteUpdateCloneArgs(communityRepo, COMMUNITY_SITES_DIR);
     try {
-      execSync(`git clone ${communityRepo} ${COMMUNITY_SITES_DIR}`, { stdio: "pipe" });
+      runGitSync(cloneArgs, BB_DIR);
       if (!options.json) {
         console.log("克隆完成。");
         console.log("");
@@ -771,17 +755,12 @@ function siteUpdate(options: SiteOptions = {}): void {
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      const manualAction = `git clone ${communityRepo} ~/.bb-browser/bb-sites`;
-      if (options.json) {
-        exitJsonError(`克隆失败: ${message}`, { action: manualAction, updateMode });
-      }
-      console.error(`克隆失败: ${e instanceof Error ? e.message : e}`);
-      console.error(`  手动修复: git clone ${communityRepo} ~/.bb-browser/bb-sites`);
-      process.exit(1);
+const manualAction = formatGitCommand(["clone", "--", communityRepo, COMMUNITY_SITES_DISPLAY]);
+      throw new CliCommandError(`克隆失败: ${message}`, { action: manualAction, updateMode }, { cause: e });
     }
   }
 
-  const sites = scanSites(COMMUNITY_SITES_DIR, "community");
+  const sites = await scanSites(COMMUNITY_SITES_DIR, "community");
   if (options.json) {
     console.log(JSON.stringify({
       success: true,
@@ -804,13 +783,10 @@ async function siteInfo(name: string, options: SiteOptions): Promise<void> {
     siteName: name,
   } as Request);
 
-  if (resp.error) {
-    if (options.json) {
-      exitJsonError(resp.error.message || `adapter "${name}" not found`, { action: "bb-browser site list" });
-    }
-    console.error(`[error] site info: ${resp.error.message || `adapter "${name}" not found`}.`);
-    console.error("  Try: bb-browser site list");
-    process.exit(1);
+  if (resp.error || !resp.result) {
+    throw cliErrorFromResponseError(resp.error, `adapter "${name}" not found`, {
+      action: "bb-browser site list",
+    });
   }
 
   const site = resp.result as any;
@@ -850,7 +826,7 @@ async function siteInfo(name: string, options: SiteOptions): Promise<void> {
 async function siteRecommend(options: SiteOptions): Promise<void> {
   const days = options.days ?? 30;
   const historyDomains: HistoryDomain[] = getHistoryDomains(days);
-  const sites = getAllSites();
+  const sites = await getAllSites();
   const sitesByDomain = new Map<string, SiteMeta[]>();
 
   for (const site of sites) {
@@ -943,12 +919,9 @@ async function siteRun(
     } as Request);
     const site = infoResp.result ? (infoResp.result as any) : null;
     if (!site) {
-      if (options.json) {
-        exitJsonError(`site "${name}" not found`, { action: "bb-browser site list" });
-      }
-      console.error(`[error] site: "${name}" not found.`);
-      console.error("  Try: bb-browser site list");
-      process.exit(1);
+      throw cliErrorFromResponseError(infoResp.error, `site "${name}" not found`, {
+        action: "bb-browser site list",
+      });
     }
 
     // Parse args for openclaw (need arg names from site meta)
@@ -956,12 +929,12 @@ async function siteRun(
 
     // Fetch JS content from daemon is not feasible, so read locally for openclaw
     // This is a CLI-only fallback path
-    const siteJsPath = findLocalSiteFile(name);
+    const siteJsPath = await findLocalSiteFile(name);
     if (!siteJsPath) {
-      exitJsonError(`Cannot find JS file for "${name}" locally (openclaw requires local files)`);
+      throw new CliCommandError(`Cannot find JS file for "${name}" locally (openclaw requires local files)`);
     }
 
-    const jsContent = readFileSync(siteJsPath, "utf-8");
+    const jsContent = await readFile(siteJsPath, "utf-8");
     const jsBody = jsContent.replace(/\/\*\s*@meta[\s\S]*?\*\//, "").trim();
     const argsJson = JSON.stringify(argMap);
 
@@ -990,29 +963,23 @@ async function siteRun(
       targetId = tabs[0].targetId;
     }
 
-    const wrappedFn = `async () => { const __fn = ${jsBody}; return await __fn(${argsJson}); }`;
-    const parsed = ocEvaluate(targetId, wrappedFn);
+const wrappedFn = buildOpenClawAdapterFn(jsBody, argsJson, {
+      domain: site.domain,
+      browserLabel: "your OpenClaw browser",
+    });
+    const rawParsed = ocEvaluate(targetId, wrappedFn);
+    const parsed = unwrapPinixSiteResult(rawParsed, options.rawEnvelope === true);
 
     if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
       const errObj = parsed as { error: string; hint?: string; action?: string };
       const { hint, action } = resolveSiteErrorHint(errObj, site.domain, "your OpenClaw browser");
-      const reportHint = getAdapterReportHint(name);
-
-      if (options.json) {
-        console.log(JSON.stringify({ error: { message: errObj.error }, hint, ...(action ? { action } : {}), reportHint }));
-      } else {
-        console.error(`[error] site ${name}: ${errObj.error}`);
-        if (hint) console.error(`  Hint: ${hint}`);
-        if (action) console.error(`  Action: ${action}`);
-        console.error(`  Report: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
-        console.error(`     or: bb-browser site github/issue-create ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
-      }
-      process.exit(1);
+const reportHint = getAdapterReportHint(name);
+      throw new CliCommandError(errObj.error, { hint, action, reportHint });
     }
 
     if (options.jq) {
       const { applyJq } = await import("../jq.js");
-      const expr = options.jq.replace(/^\.data\./, '.');
+      const expr = normalizeSiteJqExpr(parsed, options.jq);
       const results = applyJq(parsed, expr);
       for (const r of results) {
         console.log(typeof r === "string" ? r : JSON.stringify(r));
@@ -1051,18 +1018,29 @@ async function siteRun(
     siteName: name,
     siteArgs: argMap,
     ...(options.tabId !== undefined ? { tabId: options.tabId } : {}),
+    ...(options.rawEnvelope ? { rawEnvelope: true } : {}),
   } as Request);
 
-  if (resp.error) {
-    if (options.json) {
-      console.log(JSON.stringify({ error: { message: resp.error.message || "site_run failed" } }));
-    } else {
-      console.error(`[error] site ${name}: ${resp.error.message || "site_run failed"}`);
-    }
-    process.exit(1);
+if (resp.error) {
+    const errMessage = resp.error.message || `Failed to run site "${name}"`;
+    const domain = infoResp.result ? (infoResp.result as any)?.domain : undefined;
+    const isNotFound = !infoResp.result && /not found/i.test(errMessage);
+    const isMissingArg = /Missing required argument/i.test(errMessage);
+    const action = isNotFound ? "bb-browser site list" : `bb-browser site info ${name}`;
+    const hint = isMissingArg
+      ? "Check the adapter usage and provide all required arguments, then retry."
+      : isNotFound
+        ? "Run 'bb-browser site list' to see installed adapters or 'bb-browser site update' to fetch community adapters."
+        : resolveSiteErrorHint({ error: errMessage }, domain).hint;
+    throw cliErrorFromResponseError(resp.error, `Failed to run site "${name}"`, {
+      hint: resp.error.hint ?? hint,
+      action: resp.error.action ?? action,
+      reportHint: resp.error.reportHint ?? getAdapterReportHint(name),
+    });
   }
+  const runResult = unwrapCommandResponse(resp, "site_run failed");
 
-  const result = resp.result?.result;
+  const result = runResult.result;
   if (result === undefined || result === null) {
     if (options.json) {
       console.log(JSON.stringify({ result: null }));
@@ -1079,6 +1057,7 @@ async function siteRun(
   } catch {
     parsed = result;
   }
+  parsed = unwrapPinixSiteResult(parsed, options.rawEnvelope === true);
 
   // Check for adapter-returned error
   if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
@@ -1086,23 +1065,13 @@ async function siteRun(
     // Try to get domain from info resp
     const domain = infoResp.result ? (infoResp.result as any)?.domain : undefined;
     const { hint, action } = resolveSiteErrorHint(errObj, domain);
-    const reportHint = getAdapterReportHint(name);
-
-    if (options.json) {
-      console.log(JSON.stringify({ error: { message: errObj.error }, hint, ...(action ? { action } : {}), reportHint }));
-    } else {
-      console.error(`[error] site ${name}: ${errObj.error}`);
-      if (hint) console.error(`  Hint: ${hint}`);
-      if (action) console.error(`  Action: ${action}`);
-      console.error(`  Report: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
-      console.error(`     or: bb-browser site github/issue-create ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
-    }
-    process.exit(1);
+const reportHint = getAdapterReportHint(name);
+    throw new CliCommandError(errObj.error, { hint, action, reportHint });
   }
 
   if (options.jq) {
     const { applyJq } = await import("../jq.js");
-    const expr = options.jq.replace(/^\.data\./, '.');
+    const expr = normalizeSiteJqExpr(parsed, options.jq);
     const results = applyJq(parsed, expr);
     for (const r of results) {
       console.log(typeof r === "string" ? r : JSON.stringify(r));
@@ -1134,6 +1103,10 @@ export async function siteCommand(
   bb-browser site run <name> [args...]      运行 adapter
   bb-browser site update                    更新社区 adapter 库 (git clone / fetch+merge)
 
+选项:
+  --jq <expr>                               对 adapter JSON 结果应用 jq 过滤
+  --raw-envelope                            保留原始 __pinix_site_result carrier 元数据（默认解包 data）
+
 目录:
   ${LOCAL_SITES_DIR}      私有 adapter（优先）
   ${COMMUNITY_SITES_DIR}   社区 adapter
@@ -1146,7 +1119,8 @@ export async function siteCommand(
   bb-browser site search reddit
 
 创建新 adapter: bb-browser guide
-报告问题: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[adapter-name] 描述"
+报告问题: gh issue create --repo ${ISSUE_REPO_SLUG} --title "[adapter-name] 描述"
+         或: bb-browser site github/issue-create ${ISSUE_REPO_SLUG} --title "[adapter-name] 描述"
 贡献社区: https://github.com/${COMMUNITY_REPO_SLUG}`);
     return;
   }
@@ -1155,39 +1129,32 @@ export async function siteCommand(
     case "list":   await siteList(options); break;
     case "search":
       if (!args[1]) {
-        if (options.json) {
-          exitJsonError("site search: <query> is required.", { action: "bb-browser site list" });
-        }
-        console.error("[error] site search: <query> is required.");
-        console.error("  Usage: bb-browser site search <query>");
-        process.exit(1);
+        throw new CliUsageError(
+          "site search: <query> is required.",
+          "  Usage: bb-browser site search <query>",
+        );
       }
       await siteSearch(args[1], options);
       break;
     case "info":
       if (!args[1]) {
-        if (options.json) {
-          exitJsonError("site info: <name> is required.", { action: "bb-browser site list" });
-        }
-        console.error("[error] site info: <name> is required.");
-        console.error("  Usage: bb-browser site info <name>");
-        process.exit(1);
+        throw new CliUsageError(
+          "site info: <name> is required.",
+          "  Usage: bb-browser site info <name>",
+        );
       }
       await siteInfo(args[1], options);
       break;
     case "recommend":
       await siteRecommend(options);
       break;
-    case "update":  siteUpdate(options); break;
+    case "update":  await siteUpdate(options); break;
     case "run":
       if (!args[1]) {
-        if (options.json) {
-          exitJsonError("site run: <name> is required.", { action: "bb-browser site list" });
-        }
-        console.error("[error] site run: <name> is required.");
-        console.error("  Usage: bb-browser site run <name> [args...]");
-        console.error("  Try: bb-browser site list");
-        process.exit(1);
+        throw new CliUsageError(
+          "site run: <name> is required.",
+          "  Usage: bb-browser site run <name> [args...]\n  Try: bb-browser site list",
+        );
       }
       await siteRun(args[1], sliceAfter(options.rawArgs, args[1]) ?? args.slice(2), options);
       break;
@@ -1195,15 +1162,10 @@ export async function siteCommand(
       if (subCommand.includes("/")) {
         await siteRun(subCommand, sliceAfter(options.rawArgs, subCommand) ?? args.slice(1), options);
       } else {
-        if (options.json) {
-          exitJsonError(`site: unknown subcommand "${subCommand}".`, {
-            action: "bb-browser site --help",
-          });
-        }
-        console.error(`[error] site: unknown subcommand "${subCommand}".`);
-        console.error("  Available: list, info, recommend, search, run, update");
-        console.error("  Try: bb-browser site --help");
-        process.exit(1);
+        throw new CliUsageError(
+          `site: unknown subcommand "${subCommand}".`,
+          "  Available: list, info, recommend, search, run, update\n  Try: bb-browser site --help",
+        );
       }
       break;
   }

@@ -4,6 +4,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface CheckOptions {
@@ -21,19 +22,12 @@ export async function checkCommand(ref: string, options: CheckOptions = {}): Pro
 
   const request: Request = { method: "check", ref: parseRef(ref), tabId: options.tabId };
   const response: Response = await sendCommand(request);
+  unwrapCommandResponse(response, "check failed");
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
-    // --json changes the output format only; a failed check must still be a
-    // non-zero exit so scripts cannot mistake it for success.
-    if (!response.result && response.error) process.exitCode = 1;
   } else {
-    if (response.result) {
-      console.log("已勾选");
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
-    }
+    console.log("已勾选");
   }
 }
 
@@ -43,16 +37,11 @@ export async function uncheckCommand(ref: string, options: CheckOptions = {}): P
 
   const request: Request = { method: "uncheck", ref: parseRef(ref), tabId: options.tabId };
   const response: Response = await sendCommand(request);
+  unwrapCommandResponse(response, "uncheck failed");
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
-    if (!response.result && response.error) process.exitCode = 1;
   } else {
-    if (response.result) {
-      console.log("已取消勾选");
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
-    }
+    console.log("已取消勾选");
   }
 }

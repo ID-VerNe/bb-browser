@@ -89,6 +89,99 @@ export class DaemonTimeoutError extends Error {
   }
 }
 
+export interface DaemonHttpErrorDetails {
+  statusCode: number;
+  message: string;
+  rawBody: string;
+  hint?: string;
+  connectionState?: string;
+  chromeState?: string;
+  launchCommand?: string;
+  action?: string;
+  reportHint?: string;
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Typed HTTP error returned by the daemon for 4xx/5xx responses.
+ *
+ * Parses structured JSON error envelopes (`{ error: { message, hint, ... } }`)
+ * so callers (such as the CLI error renderer) can format human-readable recovery
+ * guidance and flat JSON payloads without double-encoding raw HTTP bodies.
+ */
+export class DaemonHttpError extends Error {
+  readonly statusCode: number;
+  readonly rawBody: string;
+  readonly hint?: string;
+  readonly connectionState?: string;
+  readonly chromeState?: string;
+  readonly launchCommand?: string;
+  readonly action?: string;
+  readonly reportHint?: string;
+
+  constructor(details: DaemonHttpErrorDetails) {
+    super(details.message);
+    this.name = "DaemonHttpError";
+    this.statusCode = details.statusCode;
+    this.rawBody = details.rawBody;
+    this.hint = details.hint;
+    this.connectionState = details.connectionState;
+    this.chromeState = details.chromeState;
+    this.launchCommand = details.launchCommand;
+    this.action = details.action;
+    this.reportHint = details.reportHint;
+  }
+
+  static fromResponse(statusCode: number, rawBody: string): DaemonHttpError {
+    const trimmed = rawBody.trim();
+    if (trimmed) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const root = parsed as Record<string, unknown>;
+          const errObj =
+            root.error && typeof root.error === "object" && !Array.isArray(root.error)
+              ? (root.error as Record<string, unknown>)
+              : undefined;
+          const message =
+            asNonEmptyString(errObj?.message) ??
+            asNonEmptyString(root.error) ??
+            asNonEmptyString(root.message);
+
+          if (message) {
+            return new DaemonHttpError({
+              statusCode,
+              message,
+              rawBody,
+              hint: asNonEmptyString(errObj?.hint) ?? asNonEmptyString(root.hint),
+              connectionState:
+                asNonEmptyString(errObj?.connectionState) ?? asNonEmptyString(root.connectionState),
+              chromeState:
+                asNonEmptyString(errObj?.chromeState) ?? asNonEmptyString(root.chromeState),
+              launchCommand:
+                asNonEmptyString(errObj?.launchCommand) ?? asNonEmptyString(root.launchCommand),
+              action: asNonEmptyString(errObj?.action) ?? asNonEmptyString(root.action),
+              reportHint:
+                asNonEmptyString(errObj?.reportHint) ?? asNonEmptyString(root.reportHint),
+            });
+          }
+        }
+      } catch {
+        // Non-JSON error body; fall back to raw body text below.
+      }
+    }
+
+    return new DaemonHttpError({
+      statusCode,
+      message: trimmed || `Daemon HTTP ${statusCode}`,
+      rawBody,
+    });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP client
 // ---------------------------------------------------------------------------
@@ -124,8 +217,9 @@ export function httpJson<T>(
         res.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
         res.on("end", () => {
           const raw = Buffer.concat(chunks).toString("utf8");
-          if ((res.statusCode ?? 500) >= 400) {
-            reject(new Error(`Daemon HTTP ${res.statusCode}: ${raw}`));
+          const statusCode = res.statusCode ?? 500;
+          if (statusCode >= 400) {
+            reject(DaemonHttpError.fromResponse(statusCode, raw));
             return;
           }
           try {

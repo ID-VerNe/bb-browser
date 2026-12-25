@@ -8,11 +8,15 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { emitJsonResponse } from "../json-output.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 
 export interface CookiesOptions {
   json?: boolean;
   tabId?: string | number;
   filter?: string;
+  /** Test seam — production uses the real daemon client. */
+  send?: (request: Request) => Promise<Response>;
 }
 
 export async function cookiesCommand(
@@ -24,18 +28,15 @@ export async function cookiesCommand(
     filter: options.filter,
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
+  const data = unwrapCommandResponse(response, "Cookies command failed");
 
   if (options.json) {
-    console.log(JSON.stringify(response));
+    emitJsonResponse(response);
     return;
   }
 
-  if (response.error) {
-    throw new Error(response.error.message || "Cookies command failed");
-  }
-
-  const data = response.result;
   const cookies = (data as any)?.cookies || [];
 
   if (cookies.length === 0) {

@@ -13,6 +13,7 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -20,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import {
   CommunityRepoMigrationError,
@@ -29,6 +30,7 @@ import {
   getAdapterReportHint,
   getCommunityRepo,
   getSilentUpdatePullArgs,
+  getSiteUpdateCloneArgs,
   getSiteUpdatePullCommands,
   isGitLockConflict,
   migrateCommunitySitesRemote,
@@ -39,6 +41,7 @@ import {
   runGitWithLockRetry,
   shouldSilentUpdate,
   startSilentUpdate,
+  validateCommunityRepoUrl,
 } from "../commands/site.js";
 
 const DETACHED_HEAD_PATTERN = /Detached HEAD: 无法确定要更新的分支，请先 git checkout main/;
@@ -426,10 +429,11 @@ describe("site update 集成（临时 bare repo + clone）", () => {
 const MAINTAINED_REPO = "https://github.com/ID-VerNe/bb-sites.git";
 
 describe("getAdapterReportHint", () => {
-  it("报错提示指向维护 fork，不再指 epiral/bb-sites", () => {
+  it("报错提示指向开启 Issues 的 ID-VerNe/bb-browser 仓库，不再指 bb-sites", () => {
     const hint = getAdapterReportHint("reddit/thread");
-    assert.match(hint, /gh issue create --repo ID-VerNe\/bb-sites/);
-    assert.match(hint, /bb-browser site github\/issue-create ID-VerNe\/bb-sites/);
+    assert.match(hint, /gh issue create --repo ID-VerNe\/bb-browser/);
+    assert.match(hint, /bb-browser site github\/issue-create ID-VerNe\/bb-browser/);
+    assert.equal(hint.includes("ID-VerNe/bb-sites"), false);
     assert.equal(hint.includes("epiral/bb-sites"), false);
     assert.match(hint, /\[reddit\/thread\]/);
   });
@@ -773,5 +777,224 @@ describe("site update 源迁移集成（旧 bare → clone → 维护 fork bare�
     const updated = runCommunitySitesUpdate(ownClone);
     assert.equal(updated.branch, "main");
     assert.equal(readFileSync(join(ownClone, "sites.txt"), "utf8").trim(), "v-fork");
+  });
+});
+
+// ---- 安全回归：BB_SITES_REPO 校验与无 shell 的 git clone ----
+
+describe("validateCommunityRepoUrl / getCommunityRepo / getSiteUpdateCloneArgs", () => {
+  it("允许 HTTPS、SSH、file:// 与本地路径镜像地址", () => {
+    const validUrls = [
+      MAINTAINED_REPO,
+      "https://git.corp.example.com/mirror/bb-sites.git",
+      "git@github.com:ID-VerNe/bb-sites.git",
+      "ssh://git@git.corp.example.com:22/mirror/bb-sites.git",
+      "file:///tmp/bb-sites.git",
+      "/tmp/bb-sites.git",
+      "C:\\mirror\\bb-sites.git",
+      "C:/mirror/bb-sites.git",
+    ];
+    for (const url of validUrls) {
+      assert.equal(validateCommunityRepoUrl(url), url, url);
+      assert.equal(getCommunityRepo({ BB_SITES_REPO: url }), url, url);
+      assert.deepEqual(getSiteUpdateCloneArgs(url, "/tmp/target"), ["clone", "--", url, "/tmp/target"]);
+    }
+  });
+
+  it("拒绝前导 '-'（防止 git 选项注入如 --upload-pack=...）", () => {
+    for (const bad of [
+      "--upload-pack=touch /tmp/pwn",
+      "  --upload-pack=id  ",
+      "-c core.sshCommand=id",
+      "-",
+    ]) {
+      assert.throws(() => validateCommunityRepoUrl(bad), /不能以 "-" 开头/, bad);
+      assert.throws(() => getCommunityRepo({ BB_SITES_REPO: bad }), /不能以 "-" 开头/, bad);
+      assert.throws(() => getSiteUpdateCloneArgs(bad, "/tmp/target"), /不能以 "-" 开头/, bad);
+    }
+  });
+
+  it("拒绝控制字符与 NUL 字节", () => {
+    for (const bad of [
+      "https://github.com/ID-VerNe/bb-sites.git\0",
+      "https://github.com/ID-VerNe/bb-sites.git\n",
+      "https://github.com/ID-VerNe/bb-sites.git\r",
+      "https://github.com/ID-VerNe/\tbb-sites.git",
+      "https://github.com/ID-VerNe/bb-sites.git\x7f",
+      "\n",
+    ]) {
+      assert.throws(() => validateCommunityRepoUrl(bad), /控制字符|NUL/, JSON.stringify(bad));
+      assert.throws(() => getCommunityRepo({ BB_SITES_REPO: bad }), /控制字符|NUL/, JSON.stringify(bad));
+    }
+  });
+
+  it("拒绝不安全的 git remote helper（ext:: / fd::）", () => {
+    for (const bad of [
+      "ext::sh -c touch% /tmp/pwn",
+      "EXT::sh -c id",
+      "fd::17,18/repo",
+      "FD::3/repo",
+    ]) {
+      assert.throws(() => validateCommunityRepoUrl(bad), /remote helper/, bad);
+      assert.throws(() => getCommunityRepo({ BB_SITES_REPO: bad }), /remote helper/, bad);
+      assert.throws(() => getSiteUpdateCloneArgs(bad, "/tmp/target"), /remote helper/, bad);
+    }
+  });
+
+  it("migrateCommunitySitesRemote 也会拒绝非法 targetUrl 且不执行 set-url / add", () => {
+    const calls: string[][] = [];
+    const run = (args: string[]): string => {
+      calls.push(args);
+      return "https://github.com/epiral/bb-sites.git\n";
+    };
+
+    assert.throws(
+      () => migrateCommunitySitesRemote("/x", { run, targetUrl: "--upload-pack=evil" }),
+      /不能以 "-" 开头/,
+    );
+    assert.throws(
+      () => migrateCommunitySitesRemote("/x", { run, targetUrl: "ext::sh -c id" }),
+      /remote helper/,
+    );
+    assert.deepEqual(
+      calls.filter((args) => args[1] !== "get-url"),
+      [],
+    );
+  });
+});
+
+describe("site update 克隆命令注入回归（CLI 端到端）", () => {
+  const hasGit = spawnSync("git", ["--version"], { encoding: "utf8" }).status === 0;
+  const cliEntry = resolve(import.meta.dirname, "../../dist/index.js");
+
+  let root = "";
+  let bareDir = "";
+  let seedDir = "";
+
+  function git(args: string[], cwd: string): string {
+    const result = runGit(args, cwd);
+    assert.equal(
+      result.status,
+      0,
+      `git ${args.join(" ")} 失败: ${result.stderr || result.stdout}`,
+    );
+    return (result.stdout ?? "").trim();
+  }
+
+  before(() => {
+    if (!hasGit) return;
+    root = mkdtempSync(join(tmpdir(), "bb-site-cmdi-"));
+    bareDir = join(root, "origin.git");
+    seedDir = join(root, "seed");
+
+    git(["init", "--bare", bareDir], root);
+    git(["symbolic-ref", "HEAD", "refs/heads/main"], bareDir);
+
+    mkdirSync(seedDir);
+    git(["init"], seedDir);
+    git(["checkout", "-b", "main"], seedDir);
+    writeFileSync(join(seedDir, "sites.txt"), "safe-clone\n");
+    git(["add", "-A"], seedDir);
+    git([...GIT_IDENTITY, "commit", "-m", "init"], seedDir);
+    git(["remote", "add", "origin", bareDir], seedDir);
+    git(["push", "origin", "main"], seedDir);
+  });
+
+  after(() => {
+    if (root) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  function runCliSiteUpdate(homeDir: string, repo: string) {
+    return spawnSync(process.execPath, [cliEntry, "site", "update", "--json"], {
+      encoding: "utf8",
+      timeout: 30000,
+      env: {
+        ...process.env,
+        BB_BROWSER_HOME: homeDir,
+        BB_BROWSER_NO_AUTO_UPDATE: "1",
+        BB_SITES_REPO: repo,
+      },
+    });
+  }
+
+  it("BB_SITES_REPO 中的 shell 元字符（;、$(...)）不执行命令且返回失败 JSON", (t) => {
+    if (!hasGit) {
+      t.skip("git 不可用");
+      return;
+    }
+    if (!existsSync(cliEntry)) {
+      t.skip("build the CLI to run this end-to-end regression check");
+      return;
+    }
+
+    const payloads = [
+      (canary: string) => `/nonexistent/bb-sites.git; touch ${canary} #`,
+      (canary: string) => `/nonexistent/$(touch ${canary})/bb-sites.git`,
+    ];
+
+    for (let i = 0; i < payloads.length; i++) {
+      const homeDir = join(root, `home-meta-${i}`);
+      const canary = join(root, `canary-meta-${i}`);
+      const res = runCliSiteUpdate(homeDir, payloads[i](canary));
+
+      assert.notEqual(res.status, 0);
+      assert.equal(existsSync(canary), false, `canary should not exist for payload ${i}`);
+      const parsed = JSON.parse(res.stdout);
+      assert.ok(parsed.error, "expected unified error payload");
+      assert.equal(parsed.error.updateMode, "clone");
+      assert.match(parsed.error.action, /^git clone -- /);
+    }
+  });
+
+  it("BB_SITES_REPO 中的前导 '-' 参数与 ext:: / fd:: 被直接拒绝且不执行命令", (t) => {
+    if (!hasGit) {
+      t.skip("git 不可用");
+      return;
+    }
+    if (!existsSync(cliEntry)) {
+      t.skip("build the CLI to run this end-to-end regression check");
+      return;
+    }
+
+    const payloads = [
+      (canary: string) => `--upload-pack=touch ${canary}`,
+      (canary: string) => `ext::sh -c touch% ${canary}`,
+      () => "fd::17,18/repo",
+    ];
+
+    for (let i = 0; i < payloads.length; i++) {
+      const homeDir = join(root, `home-rejected-${i}`);
+      const canary = join(root, `canary-rejected-${i}`);
+      const res = runCliSiteUpdate(homeDir, payloads[i](canary));
+
+      assert.notEqual(res.status, 0);
+      assert.equal(existsSync(canary), false, `canary should not exist for rejected payload ${i}`);
+      const parsed = JSON.parse(res.stdout);
+      assert.ok(parsed.error, "expected unified error payload");
+      assert.equal(parsed.error.updateMode, "clone");
+      assert.match(parsed.error.message, /无效的社区库地址/);
+    }
+  });
+
+  it("BB_BROWSER_HOME 包含空格与 $(...) 时安全克隆而不触发 shell 展开", (t) => {
+    if (!hasGit) {
+      t.skip("git 不可用");
+      return;
+    }
+    if (!existsSync(cliEntry)) {
+      t.skip("build the CLI to run this end-to-end regression check");
+      return;
+    }
+
+    const canary = join(root, "canary-home");
+    const homeDir = join(root, `home with spaces $(touch ${canary})`);
+    const res = runCliSiteUpdate(homeDir, bareDir);
+
+    assert.equal(res.status, 0, `expected clone to succeed:\nstdout=${res.stdout}\nstderr=${res.stderr}`);
+    assert.equal(existsSync(canary), false, "shell substitution in BB_BROWSER_HOME must not execute");
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.success, true);
+    assert.equal(parsed.updateMode, "clone");
+    assert.equal(readFileSync(join(homeDir, "bb-sites", "sites.txt"), "utf8").trim(), "safe-clone");
   });
 });

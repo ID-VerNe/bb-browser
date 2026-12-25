@@ -99,6 +99,24 @@ Consequences, by design:
   auto-update failure retry cooldown remains 24h (`RETRY_MS` in
   `packages/cli/src/auto-update.ts`).
 
+- **`bb-viewer` native streamer binary download is pinned and opt-out.** On the
+  first `stream.start` Hub invoke, if `bb-viewer` is not already installed at
+  `~/.bb-browser/bin/bb-viewer` (or `$BB_BROWSER_HOME/bin/bb-viewer`) or on
+  `PATH`, the daemon downloads a pinned release from Tencent COS at
+  `https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/bb-viewer/<version>/bb-viewer-<platform>`
+  (`packages/daemon/src/streamer-manifest.ts`, currently pinned to `2026.0526`
+  for `darwin-arm64`, `darwin-x64`, and `linux-amd64`). Downloaded bytes are
+  streamed to a unique `0600` temporary file and verified against the bundled
+  per-platform SHA-256 checksum manifest (`downloadStreamerBinary` in
+  `packages/daemon/src/hub-bridge.ts`) before being renamed into place and
+  marked `0755`. Any missing checksum or SHA-256 mismatch fails closed, deletes
+  the temporary file, and prevents the binary from being spawned. Disable
+  automatic downloads with the daemon `--no-streamer-download` flag or
+  `BB_NO_STREAMER_DOWNLOAD=1` (in which case `bb-viewer` must be pre-installed
+  locally or on `PATH`). Release maintainers must update the pinned version and
+  SHA-256 manifest in `packages/daemon/src/streamer-manifest.ts` whenever
+  shipping a new `bb-viewer` binary.
+
 - **Bot-challenge detection is advisory only.** `open`, `goto`, `eval`, `snap` and
   `get` attach a `result.warning` when the page looks like a Cloudflare/Turnstile
   interstitial (`packages/daemon/src/challenge-detection.ts`, read-only CDP probe; it

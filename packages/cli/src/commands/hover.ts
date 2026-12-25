@@ -5,11 +5,16 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 
 export interface HoverOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 function parseRef(ref: string): string {
@@ -24,7 +29,8 @@ export async function hoverCommand(
     throw new Error("缺少 ref 参数");
   }
 
-  await ensureDaemonRunning();
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const request: Request = {
     method: "hover",
@@ -32,22 +38,19 @@ export async function hoverCommand(
     tabId: options.tabId,
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
+  const result = unwrapCommandResponse(response, "hover failed");
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      const role = (response.result as any)?.role ?? "element";
-      const name = (response.result as any)?.name;
-      if (name) {
-        console.log(`已悬停: ${role} "${name}"`);
-      } else {
-        console.log(`已悬停: ${role}`);
-      }
+    const role = (result as any)?.role ?? "element";
+    const name = (result as any)?.name;
+    if (name) {
+      console.log(`已悬停: ${role} "${name}"`);
     } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
+      console.log(`已悬停: ${role}`);
     }
   }
 }

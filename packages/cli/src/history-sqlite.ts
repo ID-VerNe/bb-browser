@@ -1,5 +1,5 @@
-import { copyFileSync, existsSync, unlinkSync } from "node:fs";
-import { execSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -58,22 +58,43 @@ function buildTimeWhere(days?: number): string {
   return `last_visit_time > (strftime('%s', 'now') - ${Math.floor(days)}*86400) * 1000000 + 11644473600000000`;
 }
 
-function runHistoryQuery<T>(sql: string, mapRow: (row: string[]) => T | null): T[] {
-  const historyPath = findHistoryPath();
+export interface HistoryQueryDeps {
+  findHistoryPath?: () => string | null;
+  execFile?: (
+    file: string,
+    args: readonly string[],
+    options: { encoding: "utf-8"; stdio: ["pipe", "pipe", "pipe"] },
+  ) => string;
+  baseTmpDir?: string;
+}
+
+export function runHistoryQuery<T>(
+  sql: string,
+  mapRow: (row: string[]) => T | null,
+  deps: HistoryQueryDeps = {},
+): T[] {
+  const historyPath = (deps.findHistoryPath ?? findHistoryPath)();
   if (!historyPath) {
     return [];
   }
 
-  const tmpPath = join(tmpdir(), `bb-history-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
+  let tmpDir: string | null = null;
 
   try {
+    tmpDir = mkdtempSync(join(deps.baseTmpDir ?? tmpdir(), "bb-history-"));
+    chmodSync(tmpDir, 0o700);
+    const tmpPath = join(tmpDir, "history.db");
     copyFileSync(historyPath, tmpPath);
-    const escapedTmpPath = tmpPath.replace(/"/g, '\\"');
-    const escapedSql = sql.replace(/"/g, '\\"');
-    const output = execSync(`sqlite3 -separator $'\\t' "${escapedTmpPath}" "${escapedSql}"`, {
-      encoding: "utf-8",
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    chmodSync(tmpPath, 0o600);
+    const output = deps.execFile
+      ? deps.execFile("sqlite3", ["-separator", "\t", tmpPath, sql], {
+          encoding: "utf-8",
+          stdio: ["pipe", "pipe", "pipe"],
+        })
+      : execFileSync("sqlite3", ["-separator", "\t", tmpPath, sql], {
+          encoding: "utf-8",
+          stdio: ["pipe", "pipe", "pipe"],
+        });
 
     return output
       .split("\n")
@@ -83,13 +104,19 @@ function runHistoryQuery<T>(sql: string, mapRow: (row: string[]) => T | null): T
   } catch {
     return [];
   } finally {
-    try {
-      unlinkSync(tmpPath);
-    } catch {}
+    if (tmpDir) {
+      try {
+        rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
+    }
   }
 }
 
-export function searchHistory(query?: string, days?: number): HistorySearchResult[] {
+export function searchHistory(
+  query?: string,
+  days?: number,
+  deps: HistoryQueryDeps = {},
+): HistorySearchResult[] {
   const conditions: string[] = [];
   const trimmedQuery = query?.trim();
 
@@ -128,10 +155,10 @@ export function searchHistory(query?: string, days?: number): HistorySearchResul
       visitCount: Number(row[2]) || 0,
       lastVisitTime: chromeTimestamp > 0 ? chromeTimestamp / 1000000 - 11644473600 : 0,
     };
-  });
+  }, deps);
 }
 
-export function getHistoryDomains(days?: number): HistoryDomainResult[] {
+export function getHistoryDomains(days?: number, deps: HistoryQueryDeps = {}): HistoryDomainResult[] {
   const timeWhere = buildTimeWhere(days);
   const whereClause = timeWhere ? `WHERE ${timeWhere}` : "";
   const sql = `
@@ -177,5 +204,5 @@ export function getHistoryDomains(days?: number): HistoryDomainResult[] {
       visits: Number(row[1]) || 0,
       titles,
     };
-  });
+  }, deps);
 }

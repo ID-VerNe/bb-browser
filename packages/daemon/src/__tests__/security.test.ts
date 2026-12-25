@@ -13,7 +13,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Request } from "@bb-browser/shared";
-import { COMMANDS } from "@bb-browser/shared";
+import { COMMANDS, commandToJsonSchema, getCommand } from "@bb-browser/shared";
 import { dispatchRequest } from "../command-dispatch.js";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
@@ -22,12 +22,15 @@ import {
   assertHubCommandAllowed,
   assertNavigableUrl,
   assertRemoteUrlPublic,
+  isPathInside,
   isPrivateHost,
   parseHostname,
   REMOTE_ALLOWED_COMMANDS,
   REMOTE_SENSITIVE_COMMANDS,
+  resolveWithExistingAncestor,
   resolveWithinRoot,
   sanitizeClipName,
+  timingSafeStringEqual,
   verifyClipToken,
 } from "../security.js";
 import { HubBridge } from "../hub-bridge.js";
@@ -115,6 +118,67 @@ describe("resolveWithinRoot", () => {
   });
 });
 
+describe("isPathInside & resolveWithExistingAncestor", () => {
+  it("checks path containment on segment boundaries", () => {
+    const root = join(tmpdir(), "bb-home");
+    assert.equal(isPathInside(root, root), true);
+    assert.equal(isPathInside(root, join(root, "daemon.json")), true);
+    assert.equal(isPathInside(root, join(root, "sub", "nested.png")), true);
+    assert.equal(isPathInside(root, join(tmpdir(), "bb-home-other", "ok.png")), false);
+    assert.equal(isPathInside(root, tmpdir()), false);
+  });
+
+  it("walks upward to the deepest existing ancestor through symlinks", (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-sec-ancestor-"));
+    const home = join(base, "bb-home");
+    const link = join(base, "link-to-home");
+    mkdirSync(home, { recursive: true });
+    try {
+      try {
+        symlinkSync(home, link, "dir");
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+
+      const canonicalHome = resolveWithExistingAncestor(home);
+      const singleMissing = resolveWithExistingAncestor(join(link, "new-subdir", "canary.png"));
+      const deepMissing = resolveWithExistingAncestor(join(link, "a", "b", "c", "canary.png"));
+
+      assert.equal(singleMissing, join(canonicalHome, "new-subdir", "canary.png"));
+      assert.equal(deepMissing, join(canonicalHome, "a", "b", "c", "canary.png"));
+      assert.equal(isPathInside(canonicalHome, singleMissing), true);
+      assert.equal(isPathInside(canonicalHome, deepMissing), true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("canonicalizes non-existent home under a symlinked parent", (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-sec-home-parent-"));
+    const realParent = join(base, "real-parent");
+    const linkParent = join(base, "link-parent");
+    mkdirSync(realParent, { recursive: true });
+    try {
+      try {
+        symlinkSync(realParent, linkParent, "dir");
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+
+      const canonicalHome = resolveWithExistingAncestor(join(realParent, "future-home"));
+      const canonicalViaLink = resolveWithExistingAncestor(
+        join(linkParent, "future-home", "nested", "canary.png"),
+      );
+
+      assert.equal(isPathInside(canonicalHome, canonicalViaLink), true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 2. caller authorization
 // ---------------------------------------------------------------------------
@@ -161,6 +225,27 @@ describe("assertHubCommandAllowed", () => {
       assert.ok((REMOTE_ALLOWED_COMMANDS as readonly string[]).includes(command), `${command} missing from the allowlist`);
       assert.doesNotThrow(() => assertHubCommandAllowed(command, {}));
     }
+  });
+});
+
+describe("timingSafeStringEqual", () => {
+  it("returns true for exact matches", () => {
+    assert.equal(timingSafeStringEqual("s3cret-token", "s3cret-token"), true);
+    assert.equal(timingSafeStringEqual("", ""), true);
+    assert.equal(timingSafeStringEqual("Bearer tokén-🔑-中文", "Bearer tokén-🔑-中文"), true);
+  });
+
+  it("returns false for empty strings, prefix matches, different lengths, and Unicode mismatches", () => {
+    assert.equal(timingSafeStringEqual("", "s3cret"), false);
+    assert.equal(timingSafeStringEqual("s3cret", ""), false);
+    assert.equal(timingSafeStringEqual("s3c", "s3cret"), false);
+    assert.equal(timingSafeStringEqual("s3cret", "s3c"), false);
+    assert.equal(timingSafeStringEqual("short", "much-longer-token-value"), false);
+    assert.equal(timingSafeStringEqual("s3cret1", "s3cret2"), false);
+    assert.equal(timingSafeStringEqual("Bearer s3cret ", "Bearer s3cret"), false);
+    assert.equal(timingSafeStringEqual("tokén-🔑", "token-🔑"), false);
+    assert.equal(timingSafeStringEqual("🔑", "🔐"), false);
+    assert.equal(timingSafeStringEqual("中文", "中"), false);
   });
 });
 
@@ -477,12 +562,15 @@ class FakeCdp {
   currentTargetId: string | undefined = this.target.id;
   pageCommands: Array<{ method: string; params: Record<string, unknown> }> = [];
   browserCommands: Array<{ method: string; params: Record<string, unknown> }> = [];
+  evaluatedScripts: string[] = [];
 
   constructor() {
     this.tabManager.addTab(this.target.id);
   }
 
   async waitUntilReady(): Promise<void> {}
+
+  async attachAndEnable(): Promise<void> {}
 
   async getTargets(): Promise<CdpTargetInfo[]> {
     return [this.target];
@@ -503,7 +591,14 @@ class FakeCdp {
     return {} as T;
   }
 
-  async evaluate<T = unknown>(): Promise<T> {
+  async evaluate<T = unknown>(_targetId?: string, expression?: string): Promise<T> {
+    if (typeof expression === "string") {
+      this.evaluatedScripts.push(expression);
+    }
+    return undefined as T;
+  }
+
+  async evaluateJsonSafe<T = unknown>(): Promise<T> {
     return undefined as T;
   }
 }
@@ -680,6 +775,80 @@ describe("dispatchRequest url policy", () => {
     assert.equal(navigations.length, 1);
     assert.equal(navigations[0].params.url, "https://localhost:3000/app");
   });
+
+  it("rejects eval with injected domain values for both cli and hub without creating a target", async () => {
+    const injectedDomains = [
+      "127.0.0.1:19824/status#marker",
+      "attacker.com@internal:8080/path",
+      "example.com/path?a=1",
+      "https://example.com",
+      "example.com:443",
+      "example.com?foo=bar",
+      "example.com#frag",
+      "example.com extra",
+      "   ",
+      "[::1]",
+      "..",
+      "example.com..",
+      "127.1",
+    ];
+    for (const source of ["cli", "hub"] as const) {
+      const check = async () => {
+        for (const domain of injectedDomains) {
+          const cdp = fakeConnection();
+          const response = await dispatchRequest(
+            cdp,
+            { method: "eval", domain, script: "1+1" } as Request,
+            { source },
+          );
+          assert.ok(response.error, `${source} accepted injected domain ${JSON.stringify(domain)}`);
+          assert.match(response.error!.message, /Invalid domain/);
+          assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `${source}/${domain} called Target.createTarget`);
+          assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${source}/${domain} reached page CDP`);
+        }
+      };
+      // Hub eval is refused before dispatch unless the operator opts into
+      // sensitive remote commands; opt in here so domain validation is exercised.
+      if (source === "hub") await withSensitiveRemote("1", check);
+      else await check();
+    }
+  });
+
+  it("rejects remote eval domain routing to loopback hosts when private-network opt-in is unset", async () => {
+    const previous = process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
+    delete process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
+    try {
+      await withSensitiveRemote("1", async () => {
+        for (const domain of ["127.0.0.1", "localhost", "localhost.", "LOCALHOST"]) {
+          const cdp = fakeConnection();
+          const response = await dispatchRequest(
+            cdp,
+            { method: "eval", domain, script: "1+1" } as Request,
+            { source: "hub" },
+          );
+          assert.ok(response.error, `hub eval accepted private domain ${domain}`);
+          assert.match(response.error!.message, /Host not allowed for remote/);
+          assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `hub eval ${domain} called Target.createTarget`);
+        }
+      });
+    } finally {
+      if (previous === undefined) delete process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
+      else process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE = previous;
+    }
+  });
+
+  it("normalizes mixed-case and trailing-dot eval domains when matching existing tabs", async () => {
+    for (const domain of ["OLD.EXAMPLE", "old.example.", "  Old.Example.  "]) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "eval", domain, script: "1+1" } as Request,
+        { source: "cli" },
+      );
+      assert.equal(response.error, undefined, `valid domain ${JSON.stringify(domain)} was rejected: ${response.error?.message}`);
+      assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `valid domain ${JSON.stringify(domain)} unexpectedly created a target`);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -792,6 +961,217 @@ describe("HubBridge invoke gate", () => {
     assert.match(queue.errorMessage(), /Host not allowed for remote/);
     assert.equal(cdp.pageCommands.length, 0);
   });
+
+  it("prevents caller input.method from overwriting request.method in executeBrowserCommand", async () => {
+    const { bridge, cdp } = makeBridge();
+    const exec = bridge as unknown as {
+      executeBrowserCommand: (cmdName: string, input: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    };
+
+    const snapResult = await exec.executeBrowserCommand("snap", { method: "eval", script: "1+1" });
+    assert.ok("snapshotData" in snapResult, "expected snap result, not eval");
+    assert.equal(
+      cdp.evaluatedScripts.some((s) => s.includes("1+1")),
+      false,
+      "attacker script must never be evaluated",
+    );
+    assert.equal(
+      cdp.pageCommands.some((c) => c.method === "Runtime.evaluate"),
+      false,
+      "Runtime.evaluate must not be invoked via method override",
+    );
+
+    // Also verify via handleInvoke with cookies override payload
+    const queue = await invoke(bridge, {
+      command: "snap",
+      input: JSON.stringify({ method: "cookies", script: "1+1" }),
+    });
+    assert.equal(queue.errorMessage(), "");
+    assert.equal(
+      cdp.pageCommands.some((c) => c.method === "Network.getCookies"),
+      false,
+      "Network.getCookies must not be invoked via method override",
+    );
+  });
+});
+
+async function withSensitiveRemote<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const previous = process.env.BB_ALLOW_SENSITIVE_REMOTE;
+  if (value === undefined) delete process.env.BB_ALLOW_SENSITIVE_REMOTE;
+  else process.env.BB_ALLOW_SENSITIVE_REMOTE = value;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.BB_ALLOW_SENSITIVE_REMOTE;
+    else process.env.BB_ALLOW_SENSITIVE_REMOTE = previous;
+  }
+}
+
+describe("dispatchRequest hub command authorization", () => {
+  it("rejects sensitive commands for hub callers when BB_ALLOW_SENSITIVE_REMOTE is unset", async () => {
+    await withSensitiveRemote(undefined, async () => {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "eval", script: "1+1" } as Request,
+        { source: "hub" },
+      );
+
+      assert.ok(response.error, "expected remote policy error");
+      assert.match(response.error!.message, /not available to remote callers/);
+      assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0);
+      assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0);
+      assert.equal((cdp as unknown as FakeCdp).evaluatedScripts.length, 0);
+    });
+  });
+
+  it("allows sensitive commands for hub callers when BB_ALLOW_SENSITIVE_REMOTE=1", async () => {
+    await withSensitiveRemote("1", async () => {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "network", action: "requests" } as Request,
+        { source: "hub" },
+      );
+      assert.equal(response.error, undefined);
+    });
+  });
+
+  it("keeps full access for local CLI callers when BB_ALLOW_SENSITIVE_REMOTE is unset", async () => {
+    await withSensitiveRemote(undefined, async () => {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "network", action: "requests" } as Request,
+        { source: "cli" },
+      );
+      assert.equal(response.error, undefined);
+    });
+  });
+});
+
+describe("Hub network and trace filter schemas and mapping", () => {
+  it("publishes httpMethod on network and traceType on trace in commandToJsonSchema", () => {
+    const networkSchema = JSON.parse(commandToJsonSchema(getCommand("network")!)) as {
+      properties: Record<string, unknown>;
+    };
+    assert.ok("httpMethod" in networkSchema.properties, "network schema must publish httpMethod");
+    assert.equal("method" in networkSchema.properties, false, "network schema must not publish method");
+
+    const traceSchema = JSON.parse(commandToJsonSchema(getCommand("trace")!)) as {
+      properties: Record<string, unknown>;
+    };
+    assert.ok("traceType" in traceSchema.properties, "trace schema must publish traceType");
+    assert.equal("type" in traceSchema.properties, false, "trace schema must not publish type");
+  });
+
+  it("maps canonical httpMethod and legacy method on Hub network calls", async () => {
+    await withSensitiveRemote("1", async () => {
+      const { bridge, cdp } = makeBridge();
+      const tab = cdp.tabManager.getTab(cdp.targetId)!;
+      tab.addNetworkRequest("req-get", {
+        url: "https://api.example/items",
+        method: "GET",
+        type: "Fetch",
+        timestamp: 1000,
+      });
+      tab.addNetworkRequest("req-post", {
+        url: "https://api.example/items",
+        method: "POST",
+        type: "Fetch",
+        timestamp: 1001,
+      });
+
+      const exec = bridge as unknown as {
+        executeBrowserCommand: (
+          cmdName: string,
+          input: Record<string, unknown>,
+        ) => Promise<{ networkRequests?: Array<{ method: string; url: string }> }>;
+      };
+
+      // Canonical httpMethod
+      const canonical = await exec.executeBrowserCommand("network", {
+        action: "requests",
+        httpMethod: "POST",
+      });
+      assert.equal(canonical.networkRequests?.length, 1);
+      assert.equal(canonical.networkRequests?.[0].method, "POST");
+
+      // Legacy method
+      const legacy = await exec.executeBrowserCommand("network", {
+        action: "requests",
+        method: "GET",
+      });
+      assert.equal(legacy.networkRequests?.length, 1);
+      assert.equal(legacy.networkRequests?.[0].method, "GET");
+
+      // Canonical wins when both are provided
+      const both = await exec.executeBrowserCommand("network", {
+        action: "requests",
+        httpMethod: "POST",
+        method: "GET",
+      });
+      assert.equal(both.networkRequests?.length, 1);
+      assert.equal(both.networkRequests?.[0].method, "POST");
+    });
+  });
+
+  it("maps canonical traceType and legacy type on Hub trace calls", async () => {
+    await withSensitiveRemote("1", async () => {
+      const { bridge, cdp } = makeBridge();
+      cdp.tabManager.traceStart(cdp.targetId);
+      const shortId = cdp.tabManager.getTab(cdp.targetId)!.shortId;
+      cdp.tabManager.tracePush({
+        seq: 1,
+        ts: 1000,
+        tab: shortId,
+        type: "request",
+        requestId: "r1",
+        method: "GET",
+        url: "https://api.example/a",
+        resourceType: "Fetch",
+      });
+      cdp.tabManager.tracePush({
+        seq: 2,
+        ts: 1001,
+        tab: shortId,
+        type: "navigation",
+        url: "https://api.example/b",
+      });
+
+      const exec = bridge as unknown as {
+        executeBrowserCommand: (
+          cmdName: string,
+          input: Record<string, unknown>,
+        ) => Promise<{ traceEvents?: Array<{ type: string }> }>;
+      };
+
+      // Canonical traceType
+      const canonical = await exec.executeBrowserCommand("trace", {
+        action: "events",
+        traceType: "request",
+      });
+      assert.equal(canonical.traceEvents?.length, 1);
+      assert.equal(canonical.traceEvents?.[0].type, "request");
+
+      // Legacy type
+      const legacy = await exec.executeBrowserCommand("trace", {
+        action: "events",
+        type: "navigation",
+      });
+      assert.equal(legacy.traceEvents?.length, 1);
+      assert.equal(legacy.traceEvents?.[0].type, "navigation");
+
+      // Canonical wins when both are provided
+      const both = await exec.executeBrowserCommand("trace", {
+        action: "events",
+        traceType: "request",
+        type: "navigation",
+      });
+      assert.equal(both.traceEvents?.length, 1);
+      assert.equal(both.traceEvents?.[0].type, "request");
+    });
+  });
 });
 
 describe("HubBridge data gate", () => {
@@ -895,6 +1275,125 @@ describe("daemon http server CORS", () => {
 
       const noOrigin = await fetch(`${base}/status`);
       assert.equal(noOrigin.status, 200, "local CLI requests must keep working");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("rejects POST /command eval with injected domain without calling Target.createTarget", async () => {
+    const cdp = fakeConnection();
+    const token = "verify-token";
+    const server = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      cdp,
+    });
+    await server.start();
+    const bound = (server as unknown as { server: { address(): { port: number } } }).server.address();
+    const base = `http://127.0.0.1:${bound.port}`;
+    try {
+      const resp = await fetch(`${base}/command`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          id: "verify-1",
+          method: "eval",
+          domain: "127.0.0.1:19824/status#marker",
+          script: "1+1",
+        }),
+      });
+      const body = (await resp.json()) as { error?: { message?: string } };
+      assert.ok(body.error, "expected error response for injected domain");
+      assert.match(body.error.message ?? "", /Invalid domain/);
+      assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, "injected domain called Target.createTarget");
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+describe("daemon http server auth", () => {
+  it("accepts valid bearer tokens and rejects missing or invalid tokens with 401", async () => {
+    const token = "test-secret-token-123";
+    const server = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      cdp: fakeConnection(),
+      portFallback: false,
+    });
+    await server.start();
+    const base = `http://127.0.0.1:${server.boundPort}`;
+    try {
+      const valid = await fetch(`${base}/status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(valid.status, 200);
+
+      const preflight = await fetch(`${base}/status`, {
+        method: "OPTIONS",
+        headers: { Origin: "http://localhost:3000" },
+      });
+      assert.equal(preflight.status, 204);
+
+      const missing = await fetch(`${base}/status`);
+      assert.equal(missing.status, 401);
+      assert.deepEqual(await missing.json(), { error: "Unauthorized" });
+
+      const invalidHeaders = [
+        "",
+        "Bearer ",
+        `Bearer ${token.slice(0, 6)}`,
+        `Bearer ${token}-extra`,
+        `Bearer  ${token}`,
+        `Basic ${token}`,
+        "Bearer wrong-token",
+      ];
+      for (const header of invalidHeaders) {
+        const res = await fetch(`${base}/status`, {
+          headers: { Authorization: header },
+        });
+        assert.equal(res.status, 401, `expected 401 for Authorization=${JSON.stringify(header)}`);
+        assert.deepEqual(await res.json(), { error: "Unauthorized" });
+      }
+
+      const unauthedCommand = await fetch(`${base}/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer wrong" },
+        body: JSON.stringify({ method: "tab_list" }),
+      });
+      assert.equal(unauthedCommand.status, 401);
+
+      const authedCommand = await fetch(`${base}/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ method: "tab_list" }),
+      });
+      assert.equal(authedCommand.status, 200);
+
+      const unauthedShutdown = await fetch(`${base}/shutdown`, { method: "POST" });
+      assert.equal(unauthedShutdown.status, 401);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("allows unauthenticated requests when no token is configured", async () => {
+    const server = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      cdp: fakeConnection(),
+      portFallback: false,
+    });
+    await server.start();
+    const base = `http://127.0.0.1:${server.boundPort}`;
+    try {
+      const res = await fetch(`${base}/status`);
+      assert.equal(res.status, 200);
     } finally {
       await server.stop();
     }

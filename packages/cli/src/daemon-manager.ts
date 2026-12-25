@@ -299,6 +299,48 @@ export function getDaemonPath(): string {
   return resolve(currentDir, "../../daemon/dist/index.js");
 }
 
+export interface DaemonSpawnSpec {
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+/**
+ * Build the arguments and environment for spawning the detached daemon.
+ * Hub tokens are passed via BB_BROWSER_HUB_TOKEN in child env rather than
+ * `--hub-token` argv so they are never exposed in process listings.
+ */
+export function buildDaemonSpawnSpec(
+  daemonPath: string,
+  cdpInfo: CdpEndpoint,
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonSpawnSpec {
+  const args = [daemonPath, "--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port)];
+  if (cdpInfo.browserWebSocketUrl) {
+    args.push("--cdp-ws-url", cdpInfo.browserWebSocketUrl);
+  }
+
+  // Forward --hub URL from environment variables; keep Hub tokens out of argv.
+  const hubUrl = env.BB_BROWSER_HUB_URL || env.PINIX_HUB_URL;
+  const hubToken =
+    env.BB_BROWSER_HUB_TOKEN?.trim() ||
+    env.PINIX_HUB_TOKEN?.trim() ||
+    env.PINIX_TOKEN?.trim();
+  const childEnv: NodeJS.ProcessEnv = { ...env };
+  if (hubUrl) {
+    args.push("--hub", hubUrl);
+    if (hubToken) {
+      childEnv.BB_BROWSER_HUB_TOKEN = hubToken;
+    }
+  }
+
+  return { args, env: childEnv };
+}
+
+export interface EnsureDaemonOptions {
+  /** Test-only override for child_process.spawn. */
+  spawnFn?: typeof spawn;
+}
+
 /**
  * Ensure the daemon is running and ready to accept commands.
  * - Reads ~/.bb-browser/daemon.json for pid, host, port, token
@@ -307,7 +349,7 @@ export function getDaemonPath(): string {
  * - Checks health via GET /status
  * - If not running, spawns daemon process (detached) and waits for health
  */
-export async function ensureDaemon(): Promise<void> {
+export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<void> {
   if (daemonReady && cachedInfo) {
     const warmInfo = cachedInfo;
     // Quick re-check: is it still alive and CDP connected?
@@ -415,23 +457,14 @@ export async function ensureDaemon(): Promise<void> {
   }
 
   const daemonPath = getDaemonPath();
-  const daemonArgs = [daemonPath, "--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port)];
-  if (cdpInfo.browserWebSocketUrl) {
-    daemonArgs.push("--cdp-ws-url", cdpInfo.browserWebSocketUrl);
-  }
+  const { args: daemonArgs, env: daemonEnv } = buildDaemonSpawnSpec(daemonPath, cdpInfo, process.env);
 
-  // Forward --hub flags from environment variables
-  const hubUrl = process.env.BB_BROWSER_HUB_URL || process.env.PINIX_HUB_URL;
-  const hubToken = process.env.BB_BROWSER_HUB_TOKEN || process.env.PINIX_HUB_TOKEN || process.env.PINIX_TOKEN;
-  if (hubUrl) {
-    daemonArgs.push("--hub", hubUrl);
-    if (hubToken) daemonArgs.push("--hub-token", hubToken);
-  }
-
-  const child = spawn(process.execPath, daemonArgs, {
+  const spawnChild = options.spawnFn ?? spawn;
+  const child = spawnChild(process.execPath, daemonArgs, {
     detached: true,
     stdio: "ignore",
     windowsHide: true,
+    env: daemonEnv,
   });
   child.unref();
 
@@ -612,6 +645,23 @@ export async function getDaemonStatus(): Promise<Record<string, unknown> | null>
   if (!info) return null;
   try {
     return await httpJson<Record<string, unknown>>("GET", "/status", info, undefined, 2000);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Send a command to an already-running daemon without spawning a new one.
+ * Returns null if the daemon is not running or the request fails.
+ */
+export async function tryDaemonCommand(
+  request: Request,
+  timeoutMs = 2000,
+): Promise<Response | null> {
+  const info = cachedInfo ?? (await readDaemonJson());
+  if (!info || !isProcessAlive(info.pid)) return null;
+  try {
+    return await httpJson<Response>("POST", "/command", info, request, timeoutMs);
   } catch {
     return null;
   }
