@@ -4,7 +4,14 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { applyJq } from "./jq.js";
-import { daemonCommand, ensureDaemon } from "./daemon-manager.js";
+import {
+  clearDaemonCache,
+  daemonCommand,
+  ensureDaemon,
+  isRecoverableWarmDispatchError,
+  resolveWarmDaemonInfo,
+  warnIfProtocolMismatch,
+} from "./daemon-manager.js";
 
 let jqExpression: string | undefined;
 
@@ -36,6 +43,23 @@ export async function sendCommand(
   request: Request,
   options: SendCommandOptions = {},
 ): Promise<Response> {
+  const warmInfo = await resolveWarmDaemonInfo();
+  if (warmInfo) {
+    try {
+      const response = await daemonCommand(request, options.timeoutMs);
+      warnIfProtocolMismatch({
+        running: true,
+        protocolVersion: warmInfo.protocolVersion,
+      });
+      return response;
+    } catch (error) {
+      if (!isRecoverableWarmDispatchError(error)) {
+        throw error;
+      }
+      clearDaemonCache();
+    }
+  }
+
   await ensureDaemon();
   return daemonCommand(request, options.timeoutMs);
 }

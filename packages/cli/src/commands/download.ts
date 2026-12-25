@@ -6,7 +6,6 @@
 import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface DownloadOptions {
   json?: boolean;
@@ -26,8 +25,6 @@ export async function downloadCommand(
   if (!outputPath) throw new Error("缺少输出路径");
 
   const absolutePath = path.resolve(process.cwd(), outputPath);
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "download",

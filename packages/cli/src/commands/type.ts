@@ -5,7 +5,6 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface TypeOptions {
   json?: boolean;
@@ -23,8 +22,6 @@ export async function typeCommand(
 ): Promise<void> {
   if (!ref) throw new Error("缺少 ref 参数");
   if (text === undefined || text === null) throw new Error("缺少 text 参数");
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "type",

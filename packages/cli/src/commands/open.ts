@@ -12,7 +12,6 @@ import { normalizeNavigationUrl } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { CliCommandError, type CliErrorContext } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 import { getSiteHintForDomain } from "./site.js";
 
@@ -54,10 +53,9 @@ export async function openCommand(
   }
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-  const ensure = options.ensure ?? ensureDaemonRunning;
-
-  // 确保 Daemon 运行
-  await ensure();
+  if (options.ensure) {
+    await options.ensure();
+  }
 
   // 补全 URL 协议
   const normalizedUrl = normalizeOpenUrl(url);

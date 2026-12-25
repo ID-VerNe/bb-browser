@@ -15,7 +15,6 @@ import {
 } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 
 /** Extra HTTP wait beyond the eval budget so the daemon's timeout error wins. */
@@ -61,8 +60,9 @@ export async function evalCommand(
     }
   }
 
-  const ensure = options.ensure ?? ensureDaemonRunning;
-  await ensure();
+  if (options.ensure) {
+    await options.ensure();
+  }
 
   const request: Request = {
     method: "eval",

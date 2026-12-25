@@ -5,7 +5,6 @@
 
 import type { Request, Response, ResponseData } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
 export interface ClickOptions {
@@ -43,8 +42,9 @@ export async function clickCommand(
   }
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-  const ensure = options.ensure ?? ensureDaemonRunning;
-  await ensure();
+  if (options.ensure) {
+    await options.ensure();
+  }
 
   const request: Request = {
     method: "click",

@@ -4,7 +4,6 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface FrameOptions {
   json?: boolean;
@@ -13,7 +12,6 @@ export interface FrameOptions {
 
 export async function frameCommand(selector: string, options: FrameOptions = {}): Promise<void> {
   if (!selector) throw new Error("缺少 selector 参数");
-  await ensureDaemonRunning();
 
   const request: Request = { method: "frame", selector, tabId: options.tabId };
   const response: Response = await sendCommand(request);
@@ -36,8 +34,6 @@ export async function frameCommand(selector: string, options: FrameOptions = {})
 }
 
 export async function frameMainCommand(options: FrameOptions = {}): Promise<void> {
-  await ensureDaemonRunning();
-
   const request: Request = { method: "frame_main", tabId: options.tabId };
   const response: Response = await sendCommand(request);
 

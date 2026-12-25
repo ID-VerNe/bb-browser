@@ -376,6 +376,33 @@ async function resolveExplicitHost(host: string, port: number | undefined): Prom
 const MISSING_CDP_HOST = "--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）";
 
 /**
+ * Returns true when the caller explicitly requested a CDP target via CLI flags
+ * (`--cdp-host`, `--port`, `--openclaw`) or environment (`BB_BROWSER_CDP_URL`).
+ *
+ * When set, the CLI must not skip `discoverCdpPort()` — explicit overrides may
+ * point to a different browser than the currently running daemon or require
+ * `--cdp-host`'s hard-failure behavior.
+ */
+export function hasExplicitCdpOverride(
+  argv: readonly string[] = process.argv,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.BB_BROWSER_CDP_URL) return true;
+  for (const arg of argv) {
+    if (
+      arg === "--cdp-host" ||
+      arg.startsWith("--cdp-host=") ||
+      arg === "--port" ||
+      arg.startsWith("--port=") ||
+      arg === "--openclaw"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Reads `--cdp-host` in both spellings. The `=` form matters more than it looks:
  * an unparsed `--cdp-host=10.0.0.9` would fall through to the local fallback
  * chain and silently drive the wrong browser — exactly the failure this flag

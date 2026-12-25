@@ -4,7 +4,6 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface SelectOptions {
   json?: boolean;
@@ -22,8 +21,6 @@ export async function selectCommand(
 ): Promise<void> {
   if (!ref) throw new Error("缺少 ref 参数");
   if (value === undefined || value === null) throw new Error("缺少 value 参数");
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "select",

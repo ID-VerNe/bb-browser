@@ -4,7 +4,6 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface DialogOptions {
   json?: boolean;
@@ -19,8 +18,6 @@ export async function dialogCommand(
   if (!subCommand || !["accept", "dismiss"].includes(subCommand)) {
     throw new Error("请使用 'dialog accept [text]' 或 'dialog dismiss'");
   }
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "dialog",

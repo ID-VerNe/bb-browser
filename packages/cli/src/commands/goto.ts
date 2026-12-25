@@ -8,7 +8,6 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface GotoOptions {
   json?: boolean;
@@ -22,8 +21,6 @@ export async function gotoCommand(
   if (!url) {
     throw new Error("Missing URL parameter");
   }
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "goto",

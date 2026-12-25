@@ -7,7 +7,6 @@ import path from "node:path";
 import { existsSync, statSync } from "node:fs";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface UploadOptions {
   json?: boolean;
@@ -59,8 +58,6 @@ export async function uploadCommand(
       throw new Error(`路径是目录而不是文件: ${files[i]} (解析路径: ${absoluteFiles[i]})`);
     }
   }
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "upload",

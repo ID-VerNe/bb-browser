@@ -16,13 +16,14 @@ import {
   DAEMON_HOST,
   DAEMON_JSON,
   DAEMON_PORT,
+  DaemonTimeoutError,
   PROTOCOL_VERSION,
   type DaemonInfo,
   readDaemonJson,
   isProcessAlive,
   httpJson,
 } from "@bb-browser/shared";
-import { discoverCdpPort, type CdpEndpoint } from "./cdp-discovery.js";
+import { discoverCdpPort, hasExplicitCdpOverride, type CdpEndpoint } from "./cdp-discovery.js";
 
 // ---------------------------------------------------------------------------
 // Cached state
@@ -31,10 +32,82 @@ import { discoverCdpPort, type CdpEndpoint } from "./cdp-discovery.js";
 let cachedInfo: DaemonInfo | null = null;
 let daemonReady = false;
 
-/** Test-only deterministic cold-cache reset. */
-export function resetDaemonCacheForTests(): void {
+/** Clear the in-process daemon info cache (used by fallback recovery and tests). */
+export function clearDaemonCache(): void {
   cachedInfo = null;
   daemonReady = false;
+}
+
+/** Test-only deterministic cold-cache reset. */
+export const resetDaemonCacheForTests = clearDaemonCache;
+
+const RECOVERABLE_SOCKET_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EADDRNOTAVAIL",
+  "ETIMEDOUT",
+]);
+
+/**
+ * Returns true only when an optimistic `POST /command` failed before reaching
+ * command execution (connection refused, socket error, or HTTP 401 auth
+ * rejection after a daemon restart).
+ *
+ * Never returns true for `DaemonTimeoutError`, HTTP 400/413/503, or invalid
+ * JSON responses, because the daemon may have already executed a non-idempotent
+ * action such as `click` or `press`.
+ */
+export function isRecoverableWarmDispatchError(error: unknown): boolean {
+  if (error instanceof DaemonTimeoutError) return false;
+  if (!(error instanceof Error)) return false;
+
+  const code = (error as NodeJS.ErrnoException).code;
+  if (typeof code === "string" && RECOVERABLE_SOCKET_ERROR_CODES.has(code)) {
+    return true;
+  }
+
+  if (/^Daemon HTTP 401\b/.test(error.message)) {
+    return true;
+  }
+
+  if (error instanceof AggregateError && Array.isArray(error.errors)) {
+    return error.errors.some((nested) => isRecoverableWarmDispatchError(nested));
+  }
+
+  return false;
+}
+
+/**
+ * Perform local-only checks for optimistic warm-daemon dispatch:
+ * - No explicit CDP override flags or environment variables are set
+ * - `daemon.json` exists (or is already cached in-process)
+ * - Recorded PID is alive (`isProcessAlive`)
+ * - Recorded build version matches `BUILD_VERSION` (missing `version` forces cold fallback)
+ *
+ * Returns the validated `DaemonInfo` and caches it for `daemonCommand()`, or
+ * returns `null` when callers must fall back to `ensureDaemon()`.
+ */
+export async function resolveWarmDaemonInfo(): Promise<DaemonInfo | null> {
+  if (hasExplicitCdpOverride()) {
+    return null;
+  }
+
+  const info = cachedInfo ?? (await readDaemonJson());
+  if (!info) {
+    return null;
+  }
+
+  if (!isProcessAlive(info.pid) || !isDaemonVersionMatch(info)) {
+    clearDaemonCache();
+    return null;
+  }
+
+  cachedInfo = info;
+  return info;
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +372,28 @@ export function getDaemonPath(): string {
   return resolve(currentDir, "../../daemon/dist/index.js");
 }
 
+async function tryReuseExistingDaemon(activeInfo: DaemonInfo): Promise<boolean> {
+  try {
+    const status = await httpJson<ReusableDaemonStatus>("GET", "/status", activeInfo, undefined, 2000);
+    if (isReusableDaemonStatus(status)) {
+      if (isDaemonVersionMatch(status)) {
+        warnIfProtocolMismatch(status);
+        cachedInfo = activeInfo;
+        daemonReady = true;
+        return true;
+      }
+      warnIfDaemonVersionMismatch(status);
+      await stopExistingDaemon(activeInfo.pid);
+    } else if (status.running && status.cdpConnected === false && !status.cdpReconnecting) {
+      await stopExistingDaemon(activeInfo.pid);
+    }
+  } catch {
+    // Daemon process exists but HTTP not responding — stop and respawn
+    await stopExistingDaemon(activeInfo.pid);
+  }
+  return false;
+}
+
 /**
  * Ensure the daemon is running and ready to accept commands.
  * - Reads ~/.bb-browser/daemon.json for pid, host, port, token
@@ -341,6 +436,18 @@ export async function ensureDaemon(): Promise<void> {
     }
   }
 
+  const explicitCdpOverride = hasExplicitCdpOverride();
+
+  // When a live daemon exists in daemon.json and no explicit CDP override is
+  // set, check GET /status before calling discoverCdpPort() to avoid an
+  // unnecessary GET /json/version probe.
+  if (info && !explicitCdpOverride) {
+    if (await tryReuseExistingDaemon(info)) {
+      return;
+    }
+    info = null;
+  }
+
   // Discover CDP port (auto-launches Chrome if needed)
   const cdpInfo = await discoverCdpPort();
   if (!cdpInfo) {
@@ -363,28 +470,10 @@ export async function ensureDaemon(): Promise<void> {
 
   // If existing daemon is alive and healthy, reuse it
   if (info) {
-    const activeInfo = info;
-    try {
-      const status = await httpJson<ReusableDaemonStatus>("GET", "/status", activeInfo, undefined, 2000);
-      if (isReusableDaemonStatus(status)) {
-        if (isDaemonVersionMatch(status)) {
-          warnIfProtocolMismatch(status);
-          cachedInfo = activeInfo;
-          daemonReady = true;
-          return;
-        }
-        warnIfDaemonVersionMismatch(status);
-        await stopExistingDaemon(activeInfo.pid);
-        info = null;
-      } else if (status.running && status.cdpConnected === false && !status.cdpReconnecting) {
-        await stopExistingDaemon(activeInfo.pid);
-        info = null;
-      }
-    } catch {
-      // Daemon process exists but HTTP not responding — stop and respawn
-      await stopExistingDaemon(activeInfo.pid);
-      info = null;
+    if (await tryReuseExistingDaemon(info)) {
+      return;
     }
+    info = null;
   }
 
   // Spawn daemon process with discovered CDP endpoint.

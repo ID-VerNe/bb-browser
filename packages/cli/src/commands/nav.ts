@@ -4,7 +4,6 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface NavOptions {
   json?: boolean;
@@ -12,8 +11,6 @@ export interface NavOptions {
 }
 
 export async function backCommand(options: NavOptions = {}): Promise<void> {
-  await ensureDaemonRunning();
-
   const request: Request = {
     method: "back",
     tabId: options.tabId,
@@ -39,8 +36,6 @@ export async function backCommand(options: NavOptions = {}): Promise<void> {
 }
 
 export async function forwardCommand(options: NavOptions = {}): Promise<void> {
-  await ensureDaemonRunning();
-
   const request: Request = {
     method: "forward",
     tabId: options.tabId,
@@ -66,8 +61,6 @@ export async function forwardCommand(options: NavOptions = {}): Promise<void> {
 }
 
 export async function reloadCommand(options: NavOptions = {}): Promise<void> {
-  await ensureDaemonRunning();
-
   const request: Request = {
     method: "reload",
     tabId: options.tabId,

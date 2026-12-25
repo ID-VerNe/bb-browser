@@ -5,7 +5,6 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface ScrollOptions {
   json?: boolean;
@@ -41,8 +40,6 @@ export async function scrollCommand(
       throw new Error(`无效的像素值: ${pixels}`);
     }
   }
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "scroll",

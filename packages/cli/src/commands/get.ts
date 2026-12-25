@@ -11,7 +11,6 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface GetOptions {
   json?: boolean;
@@ -33,8 +32,6 @@ export async function getCommand(
   if (attribute === "text" && !ref) {
     throw new Error("get text 需要 ref 参数，如: get text @5");
   }
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "get",

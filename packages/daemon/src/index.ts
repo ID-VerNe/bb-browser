@@ -15,7 +15,7 @@ import { mkdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { DAEMON_PORT, DAEMON_HOST } from "@bb-browser/shared";
+import { BUILD_VERSION, DAEMON_PORT, DAEMON_HOST, PROTOCOL_VERSION } from "@bb-browser/shared";
 import { HttpServer } from "./http-server.js";
 import { CdpConnection } from "./cdp-connection.js";
 import { TabStateManager } from "./tab-state.js";
@@ -199,6 +199,8 @@ interface DaemonInfo {
   cdpHost: string;
   cdpPort: number;
   cdpWsUrl?: string;
+  version: string;
+  protocolVersion: number;
 }
 
 function writeDaemonJson(info: DaemonInfo): void {
@@ -512,6 +514,8 @@ async function main(): Promise<void> {
     cdpHost: cdpEndpoint.host,
     cdpPort: cdpEndpoint.port,
     cdpWsUrl: cdpEndpoint.browserWebSocketUrl,
+    version: BUILD_VERSION,
+    protocolVersion: PROTOCOL_VERSION,
   });
 
   console.error(

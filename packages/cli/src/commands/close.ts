@@ -5,7 +5,6 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
 
 export interface CloseOptions {
   json?: boolean;
@@ -13,8 +12,6 @@ export interface CloseOptions {
 }
 
 export async function closeCommand(options: CloseOptions = {}): Promise<void> {
-  await ensureDaemonRunning();
-
   const request: Request = {
     method: "close",
     tabId: options.tabId,

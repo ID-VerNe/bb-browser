@@ -29,6 +29,10 @@ export interface DaemonInfo {
   cdpHost?: string;
   cdpPort?: number;
   cdpWsUrl?: string;
+  /** Daemon build version recorded at startup (matches BUILD_VERSION). */
+  version?: string;
+  /** Daemon protocol version recorded at startup (matches PROTOCOL_VERSION). */
+  protocolVersion?: number;
 }
 
 // ---------------------------------------------------------------------------
