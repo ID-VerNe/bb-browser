@@ -101,12 +101,18 @@ export async function traceCommand(
         switch (e.type) {
           case 'action': {
             const src = e.source === 'human' ? ' (human)' : '';
-            const ref = e.ref !== undefined ? ` ref=${e.ref}` : '';
+            const target = e.ref !== undefined
+              ? ` ref=${e.ref}`
+              : e.selector
+                ? ` selector="${e.selector}"`
+                : e.locator
+                  ? ` ${e.locator.kind}="${e.locator.value}"${e.locator.name ? `[name="${e.locator.name}"]` : ''}`
+                  : '';
             const val = e.value ? ` "${e.value}"` : '';
             const key = e.key ? ` ${e.key}` : '';
             const info = e.text ? ` "${e.text}"` : '';
             const role = e.role ? ` [${e.role}]` : '';
-            console.log(`  ${e.seq}  ${tabStr}  action${src}    ${e.action}${ref}${role}${info}${val}${key}`);
+            console.log(`  ${e.seq}  ${tabStr}  action${src}    ${e.action}${target}${role}${info}${val}${key}`);
             break;
           }
           case 'request': {

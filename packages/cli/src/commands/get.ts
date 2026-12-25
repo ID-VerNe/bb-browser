@@ -12,41 +12,47 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { applyTargetToRequest, validateNthOption } from "../target-args.js";
 
 export interface GetOptions {
   json?: boolean;
   tabId?: string | number;
+  nth?: number;
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 /** 支持的 get 属性类型 */
 export type GetAttribute = "text" | "url" | "title" | "value" | "html";
 
-function parseRef(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
-}
-
 export async function getCommand(
   attribute: GetAttribute,
-  ref: string | undefined,
+  target: string | undefined,
   options: GetOptions = {}
 ): Promise<void> {
-  if (attribute === "text" && !ref) {
-    throw new Error("get text 需要 ref 参数，如: get text @5");
+  if ((attribute === "text" || attribute === "value" || attribute === "html") && !target) {
+    throw new Error(`get ${attribute} 需要 ref 或 selector 参数，如: get ${attribute} @5 或 get ${attribute} "h1.title"`);
   }
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "get",
     attribute,
-    ref: ref ? parseRef(ref) : undefined,
     tabId: options.tabId,
   };
+  if (target) {
+    applyTargetToRequest(request, target, options.nth);
+  } else if (options.nth !== undefined) {
+    validateNthOption(options.nth, false);
+    throw new Error("--nth 需要配合 CSS 选择器使用");
+  }
 
-  const response: Response = await sendCommand(request);
+  await (options.ensure ?? ensureDaemonRunning)();
+
+  const response: Response = await (options.send ?? sendCommand)(request);
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
+    if (!response.result && response.error) process.exitCode = 1;
   } else {
     if (response.result) {
       const value = response.result?.value ?? "";

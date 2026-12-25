@@ -5,22 +5,23 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { applyTargetToRequest, printTargetWarning } from "../target-args.js";
 
 export interface CheckOptions {
   json?: boolean;
   tabId?: string | number;
+  nth?: number;
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
-function parseRef(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
-}
+export async function checkCommand(target: string, options: CheckOptions = {}): Promise<void> {
+  if (!target) throw new Error("缺少 ref 或 selector 参数");
+  const request: Request = { method: "check", tabId: options.tabId };
+  applyTargetToRequest(request, target, options.nth);
 
-export async function checkCommand(ref: string, options: CheckOptions = {}): Promise<void> {
-  if (!ref) throw new Error("缺少 ref 参数");
-  await ensureDaemonRunning();
-
-  const request: Request = { method: "check", ref: parseRef(ref), tabId: options.tabId };
-  const response: Response = await sendCommand(request);
+  await (options.ensure ?? ensureDaemonRunning)();
+  const response: Response = await (options.send ?? sendCommand)(request);
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
@@ -29,6 +30,7 @@ export async function checkCommand(ref: string, options: CheckOptions = {}): Pro
     if (!response.result && response.error) process.exitCode = 1;
   } else {
     if (response.result) {
+      printTargetWarning(response);
       console.log("已勾选");
     } else {
       console.error(`错误: ${response.error?.message}`);
@@ -37,18 +39,20 @@ export async function checkCommand(ref: string, options: CheckOptions = {}): Pro
   }
 }
 
-export async function uncheckCommand(ref: string, options: CheckOptions = {}): Promise<void> {
-  if (!ref) throw new Error("缺少 ref 参数");
-  await ensureDaemonRunning();
+export async function uncheckCommand(target: string, options: CheckOptions = {}): Promise<void> {
+  if (!target) throw new Error("缺少 ref 或 selector 参数");
+  const request: Request = { method: "uncheck", tabId: options.tabId };
+  applyTargetToRequest(request, target, options.nth);
 
-  const request: Request = { method: "uncheck", ref: parseRef(ref), tabId: options.tabId };
-  const response: Response = await sendCommand(request);
+  await (options.ensure ?? ensureDaemonRunning)();
+  const response: Response = await (options.send ?? sendCommand)(request);
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
     if (!response.result && response.error) process.exitCode = 1;
   } else {
     if (response.result) {
+      printTargetWarning(response);
       console.log("已取消勾选");
     } else {
       console.error(`错误: ${response.error?.message}`);

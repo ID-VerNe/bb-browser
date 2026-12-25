@@ -7,10 +7,13 @@ import type { Request, Response, ResponseData } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
+import { applyTargetToRequest, printTargetWarning } from "../target-args.js";
 
 export interface ClickOptions {
   json?: boolean;
   tabId?: string | number;
+  /** 0-based index among selector matches. */
+  nth?: number;
   /** Boolean JS expression polled after the click triggers navigation. */
   waitFor?: string;
   /** Wait until the tab has no in-flight network requests for a short window. */
@@ -19,10 +22,6 @@ export interface ClickOptions {
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
-}
-
-function parseRef(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
 }
 
 /** Printed to stderr when a hidden-tab replay could not be confirmed (#36). */
@@ -35,27 +34,32 @@ const REPLAY_WARNINGS: Partial<Record<NonNullable<ResponseData["replay"]>, strin
 };
 
 export async function clickCommand(
-  ref: string,
+  target: string,
   options: ClickOptions = {}
 ): Promise<void> {
-  if (!ref) {
-    throw new Error("缺少 ref 参数");
+  if (!target) {
+    throw new Error("缺少 ref 或 selector 参数");
   }
+
+  const request: Request = {
+    method: "click",
+    tabId: options.tabId,
+  };
+  applyTargetToRequest(request, target, options.nth);
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
   const ensure = options.ensure ?? ensureDaemonRunning;
   await ensure();
 
-  const request: Request = {
-    method: "click",
-    ref: parseRef(ref),
-    tabId: options.tabId,
-  };
-
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
 
   if (!response.result) {
+    if (options.json) {
+      console.log(JSON.stringify(response, null, 2));
+      process.exitCode = 1;
+      return;
+    }
     console.error(`错误: ${response.error?.message}`);
     process.exit(1);
   }
@@ -75,8 +79,9 @@ export async function clickCommand(
     console.log(JSON.stringify(response, null, 2));
   } else {
     {
-      const role = (response.result as any)?.role ?? "element";
-      const name = (response.result as any)?.name;
+      printTargetWarning(response);
+      const role = (response.result as Record<string, unknown>)?.role ?? "element";
+      const name = (response.result as Record<string, unknown>)?.name;
       if (name) {
         console.log(`已点击: ${role} "${name}"`);
       } else {

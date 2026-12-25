@@ -6,39 +6,41 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { applyTargetToRequest, printTargetWarning } from "../target-args.js";
 
 export interface FillOptions {
   json?: boolean;
   tabId?: string | number;
-}
-
-function parseRef(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
+  nth?: number;
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 export async function fillCommand(
-  ref: string,
+  target: string,
   text: string,
   options: FillOptions = {}
 ): Promise<void> {
-  if (!ref) throw new Error("缺少 ref 参数");
+  if (!target) throw new Error("缺少 ref 或 selector 参数");
   if (text === undefined || text === null) throw new Error("缺少 text 参数");
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "fill",
-    ref: parseRef(ref),
     text,
     tabId: options.tabId,
   };
+  applyTargetToRequest(request, target, options.nth);
 
-  const response: Response = await sendCommand(request);
+  await (options.ensure ?? ensureDaemonRunning)();
+
+  const response: Response = await (options.send ?? sendCommand)(request);
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
+    if (!response.result && response.error) process.exitCode = 1;
   } else {
     if (response.result) {
+      printTargetWarning(response);
       console.log(`已填充内容: "${text}"`);
     } else {
       console.error(`错误: ${response.error?.message}`);

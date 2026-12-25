@@ -18,6 +18,7 @@ import type {
   RefInfo,
   TraceEntry,
   TraceAction,
+  ElementLocator,
 } from "@bb-browser/shared";
 import { RingBuffer } from "./ring-buffer.js";
 import type { NetworkRoute } from "./network-routes.js";
@@ -58,6 +59,7 @@ export interface ActionDetail {
   action: string;
   ref?: number;
   selector?: string;
+  locator?: ElementLocator;
   text?: string;
   role?: string;
   tag?: string;
@@ -162,6 +164,7 @@ export class TabState {
         action: detail.action,
         ref: detail.ref,
         selector: detail.selector,
+        ...(detail.locator ? { locator: detail.locator } : {}),
         text: detail.text,
         role: detail.role,
         tag: detail.tag,

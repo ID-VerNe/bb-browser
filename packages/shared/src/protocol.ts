@@ -40,7 +40,29 @@ export type ActionType =
   | "cookies"
   | "source"
   | "upload"
-  | "download";
+  | "download"
+  | "find";
+
+/** Supported semantic & CSS locator kinds */
+export type SemanticLocatorKind = "role" | "text" | "label" | "testid" | "css";
+
+/** Structured element locator for direct actions and `find` */
+export interface ElementLocator {
+  kind: SemanticLocatorKind;
+  value: string;
+  /** Accessible name filter (primarily used with kind="role") */
+  name?: string;
+  /** Require exact match instead of case-insensitive substring match */
+  exact?: boolean;
+}
+
+/** Match summary returned by `find` without an action */
+export interface FindMatchInfo {
+  index: number;
+  role: string;
+  name: string;
+  tag: string;
+}
 
 /** 请求类型 */
 export interface Request {
@@ -139,8 +161,16 @@ export interface Request {
   excludeStatic?: boolean;
   /** 本地文件物理绝对路径列表（upload 操作时使用，支持数组、逗号分隔字符串或单个路径） */
   files?: string[] | string;
-  /** 选择器命中多个元素时选择第几个（0 起始，upload 操作使用；#182） */
+  /** 选择器/定位器命中多个元素时选择第几个（0 起始；#182） */
   nth?: number;
+  /** 结构化语义/CSS 定位器（click/hover/fill/type/check/uncheck/select/get/find 使用） */
+  locator?: ElementLocator;
+  /** 定位器类型（find 命令扁平参数，Hub 兼容） */
+  by?: SemanticLocatorKind;
+  /** 可访问名称过滤（find role 命令使用） */
+  name?: string;
+  /** 是否要求精确匹配（find 命令使用） */
+  exact?: boolean;
   // sourceCommand and sourcePattern are declared above with other deprecated aliases
 }
 
@@ -266,8 +296,10 @@ export interface TraceAction extends TraceEntryBase {
   action: string;
   /** Element ref from snapshot */
   ref?: number;
-  /** CSS selector (for human-captured events) */
+  /** CSS selector (for human-captured or selector-based command events) */
   selector?: string;
+  /** Semantic/structured locator (for locator-based command events) */
+  locator?: ElementLocator;
   /** Visible text of the target element (truncated) */
   text?: string;
   /** Accessibility role */
@@ -435,10 +467,14 @@ export interface ResponseData {
   sourceResults?: Array<{ url: string; matches: string[] }>;
   /** 上传的文件路径列表（upload 命令返回） */
   files?: string[];
-  /** upload 选择器匹配到的元素总数（按选择器定位时返回；#182） */
+  /** 选择器/定位器匹配到的元素总数（按选择器或定位器定位时返回；#182） */
   selectorMatches?: number;
-  /** upload 实际选中的匹配索引（默认 0 或 --nth；#182） */
+  /** 实际选中的匹配索引（默认 0 或 --nth；#182） */
   selectorIndex?: number;
+  /** find 无动作时匹配到的元素列表 */
+  matches?: FindMatchInfo[];
+  /** find 无动作时匹配到的元素总数 */
+  matchCount?: number;
   /** 下载的图片信息（download 命令返回） */
   downloadedImage?: { path: string; bytes: number; mimeType: string };
   /** 滚动结果（scroll 命令返回）：是否真的发生位移 + 当前滚动偏移 */

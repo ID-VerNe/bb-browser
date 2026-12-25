@@ -6,40 +6,42 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { applyTargetToRequest, printTargetWarning } from "../target-args.js";
 
 export interface HoverOptions {
   json?: boolean;
   tabId?: string | number;
-}
-
-function parseRef(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
+  nth?: number;
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 export async function hoverCommand(
-  ref: string,
+  target: string,
   options: HoverOptions = {}
 ): Promise<void> {
-  if (!ref) {
-    throw new Error("缺少 ref 参数");
+  if (!target) {
+    throw new Error("缺少 ref 或 selector 参数");
   }
-
-  await ensureDaemonRunning();
 
   const request: Request = {
     method: "hover",
-    ref: parseRef(ref),
     tabId: options.tabId,
   };
+  applyTargetToRequest(request, target, options.nth);
 
-  const response: Response = await sendCommand(request);
+  await (options.ensure ?? ensureDaemonRunning)();
+
+  const response: Response = await (options.send ?? sendCommand)(request);
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
+    if (!response.result && response.error) process.exitCode = 1;
   } else {
     if (response.result) {
-      const role = (response.result as any)?.role ?? "element";
-      const name = (response.result as any)?.name;
+      printTargetWarning(response);
+      const role = (response.result as Record<string, unknown>)?.role ?? "element";
+      const name = (response.result as Record<string, unknown>)?.name;
       if (name) {
         console.log(`已悬停: ${role} "${name}"`);
       } else {

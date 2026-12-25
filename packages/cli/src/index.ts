@@ -18,6 +18,7 @@ import { scrollCommand } from "./commands/scroll.js";
 import { backCommand, forwardCommand, reloadCommand } from "./commands/nav.js";
 import { checkCommand, uncheckCommand } from "./commands/check.js";
 import { selectCommand } from "./commands/select.js";
+import { findCommand } from "./commands/find.js";
 import { uploadCommand } from "./commands/upload.js";
 import { downloadCommand } from "./commands/download.js";
 import { evalCommand } from "./commands/eval.js";
@@ -66,7 +67,7 @@ const VERSION = BUILD_VERSION;
 // Commands that require --tab
 const TAB_REQUIRED_COMMANDS = new Set([
   "snap", "screenshot", "get", "download",
-  "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
+  "click", "hover", "fill", "type", "check", "uncheck", "select", "upload", "find",
   "press", "scroll", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
   "goto", "cookies", "source",
@@ -99,18 +100,20 @@ bb-browser - AI Agent 浏览器自动化工具
   open <url> [--tab]           打开 URL（新 tab 或指定 tab；支持等待选项）
   goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文）
   snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot；支持等待选项)
-  click <ref>                  点击元素 (--tab required；支持导航后等待选项)
-  hover <ref>                  悬停元素 (--tab required)
-  fill <ref> <text>            填充输入框 (--tab required)
-  type <ref> <text>            逐字符输入 (--tab required)
-  check/uncheck <ref>          勾选/取消复选框 (--tab required)
-  select <ref> <val>           下拉框选择 (--tab required)
+  click <ref|sel>              点击元素（支持快照 ref 或 CSS 选择器，--nth）(--tab required)
+  hover <ref|sel>              悬停元素 (--tab required)
+  fill <ref|sel> <text>        填充输入框 (--tab required)
+  type <ref|sel> <text>        逐字符输入 (--tab required)
+  check/uncheck <ref|sel>      勾选/取消复选框 (--tab required)
+  select <ref|sel> <val>       下拉框选择 (--tab required)
+  find <role|text|label|testid|css> <query> [action] [args...]
+                               语义定位元素并可选执行操作（--name/--exact/--nth）(--tab required)
   upload <ref|sel> <files...>  上传本地文件 (--tab required)
   press <key>                  发送按键/组合键（Control+a、Ctrl+V；Ctrl+V 不保证原生粘贴）(--tab required)
   scroll <dir> [px]            滚动页面 (--tab required)
 
 页面信息：
-  get text|url|title|value|html [ref]  获取页面内容 (--tab required)
+  get text|url|title|value|html [ref|sel]  获取页面或元素内容 (--tab required)
   screenshot [path] [--full]   截图 (--tab required；支持 --wait-for/--wait-network-idle)
   download <url|ref> <path>    下载页面图片到本地 (--tab required)
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
@@ -330,19 +333,20 @@ async function main(): Promise<void> {
       }
 
       case "click": {
-        const ref = parsed.args[0];
-        if (!ref) {
+        const target = parsed.args[0];
+        if (!target) {
           throw new CliUsageError(
-            "错误：缺少 ref 参数",
-            "用法：bb-browser click <ref> --tab <tabId>",
+            "错误：缺少 ref 或 selector 参数",
+            "用法：bb-browser click <ref|selector> [--nth <index>] --tab <tabId>",
           );
         }
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
           : parseTimeoutMs(parsed.flags.timeoutRaw);
-        await clickCommand(ref, {
+        await clickCommand(target, {
           json: parsed.flags.json,
           tabId: globalTabId,
+          nth: parsed.flags.nth,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
           timeoutMs,
@@ -351,59 +355,109 @@ async function main(): Promise<void> {
       }
 
       case "hover": {
-        const ref = parsed.args[0];
-        if (!ref) {
-          throw new CliUsageError("错误：缺少 ref 参数");
+        const target = parsed.args[0];
+        if (!target) {
+          throw new CliUsageError("错误：缺少 ref 或 selector 参数");
         }
-        await hoverCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
+        await hoverCommand(target, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          nth: parsed.flags.nth,
+        });
         break;
       }
 
       case "check": {
-        const ref = parsed.args[0];
-        if (!ref) {
-          throw new CliUsageError("错误：缺少 ref 参数");
+        const target = parsed.args[0];
+        if (!target) {
+          throw new CliUsageError("错误：缺少 ref 或 selector 参数");
         }
-        await checkCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
+        await checkCommand(target, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          nth: parsed.flags.nth,
+        });
         break;
       }
 
       case "uncheck": {
-        const ref = parsed.args[0];
-        if (!ref) {
-          throw new CliUsageError("错误：缺少 ref 参数");
+        const target = parsed.args[0];
+        if (!target) {
+          throw new CliUsageError("错误：缺少 ref 或 selector 参数");
         }
-        await uncheckCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
+        await uncheckCommand(target, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          nth: parsed.flags.nth,
+        });
         break;
       }
 
       case "fill": {
-        const ref = parsed.args[0];
+        const target = parsed.args[0];
         const text = parsed.args[1];
-        if (!ref || text === undefined) {
-          throw new CliUsageError("用法：bb-browser fill <ref> <text> --tab <tabId>");
+        if (!target || text === undefined) {
+          throw new CliUsageError("用法：bb-browser fill <ref|selector> <text> [--nth <index>] --tab <tabId>");
         }
-        await fillCommand(ref, text, { json: parsed.flags.json, tabId: globalTabId });
+        await fillCommand(target, text, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          nth: parsed.flags.nth,
+        });
         break;
       }
 
       case "type": {
-        const ref = parsed.args[0];
+        const target = parsed.args[0];
         const text = parsed.args[1];
-        if (!ref || text === undefined) {
-          throw new CliUsageError("用法：bb-browser type <ref> <text> --tab <tabId>");
+        if (!target || text === undefined) {
+          throw new CliUsageError("用法：bb-browser type <ref|selector> <text> [--nth <index>] --tab <tabId>");
         }
-        await typeCommand(ref, text, { json: parsed.flags.json, tabId: globalTabId });
+        await typeCommand(target, text, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          nth: parsed.flags.nth,
+        });
         break;
       }
 
       case "select": {
-        const ref = parsed.args[0];
+        const target = parsed.args[0];
         const value = parsed.args[1];
-        if (!ref || value === undefined) {
-          throw new CliUsageError("用法：bb-browser select <ref> <value> --tab <tabId>");
+        if (!target || value === undefined) {
+          throw new CliUsageError("用法：bb-browser select <ref|selector> <value> [--nth <index>] --tab <tabId>");
         }
-        await selectCommand(ref, value, { json: parsed.flags.json, tabId: globalTabId });
+        await selectCommand(target, value, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          nth: parsed.flags.nth,
+        });
+        break;
+      }
+
+      case "find": {
+        const kind = parsed.args[0];
+        const query = parsed.args[1];
+        if (!kind || !query) {
+          throw new CliUsageError(
+            "用法：bb-browser find <role|text|label|testid|css> <query> [action] [action-args...] [--name <name>] [--exact] [--nth <index>] --tab <tabId>",
+          );
+        }
+        const action = parsed.args[2];
+        const actionArgs = parsed.args.slice(3);
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await findCommand(kind, query, action, actionArgs, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          name: parsed.flags.name,
+          exact: parsed.flags.exact,
+          nth: parsed.flags.nth,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
+        });
         break;
       }
 
@@ -496,8 +550,12 @@ async function main(): Promise<void> {
             "支持的属性：text, url, title, value, html",
           );
         }
-        const ref = parsed.args[1];
-        await getCommand(attribute, ref, { json: parsed.flags.json, tabId: globalTabId });
+        const target = parsed.args[1];
+        await getCommand(attribute, target, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          nth: parsed.flags.nth,
+        });
         break;
       }
 

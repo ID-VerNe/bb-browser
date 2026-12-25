@@ -5,7 +5,7 @@ import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 const CLI_COMMANDS = [
   "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
-  "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
+  "select", "find", "upload", "download", "eval", "daemon", "tab", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
   "config", "guide", "star",
 ];
@@ -90,6 +90,14 @@ describe("per-command help", () => {
     assert.match(help, /bb-browser config set update-interval <duration>/);
     assert.match(help, /默认 6h/);
     assert.match(help, /BB_BROWSER_UPDATE_INTERVAL/);
+  });
+
+  it("documents find semantic locators and flags", () => {
+    const help = getCommandHelp("find")!;
+    assert.match(help, /bb-browser find <role\|text\|label\|testid\|css> <query>/);
+    for (const flag of ["--name <name>", "--exact", "--nth <index>", "--tab <tabId>"]) {
+      assert.ok(help.includes(flag), `find help missing ${flag}`);
+    }
   });
 
   it("resolves aliases and returns null for unknown commands", () => {

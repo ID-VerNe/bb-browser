@@ -53,6 +53,10 @@ export interface ParsedArgs {
     waitNetworkIdle?: boolean;
     /** 0-based index among selector matches (upload, #182). */
     nth?: number;
+    /** Accessible name filter for `find role` locators. */
+    name?: string;
+    /** Require exact text/name match for `find` locators. */
+    exact?: boolean;
     args?: string;
     /** eval: run in an isolated function scope so top-level declarations do not persist (#181). */
     scoped?: boolean;
@@ -111,6 +115,7 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--wait-for": { field: "waitFor" },
   "--timeout": { field: "timeoutRaw" },
   "--nth": { field: "nth", parse: parseNonNegativeIndex },
+  "--name": { field: "name" },
   "--args": { field: "args" },
   "--since": { field: "since" },
   "--method": { field: "method" },
@@ -142,6 +147,7 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--abort": { field: "abort" },
   "--with-body": { field: "withBody" },
   "--clear": { field: "clear" },
+  "--exact": { field: "exact" },
 };
 
 /**

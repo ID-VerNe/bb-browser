@@ -28,6 +28,8 @@ const WAIT_FOR_OPTION: HelpLine = ["--wait-for <js>", "等待布尔 JS 表达式
 const WAIT_NETWORK_IDLE_OPTION: HelpLine = ["--wait-network-idle", "等待连续 500ms 无在途网络请求"];
 const WAIT_TIMEOUT_OPTION: HelpLine = ["--timeout <ms>", "等待总超时，默认 5000，最大 2147483647"];
 
+const NTH_OPTION: HelpLine = ["--nth <index>", "选择器或定位器命中多个元素时选择第几个（0 起始，默认 0）"];
+
 export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
   open: {
     usage: ["bb-browser open <url> [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
@@ -66,10 +68,11 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
   },
   click: {
-    usage: ["bb-browser click <ref> --tab <tabId> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
-    summary: "点击快照 ref 对应的元素；点击触发导航时可等待新文档渲染完成。",
-    args: [["ref", "快照中的元素 ref（如 @3）"]],
+    usage: ["bb-browser click <ref|selector> [--nth <index>] --tab <tabId> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
+    summary: "点击快照 ref 或 CSS 选择器对应的元素；点击触发导航时可等待新文档渲染完成。",
+    args: [["ref|selector", "快照中的元素 ref（如 @3）或 CSS 选择器（如 button.submit）"]],
     options: [
+      NTH_OPTION,
       WAIT_FOR_OPTION,
       WAIT_NETWORK_IDLE_OPTION,
       WAIT_TIMEOUT_OPTION,
@@ -77,49 +80,71 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
   },
   hover: {
-    usage: ["bb-browser hover <ref> --tab <tabId>"],
-    summary: "悬停在快照 ref 对应的元素上。",
-    args: [["ref", "快照中的元素 ref"]],
-    options: [TAB_OPTION],
+    usage: ["bb-browser hover <ref|selector> [--nth <index>] --tab <tabId>"],
+    summary: "悬停在快照 ref 或 CSS 选择器对应的元素上。",
+    args: [["ref|selector", "快照中的元素 ref 或 CSS 选择器"]],
+    options: [NTH_OPTION, TAB_OPTION],
   },
   fill: {
-    usage: ["bb-browser fill <ref> <text> --tab <tabId>"],
+    usage: ["bb-browser fill <ref|selector> <text> [--nth <index>] --tab <tabId>"],
     summary: "清空输入框并填入新文本。",
     args: [
-      ["ref", "快照中的元素 ref"],
+      ["ref|selector", "快照中的元素 ref 或 CSS 选择器"],
       ["text", "要填入的文本"],
     ],
-    options: [TAB_OPTION],
+    options: [NTH_OPTION, TAB_OPTION],
   },
   type: {
-    usage: ["bb-browser type <ref> <text> --tab <tabId>"],
+    usage: ["bb-browser type <ref|selector> <text> [--nth <index>] --tab <tabId>"],
     summary: "向输入框逐字符输入文本（不清空已有内容）。",
     args: [
-      ["ref", "快照中的元素 ref"],
+      ["ref|selector", "快照中的元素 ref 或 CSS 选择器"],
       ["text", "要输入的文本"],
     ],
-    options: [TAB_OPTION],
+    options: [NTH_OPTION, TAB_OPTION],
   },
   check: {
-    usage: ["bb-browser check <ref> --tab <tabId>"],
+    usage: ["bb-browser check <ref|selector> [--nth <index>] --tab <tabId>"],
     summary: "勾选复选框。",
-    args: [["ref", "快照中的元素 ref"]],
-    options: [TAB_OPTION],
+    args: [["ref|selector", "快照中的元素 ref 或 CSS 选择器"]],
+    options: [NTH_OPTION, TAB_OPTION],
   },
   uncheck: {
-    usage: ["bb-browser uncheck <ref> --tab <tabId>"],
+    usage: ["bb-browser uncheck <ref|selector> [--nth <index>] --tab <tabId>"],
     summary: "取消勾选复选框。",
-    args: [["ref", "快照中的元素 ref"]],
-    options: [TAB_OPTION],
+    args: [["ref|selector", "快照中的元素 ref 或 CSS 选择器"]],
+    options: [NTH_OPTION, TAB_OPTION],
   },
   select: {
-    usage: ["bb-browser select <ref> <value> --tab <tabId>"],
+    usage: ["bb-browser select <ref|selector> <value> [--nth <index>] --tab <tabId>"],
     summary: "在原生下拉框中选择指定值。",
     args: [
-      ["ref", "快照中的元素 ref"],
+      ["ref|selector", "快照中的元素 ref 或 CSS 选择器"],
       ["value", "选项值"],
     ],
-    options: [TAB_OPTION],
+    options: [NTH_OPTION, TAB_OPTION],
+  },
+  find: {
+    usage: [
+      "bb-browser find <role|text|label|testid|css> <query> [--name <name>] [--exact] [--nth <index>] --tab <tabId>",
+      "bb-browser find <role|text|label|testid|css> <query> <action> [action-args...] [--name <name>] [--exact] [--nth <index>] --tab <tabId>",
+    ],
+    summary: "通过语义定位器（role/text/label/testid）或 CSS 选择器查找元素，并可一步执行交互动作（无需先 snap）。",
+    args: [
+      ["by", "定位方式：role | text | label | testid | css"],
+      ["query", "定位查询（角色名、文本、标签文本、data-testid 或 CSS 选择器）"],
+      ["action", "可选动作：click | hover | fill | type | check | uncheck | select | get"],
+      ["action-args...", "动作参数（fill/type 传 text，select 传 value，get 传 text|value|html）"],
+    ],
+    options: [
+      ["--name <name>", "按可访问名称过滤（配合 role 定位使用）"],
+      ["--exact", "要求精确匹配（默认大小写不敏感子串匹配；testid 默认精确）"],
+      NTH_OPTION,
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
+      TAB_OPTION,
+    ],
   },
   upload: {
     usage: ["bb-browser upload <ref|selector> <files...> [--nth <index>] --tab <tabId>"],
@@ -156,13 +181,13 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
   },
   get: {
-    usage: ["bb-browser get <text|url|title|value|html> [ref] --tab <tabId>"],
+    usage: ["bb-browser get <text|url|title|value|html> [ref|selector] [--nth <index>] --tab <tabId>"],
     summary: "获取元素文本/属性或页面级信息（url、title）。",
     args: [
       ["attribute", "text | url | title | value | html"],
-      ["ref", "元素 ref（url/title 可省略）"],
+      ["ref|selector", "元素 ref 或 CSS 选择器（url/title 可省略）"],
     ],
-    options: [TAB_OPTION],
+    options: [NTH_OPTION, TAB_OPTION],
   },
   screenshot: {
     usage: ["bb-browser screenshot [path] [options] --tab <tabId>"],

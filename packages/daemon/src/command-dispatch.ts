@@ -40,6 +40,11 @@ import {
 import { assertNavigableUrl, assertRemoteUrlPublic, type InvokeSource } from "./security.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
 import {
+  extractLocatorFromRequest,
+  findLocatorMatches,
+  resolveElementTarget,
+} from "./locator-resolver.js";
+import {
   armInputProbe,
   captureWindowBounds,
   ensureSoftFocus,
@@ -1237,8 +1242,10 @@ async function insertTextIntoNode(
           target.dispatchEvent(new Event('input', { bubbles: true }));
         }
         if (typeof target.setSelectionRange === 'function') {
-          const end = target.value.length;
-          target.setSelectionRange(end, end);
+          try {
+            const end = target.value.length;
+            target.setSelectionRange(end, end);
+          } catch {}
         }
       } else if (target.isContentEditable === true) {
         if (clearFirst) {
@@ -2092,36 +2099,40 @@ export async function dispatchRequest(
     // -----------------------------------------------------------------------
     case "click":
     case "hover": {
-      if (!request.ref) return fail("Missing ref parameter");
-      const refInfo = tab.refs[request.ref];
-      const seq = tab.recordAction({
-        action: request.method,
-        ref: Number(request.ref),
-        text: refInfo?.name?.slice(0, 80),
-        role: refInfo?.role,
-        tag: refInfo?.tagName,
-      });
+      if (!request.ref && !request.selector && !request.locator) {
+        return fail("Missing ref, selector, or locator parameter");
+      }
       // Soft focus first: a hidden renderer drops input, but activating the
       // target would raise the browser window (issue #9). Only a probe that
       // confirms the press never arrived on a hidden page falls back to a hard
       // activation, which toggles focus emulation around one replay and leaves
       // the window where it is.
       // The probe is armed after the point is resolved so a failure in
-      // parseRef/getInteractablePoint cannot leave a listener behind.
+      // target resolution/getInteractablePoint cannot leave a listener behind.
       await ensureSoftFocus(cdp, target.id);
-      const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
+      const resolvedTarget = await resolveElementTarget(cdp, target.id, tab, request, parseRef);
+      if (!resolvedTarget.ok) return fail(resolvedTarget.error);
+      const seq = tab.recordAction({
+        action: request.method,
+        ...(resolvedTarget.ref !== undefined ? { ref: resolvedTarget.ref } : {}),
+        ...(resolvedTarget.selector ? { selector: resolvedTarget.selector } : {}),
+        ...(resolvedTarget.locator ? { locator: resolvedTarget.locator } : {}),
+        text: resolvedTarget.name?.slice(0, 80),
+        role: resolvedTarget.role,
+        tag: resolvedTarget.tag,
+      });
       // The whole chain, not just its frame segments: a frame can sit inside a
       // shadow root, and its path means nothing outside that root. Passing the
       // tail alone made `frameViewportOffset` look the frame up in the top
       // document and click inside a decoy frame with no error.
-      const point = await getInteractablePoint(cdp, target.id, backendNodeId, refInfo?.rootChain ?? []);
-      // The probe is installed in the ref's own document window (top window,
+      const point = await getInteractablePoint(cdp, target.id, resolvedTarget.backendNodeId, resolvedTarget.rootChain);
+      // The probe is installed in the target's own document window (top window,
       // or the same-origin iframe's window reached through its root chain), so
       // events dispatched inside an iframe are observed too. The hit test runs
-      // in that same document: a ref that is itself a frame owner, or a point
+      // in that same document: a target that is itself a frame owner, or a point
       // covered by a nested frame, routes the press elsewhere, and without a
       // probe there is no replay (and no double click).
-      const probeScope = refInfo?.rootChain ?? [];
+      const probeScope = resolvedTarget.rootChain;
       const canProbe = request.method === "click" && point.hitIsContent;
 
       const movePointer = () =>
@@ -2129,9 +2140,17 @@ export async function dispatchRequest(
           type: "mouseMoved", x: point.x, y: point.y, button: "none",
         });
 
+      const matchFields = resolvedTarget.selectorMatches !== undefined
+        ? {
+            selectorMatches: resolvedTarget.selectorMatches,
+            selectorIndex: resolvedTarget.selectorIndex,
+            ...(resolvedTarget.warning ? { warning: resolvedTarget.warning } : {}),
+          }
+        : {};
+
       if (request.method === "hover") {
         await movePointer();
-        return ok({ tab: shortId, seq });
+        return ok({ tab: shortId, seq, ...matchFields });
       }
 
       // One critical section per tab (#36). The page-side probe registry is a
@@ -2172,43 +2191,66 @@ export async function dispatchRequest(
       return ok({
         tab: shortId,
         seq,
+        ...matchFields,
         ...(replayStatus ? { replay: replayStatus } : {}),
       });
     }
 
     case "fill":
     case "type": {
-      if (!request.ref) return fail("Missing ref parameter");
+      if (!request.ref && !request.selector && !request.locator) {
+        return fail("Missing ref, selector, or locator parameter");
+      }
       await ensureSoftFocus(cdp, target.id);
       if (request.text == null) return fail("Missing text parameter");
-      const fillRefInfo = tab.refs[request.ref];
+      const resolvedTarget = await resolveElementTarget(cdp, target.id, tab, request, parseRef);
+      if (!resolvedTarget.ok) return fail(resolvedTarget.error);
       const seq = tab.recordAction({
         action: request.method,
-        ref: Number(request.ref),
+        ...(resolvedTarget.ref !== undefined ? { ref: resolvedTarget.ref } : {}),
+        ...(resolvedTarget.selector ? { selector: resolvedTarget.selector } : {}),
+        ...(resolvedTarget.locator ? { locator: resolvedTarget.locator } : {}),
         value: request.text,
-        text: fillRefInfo?.name?.slice(0, 80),
-        role: fillRefInfo?.role,
-        tag: fillRefInfo?.tagName,
+        text: resolvedTarget.name?.slice(0, 80),
+        role: resolvedTarget.role,
+        tag: resolvedTarget.tag,
       });
-      const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
-      await insertTextIntoNode(cdp, target.id, backendNodeId, request.text, request.method === "fill");
+      await insertTextIntoNode(cdp, target.id, resolvedTarget.backendNodeId, request.text, request.method === "fill");
       return ok({
         value: request.text,
         tab: shortId,
         seq,
+        ...(resolvedTarget.selectorMatches !== undefined
+          ? {
+              selectorMatches: resolvedTarget.selectorMatches,
+              selectorIndex: resolvedTarget.selectorIndex,
+              ...(resolvedTarget.warning ? { warning: resolvedTarget.warning } : {}),
+            }
+          : {}),
       });
     }
 
     case "check":
     case "uncheck": {
-      if (!request.ref) return fail("Missing ref parameter");
-      const seq = tab.recordAction({ action: request.method, ref: Number(request.ref) });
+      if (!request.ref && !request.selector && !request.locator) {
+        return fail("Missing ref, selector, or locator parameter");
+      }
       const desired = request.method === "check";
-      const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
+      const resolvedTarget = await resolveElementTarget(cdp, target.id, tab, request, parseRef);
+      if (!resolvedTarget.ok) return fail(resolvedTarget.error);
+      const seq = tab.recordAction({
+        action: request.method,
+        ...(resolvedTarget.ref !== undefined ? { ref: resolvedTarget.ref } : {}),
+        ...(resolvedTarget.selector ? { selector: resolvedTarget.selector } : {}),
+        ...(resolvedTarget.locator ? { locator: resolvedTarget.locator } : {}),
+        text: resolvedTarget.name?.slice(0, 80),
+        role: resolvedTarget.role,
+        tag: resolvedTarget.tag,
+      });
       const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
         target.id,
         "DOM.resolveNode",
-        { backendNodeId },
+        { backendNodeId: resolvedTarget.backendNodeId },
       );
       const objectId = resolved.object.objectId;
       const call = (functionDeclaration: string, args?: unknown[]) =>
@@ -2227,7 +2269,7 @@ export async function dispatchRequest(
         return fail(
           applied.exceptionDetails.exception?.description ||
             applied.exceptionDetails.text ||
-            `Failed to read checkbox state for ref @${request.ref}`,
+            `Failed to read checkbox state for ${resolvedTarget.targetLabel}`,
         );
       }
       const probe = applied.result?.value as CheckableSnapshot | undefined;
@@ -2239,9 +2281,16 @@ export async function dispatchRequest(
             "Use 'snap -i' to pick a checkbox ref, or 'click' the control directly.",
         );
       }
+      const matchFields = resolvedTarget.selectorMatches !== undefined
+        ? {
+            selectorMatches: resolvedTarget.selectorMatches,
+            selectorIndex: resolvedTarget.selectorIndex,
+            ...(resolvedTarget.warning ? { warning: resolvedTarget.warning } : {}),
+          }
+        : {};
       const want = desired ? "true" : "false";
       if (probe.state === want) {
-        return ok({ tab: shortId, seq, checked: desired });
+        return ok({ tab: shortId, seq, checked: desired, ...matchFields });
       }
 
       // Read back through CDP (not an in-page setTimeout): hidden tabs throttle
@@ -2269,33 +2318,45 @@ export async function dispatchRequest(
         }
         finalState = typeof readback?.state === "string" ? readback.state : null;
         if (finalState === want) {
-          return ok({ tab: shortId, seq, checked: desired });
+          return ok({ tab: shortId, seq, checked: desired, ...matchFields });
         }
         if (Date.now() >= deadline) break;
         await new Promise((resolve) => setTimeout(resolve, CHECK_VERIFY_INTERVAL_MS));
       }
       if (disconnected) {
         return fail(
-          `Failed to ${request.method} ref @${request.ref}: the element was removed or replaced ` +
+          `Failed to ${request.method} ${resolvedTarget.targetLabel}: the element was removed or replaced ` +
             "during verification, so its final state cannot be confirmed. Run 'snap' again and retry.",
         );
       }
       return fail(
-        `Failed to ${request.method} ref @${request.ref}: expected checked=${want} but read back ` +
+        `Failed to ${request.method} ${resolvedTarget.targetLabel}: expected checked=${want} but read back ` +
           `${finalState ?? "unknown"} after ${CHECK_VERIFY_TIMEOUT_MS}ms ` +
           `(${describeCheckable(probe)}). The page may have rejected the change ` +
-          "(controlled input or disabled), or the ref may point to a wrapper rather than the checkbox.",
+          "(controlled input or disabled), or the target may point to a wrapper rather than the checkbox.",
       );
     }
 
     case "select": {
-      if (!request.ref || request.value == null) return fail("Missing ref or value parameter");
-      const seq = tab.recordAction({ action: 'select', ref: Number(request.ref), value: request.value });
-      const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
+      if ((!request.ref && !request.selector && !request.locator) || request.value == null) {
+        return fail("Missing target or value parameter");
+      }
+      const resolvedTarget = await resolveElementTarget(cdp, target.id, tab, request, parseRef);
+      if (!resolvedTarget.ok) return fail(resolvedTarget.error);
+      const seq = tab.recordAction({
+        action: "select",
+        ...(resolvedTarget.ref !== undefined ? { ref: resolvedTarget.ref } : {}),
+        ...(resolvedTarget.selector ? { selector: resolvedTarget.selector } : {}),
+        ...(resolvedTarget.locator ? { locator: resolvedTarget.locator } : {}),
+        value: request.value,
+        text: resolvedTarget.name?.slice(0, 80),
+        role: resolvedTarget.role,
+        tag: resolvedTarget.tag,
+      });
       const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
         target.id,
         "DOM.resolveNode",
-        { backendNodeId },
+        { backendNodeId: resolvedTarget.backendNodeId },
       );
       await cdp.sessionCommand(target.id, "Runtime.callFunctionOn", {
         objectId: resolved.object.objectId,
@@ -2305,7 +2366,63 @@ export async function dispatchRequest(
         value: request.value,
         tab: shortId,
         seq,
+        ...(resolvedTarget.selectorMatches !== undefined
+          ? {
+              selectorMatches: resolvedTarget.selectorMatches,
+              selectorIndex: resolvedTarget.selectorIndex,
+              ...(resolvedTarget.warning ? { warning: resolvedTarget.warning } : {}),
+            }
+          : {}),
       });
+    }
+
+    case "find": {
+      const locResult = extractLocatorFromRequest(request);
+      if (!locResult.ok) return fail(locResult.error);
+      const locator = locResult.locator;
+
+      if (!request.action) {
+        const found = await findLocatorMatches(cdp, target.id, tab, locator, request.nth);
+        if (!found.ok) return fail(found.error);
+        return ok({
+          tab: shortId,
+          matchCount: found.matchCount,
+          matches: found.matches,
+          ...(found.selectorIndex !== undefined ? { selectorIndex: found.selectorIndex } : {}),
+        });
+      }
+
+      const FIND_ACTIONS = new Set([
+        "click",
+        "hover",
+        "fill",
+        "type",
+        "check",
+        "uncheck",
+        "select",
+        "get",
+      ]);
+      if (!FIND_ACTIONS.has(request.action)) {
+        return fail(
+          `Unsupported find action: ${JSON.stringify(request.action)}. ` +
+            "Supported actions: click, hover, fill, type, check, uncheck, select, get",
+        );
+      }
+
+      const subRequest: Request = {
+        method: request.action as Request["method"],
+        tabId: request.tabId,
+        locator,
+        ...(request.nth !== undefined ? { nth: request.nth } : {}),
+        ...(request.text !== undefined ? { text: request.text } : {}),
+        ...(request.value !== undefined ? { value: request.value } : {}),
+        ...(request.attribute !== undefined
+          ? { attribute: request.attribute }
+          : request.action === "get"
+            ? { attribute: "text" }
+            : {}),
+      };
+      return dispatchRequest(cdp, subRequest, options);
     }
 
     case "upload": {
@@ -2522,27 +2639,42 @@ export async function dispatchRequest(
 
     case "get": {
       if (!request.attribute) return fail("Missing attribute parameter");
-      if (request.attribute === "url" && !request.ref) {
+      const hasTarget = !!(request.ref || request.selector || request.locator);
+      if (request.attribute === "url" && !hasTarget) {
+        if (request.nth !== undefined) return fail("--nth requires a selector or locator");
         return ok(await withChallengeWarning(cdp, target.id, {
           value: await cdp.evaluate<string>(target.id, "location.href", true),
           tab: shortId,
         }));
       }
-      if (request.attribute === "title" && !request.ref) {
+      if (request.attribute === "title" && !hasTarget) {
+        if (request.nth !== undefined) return fail("--nth requires a selector or locator");
         return ok(await withChallengeWarning(cdp, target.id, {
           value: await cdp.evaluate<string>(target.id, "document.title", true),
           tab: shortId,
         }));
       }
-      if (!request.ref) return fail("Missing ref parameter");
-      const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
+      if (!hasTarget) return fail("Missing ref, selector, or locator parameter");
+      const resolvedTarget = await resolveElementTarget(cdp, target.id, tab, request, parseRef);
+      if (!resolvedTarget.ok) return fail(resolvedTarget.error);
       let value: string;
       try {
-        value = await getAttributeValue(cdp, target.id, backendNodeId, request.attribute);
+        value = await getAttributeValue(cdp, target.id, resolvedTarget.backendNodeId, request.attribute);
       } catch (error) {
         return fail(error);
       }
-      return ok(await withChallengeWarning(cdp, target.id, { value, tab: shortId }));
+      const data = {
+        value,
+        tab: shortId,
+        ...(resolvedTarget.selectorMatches !== undefined
+          ? {
+              selectorMatches: resolvedTarget.selectorMatches,
+              selectorIndex: resolvedTarget.selectorIndex,
+              ...(resolvedTarget.warning ? { warning: resolvedTarget.warning } : {}),
+            }
+          : {}),
+      };
+      return ok(await withChallengeWarning(cdp, target.id, data));
     }
 
     case "press": {

@@ -88,8 +88,20 @@ describe("published command schemas", () => {
   });
 
   it("keeps business params required and tab optional on mixed commands", () => {
+    const fill = schemaOf("fill");
+    assert.deepEqual(fill.required, ["text"]);
+    assert.ok(fill.properties.ref);
+    assert.ok(fill.properties.selector);
+    assert.ok(fill.properties.locator);
+    assert.ok(fill.properties.nth);
+    assert.ok(fill.properties.tab);
+
     const click = schemaOf("click");
-    assert.deepEqual(click.required, ["ref"]);
+    assert.equal(click.required, undefined);
+    assert.ok(click.properties.ref);
+    assert.ok(click.properties.selector);
+    assert.ok(click.properties.locator);
+    assert.ok(click.properties.nth);
     assert.ok(click.properties.tab);
   });
 
