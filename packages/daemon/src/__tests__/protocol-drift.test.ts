@@ -11,12 +11,15 @@
  * Run:
  *   pnpm test:drift
  *
- * All tests are skipped automatically when Chrome CDP is not reachable.
+ * All tests requiring Chrome are skipped automatically when Chrome CDP is not
+ * reachable, unless BB_TEST_REQUIRE_CHROME=1 is set (in which case missing
+ * Chrome fails the suite).
  */
 
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,10 +29,13 @@ import { fileURLToPath } from "node:url";
 
 const CDP_PORT = Number(process.env.BB_TEST_CDP_PORT ?? 19222);
 const DAEMON_PORT = Number(process.env.BB_TEST_DAEMON_PORT ?? 19899);
+const REQUIRE_CHROME =
+  process.env.BB_TEST_REQUIRE_CHROME === "1" ||
+  process.env.BB_TEST_REQUIRE_CHROME === "true";
 const TOKEN = "test-token-protocol-drift";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DAEMON_ENTRY = path.resolve(__dirname, "../../dist/daemon.js");
+const DAEMON_ENTRY = path.resolve(__dirname, "../../dist/index.js");
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -92,6 +98,15 @@ async function waitForDaemon(timeoutMs = 10_000): Promise<void> {
 // Test suite
 // ---------------------------------------------------------------------------
 
+describe("Protocol drift test preconditions", () => {
+  it("built daemon entry exists at packages/daemon/dist/index.js", () => {
+    assert.ok(
+      existsSync(DAEMON_ENTRY),
+      `Expected built daemon bundle at ${DAEMON_ENTRY}; run 'pnpm build' before running tests.`,
+    );
+  });
+});
+
 describe("Protocol drift tests (requires Chrome + daemon)", async () => {
   let daemon: ChildProcess | null = null;
   let chromeAvailable = false;
@@ -99,9 +114,14 @@ describe("Protocol drift tests (requires Chrome + daemon)", async () => {
   before(async () => {
     chromeAvailable = await isChromeAvailable();
     if (!chromeAvailable) {
+      const message =
+        `Chrome CDP not reachable at 127.0.0.1:${CDP_PORT}. ` +
+        `Start Chrome with --remote-debugging-port=${CDP_PORT} to run protocol drift tests.`;
+      if (REQUIRE_CHROME) {
+        throw new Error(message);
+      }
       console.log(
-        `\n  ⚠ Chrome CDP not reachable at 127.0.0.1:${CDP_PORT} — all protocol drift tests will be skipped.\n` +
-          `    To run these tests, start Chrome with: --remote-debugging-port=${CDP_PORT}\n`,
+        `\n  ⚠ ${message}\n    Skipping Chrome-dependent protocol drift tests (set BB_TEST_REQUIRE_CHROME=1 to fail instead).\n`,
       );
       return;
     }

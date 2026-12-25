@@ -180,7 +180,7 @@ function parseSiteMeta(filePath: string, source: "local" | "community"): SiteMet
 /**
  * 扫描目录下所有 .js 文件
  */
-function scanSites(dir: string, source: "local" | "community"): SiteMeta[] {
+export function scanSites(dir: string, source: "local" | "community"): SiteMeta[] {
   if (!existsSync(dir)) return [];
   const sites: SiteMeta[] = [];
 
@@ -191,7 +191,7 @@ function scanSites(dir: string, source: "local" | "community"): SiteMeta[] {
       const fullPath = join(currentDir, entry.name);
       if (entry.isDirectory() && !entry.name.startsWith(".")) {
         walk(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".js")) {
+      } else if (entry.isFile() && entry.name.endsWith(".js") && entry.name !== "_helper.js") {
         const meta = parseSiteMeta(fullPath, source);
         if (meta) sites.push(meta);
       }

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
@@ -9,6 +9,7 @@ import {
   buildSiteStartUrl,
   executeSiteAdapter,
   isContextLostError,
+  scanSites,
   waitForSiteReady,
   type SiteMeta,
 } from "../site-adapter.js";
@@ -428,5 +429,33 @@ describe("waitForSiteReady", () => {
     );
     assert.equal(outcome.ready, false);
     assert.equal(outcome.href, "chrome-error://chromewebdata/");
+  });
+});
+
+describe("scanSites", () => {
+  it("excludes _helper.js files while indexing runnable adapters", () => {
+    const root = mkdtempSync(join(tmpdir(), "bb-daemon-scan-sites-"));
+    try {
+      const siteDir = join(root, "twitter");
+      mkdirSync(siteDir, { recursive: true });
+      writeFileSync(
+        join(siteDir, "_helper.js"),
+        "// Shared helpers\nfunction helperFn() { return 1; }\n",
+        "utf-8",
+      );
+      writeFileSync(
+        join(siteDir, "tweets.js"),
+        `/* @meta\n{"name":"twitter/tweets","description":"Tweets","domain":"x.com","args":{},"readOnly":true,"example":"bb-browser site twitter/tweets"}\n*/\nasync function() { return {}; }\n`,
+        "utf-8",
+      );
+
+      const sites = scanSites(root, "community");
+      assert.deepEqual(
+        sites.map((s) => s.name),
+        ["twitter/tweets"],
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
