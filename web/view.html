@@ -327,6 +327,8 @@ let connected = false;
 let activeTabId = null;
 let lastTabs = [];
 let tabPollTimer = null;
+let handshakeTimer = null;
+let connectAttempt = 0;
 let lastMouseTraceAt = 0;
 
 let videoEl = document.getElementById("video");
@@ -451,7 +453,7 @@ const OVERLAY_MESSAGES = {
   init: "Click Connect to start",
 };
 
-function setConnected(state, reason) {
+function setConnected(state, reason, { preserveError = false } = {}) {
   connected = state;
   btnConnect.textContent = state ? "Disconnect" : "Connect";
   btnConnect.classList.toggle("connected", state);
@@ -468,7 +470,7 @@ function setConnected(state, reason) {
   document.getElementById("url-bar").classList.toggle("dimmed", !state);
   if (state) {
     setStatus("connected", "Connected");
-  } else {
+  } else if (!preserveError) {
     setStatus("", "Disconnected");
   }
 }
@@ -540,6 +542,7 @@ async function fetchTabs() {
     return tabs;
   } catch (err) {
     debugLog("api", "fetch_tabs_failed", { message: err.message });
+    setStatus("error", "Tab list failed: " + (err.message || err));
     // Don't clear existing tabs on error
     renderTabs(lastTabs);
     return lastTabs;
@@ -629,17 +632,32 @@ async function navigateToURL(url) {
 backBtn.onclick = async () => {
   debugLog("nav", "back_click");
   const params = activeTabId ? { tab: activeTabId } : {};
-  try { await invoke("back", params); } catch (err) { debugLog("nav", "back_failed", { message: err.message }); }
+  try {
+    await invoke("back", params);
+  } catch (err) {
+    debugLog("nav", "back_failed", { message: err.message });
+    setStatus("error", "Back failed: " + (err.message || err));
+  }
 };
 forwardBtn.onclick = async () => {
   debugLog("nav", "forward_click");
   const params = activeTabId ? { tab: activeTabId } : {};
-  try { await invoke("forward", params); } catch (err) { debugLog("nav", "forward_failed", { message: err.message }); }
+  try {
+    await invoke("forward", params);
+  } catch (err) {
+    debugLog("nav", "forward_failed", { message: err.message });
+    setStatus("error", "Forward failed: " + (err.message || err));
+  }
 };
 reloadBtn.onclick = async () => {
   debugLog("nav", "reload_click");
   const params = activeTabId ? { tab: activeTabId } : {};
-  try { await invoke("reload", params); } catch (err) { debugLog("nav", "reload_failed", { message: err.message }); }
+  try {
+    await invoke("reload", params);
+  } catch (err) {
+    debugLog("nav", "reload_failed", { message: err.message });
+    setStatus("error", "Reload failed: " + (err.message || err));
+  }
 };
 goBtn.onclick = () => navigateToURL(urlInput.value);
 
@@ -877,18 +895,43 @@ function onCompositionEnd(e) {
 }
 
 // --- WebRTC ---
+const HANDSHAKE_TIMEOUT_MS = 15000;
+
+function clearHandshakeTimer() {
+  if (handshakeTimer) {
+    clearTimeout(handshakeTimer);
+    handshakeTimer = null;
+  }
+}
+
+function startHandshakeTimer(attempt) {
+  clearHandshakeTimer();
+  handshakeTimer = setTimeout(() => {
+    handshakeTimer = null;
+    if (connected || attempt !== connectAttempt) return;
+    debugLog("webrtc", "handshake_timeout", { timeoutMs: HANDSHAKE_TIMEOUT_MS });
+    setStatus("error", "Connection timed out");
+    cleanup("network", { preserveError: true });
+  }, HANDSHAKE_TIMEOUT_MS);
+}
+
 async function connect() {
   if (connected) return;
+  const attempt = ++connectAttempt;
   btnConnect.disabled = true;
   videoOverlay.textContent = "Connecting...";
   videoOverlay.classList.remove("hidden");
   setStatus("connecting", "Requesting offer...");
   debugLog("webrtc", "connect_start");
+  startHandshakeTimer(attempt);
   let offer;
   try {
     offer = await invoke("stream.start", {});
+    if (attempt !== connectAttempt) return;
     debugLog("webrtc", "offer_received", { sdpBytes: offer.offer_sdp ? offer.offer_sdp.length : 0, candidates: (offer.candidates || []).length });
   } catch (err) {
+    if (attempt !== connectAttempt) return;
+    clearHandshakeTimer();
     setStatus("error", "Failed: " + (err.message || err));
     debugLog("webrtc", "offer_failed", { message: err.message });
     btnConnect.disabled = false;
@@ -907,6 +950,7 @@ async function connect() {
   debugLog("webrtc", "pc_created", { iceServers: config.iceServers.length });
 
   pc.ontrack = (e) => {
+    if (attempt !== connectAttempt) return;
     debugLog("webrtc", "track", { kind: e.track.kind, streams: e.streams ? e.streams.length : 0 });
     if (e.streams && e.streams[0]) {
       videoEl.srcObject = e.streams[0];
@@ -920,10 +964,13 @@ async function connect() {
   };
 
   pc.ondatachannel = (e) => {
+    if (attempt !== connectAttempt) return;
     dc = e.channel;
     dc.binaryType = "arraybuffer";
     debugLog("webrtc", "datachannel", { label: dc.label });
     dc.onopen = () => {
+      if (attempt !== connectAttempt) return;
+      clearHandshakeTimer();
       debugLog("webrtc", "datachannel_open");
       setConnected(true, null);
       imeInput.focus();
@@ -933,22 +980,24 @@ async function connect() {
       startHeartbeat();
     };
     dc.onclose = () => {
+      if (attempt !== connectAttempt) return;
       debugLog("webrtc", "datachannel_close");
       cleanup("network");
     };
   };
 
   pc.oniceconnectionstatechange = () => {
+    if (!pc || attempt !== connectAttempt) return;
     const state = pc.iceConnectionState;
     debugLog("webrtc", "ice_state", { state });
     if (state === "connected" || state === "completed") {
       setStatus("connected", "Connected");
     } else if (state === "failed") {
       setStatus("error", "ICE failed");
-      cleanup("network");
+      cleanup("network", { preserveError: true });
     } else if (state === "disconnected") {
       setStatus("error", "ICE disconnected");
-      cleanup("network");
+      cleanup("network", { preserveError: true });
     } else if (state === "checking") {
       setStatus("connecting", "ICE: " + state);
     }
@@ -958,17 +1007,20 @@ async function connect() {
   setStatus("connecting", "Setting remote offer...");
   try {
     await pc.setRemoteDescription({ type: "offer", sdp: offer.offer_sdp });
+    if (attempt !== connectAttempt) return;
     debugLog("webrtc", "set_remote_description_done");
   } catch (err) {
+    if (attempt !== connectAttempt) return;
     setStatus("error", "SDP error: " + err.message);
     debugLog("webrtc", "set_remote_description_failed", { message: err.message });
-    cleanup();
+    cleanup("network", { preserveError: true });
     return;
   }
 
   // Add remote ICE candidates
   const remoteCandidates = offer.candidates || [];
   for (const c of remoteCandidates) {
+    if (attempt !== connectAttempt || !pc) return;
     try {
       await pc.addIceCandidate(new RTCIceCandidate({
         candidate: c.candidate,
@@ -979,20 +1031,32 @@ async function connect() {
       debugLog("webrtc", "remote_candidate_failed", { message: err.message });
     }
   }
+  if (attempt !== connectAttempt || !pc) return;
 
   // Create answer
   setStatus("connecting", "Creating answer...");
-  const answer = await pc.createAnswer();
-  await pc.setLocalDescription(answer);
-  debugLog("webrtc", "answer_created", { sdpBytes: answer.sdp.length });
+  let answer;
+  try {
+    answer = await pc.createAnswer();
+    if (attempt !== connectAttempt || !pc) return;
+    await pc.setLocalDescription(answer);
+    if (attempt !== connectAttempt || !pc) return;
+    debugLog("webrtc", "answer_created", { sdpBytes: answer.sdp.length });
+  } catch (err) {
+    if (attempt !== connectAttempt) return;
+    setStatus("error", "Answer error: " + (err.message || err));
+    debugLog("webrtc", "create_answer_failed", { message: err.message });
+    cleanup("network", { preserveError: true });
+    return;
+  }
 
   // Wait for ICE gathering complete
   const localCandidates = [];
   await new Promise((resolve) => {
-    if (pc.iceGatheringState === "complete") { resolve(); return; }
+    if (!pc || pc.iceGatheringState === "complete") { resolve(); return; }
     const timeout = setTimeout(resolve, 5000);
     pc.onicegatheringstatechange = () => {
-      if (pc.iceGatheringState === "complete") { clearTimeout(timeout); resolve(); }
+      if (!pc || pc.iceGatheringState === "complete") { clearTimeout(timeout); resolve(); }
     };
     pc.onicecandidate = (e) => {
       if (e.candidate) {
@@ -1004,6 +1068,7 @@ async function connect() {
       }
     };
   });
+  if (attempt !== connectAttempt || !pc) return;
   debugLog("webrtc", "ice_gathering_done", { candidates: localCandidates.length });
 
   // Send answer
@@ -1013,15 +1078,19 @@ async function connect() {
       answer_sdp: pc.localDescription.sdp,
       candidates: localCandidates,
     });
+    if (attempt !== connectAttempt) return;
     debugLog("webrtc", "answer_sent");
   } catch (err) {
+    if (attempt !== connectAttempt) return;
     setStatus("error", "Answer failed: " + (err.message || err));
     debugLog("webrtc", "answer_send_failed", { message: err.message });
-    cleanup();
+    cleanup("network", { preserveError: true });
     return;
   }
 
-  setStatus("connecting", "Waiting for connection...");
+  if (!connected) {
+    setStatus("connecting", "Waiting for connection...");
+  }
 }
 
 async function disconnect(reason) {
@@ -1034,18 +1103,33 @@ async function disconnect(reason) {
   cleanup(reason);
 }
 
-function cleanup(reason) {
+function cleanup(reason, { preserveError = false } = {}) {
   reason = reason || "user";
-  debugLog("webrtc", "cleanup", { reason });
+  connectAttempt++;
+  clearHandshakeTimer();
+  debugLog("webrtc", "cleanup", { reason, preserveError });
   stopHeartbeat();
-  if (dc) { try { dc.close(); } catch {} dc = null; }
-  if (pc) { try { pc.close(); } catch {} pc = null; }
+  if (dc) {
+    dc.onopen = null;
+    dc.onclose = null;
+    try { dc.close(); } catch {}
+    dc = null;
+  }
+  if (pc) {
+    pc.ontrack = null;
+    pc.ondatachannel = null;
+    pc.oniceconnectionstatechange = null;
+    pc.onicegatheringstatechange = null;
+    pc.onicecandidate = null;
+    try { pc.close(); } catch {}
+    pc = null;
+  }
   if (videoEl.srcObject) {
     videoEl.srcObject.getTracks().forEach(t => t.stop());
     videoEl.srcObject = null;
   }
   stopTabPolling();
-  setConnected(false, reason);
+  setConnected(false, reason, { preserveError });
 }
 
 // --- Heartbeat lifecycle ---
