@@ -13,6 +13,14 @@ html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0
 #toolbar button:hover { background: #1f6b35; }
 #toolbar button.connected { border-color: #8c2a2a; background: #5c1a1a; color: #e0e0e0; }
 #toolbar button:disabled { opacity: 0.6; cursor: not-allowed; }
+#toolbar button:focus-visible, .nav-btn:focus-visible, #new-tab-btn:focus-visible, #debug-toggle:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px #005fcc;
+}
+#toolbar #btn-keyboard-capture { border-color: #4a5568; background: #252a33; color: #e0e0e0; }
+#toolbar #btn-keyboard-capture:hover:not(:disabled) { background: #303744; }
+#toolbar #btn-keyboard-capture.captured { border-color: #4a9eff; background: #123152; color: #ffffff; }
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: #444; border-radius: 3px; }
@@ -131,6 +139,14 @@ html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0
 
 /* Video container */
 #video-container { flex: 1; display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; background: #000; }
+#video-container.keyboard-captured::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+  box-shadow: inset 0 0 0 3px #ffffff, inset 0 0 0 6px #005fcc;
+}
 video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000; }
 #ime-input { position: fixed; top: -100px; left: -100px; width: 1px; height: 1px; opacity: 0; }
 
@@ -188,6 +204,18 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
 #status-bar .status-dot.connected { background: #4caf50; }
 #status-bar .status-dot.connecting { background: #ff9800; }
 #status-bar .status-dot.error { background: #f44; }
+
+#capture-hint {
+  color: #b8c4d0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#capture-hint.captured {
+  color: #7cc4ff;
+  font-weight: 600;
+}
 
 #status-resolution {
   margin-left: auto;
@@ -267,7 +295,8 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
 <div id="app">
   <div id="toolbar">
     <span style="font-size:13px;color:#888;margin-right:auto">Remote Browser</span>
-    <button id="btn-connect">Connect</button>
+    <button id="btn-keyboard-capture" type="button" aria-pressed="false" aria-describedby="capture-hint" title="Capture keyboard input for remote browser (Shift+Escape to release)" disabled>Capture Keyboard</button>
+    <button id="btn-connect" type="button">Connect</button>
   </div>
   <div id="tab-bar">
     <button id="new-tab-btn" title="New tab">+</button>
@@ -287,6 +316,7 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
   <div id="status-bar">
     <span class="status-dot" id="status-dot"></span>
     <span id="status-text">Disconnected</span>
+    <span id="capture-hint" role="status" aria-live="polite" aria-atomic="true">Keyboard: local (Shift+Escape releases capture)</span>
     <span id="status-resolution"></span>
     <button id="debug-toggle" type="button" title="Toggle debug panel (Ctrl+Shift+D)">Debug</button>
   </div>
@@ -302,7 +332,7 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
   <pre id="debug-log"></pre>
 </div>
 
-<textarea id="ime-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+<textarea id="ime-input" tabindex="-1" aria-label="Remote browser keyboard input" aria-describedby="capture-hint" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
 
 <script type="module">
 // invoke() calls the Hub's clip API endpoint. Works in subdomain mode:
@@ -324,6 +354,7 @@ async function invoke(command, input) {
 let pc = null;
 let dc = null;
 let connected = false;
+let keyboardCaptured = false;
 let activeTabId = null;
 let lastTabs = [];
 let tabPollTimer = null;
@@ -331,6 +362,7 @@ let lastMouseTraceAt = 0;
 
 let videoEl = document.getElementById("video");
 let btnConnect = document.getElementById("btn-connect");
+let btnKeyboardCapture = document.getElementById("btn-keyboard-capture");
 let imeInput = document.getElementById("ime-input");
 let videoContainer = document.getElementById("video-container");
 let videoOverlay = document.getElementById("video-overlay");
@@ -340,6 +372,7 @@ let isComposing = false;
 // UI elements
 const statusDot = document.getElementById("status-dot");
 const statusText = document.getElementById("status-text");
+const captureHintEl = document.getElementById("capture-hint");
 const statusRes = document.getElementById("status-resolution");
 const urlInput = document.getElementById("url-input");
 const tabBar = document.getElementById("tab-bar");
@@ -427,12 +460,66 @@ debugCopyBtn.onclick = async () => {
   }
 };
 
-// Ctrl+Shift+D shortcut
+const MODIFIER_KEYSYMS = [0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC];
+
+function releaseAllModifiers() {
+  for (const ks of MODIFIER_KEYSYMS) sendKeyUp(ks);
+}
+
+function updateCaptureUI() {
+  btnKeyboardCapture.disabled = !connected;
+  btnKeyboardCapture.setAttribute("aria-pressed", keyboardCaptured ? "true" : "false");
+  btnKeyboardCapture.classList.toggle("captured", keyboardCaptured);
+  btnKeyboardCapture.textContent = keyboardCaptured ? "Release Keyboard" : "Capture Keyboard";
+  videoContainer.classList.toggle("keyboard-captured", keyboardCaptured);
+  captureHintEl.classList.toggle("captured", keyboardCaptured);
+  if (!connected) {
+    captureHintEl.textContent = "Keyboard: local (Shift+Escape releases capture)";
+  } else if (keyboardCaptured) {
+    captureHintEl.textContent = "Keyboard captured: press Shift+Escape to release";
+  } else {
+    captureHintEl.textContent = "Keyboard: local \u2014 activate Capture Keyboard or click viewport (Shift+Escape to release)";
+  }
+}
+
+function setKeyboardCaptured(captured, options = {}) {
+  const { releaseModifiers = false, focusToggle = false, trigger = "unknown" } = options;
+  const next = Boolean(captured) && connected;
+  const changed = next !== keyboardCaptured;
+  keyboardCaptured = next;
+
+  if (next) {
+    if (releaseModifiers) releaseAllModifiers();
+    imeInput.focus({ preventScroll: true });
+  } else {
+    if (releaseModifiers) releaseAllModifiers();
+    if (focusToggle && !btnKeyboardCapture.disabled) {
+      btnKeyboardCapture.focus();
+    }
+  }
+
+  updateCaptureUI();
+  if (changed) {
+    debugLog("input", "keyboard_capture", { captured: next, trigger });
+  }
+}
+
+// Capture-phase local shortcuts: Ctrl+Shift+D (debug) and Shift+Escape (release keyboard capture)
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey && e.shiftKey && e.code === "KeyD") {
     e.preventDefault();
     e.stopPropagation();
     setDebugEnabled(!debugEnabled, "shortcut");
+    return;
+  }
+  if (keyboardCaptured && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "Escape" || e.code === "Escape")) {
+    e.preventDefault();
+    e.stopPropagation();
+    setKeyboardCaptured(false, {
+      releaseModifiers: true,
+      focusToggle: true,
+      trigger: "shortcut_shift_escape",
+    });
   }
 }, true);
 
@@ -456,6 +543,8 @@ function setConnected(state, reason) {
   btnConnect.textContent = state ? "Disconnect" : "Connect";
   btnConnect.classList.toggle("connected", state);
   btnConnect.disabled = false;
+  // Reset explicit keyboard capture on connect and disconnect
+  setKeyboardCaptured(false, { trigger: state ? "connect" : "disconnect" });
   // Video overlay
   videoOverlay.classList.toggle("hidden", state);
   if (!state) {
@@ -651,7 +740,6 @@ urlInput.addEventListener("keydown", (e) => {
     e.preventDefault();
     debugLog("nav", "enter", { value: urlInput.value });
     navigateToURL(urlInput.value);
-    urlInput.blur();
   }
 }, true);
 urlInput.addEventListener("keyup", (e) => {
@@ -814,7 +902,7 @@ function onMouseMove(e) {
 function onMouseDown(e) {
   if (!connected) return;
   e.preventDefault();
-  imeInput.focus();
+  setKeyboardCaptured(true, { trigger: "overlay_mousedown" });
   const [x, y] = videoCoords(e);
   debugLog("input", "mouse_down", { x, y, button: e.button });
   sendMouseMove(x, y);
@@ -842,7 +930,7 @@ function onContextMenu(e) {
 }
 
 function onKeyDown(e) {
-  if (!connected) return;
+  if (!connected || !keyboardCaptured) return;
   if (e.isComposing || e.keyCode === 229) return;
   // Don't capture if URL input is focused
   if (document.activeElement === urlInput) return;
@@ -855,7 +943,7 @@ function onKeyDown(e) {
 }
 
 function onKeyUp(e) {
-  if (!connected) return;
+  if (!connected || !keyboardCaptured) return;
   if (e.isComposing || e.keyCode === 229) return;
   const ks = keyToKeysym(e);
   if (!ks) return;
@@ -926,7 +1014,10 @@ async function connect() {
     dc.onopen = () => {
       debugLog("webrtc", "datachannel_open");
       setConnected(true, null);
-      imeInput.focus();
+      // Keep focus on #btn-connect if disabling it during connect dropped focus to body
+      if (!document.activeElement || document.activeElement === document.body || document.activeElement === imeInput) {
+        btnConnect.focus();
+      }
       // Start tab polling once connected
       fetchTabs();
       startTabPolling();
@@ -1120,20 +1211,48 @@ btnConnect.addEventListener("click", () => {
   else connect();
 });
 
-// Focus IME input on overlay click + release all modifiers to clear any
-// stuck state from when focus was elsewhere (URL bar, toolbar, etc.)
+btnKeyboardCapture.addEventListener("click", () => {
+  if (!connected) return;
+  if (keyboardCaptured) {
+    setKeyboardCaptured(false, {
+      releaseModifiers: true,
+      focusToggle: true,
+      trigger: "toolbar_button",
+    });
+  } else {
+    setKeyboardCaptured(true, {
+      releaseModifiers: true,
+      trigger: "toolbar_button",
+    });
+  }
+});
+
+// Exit keyboard capture if focus moves to another chrome control (e.g., clicking #url-input)
+document.addEventListener("focusin", (e) => {
+  if (!keyboardCaptured) return;
+  if (e.target === imeInput || e.target === btnKeyboardCapture) return;
+  setKeyboardCaptured(false, {
+    releaseModifiers: true,
+    focusToggle: false,
+    trigger: "focus_change",
+  });
+});
+
+// Activate capture + focus IME input on overlay click and release all modifiers
+// to clear any stuck state from when focus was elsewhere (URL bar, toolbar, etc.)
 inputOverlay.addEventListener("click", () => {
-  imeInput.focus();
-  const mods = [0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC];
-  for (const ks of mods) sendKeyUp(ks);
+  if (!connected) return;
+  setKeyboardCaptured(true, {
+    releaseModifiers: true,
+    trigger: "overlay_click",
+  });
 });
 
 // Reset all modifier keys when window regains focus — handles Cmd+Tab
 // and other cases where keyUp fires outside our page.
 window.addEventListener("focus", () => {
   if (!connected) return;
-  const mods = [0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC];
-  for (const ks of mods) sendKeyUp(ks);
+  releaseAllModifiers();
 });
 
 // Cleanup on page unload
