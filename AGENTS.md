@@ -205,7 +205,9 @@ Chrome 始终以有头模式启动，不使用 `--headless=new`。macOS 上没�
 
 **Docker 关键环境变量：**
 - `DISPLAY=:99` — Xvfb 虚拟显示（Dockerfile 已设置）
+- `XAUTHORITY=/home/node/.Xauthority` — `xauth` 认证文件（entrypoint 自动生成权限 `0600` 的 cookie，不再使用 `Xvfb -ac`）
 - `BB_BROWSER_HOME=/data` — daemon/Chrome 数据目录（Dockerfile 已设置，对应 `-v bb-browser-data:/data`）
+- `BB_CHROME_NO_SANDBOX=1` — 可选显式开关；Chrome 默认启用 OS 级沙箱（不再无条件传 `--no-sandbox`）。容器以非 root 用户 `node`（UID/GID 1000）运行；需要启用 Chromium user-namespace 沙箱的容器部署应配置兼容 Chrome 的 seccomp profile（如 `--security-opt seccomp=<chrome.json>`），仅在受限容器运行时无法启用 user-namespace 沙箱时显式设置 `BB_CHROME_NO_SANDBOX=1`（旧 root 容器挂载的 `/data` 卷升级后可能需要将属主调整为 `1000:1000`）
 
 **Stealth 注入 = 有害：** Google 的反自动化不检测 CDP 本身，而是检测 `Emulation.setUserAgentOverride`、`Page.addScriptToEvaluateOnNewDocument` 等 CDP domain 调用。不注入任何 stealth，用裸 CDP 即可。
 
