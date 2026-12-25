@@ -111,3 +111,9 @@ export {
   resolveDirectSitePath,
   findSite,
 } from "./site-catalog.js";
+
+export {
+  type SiteWrapperOptions,
+  buildSiteAdapterScript,
+  buildOpenClawAdapterFn,
+} from "./site-wrapper.js";

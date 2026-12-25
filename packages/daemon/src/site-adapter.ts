@@ -11,6 +11,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   SITE_SCAN_CONCURRENCY,
+  buildSiteAdapterScript,
   isValidDirectSiteName,
   mapWithConcurrency,
   parseSiteMeta,
@@ -648,7 +649,7 @@ export async function executeSiteAdapter(
         return def.required ? `<${a}>` : `[${a}]`;
       }).join(" ");
       throw new Error(
-        `Missing required argument "${argName}". Usage: site_run ${name} ${usage}`,
+        `Missing required argument "${argName}". Usage: bb-browser site ${name} ${usage}`,
       );
     }
   }
@@ -767,7 +768,10 @@ export async function executeSiteAdapter(
   const helperScript = helperContent !== null ? helperContent + "\n" : "";
   const jsBody = jsContent.replace(/\/\*\s*@meta[\s\S]*?\*\//, "").trim();
   const argsJson = JSON.stringify(args);
-  const script = `(async function(){${helperScript}\nreturn (${jsBody})(${argsJson});})()`;
+  const script = buildSiteAdapterScript(jsBody, argsJson, {
+    helperScript,
+    domain: site.domain,
+  });
 
   // Evaluate via CDP (awaitPromise = true). A navigation between the ready
   // probe and Runtime.evaluate can still destroy the context; for read-only
