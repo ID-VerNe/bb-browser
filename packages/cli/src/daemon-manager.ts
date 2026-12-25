@@ -651,6 +651,23 @@ export async function getDaemonStatus(): Promise<Record<string, unknown> | null>
 }
 
 /**
+ * Send a command to an already-running daemon without spawning a new one.
+ * Returns null if the daemon is not running or the request fails.
+ */
+export async function tryDaemonCommand(
+  request: Request,
+  timeoutMs = 2000,
+): Promise<Response | null> {
+  const info = cachedInfo ?? (await readDaemonJson());
+  if (!info || !isProcessAlive(info.pid)) return null;
+  try {
+    return await httpJson<Response>("POST", "/command", info, request, timeoutMs);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Legacy alias for backward compatibility.
  * Commands that import ensureDaemonRunning will continue to work.
  */

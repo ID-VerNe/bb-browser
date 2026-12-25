@@ -29,7 +29,7 @@ import {
 } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import type { TabState } from "./tab-state.js";
-import { getAllSites, executeSiteAdapter } from "./site-adapter.js";
+import { findSite, getAllSites, executeSiteAdapter } from "./site-adapter.js";
 import {
   createRoute,
   removeRoute,
@@ -3402,7 +3402,7 @@ export async function dispatchRequest(
     // Site adapters
     // -----------------------------------------------------------------------
     case "site_list": {
-      const sites = getAllSites();
+      const sites = await getAllSites();
       return ok({
         sites: sites.map(s => ({
           name: s.name, description: s.description, domain: s.domain, source: s.source,
@@ -3413,8 +3413,7 @@ export async function dispatchRequest(
     case "site_info": {
       const name = request.siteName;
       if (!name) return fail("Missing siteName");
-      const sites = getAllSites();
-      const site = sites.find(s => s.name === name);
+      const site = await findSite(name);
       if (!site) return fail(`Site adapter "${name}" not found`);
       return ok({
         name: site.name, description: site.description, domain: site.domain,
@@ -3425,7 +3424,7 @@ export async function dispatchRequest(
 
     case "site_search": {
       const query = (request.query || "").toLowerCase();
-      const sites = getAllSites();
+      const sites = await getAllSites();
       const matches = sites.filter(s =>
         s.name.toLowerCase().includes(query) ||
         s.description?.toLowerCase().includes(query) ||

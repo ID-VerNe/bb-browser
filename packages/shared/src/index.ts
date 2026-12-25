@@ -93,3 +93,21 @@ export {
   isPinixSiteResultCarrier,
   unwrapPinixSiteResult,
 } from "./pinix-carrier.js";
+
+export {
+  SITE_SCAN_CONCURRENCY,
+  type SiteArgDef,
+  type SiteMeta,
+  type SiteCatalogDirs,
+  type ResolvedSiteCatalogDirs,
+  type FindSiteOptions,
+  resolveSiteCatalogDirs,
+  mapWithConcurrency,
+  parseSiteMetaContent,
+  parseSiteMeta,
+  scanSites,
+  getAllSites,
+  isValidDirectSiteName,
+  resolveDirectSitePath,
+  findSite,
+} from "./site-catalog.js";

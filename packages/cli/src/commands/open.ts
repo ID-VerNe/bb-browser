@@ -139,7 +139,7 @@ export async function openCommand(
       console.log(`targetId: ${result.tabId}`);
     }
     // 提示：如果该域名有 site adapter，引导使用
-    const siteHint = getSiteHintForDomain(normalizedUrl);
+    const siteHint = await getSiteHintForDomain(normalizedUrl);
     if (siteHint) {
       console.log(`\nhint: ${siteHint}`);
     }
