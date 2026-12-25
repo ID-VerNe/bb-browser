@@ -7,10 +7,14 @@ import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 
 export interface DownloadOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 function isRef(target: string): boolean {
@@ -27,7 +31,8 @@ export async function downloadCommand(
 
   const absolutePath = path.resolve(process.cwd(), outputPath);
 
-  await ensureDaemonRunning();
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const request: Request = {
     method: "download",
@@ -38,10 +43,11 @@ export async function downloadCommand(
       : { url: source }),
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else if (response.result) {
     const info = response.result.downloadedImage;
     console.log(`已下载图片至: ${info?.path ?? absolutePath} (${info?.bytes ?? "?"} bytes)`);

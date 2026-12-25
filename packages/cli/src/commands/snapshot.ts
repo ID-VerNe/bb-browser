@@ -7,6 +7,7 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
 export interface SnapshotOptions {
@@ -68,7 +69,7 @@ export async function snapshotCommand(
 
   // 输出结果
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
     if (response.result) {
       console.log(`标题: ${response.result?.title ?? "(无标题)"}`);
