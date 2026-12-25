@@ -6,10 +6,14 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 
 export interface TypeOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 function parseRef(ref: string): string {
@@ -24,7 +28,8 @@ export async function typeCommand(
   if (!ref) throw new Error("缺少 ref 参数");
   if (text === undefined || text === null) throw new Error("缺少 text 参数");
 
-  await ensureDaemonRunning();
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const request: Request = {
     method: "type",
@@ -33,10 +38,11 @@ export async function typeCommand(
     tabId: options.tabId,
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
     if (response.result) {
       console.log(`已输入内容: "${text}"`);

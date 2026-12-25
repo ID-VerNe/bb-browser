@@ -7,10 +7,13 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { emitJsonResponse } from "../json-output.js";
 
 export interface SourceOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Test seam — production uses the real daemon client. */
+  send?: (request: Request) => Promise<Response>;
 }
 
 export async function sourceCommand(
@@ -25,10 +28,11 @@ export async function sourceCommand(
     tabId: options.tabId,
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
 
   if (options.json) {
-    console.log(JSON.stringify(response));
+    emitJsonResponse(response);
     return;
   }
 

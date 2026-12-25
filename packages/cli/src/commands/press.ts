@@ -12,6 +12,7 @@ import {
 } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate } from "../wait-for.js";
 import { printResultWarning } from "../result-warning.js";
@@ -107,7 +108,7 @@ export async function pressCommand(
   const response: Response = await send(request);
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
     if (response.result) {
       const displayKey = key

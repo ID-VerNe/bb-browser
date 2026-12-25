@@ -10,6 +10,7 @@
 import type { Request, Response, TabInfo } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 
 export interface TabOptions {
   json?: boolean;
@@ -85,7 +86,7 @@ export async function tabCommand(
   const response: Response = await send(request);
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
     if (response.result) {
       switch (parsed.action) {

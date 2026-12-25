@@ -5,21 +5,27 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 
 export interface FrameOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 export async function frameCommand(selector: string, options: FrameOptions = {}): Promise<void> {
   if (!selector) throw new Error("缺少 selector 参数");
-  await ensureDaemonRunning();
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const request: Request = { method: "frame", selector, tabId: options.tabId };
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
     if (response.result) {
       const frameInfo = response.result?.frameInfo;
@@ -36,13 +42,15 @@ export async function frameCommand(selector: string, options: FrameOptions = {})
 }
 
 export async function frameMainCommand(options: FrameOptions = {}): Promise<void> {
-  await ensureDaemonRunning();
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const request: Request = { method: "frame_main", tabId: options.tabId };
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
     if (response.result) {
       console.log("已返回主 frame");

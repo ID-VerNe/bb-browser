@@ -2,14 +2,17 @@
  * errors 命令 - 查看 JS 错误
  */
 
-import type { Request } from "@bb-browser/shared";
+import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { emitJsonResponse } from "../json-output.js";
 
-interface ErrorsOptions {
+export interface ErrorsOptions {
   json?: boolean;
   clear?: boolean;
   tabId?: string | number;
   since?: string;
+  /** Test seam — production uses the real daemon client. */
+  send?: (request: Request) => Promise<Response>;
 }
 
 export async function errorsCommand(options: ErrorsOptions = {}): Promise<void> {
@@ -27,10 +30,11 @@ export async function errorsCommand(options: ErrorsOptions = {}): Promise<void> 
     tabId: options.tabId,
     since,
   };
-  const response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response = await send(request);
 
   if (options.json) {
-    console.log(JSON.stringify(response));
+    emitJsonResponse(response);
     return;
   }
 
