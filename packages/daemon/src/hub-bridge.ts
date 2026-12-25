@@ -518,11 +518,17 @@ export function stopStreamer(): void {
 
 const BROWSER_COMMANDS = COMMANDS.filter((c) => c.group !== "site");
 
-const STREAM_COMMANDS = [
+export const STREAM_COMMANDS = [
   {
     name: "stream.start",
     description: "Start remote viewing: creates a WebRTC peer and returns offer SDP + ICE candidates",
-    inputSchema: JSON.stringify({ type: "object", properties: {}, additionalProperties: true }),
+    inputSchema: JSON.stringify({
+      type: "object",
+      properties: {
+        tab: { type: "string", description: "Optional short tab ID to stream" },
+      },
+      additionalProperties: true,
+    }),
   },
   {
     name: "stream.answer",
@@ -929,8 +935,8 @@ export class HubBridge {
       // stream.* commands → streamer sidecar (Protocol 2: /command)
       // Streamer returns {result: {...}} — unwrap to pass the inner result to Hub.
       if (clipName === BROWSER_CLIP_ALIAS && command === "stream.start") {
-        await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
-        const cdpUrl = await this.getCurrentTabCdpUrl();
+await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
+        const cdpUrl = await this.resolveStreamStartCdpUrl(input);
         const resp = await streamerCommand("/command", {
           method: "connect",
           params: { cdpUrl },
@@ -989,6 +995,19 @@ export class HubBridge {
       if (unavailable.launchCommand) parts.push(`Launch: ${unavailable.launchCommand}`);
       throw new Error(parts.join("\n"));
     }
+  }
+
+  /**
+   * Resolve the target tab CDP URL for stream.start.
+   * Uses the requested tab when provided, falling back to the current tab otherwise.
+   */
+  private async resolveStreamStartCdpUrl(input: InputObject): Promise<string> {
+    const rawTab = input.tab;
+    const tabRef = rawTab !== undefined && rawTab !== null ? String(rawTab).trim() : "";
+    if (tabRef) {
+      return this.getTabCdpUrl(tabRef);
+    }
+    return this.getCurrentTabCdpUrl();
   }
 
   /**
