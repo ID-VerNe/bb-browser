@@ -476,6 +476,28 @@ describe("isPrivateHost", () => {
       "fc::1",
       "fe80::1",
       "fe80:1234::1",
+      "fe80::1%eth0",
+      // Special-use IPv4 ranges (RFC 6890)
+      "0.1.2.3",
+      "192.0.0.1",
+      "198.18.0.1",
+      "198.19.255.254",
+      "224.0.0.1",
+      "239.255.255.250",
+      "240.0.0.1",
+      "255.255.255.255",
+      // IPv6 transition, embedding, and multicast ranges
+      "64:ff9b::7f00:1",
+      "64:ff9b::127.0.0.1",
+      "64:ff9b:1::10.0.0.1",
+      "::ffff:0:7f00:1",
+      "::ffff:0:127.0.0.1",
+      "::7f00:1",
+      "::127.0.0.1",
+      "2002:7f00:1::",
+      "2002:c0a8:101::1",
+      "ff02::1",
+      "ff00::1",
     ];
     for (const host of privateHosts) {
       assert.equal(isPrivateHost(host), true, `missed: ${host}`);
@@ -483,7 +505,19 @@ describe("isPrivateHost", () => {
   });
 
   it("leaves public addresses alone", () => {
-    for (const host of ["8.8.8.8", "1.1.1.1", "172.32.0.1", "11.0.0.1", "example.com", "::ffff:8.8.8.8", "2001:db8::1"]) {
+    for (const host of [
+      "8.8.8.8",
+      "1.1.1.1",
+      "172.32.0.1",
+      "11.0.0.1",
+      "192.0.1.1",
+      "198.20.0.1",
+      "223.255.255.255",
+      "example.com",
+      "::ffff:8.8.8.8",
+      "2001:db8::1",
+      "2002:0808:0808::1",
+    ]) {
       assert.equal(isPrivateHost(host), false, `false positive: ${host}`);
     }
   });
@@ -702,6 +736,58 @@ describe("dispatchRequest url policy", () => {
       assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${label} reached CDP`);
       assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `${label} created a target`);
     }
+  });
+
+  it("rejects remote open, goto, tab_new, and download on IPv6 transition, multicast, and special-use IPv4 literals", async () => {
+    // download is a sensitive remote command (blocked before URL checks by
+    // default); opt in so this test exercises the host/URL policy itself.
+    await withSensitiveRemote("1", async () => {
+    const blockedUrls = [
+      "http://[64:ff9b::7f00:1]/marker",
+      "http://[::ffff:0:7f00:1]/marker",
+      "http://[::7f00:1]/marker",
+      "http://[2002:7f00:1::]/marker",
+      "http://[ff02::1]/marker",
+      "http://198.18.0.1/marker",
+    ];
+    for (const url of blockedUrls) {
+      const requests: Array<[string, Record<string, unknown>]> = [
+        ["open", { method: "open", url, tabId: "targ" }],
+        ["goto", { method: "goto", url, tabId: "targ" }],
+        ["tab_new", { method: "tab_new", url }],
+        ["download", { method: "download", url, path: "/tmp/blocked-download.bin", tabId: "targ" }],
+      ];
+      for (const [label, request] of requests) {
+        const cdp = fakeConnection();
+        const response = await dispatchRequest(cdp, request as unknown as Request, { source: "hub" });
+        assert.ok(response.error, `${label} accepted ${url}`);
+        assert.match(response.error!.message, /Host not allowed for remote/);
+        assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${label} reached CDP for ${url}`);
+        assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `${label} created a target for ${url}`);
+      }
+    }
+    });
+  });
+
+  it("rejects remote download when hostname resolves to loopback or private IP without touching CDP", async () => {
+    // Same as above: enable the remote download opt-in so the DNS guard runs.
+    await withSensitiveRemote("1", async () => {
+    for (const resolved of [["127.0.0.1"], ["::1"], ["10.0.0.5"], ["64:ff9b::7f00:1"]]) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "download", url: "http://internal-target.example/marker", path: "/tmp/ssrf-download.bin", tabId: "targ" } as Request,
+        { source: "hub", resolveAddresses: async () => resolved },
+      );
+      assert.ok(response.error, `hub download accepted hostname resolving to ${resolved.join(",")}`);
+      assert.match(response.error!.message, /Host not allowed for remote/);
+      const networkLoads = (cdp as unknown as FakeCdp).pageCommands.filter(
+        (c) => c.method === "Network.loadNetworkResource",
+      );
+      assert.equal(networkLoads.length, 0);
+      assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0);
+    }
+    });
   });
 
   it("rejects a remote javascript: url that looks like host:port", async () => {

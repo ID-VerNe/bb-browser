@@ -451,51 +451,122 @@ function privateHostError(host: string): Error {
 }
 
 function isIpLiteral(hostname: string): boolean {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return true;
-  return hostname.includes(":");
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  return parseIpv4(host) !== null || parseIpv6(host) !== null;
 }
 
-function ipv4IsPrivate(hostname: string): boolean | null {
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (!ipv4) return null;
-  const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-  if (a === 127 || a === 10 || a === 0) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 169 && b === 254) return true; // link-local / cloud metadata
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+function parseIpv4(hostname: string): [number, number, number, number] | null {
+  const parts = hostname.split(".");
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    octets.push(value);
+  }
+  return octets as [number, number, number, number];
+}
+
+function ipv4OctetsArePrivate(a: number, b: number, c: number, _d: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a >= 224) return true; // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved / broadcast)
   return false;
 }
 
-/** IPv4-mapped IPv6 (`::ffff:127.0.0.1`) carries an IPv4 address in its tail. */
-function unwrapMappedIpv4(hostname: string): string | null {
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(hostname);
-  if (mapped) return mapped[1];
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(hostname);
-  if (hex) {
-    const high = parseInt(hex[1], 16);
-    const low = parseInt(hex[2], 16);
-    return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+function parseIpv6Part(part: string): number[] | null {
+  if (!part) return [];
+  const tokens = part.split(":");
+  const groups: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (i === tokens.length - 1 && token.includes(".")) {
+      const ipv4 = parseIpv4(token);
+      if (!ipv4) return null;
+      groups.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+    } else {
+      if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+      groups.push(parseInt(token, 16));
+    }
   }
-  return null;
+  return groups;
+}
+
+function parseIpv6(hostname: string): number[] | null {
+  if (!hostname.includes(":")) return null;
+  // Strip optional zone identifier (e.g. `fe80::1%eth0`).
+  const addr = hostname.split("%", 1)[0];
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+
+  if (halves.length === 1) {
+    const groups = parseIpv6Part(halves[0]);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  // Only the trailing half may contain an embedded dotted-quad IPv4 tail.
+  if (halves[0].includes(".")) return null;
+  const left = parseIpv6Part(halves[0]);
+  const right = parseIpv6Part(halves[1]);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function ipv6IsPrivate(groups: number[]): boolean {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+
+  // ::ffff:0:0/96 (IPv4-mapped IPv6): evaluate the embedded IPv4 address.
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return ipv4OctetsArePrivate(g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff);
+  }
+
+  // ::/96 (covers ::/128 unspecified, ::1/128 loopback, and deprecated IPv4-compatible ::/96).
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+
+  // ::ffff:0:0:0/96 (IPv4-translated, RFC 2765).
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true;
+
+  // 64:ff9b::/96 (NAT64 well-known, RFC 6052) and 64:ff9b:1::/48 (NAT64 local-use, RFC 8215).
+  if (g0 === 0x0064 && g1 === 0xff9b) {
+    if (g2 === 0x0001) return true;
+    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+  }
+
+  // 0000::/8 (IETF reserved non-global space; also covers shorthand such as `fc::1`/`fd::1`).
+  if ((g0 & 0xff00) === 0x0000) return true;
+
+  // 2002::/16 (6to4, RFC 3056): evaluate embedded IPv4 in groups 1-2.
+  if (g0 === 0x2002) {
+    return ipv4OctetsArePrivate(g1 >> 8, g1 & 0xff, g2 >> 8, g2 & 0xff);
+  }
+
+  // fc00::/7 (unique-local), fe80::/10 (link-local), ff00::/8 (multicast).
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
+
+  return false;
 }
 
 export function isPrivateHost(hostname: string): boolean {
   // `localhost.` and `127.0.0.1.` are the FQDN spellings of the same names.
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "0.0.0.0" || host === "::" || host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
 
-  const mapped = unwrapMappedIpv4(host);
-  if (mapped) return ipv4IsPrivate(mapped) ?? false;
+  const ipv4 = parseIpv4(host);
+  if (ipv4) return ipv4OctetsArePrivate(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
 
-  const ipv4 = ipv4IsPrivate(host);
-  if (ipv4 !== null) return ipv4;
+  const ipv6 = parseIpv6(host);
+  if (ipv6) return ipv6IsPrivate(ipv6);
 
-  // IPv6 unique-local fc00::/7, link-local fe80::/10 — written either in full or
-  // in compressed form (`fd::1`, `fe80::1`).
-  if (/^f[cd][0-9a-f]{0,3}:/.test(host)) return true;
-  if (/^fe[89ab][0-9a-f]{0,3}:/.test(host)) return true;
   return false;
 }
 
