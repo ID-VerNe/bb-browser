@@ -51,6 +51,16 @@ export interface ParsedArgs {
     full?: boolean;
     /** Wait for network idle before taking a screenshot. */
     waitNetworkIdle?: boolean;
+    /** Target selector state for `wait <selector> --state`. */
+    state?: string;
+    /** Visible text substring for `wait --text`. */
+    text?: string;
+    /** URL glob or substring pattern for `wait --url`. */
+    url?: string;
+    /** Document load state for `wait --load`. */
+    load?: string;
+    /** Boolean JS expression for `wait --fn`. */
+    fn?: string;
     /** 0-based index among selector matches (upload, #182). */
     nth?: number;
     args?: string;
@@ -110,6 +120,11 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--domain": { field: "domain" },
   "--wait-for": { field: "waitFor" },
   "--timeout": { field: "timeoutRaw" },
+  "--state": { field: "state" },
+  "--text": { field: "text" },
+  "--url": { field: "url" },
+  "--load": { field: "load" },
+  "--fn": { field: "fn" },
   "--nth": { field: "nth", parse: parseNonNegativeIndex },
   "--args": { field: "args" },
   "--since": { field: "since" },

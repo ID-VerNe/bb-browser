@@ -5,7 +5,7 @@ import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 const CLI_COMMANDS = [
   "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
-  "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
+  "select", "upload", "download", "eval", "wait", "daemon", "tab", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
   "config", "guide", "star",
 ];
@@ -29,12 +29,19 @@ describe("per-command help", () => {
     assert.ok(!help.includes("bb-browser - AI Agent 浏览器自动化工具"), "must not print global help");
   });
 
-  it("documents wait flags for navigation and snapshot commands (#201)", () => {
-    for (const command of ["open", "snap", "click"]) {
+  it("documents wait flags for navigation, snapshot, and form commands (#201)", () => {
+    for (const command of ["open", "goto", "snap", "click", "fill", "type", "press"]) {
       const help = getCommandHelp(command)!;
       for (const flag of ["--wait-for <js>", "--wait-network-idle", "--timeout <ms>"]) {
         assert.ok(help.includes(flag), `${command} help missing ${flag}`);
       }
+    }
+  });
+
+  it("documents standalone wait command modes and flags", () => {
+    const help = getCommandHelp("wait")!;
+    for (const flag of ["--state <state>", "--text <str>", "--url <pattern>", "--load <state>", "--fn <js>", "--timeout <ms>", "--tab <tabId>"]) {
+      assert.ok(help.includes(flag), `wait help missing ${flag}`);
     }
   });
 

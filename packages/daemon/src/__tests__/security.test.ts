@@ -137,17 +137,19 @@ describe("assertHubCommandAllowed", () => {
     assert.throws(() => assertHubCommandAllowed("", {}), /not classified as remote-safe/);
   });
 
-  it("classifies every command in COMMANDS as allowed or sensitive", () => {
+  it("classifies every daemon command in COMMANDS as allowed or sensitive", () => {
     const allowed = new Set<string>(REMOTE_ALLOWED_COMMANDS);
     const sensitive = new Set<string>(REMOTE_SENSITIVE_COMMANDS);
-    const unclassified = COMMANDS.map((c) => c.method).filter(
-      (method) => !allowed.has(method) && !sensitive.has(method),
-    );
+    const unclassified = COMMANDS.filter((c) => c.cliOnly !== true)
+      .map((c) => c.method)
+      .filter((method) => !allowed.has(method) && !sensitive.has(method));
     assert.deepEqual(
       unclassified,
       [],
       `add new commands to REMOTE_ALLOWED_COMMANDS or REMOTE_SENSITIVE_COMMANDS in security.ts: ${unclassified.join(", ")}`,
     );
+    // CLI-only commands (such as wait) remain denied by default for remote callers.
+    assert.throws(() => assertHubCommandAllowed("wait", {}), /not classified as remote-safe/);
   });
 
   it("honours the opt-in env flag", () => {

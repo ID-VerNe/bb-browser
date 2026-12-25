@@ -51,7 +51,7 @@ describe("published command schemas", () => {
       );
     }
 
-    for (const method of ["open", "snap", "click"]) {
+    for (const method of ["open", "goto", "snap", "click", "screenshot", "fill", "type", "press"]) {
       const cmd = getCommand(method);
       assert.ok(cmd, `unknown command: ${method}`);
       for (const name of ["waitFor", "waitNetworkIdle", "timeoutMs"]) {

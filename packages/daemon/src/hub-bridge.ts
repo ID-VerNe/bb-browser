@@ -283,7 +283,7 @@ export function stopStreamer(): void {
 // Build clip registrations
 // ---------------------------------------------------------------------------
 
-const BROWSER_COMMANDS = COMMANDS.filter((c) => c.group !== "site");
+const BROWSER_COMMANDS = COMMANDS.filter((c) => c.group !== "site" && c.cliOnly !== true);
 
 const STREAM_COMMANDS = [
   {

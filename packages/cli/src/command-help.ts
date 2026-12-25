@@ -46,10 +46,15 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
   },
   goto: {
-    usage: ["bb-browser goto <url> --tab <tabId>"],
+    usage: ["bb-browser goto <url> --tab <tabId> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
     summary: "在当前标签页导航到新 URL，保留标签页上下文。",
     args: [["url", "目标 URL"]],
-    options: [TAB_OPTION],
+    options: [
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
+      TAB_OPTION,
+    ],
   },
   snap: {
     usage: ["bb-browser snap [options] --tab <tabId>"],
@@ -83,22 +88,32 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     options: [TAB_OPTION],
   },
   fill: {
-    usage: ["bb-browser fill <ref> <text> --tab <tabId>"],
+    usage: ["bb-browser fill <ref> <text> --tab <tabId> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
     summary: "清空输入框并填入新文本。",
     args: [
       ["ref", "快照中的元素 ref"],
       ["text", "要填入的文本"],
     ],
-    options: [TAB_OPTION],
+    options: [
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
+      TAB_OPTION,
+    ],
   },
   type: {
-    usage: ["bb-browser type <ref> <text> --tab <tabId>"],
+    usage: ["bb-browser type <ref> <text> --tab <tabId> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
     summary: "向输入框逐字符输入文本（不清空已有内容）。",
     args: [
       ["ref", "快照中的元素 ref"],
       ["text", "要输入的文本"],
     ],
-    options: [TAB_OPTION],
+    options: [
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
+      TAB_OPTION,
+    ],
   },
   check: {
     usage: ["bb-browser check <ref> --tab <tabId>"],
@@ -155,6 +170,29 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       ["--scoped", "在独立函数作用域内执行：顶层 const/let/class/var 不持久保留到页面，可重复声明同名变量（默认共享页面顶层作用域）"],
     ],
   },
+  wait: {
+    usage: [
+      "bb-browser wait <selector> [--state visible|hidden|attached|detached] [--timeout <ms>] --tab <tabId>",
+      "bb-browser wait <ms>",
+      "bb-browser wait --text <substring> [--timeout <ms>] --tab <tabId>",
+      "bb-browser wait --url <pattern> [--timeout <ms>] --tab <tabId>",
+      "bb-browser wait --load <load|domcontentloaded|networkidle> [--timeout <ms>] --tab <tabId>",
+      'bb-browser wait --fn "<js>" [--timeout <ms>] --tab <tabId>',
+    ],
+    summary: "等待页面元素状态、可见文本、URL 模式、加载状态、布尔 JS 条件或固定毫秒数。六种模式互斥。",
+    args: [
+      ["selector|ms", "CSS 选择器，或纯数字毫秒延迟（上限 2147483647）"],
+    ],
+    options: [
+      ["--state <state>", "选择器目标状态：visible（默认）| hidden | attached | detached"],
+      ["--text <str>", "等待页面可见文本（innerText）包含指定子串"],
+      ["--url <pattern>", "等待 window.location.href 匹配 glob（*/?）或子串"],
+      ["--load <state>", "等待文档加载状态：load | domcontentloaded | networkidle"],
+      ["--fn <js>", "轮询布尔 JavaScript 表达式直到为真"],
+      WAIT_TIMEOUT_OPTION,
+      ["--tab <tabId>", "标签页短 ID（纯毫秒延迟外均必需）"],
+    ],
+  },
   get: {
     usage: ["bb-browser get <text|url|title|value|html> [ref] --tab <tabId>"],
     summary: "获取元素文本/属性或页面级信息（url、title）。",
@@ -187,7 +225,8 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
     options: [
       ["--wait-for <js>", "发送按键前轮询布尔 JS 表达式，直到为真"],
-      ["--timeout <ms>", "--wait-for 的超时，默认 5000，最大 2147483647"],
+      ["--wait-network-idle", "发送按键前等待网络空闲（连续 500ms 无在途请求）"],
+      ["--timeout <ms>", "--wait-for / --wait-network-idle 的总超时，默认 5000，最大 2147483647"],
       TAB_OPTION,
     ],
   },

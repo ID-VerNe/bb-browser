@@ -6,10 +6,19 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { resolveWaitTimeout, waitForCommandReadiness, type CommandSender } from "../wait-for.js";
 
 export interface TypeOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Boolean JS expression polled after typing into the input. */
+  waitFor?: string;
+  /** Wait until the tab has no in-flight network requests for a short window. */
+  waitNetworkIdle?: boolean;
+  timeoutMs?: number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: CommandSender;
+  ensure?: () => Promise<void>;
 }
 
 function parseRef(ref: string): string {
@@ -24,7 +33,9 @@ export async function typeCommand(
   if (!ref) throw new Error("缺少 ref 参数");
   if (text === undefined || text === null) throw new Error("缺少 text 参数");
 
-  await ensureDaemonRunning();
+  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const request: Request = {
     method: "type",
@@ -33,7 +44,19 @@ export async function typeCommand(
     tabId: options.tabId,
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
+
+  if (response.result && (options.waitFor || options.waitNetworkIdle)) {
+    await waitForCommandReadiness({
+      tabId: response.result.tab ?? options.tabId,
+      timeoutMs,
+      send,
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+      retryTransientErrors: true,
+    });
+  }
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));

@@ -58,6 +58,10 @@ export function resolveWaitTimeout(timeoutMs?: number): number {
 export interface PredicateWaitOptions {
   /** Retry CDP context-destroyed errors caused by an in-flight navigation. */
   retryTransientErrors?: boolean;
+  /** Human-readable description for timeout messages (defaults to expression). */
+  label?: string;
+  /** Prefix for non-transient eval failures (defaults to "--wait-for failed"). */
+  errorPrefix?: string;
 }
 
 export async function waitForPredicate(
@@ -71,7 +75,9 @@ export async function waitForPredicate(
   // Wrap in an async IIFE so a promise expression is awaited rather than
   // coerced to a truthy Promise object.
   const script = `(async () => !!(await (${expression})))()`;
-  const timeoutError = () => new Error(`Timed out after ${timeoutMs}ms waiting for: ${expression}`);
+  const label = options.label ?? expression;
+  const errorPrefix = options.errorPrefix ?? "--wait-for failed";
+  const timeoutError = () => new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
 
   for (;;) {
     const remaining = deadline - Date.now();
@@ -101,7 +107,7 @@ export async function waitForPredicate(
         );
         continue;
       }
-      throw new Error(`--wait-for failed: ${message}`);
+      throw new Error(`${errorPrefix}: ${message}`);
     }
     if (response.result?.result === true) {
       // The predicate may have resolved at the very edge of the budget; do not

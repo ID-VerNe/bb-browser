@@ -49,6 +49,12 @@ export interface CommandDef {
    * `tab` as a routing parameter (see commandToJsonSchema).
    */
   tabOperand?: boolean;
+  /**
+   * CLI-only command orchestrated over existing daemon commands (`eval`, `network`,
+   * or local timers). It has no daemon protocol handler and is omitted from Hub
+   * clip registration.
+   */
+  cliOnly?: boolean;
   /** Parameter definitions (tab is included where applicable) */
   params: Record<string, ParamDef>;
   // result schema is NOT needed here — it's daemon's concern
@@ -81,6 +87,9 @@ export const COMMANDS: CommandDef[] = [
     params: {
       url: { type: "string", required: true, position: 0, description: "URL to navigate to" },
       tab: { type: "string", required: false, description: "Tab ID" },
+      waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression after navigation starts", cliOnly: true },
+      waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle after navigation starts", cliOnly: true },
+      timeoutMs: { type: "number", required: false, description: "CLI-only: timeout for waitFor/waitNetworkIdle in milliseconds (default 5000)", cliOnly: true },
     },
   },
   {
@@ -141,6 +150,9 @@ export const COMMANDS: CommandDef[] = [
     params: {
       tab: { type: "string", required: true, description: "Tab short ID" },
       fullPage: { type: "boolean", required: false, description: "Capture the full scrollable page instead of just the viewport" },
+      waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression before taking the screenshot", cliOnly: true },
+      waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle before taking the screenshot", cliOnly: true },
+      timeoutMs: { type: "number", required: false, description: "CLI-only: timeout for waitFor/waitNetworkIdle in milliseconds (default 5000)", cliOnly: true },
     },
   },
   {
@@ -164,6 +176,22 @@ export const COMMANDS: CommandDef[] = [
       args: { type: "string", required: false, description: "JSON arguments to pass to the script (accessible as first arg in an IIFE)" },
       timeoutMs: { type: "number", required: false, description: "Per-command timeout in milliseconds; defaults to BB_BROWSER_TIMEOUT or 30000" },
       scoped: { type: "boolean", required: false, description: "Run in an isolated function scope so top-level const/let/class/var do not persist in the tab (default shares the page's top-level scope)" },
+    },
+  },
+  {
+    method: "wait", group: "observe",
+    description: "CLI-only: wait for a CSS selector state, fixed millisecond delay, page text, URL pattern, load state, or JS predicate",
+    requiresTab: false,
+    cliOnly: true,
+    params: {
+      target: { type: "string", required: false, position: 0, description: "CSS selector or fixed delay in milliseconds", cliOnly: true },
+      state: { type: "string", required: false, description: "Target selector state: visible (default), hidden, attached, detached", default: "visible", cliOnly: true },
+      text: { type: "string", required: false, description: "Wait until visible page text contains this substring", cliOnly: true },
+      url: { type: "string", required: false, description: "Wait until window.location.href matches this glob or substring pattern", cliOnly: true },
+      load: { type: "string", required: false, description: "Wait for load state: load, domcontentloaded, or networkidle", cliOnly: true },
+      fn: { type: "string", required: false, description: "Wait until boolean JavaScript expression evaluates to true", cliOnly: true },
+      tab: { type: "string", required: false, description: "Tab short ID (required for browser-state wait modes)", cliOnly: true },
+      timeoutMs: { type: "number", required: false, description: "Wait timeout in milliseconds (default 5000)", cliOnly: true },
     },
   },
 
@@ -199,6 +227,9 @@ export const COMMANDS: CommandDef[] = [
       ref: { type: "string", required: true, position: 0, description: "Element ref from snapshot" },
       text: { type: "string", required: true, position: 1, description: "Text to fill" },
       tab: { type: "string", required: true, description: "Tab short ID" },
+      waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression after filling", cliOnly: true },
+      waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle after filling", cliOnly: true },
+      timeoutMs: { type: "number", required: false, description: "CLI-only: timeout for waitFor/waitNetworkIdle in milliseconds (default 5000)", cliOnly: true },
     },
   },
   {
@@ -209,6 +240,9 @@ export const COMMANDS: CommandDef[] = [
       ref: { type: "string", required: true, position: 0, description: "Element ref from snapshot" },
       text: { type: "string", required: true, position: 1, description: "Text to type" },
       tab: { type: "string", required: true, description: "Tab short ID" },
+      waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression after typing", cliOnly: true },
+      waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle after typing", cliOnly: true },
+      timeoutMs: { type: "number", required: false, description: "CLI-only: timeout for waitFor/waitNetworkIdle in milliseconds (default 5000)", cliOnly: true },
     },
   },
   {
@@ -246,6 +280,9 @@ export const COMMANDS: CommandDef[] = [
     params: {
       key: { type: "string", required: true, position: 0, description: "Key or chord to press, e.g. Enter, Control+a, Ctrl+V (Ctrl/Cmd aliases and case-insensitive); modifiers may also be supplied as a separate modifiers array" },
       tab: { type: "string", required: true, description: "Tab short ID" },
+      waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression before pressing the key", cliOnly: true },
+      waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle before pressing the key", cliOnly: true },
+      timeoutMs: { type: "number", required: false, description: "CLI-only: timeout for waitFor/waitNetworkIdle in milliseconds (default 5000)", cliOnly: true },
     },
   },
   {
