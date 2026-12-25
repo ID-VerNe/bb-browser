@@ -228,6 +228,7 @@ export class ManagedChromeSupervisor {
   private ownership: ChromeOwnership;
   private state: ChromeSupervisorState;
   private child: ChildProcess | null = null;
+  private waitController: AbortController | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopRequested = false;
   private launchAttempts = 0;
@@ -381,6 +382,7 @@ export class ManagedChromeSupervisor {
     this.stopRequested = true;
     this.state = "stopping";
     this.nextAttemptAt = null;
+    this.abortActiveWait("stop");
     if (this.timer) {
       this.clearTimeoutImpl(this.timer);
       this.timer = null;
@@ -418,11 +420,20 @@ export class ManagedChromeSupervisor {
     this.child = child;
     // Once the daemon itself spawns the replacement, it owns that process.
     this.ownership = "child";
-    child.once("exit", this.handleExit);
+    this.abortActiveWait("superseded");
+    const waitController = new AbortController();
+    this.waitController = waitController;
+    child.on("error", (error) => this.handleChildError(child, waitController, error));
+    child.once("exit", (code, signal) => this.handleExit(child, waitController, code, signal));
 
     try {
-      await this.manager.waitForCdp(this.host, this.port, this.startupTimeoutMs);
-      if (this.stopRequested || this.child !== child) {
+      await this.manager.waitForCdp(
+        this.host,
+        this.port,
+        this.startupTimeoutMs,
+        waitController.signal,
+      );
+      if (this.stopRequested || this.child !== child || waitController.signal.aborted) {
         this.terminateChild(child);
         return false;
       }
@@ -431,7 +442,9 @@ export class ManagedChromeSupervisor {
       this.consecutiveCdpFailures = 0;
       return true;
     } catch (error) {
-      if (this.stopRequested) return false;
+      if (this.stopRequested || this.child !== child || waitController.signal.aborted) {
+        return false;
+      }
       this.lastError = formatError(error);
       this.log(`[Chrome] Startup did not become ready: ${this.lastError}`);
 
@@ -440,13 +453,67 @@ export class ManagedChromeSupervisor {
       }
       this.scheduleRestart("startup-timeout");
       return false;
+    } finally {
+      if (this.waitController === waitController) {
+        this.waitController = null;
+      }
     }
   }
 
-  private readonly handleExit = (code: number | null, signal: NodeJS.Signals | null): void => {
-    const exited = this.child;
-    if (!exited) return;
+  private abortActiveWait(reason: unknown): void {
+    const controller = this.waitController;
+    this.waitController = null;
+    if (controller && !controller.signal.aborted) {
+      controller.abort(reason);
+    }
+  }
+
+  private handleChildError(
+    child: ChildProcess,
+    waitController: AbortController,
+    error: unknown,
+  ): void {
+    if (this.child !== child) return;
     this.child = null;
+    if (this.waitController === waitController) {
+      this.waitController = null;
+    }
+    if (!waitController.signal.aborted) {
+      waitController.abort(error);
+    }
+
+    if (this.stopRequested || this.state === "stopping") {
+      this.state = "stopped";
+      this.nextAttemptAt = null;
+      return;
+    }
+
+    this.lastError = formatError(error);
+    if (isFatalLaunchError(error)) {
+      this.state = "failed";
+      this.nextAttemptAt = null;
+      this.log(`[Chrome] Not retrying launch after fatal error: ${this.lastError}`);
+      return;
+    }
+
+    this.log(`[Chrome] Managed process error: ${this.lastError}; scheduling restart`);
+    this.scheduleRestart("launch-error");
+  }
+
+  private handleExit(
+    child: ChildProcess,
+    waitController: AbortController,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+  ): void {
+    if (this.child !== child) return;
+    this.child = null;
+    if (this.waitController === waitController) {
+      this.waitController = null;
+    }
+    if (!waitController.signal.aborted) {
+      waitController.abort("child-exit");
+    }
     this.lastExit = { code, signal, at: new Date(this.now()).toISOString() };
 
     if (this.stopRequested || this.state === "stopping") {
@@ -459,7 +526,7 @@ export class ManagedChromeSupervisor {
     this.state = "backoff";
     this.log(`[Chrome] Managed process exited (code=${code}, signal=${signal}); scheduling restart`);
     this.scheduleRestart("process-exit");
-  };
+  }
 
   private resetBackoffAfterStableRun(): void {
     if (

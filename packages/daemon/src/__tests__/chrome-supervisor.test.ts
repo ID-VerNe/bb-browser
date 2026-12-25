@@ -8,7 +8,7 @@ import {
   ManagedChromeSupervisor,
   type ChromeSupervisorDeps,
 } from "../chrome-supervisor.js";
-import type { ChromeManager } from "../chrome.js";
+import { createChromeManager, type ChromeManager } from "../chrome.js";
 
 class MockChromeChild extends EventEmitter {
   killed = false;
@@ -379,5 +379,178 @@ describe("ManagedChromeSupervisor", () => {
     });
     assert.match(mac, /^'\/Applications\/Google Chrome\.app\/Contents\/MacOS\/Google Chrome'/);
     assert.match(mac, /--user-data-dir='\/Users\/Test User\/\.bb-browser\/browser\/user-data'/);
+  });
+
+  it("transitions to failed without crashing on async ENOENT spawn error", async () => {
+    const signals: AbortSignal[] = [];
+    const fixtures = createManager();
+    fixtures.manager.waitForCdp = (_host, _port, _timeoutMs, signal) =>
+      new Promise<void>((_resolve, reject) => {
+        if (signal) {
+          signals.push(signal);
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        }
+      });
+
+    const { supervisor, scheduler } = createSupervisor({ manager: fixtures.manager });
+    const startPromise = supervisor.start();
+
+    assert.equal(fixtures.children.length, 1);
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].aborted, false);
+
+    const enoent = Object.assign(new Error("spawn /missing/chrome ENOENT"), { code: "ENOENT" });
+    assert.doesNotThrow(() => {
+      fixtures.children[0].emit("error", enoent);
+    });
+
+    const started = await startPromise;
+    assert.equal(started, false);
+    assert.equal(signals[0].aborted, true);
+    assert.equal(supervisor.status.state, "failed");
+    assert.match(supervisor.status.lastError ?? "", /ENOENT/);
+    assert.equal(supervisor.status.restartAttempts, 0);
+    assert.equal(scheduler.timers.size, 0);
+  });
+
+  it("transitions to failed on async EACCES error and retries non-fatal async errors", async () => {
+    const fixtures = createManager();
+    fixtures.manager.waitForCdp = (_host, _port, _timeoutMs, signal) =>
+      new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+
+    const { supervisor: eaccesSup, scheduler: eaccesScheduler } = createSupervisor({
+      manager: fixtures.manager,
+    });
+    const eaccesStart = eaccesSup.start();
+    const eacces = Object.assign(new Error("spawn /no-exec/chrome EACCES"), { code: "EACCES" });
+    fixtures.children[0].emit("error", eacces);
+    assert.equal(await eaccesStart, false);
+    assert.equal(eaccesSup.status.state, "failed");
+    assert.equal(eaccesScheduler.timers.size, 0);
+
+    const transientFixtures = createManager();
+    transientFixtures.manager.waitForCdp = (_host, _port, _timeoutMs, signal) =>
+      new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    const { supervisor: transientSup, scheduler: transientScheduler } = createSupervisor({
+      manager: transientFixtures.manager,
+    });
+    const transientStart = transientSup.start();
+    const eagain = Object.assign(new Error("spawn chrome EAGAIN"), { code: "EAGAIN" });
+    transientFixtures.children[0].emit("error", eagain);
+    assert.equal(await transientStart, false);
+    assert.equal(transientSup.status.state, "backoff");
+    assert.equal(transientSup.status.restartAttempts, 1);
+    assert.equal(transientScheduler.timers.size, 1);
+  });
+
+  it("aborts waitForCdp and schedules only one restart on early child exit", async () => {
+    const signals: AbortSignal[] = [];
+    const fixtures = createManager();
+    const rejectors: Array<(err: Error) => void> = [];
+    fixtures.manager.waitForCdp = (_host, _port, _timeoutMs, signal) =>
+      new Promise<void>((_resolve, reject) => {
+        rejectors.push(reject);
+        if (signal) {
+          signals.push(signal);
+          signal.addEventListener("abort", () => reject(new Error("CDP wait aborted")), {
+            once: true,
+          });
+        }
+      });
+
+    const { supervisor, scheduler } = createSupervisor({ manager: fixtures.manager });
+    const startPromise = supervisor.start();
+
+    assert.equal(fixtures.children.length, 1);
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].aborted, false);
+
+    fixtures.children[0].emit("exit", 1, null);
+    assert.equal(signals[0].aborted, true);
+    assert.equal(supervisor.status.state, "backoff");
+    assert.equal(supervisor.status.restartAttempts, 1);
+    assert.equal(scheduler.timers.size, 1);
+
+    // Ensure the rejected waitForCdp catch path does not schedule a second restart
+    // or clobber state.
+    rejectors[0]?.(new Error("late rejection"));
+    const started = await startPromise;
+    assert.equal(started, false);
+    assert.equal(supervisor.status.state, "backoff");
+    assert.equal(supervisor.status.restartAttempts, 1);
+    assert.equal(scheduler.timers.size, 1);
+  });
+
+  it("ignores late exit events from a previously terminated child", async () => {
+    const { supervisor, scheduler, fixtures } = createSupervisor();
+    await supervisor.start();
+    assert.equal(fixtures.launchCount, 1);
+
+    // Trigger CDP failure recovery: child 0 is terminated, restart timer is scheduled,
+    // and child 1 launches before child 0 emits its late exit event.
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    assert.equal(fixtures.children[0].killed, true);
+    assert.equal(scheduler.timers.size, 1);
+
+    await scheduler.runNext();
+    assert.equal(fixtures.launchCount, 2);
+    assert.equal(supervisor.status.state, "running");
+    assert.equal(scheduler.timers.size, 0);
+
+    // Late exit from superseded child 0 must not clear live child 1 or schedule a restart.
+    fixtures.children[0].emit("exit", null, "SIGTERM");
+    assert.equal(supervisor.status.state, "running");
+    assert.equal(supervisor.status.lastExit, null);
+    assert.equal(scheduler.timers.size, 0);
+    assert.equal(fixtures.launchCount, 2);
+
+    // Live child 1 must still be tracked and restart normally if it later exits.
+    fixtures.children[1].emit("exit", 0, null);
+    const afterLiveExit = supervisor.status;
+    assert.equal(afterLiveExit.state, "backoff");
+    assert.equal(afterLiveExit.lastExit?.code, 0);
+    assert.equal(scheduler.timers.size, 1);
+  });
+
+  it("aborts waitForCdp when stop() is called during startup", async () => {
+    const signals: AbortSignal[] = [];
+    const fixtures = createManager();
+    fixtures.manager.waitForCdp = (_host, _port, _timeoutMs, signal) =>
+      new Promise<void>((_resolve, reject) => {
+        if (signal) {
+          signals.push(signal);
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        }
+      });
+
+    const { supervisor, scheduler } = createSupervisor({ manager: fixtures.manager });
+    const startPromise = supervisor.start();
+
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].aborted, false);
+
+    supervisor.stop();
+    assert.equal(signals[0].aborted, true);
+    assert.equal(await startPromise, false);
+    assert.equal(scheduler.timers.size, 0);
+    assert.equal(supervisor.status.state, "stopping");
+  });
+
+  it("cancels ChromeManager.waitForCdp promptly when AbortSignal aborts", async () => {
+    const manager = createChromeManager({ findSystemChrome: () => null });
+    const controller = new AbortController();
+    const startedAt = Date.now();
+
+    const waitPromise = manager.waitForCdp("127.0.0.1", 1, 10_000, controller.signal);
+    setTimeout(() => controller.abort("child-exit"), 20);
+
+    await assert.rejects(waitPromise, /child-exit|CDP wait aborted/);
+    assert.ok(Date.now() - startedAt < 2_000, "waitForCdp should abort promptly without waiting for timeoutMs");
   });
 });

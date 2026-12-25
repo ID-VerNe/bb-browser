@@ -631,7 +631,35 @@ export interface ChromeManager {
   launch(port: number, options?: LaunchOptions): ChildProcess;
 
   /** Wait for CDP to be ready on the given port. */
-  waitForCdp(host: string, port: number, timeoutMs?: number): Promise<void>;
+  waitForCdp(host: string, port: number, timeoutMs?: number, signal?: AbortSignal): Promise<void>;
+}
+
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const err = new Error(
+    typeof signal.reason === "string" && signal.reason
+      ? signal.reason
+      : "CDP wait aborted",
+  );
+  err.name = "AbortError";
+  return err;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export interface LaunchOptions {
@@ -741,6 +769,10 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
         if (line) console.error(`${LOG_PREFIX} ${line}`);
       });
 
+      child.on("error", (err) => {
+        console.error(`${LOG_PREFIX} Failed to spawn process: ${err.message}`);
+      });
+
       child.on("exit", (code, signal) => {
         console.error(`${LOG_PREFIX} Process exited (code=${code}, signal=${signal})`);
       });
@@ -753,12 +785,26 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
       return child;
     },
 
-    async waitForCdp(host: string, port: number, timeoutMs = 15000): Promise<void> {
+    async waitForCdp(
+      host: string,
+      port: number,
+      timeoutMs = 15000,
+      signal?: AbortSignal,
+    ): Promise<void> {
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
+
       const deadline = Date.now() + timeoutMs;
 
       while (Date.now() < deadline) {
+        if (signal?.aborted) {
+          throw abortError(signal);
+        }
         try {
           const controller = new AbortController();
+          const onAbort = () => controller.abort(signal?.reason);
+          signal?.addEventListener("abort", onAbort, { once: true });
           const timer = setTimeout(() => controller.abort(), 2000);
           try {
             const resp = await fetch(`http://${host}:${port}/json/version`, {
@@ -766,18 +812,33 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
             });
             if (resp.ok) {
               const info = (await resp.json()) as { Browser?: string };
+              if (signal?.aborted) {
+                throw abortError(signal);
+              }
               console.error(`${LOG_PREFIX} CDP ready: ${info.Browser ?? "unknown"}`);
               return;
             }
           } finally {
             clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
           }
         } catch {
+          if (signal?.aborted) {
+            throw abortError(signal);
+          }
           // Not ready yet
         }
-        await new Promise((r) => setTimeout(r, 500));
+        if (signal?.aborted) {
+          throw abortError(signal);
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await sleep(Math.min(500, remaining), signal);
       }
 
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
       throw new Error(`CDP not ready at ${host}:${port} after ${timeoutMs}ms`);
     },
   };
