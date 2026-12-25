@@ -18,6 +18,7 @@
  */
 
 import {
+  buildOpenClawAdapterFn,
   findSite,
   getAllSites,
   scanSites,
@@ -51,8 +52,10 @@ const LOCAL_SITES_DIR = join(BB_DIR, "sites");
 const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
 /** 维护中的社区 adapter 库；上游 `epiral/bb-sites` 已停更（#136） */
 const COMMUNITY_REPO = "https://github.com/ID-VerNe/bb-sites.git";
-/** 提示 / issue 命令里用的 owner/repo 短路径 */
+/** 社区 adapter 仓库 owner/repo 短路径（用于 git 迁移与贡献链接） */
 const COMMUNITY_REPO_SLUG = "ID-VerNe/bb-sites";
+/** 问题追踪仓库（ID-VerNe/bb-sites 已关闭 Issues，adapter 与运行时问题统一报到 bb-browser） */
+const ISSUE_REPO_SLUG = "ID-VerNe/bb-browser";
 /** 已停更的旧上游：**只有** origin 指向它时才自动迁移，其它 origin 一律不动 */
 const LEGACY_COMMUNITY_REPO = "https://github.com/epiral/bb-sites.git";
 const LEGACY_COMMUNITY_REPO_SLUG = "epiral/bb-sites";
@@ -104,9 +107,9 @@ export function getCommunityRepo(env: NodeJS.ProcessEnv = process.env): string {
   return validateCommunityRepoUrl(trimmed);
 }
 
-/** adapter 报错时给出的 issue 提交方式（指向维护 fork，#136） */
+/** adapter 报错时给出的 issue 提交方式（指向开启 Issues 的 bb-browser 仓库） */
 export function getAdapterReportHint(name: string): string {
-  return `If this is an adapter bug, report via: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[${name}] <description>" OR: bb-browser site github/issue-create ${COMMUNITY_REPO_SLUG} --title "[${name}] <description>"`;
+  return `If this is an adapter bug, report via: gh issue create --repo ${ISSUE_REPO_SLUG} --title "[${name}] <description>" OR: bb-browser site github/issue-create ${ISSUE_REPO_SLUG} --title "[${name}] <description>"`;
 }
 
 /** detached HEAD 时无法确定要更新的分支 */
@@ -960,14 +963,17 @@ async function siteRun(
       targetId = tabs[0].targetId;
     }
 
-    const wrappedFn = `async () => { const __fn = ${jsBody}; return await __fn(${argsJson}); }`;
+const wrappedFn = buildOpenClawAdapterFn(jsBody, argsJson, {
+      domain: site.domain,
+      browserLabel: "your OpenClaw browser",
+    });
     const rawParsed = ocEvaluate(targetId, wrappedFn);
     const parsed = unwrapPinixSiteResult(rawParsed, options.rawEnvelope === true);
 
     if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
       const errObj = parsed as { error: string; hint?: string; action?: string };
       const { hint, action } = resolveSiteErrorHint(errObj, site.domain, "your OpenClaw browser");
-      const reportHint = getAdapterReportHint(name);
+const reportHint = getAdapterReportHint(name);
       throw new CliCommandError(errObj.error, { hint, action, reportHint });
     }
 
@@ -1015,6 +1021,23 @@ async function siteRun(
     ...(options.rawEnvelope ? { rawEnvelope: true } : {}),
   } as Request);
 
+if (resp.error) {
+    const errMessage = resp.error.message || `Failed to run site "${name}"`;
+    const domain = infoResp.result ? (infoResp.result as any)?.domain : undefined;
+    const isNotFound = !infoResp.result && /not found/i.test(errMessage);
+    const isMissingArg = /Missing required argument/i.test(errMessage);
+    const action = isNotFound ? "bb-browser site list" : `bb-browser site info ${name}`;
+    const hint = isMissingArg
+      ? "Check the adapter usage and provide all required arguments, then retry."
+      : isNotFound
+        ? "Run 'bb-browser site list' to see installed adapters or 'bb-browser site update' to fetch community adapters."
+        : resolveSiteErrorHint({ error: errMessage }, domain).hint;
+    throw cliErrorFromResponseError(resp.error, `Failed to run site "${name}"`, {
+      hint: resp.error.hint ?? hint,
+      action: resp.error.action ?? action,
+      reportHint: resp.error.reportHint ?? getAdapterReportHint(name),
+    });
+  }
   const runResult = unwrapCommandResponse(resp, "site_run failed");
 
   const result = runResult.result;
@@ -1042,7 +1065,7 @@ async function siteRun(
     // Try to get domain from info resp
     const domain = infoResp.result ? (infoResp.result as any)?.domain : undefined;
     const { hint, action } = resolveSiteErrorHint(errObj, domain);
-    const reportHint = getAdapterReportHint(name);
+const reportHint = getAdapterReportHint(name);
     throw new CliCommandError(errObj.error, { hint, action, reportHint });
   }
 
@@ -1096,7 +1119,8 @@ export async function siteCommand(
   bb-browser site search reddit
 
 创建新 adapter: bb-browser guide
-报告问题: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[adapter-name] 描述"
+报告问题: gh issue create --repo ${ISSUE_REPO_SLUG} --title "[adapter-name] 描述"
+         或: bb-browser site github/issue-create ${ISSUE_REPO_SLUG} --title "[adapter-name] 描述"
 贡献社区: https://github.com/${COMMUNITY_REPO_SLUG}`);
     return;
   }

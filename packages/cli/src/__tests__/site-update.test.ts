@@ -429,10 +429,11 @@ describe("site update 集成（临时 bare repo + clone）", () => {
 const MAINTAINED_REPO = "https://github.com/ID-VerNe/bb-sites.git";
 
 describe("getAdapterReportHint", () => {
-  it("报错提示指向维护 fork，不再指 epiral/bb-sites", () => {
+  it("报错提示指向开启 Issues 的 ID-VerNe/bb-browser 仓库，不再指 bb-sites", () => {
     const hint = getAdapterReportHint("reddit/thread");
-    assert.match(hint, /gh issue create --repo ID-VerNe\/bb-sites/);
-    assert.match(hint, /bb-browser site github\/issue-create ID-VerNe\/bb-sites/);
+    assert.match(hint, /gh issue create --repo ID-VerNe\/bb-browser/);
+    assert.match(hint, /bb-browser site github\/issue-create ID-VerNe\/bb-browser/);
+    assert.equal(hint.includes("ID-VerNe/bb-sites"), false);
     assert.equal(hint.includes("epiral/bb-sites"), false);
     assert.match(hint, /\[reddit\/thread\]/);
   });

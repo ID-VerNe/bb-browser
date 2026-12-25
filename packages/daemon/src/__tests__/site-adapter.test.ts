@@ -417,6 +417,182 @@ describe("executeSiteAdapter", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("formats missing required argument errors with user-facing bb-browser site usage", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"bilibili/search","domain":"www.bilibili.com","args":{"keyword":{"required":true},"page":{},"count":{},"order":{}}}\n*/\nasync function() { return {}; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      await assert.rejects(
+        executeSiteAdapter(
+          fake as unknown as CdpConnection,
+          "bilibili/search",
+          {},
+          undefined,
+          {
+            sites: [
+              demoMeta(filePath, {
+                name: "bilibili/search",
+                domain: "www.bilibili.com",
+                args: {
+                  keyword: { required: true },
+                  page: {},
+                  count: {},
+                  order: {},
+                },
+              }),
+            ],
+            readyTimeoutMs: 100,
+            pollMs: 5,
+          },
+        ),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(
+            err.message,
+            'Missing required argument "keyword". Usage: bb-browser site bilibili/search <keyword> [page] [count] [order]',
+          );
+          assert.equal(err.message.includes("site_run"), false);
+          return true;
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("catches uncaught SyntaxError from JSON parsing and returns structured error", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"www.bilibili.com","args":{}}\n*/\nasync function() { return JSON.parse("<!DOCTYPE html><html></html>"); }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("ready-tab", "https://www.bilibili.com/", {
+        href: "https://www.bilibili.com/",
+        ready: "complete",
+      });
+
+      const outcome = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/x",
+        {},
+        undefined,
+        {
+          sites: [demoMeta(filePath, { domain: "www.bilibili.com", startPath: undefined })],
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        },
+      );
+      const res = outcome.result as { error: string; hint: string; action: string };
+      assert.match(res.error, /SyntaxError/);
+      assert.match(res.hint, /non-JSON/i);
+      assert.equal(res.action, "bb-browser open https://www.bilibili.com");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("catches uncaught TypeError from fetch and returns structured network error", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { throw new TypeError("Failed to fetch"); }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("ready-tab", "https://demo.example/", {
+        href: "https://demo.example/",
+        ready: "complete",
+      });
+
+      const outcome = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/x",
+        {},
+        undefined,
+        {
+          sites: [demoMeta(filePath, { startPath: undefined })],
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        },
+      );
+      const res = outcome.result as { error: string; hint: string; action: string };
+      assert.match(res.error, /TypeError: Failed to fetch/);
+      assert.match(res.hint, /Network request failed/i);
+      assert.equal(res.action, "bb-browser open https://demo.example");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("detects Cloudflare Turnstile DOM markers when an adapter throws", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return JSON.parse("<html>Just a moment...</html>"); }`,
+    );
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = {
+      title: "Just a moment...",
+      body: { innerText: "Checking if the site connection is secure" },
+      querySelector: (sel: string) => (sel === "#cf-chl-widget" ? {} : null),
+    };
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("ready-tab", "https://demo.example/", {
+        href: "https://demo.example/",
+        ready: "complete",
+      });
+
+      const outcome = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/x",
+        {},
+        undefined,
+        {
+          sites: [demoMeta(filePath, { startPath: undefined })],
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        },
+      );
+      const res = outcome.result as { error: string; hint: string; action: string };
+      assert.match(res.error, /Anti-bot|verification challenge/i);
+      assert.match(res.hint, /Cloudflare|anti-bot/i);
+      assert.equal(res.action, "bb-browser open https://demo.example");
+    } finally {
+      if (prevDocument === undefined) {
+        delete (globalThis as Record<string, unknown>).document;
+      } else {
+        (globalThis as Record<string, unknown>).document = prevDocument;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not mask empty search results (count: 0) as an error", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { count: 0, items: [] }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("ready-tab", "https://demo.example/", {
+        href: "https://demo.example/",
+        ready: "complete",
+      });
+
+      const outcome = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/x",
+        {},
+        undefined,
+        {
+          sites: [demoMeta(filePath, { startPath: undefined })],
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        },
+      );
+      assert.deepEqual(outcome.result, { count: 0, items: [] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("waitForSiteReady", () => {
