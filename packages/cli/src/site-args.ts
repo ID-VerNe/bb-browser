@@ -30,6 +30,7 @@ export const CLI_VALUE_FLAGS = new Set([
   "id",
   "tab",
   "port",
+  "cdp-port",
   "cdp-host",
   "days",
   "depth",

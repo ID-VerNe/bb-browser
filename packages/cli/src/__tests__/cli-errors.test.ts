@@ -67,10 +67,11 @@ describe("--jq command scope (#160 §3)", () => {
     assert.equal(isJqSupportedCommand(undefined), false);
   });
 
-  it("parses --jq on a non-site command but dispatch rejects it", () => {
-    const parsed = parseArgs(["node", "bb", "snap", "--jq", ".x", "--tab", "t1"]);
-    assert.equal(parsed.flags.jq, ".x");
-    assert.equal(isJqSupportedCommand(parsed.command), false);
+  it("rejects --jq on a non-site command during parseArgs", () => {
+    assert.throws(
+      () => parseArgs(["node", "bb", "snap", "--jq", ".x", "--tab", "t1"]),
+      /--jq 仅支持 site 命令（当前命令: snap）/,
+    );
   });
 
   it("parses --jq on site and keeps it supported", () => {
@@ -148,6 +149,31 @@ describe("CLI end-to-end validation output (built artifact only)", () => {
     assert.notEqual(result.status, 0);
     const payload = JSON.parse(result.stdout.trim());
     assert.ok(payload.error?.message || payload.error, "site JSON error payload");
+  });
+
+  it("rejects unknown flags, trailing value flags, invalid integers, and unsupported flags before daemon work", (t) => {
+    if (!existsSync(entry)) {
+      t.skip("build the CLI to run this end-to-end validation check");
+      return;
+    }
+    const cases: Array<{ argv: string[]; pattern: RegExp }> = [
+      { argv: ["snap", "--compcat", "--tab", "t1"], pattern: /Unknown flag: --compcat/ },
+      { argv: ["network", "requests", "--limit"], pattern: /Missing value for --limit/ },
+      { argv: ["network", "requests", "--limit", "abc", "--tab", "t1"], pattern: /--limit must be a positive integer/ },
+      { argv: ["snap", "--full", "--tab", "t1"], pattern: /Flag --full is not supported by command "snap"/ },
+    ];
+    for (const { argv, pattern } of cases) {
+      const textResult = run(argv);
+      assert.equal(textResult.status, 1, `${argv.join(" ")} text mode should exit 1`);
+      assert.equal(textResult.stdout.trim(), "", `${argv.join(" ")} text error should stay on stderr`);
+      assert.match(textResult.stderr, pattern);
+
+      const jsonResult = run(["--json", ...argv]);
+      assert.equal(jsonResult.status, 1, `${argv.join(" ")} --json mode should exit 1`);
+      assert.equal(jsonResult.stderr.trim(), "", `${argv.join(" ")} JSON error should stay on stdout`);
+      const payload = JSON.parse(jsonResult.stdout.trim());
+      assert.match(payload.error.message, pattern);
+    }
   });
 });
 

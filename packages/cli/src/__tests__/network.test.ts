@@ -117,3 +117,62 @@ describe("network requests --with-body text output", () => {
     assert.equal(logs.join("\n").includes("已截断"), false);
   });
 });
+
+describe("network requests --filter and --limit forwarding", () => {
+  it("forwards options.filter and options.limit in the daemon request payload", async () => {
+    let captured: Record<string, unknown> | undefined;
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await networkCommand("requests", undefined, {
+        tabId: "t1",
+        filter: "api",
+        limit: 5,
+        json: true,
+        send: async (req) => {
+          captured = req as unknown as Record<string, unknown>;
+          return { result: { networkRequests: [] } } as unknown as Response;
+        },
+      });
+    } finally {
+      console.log = originalLog;
+    }
+    assert.equal(captured?.method, "network");
+    assert.equal(captured?.action, "requests");
+    assert.equal(captured?.filter, "api");
+    assert.equal(captured?.limit, 5);
+    assert.equal(captured?.tabId, "t1");
+  });
+
+  it("still supports positional [filter] and prefers explicit --filter when both are given", async () => {
+    const captured: Array<Record<string, unknown>> = [];
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await networkCommand("requests", "pos-filter", {
+        tabId: "t1",
+        json: true,
+        send: async (req) => {
+          captured.push(req as unknown as Record<string, unknown>);
+          return { result: { networkRequests: [] } } as unknown as Response;
+        },
+      });
+      await networkCommand("requests", "pos-filter", {
+        tabId: "t1",
+        filter: "flag-filter",
+        limit: 10,
+        json: true,
+        send: async (req) => {
+          captured.push(req as unknown as Record<string, unknown>);
+          return { result: { networkRequests: [] } } as unknown as Response;
+        },
+      });
+    } finally {
+      console.log = originalLog;
+    }
+    assert.equal(captured[0].filter, "pos-filter");
+    assert.equal(captured[0].limit, undefined);
+    assert.equal(captured[1].filter, "flag-filter");
+    assert.equal(captured[1].limit, 10);
+  });
+});

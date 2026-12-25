@@ -33,8 +33,9 @@ import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
-import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
+import { getDaemonPath, setCdpOptions, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
+import { TAB_REQUIRED_COMMANDS, renderGlobalOptionsHelp } from "./command-registry.js";
 import { setJqExpression } from "./client.js";
 import {
   checkForUpdate,
@@ -62,15 +63,6 @@ import {
 import { parseArgs, type ParsedArgs } from "./parse-args.js";
 
 const VERSION = BUILD_VERSION;
-
-// Commands that require --tab
-const TAB_REQUIRED_COMMANDS = new Set([
-  "snap", "screenshot", "get", "download",
-  "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
-  "press", "scroll", "back", "forward", "reload", "close",
-  "frame", "dialog", "network", "console", "errors",
-  "goto", "cookies", "source",
-]);
 
 const HELP_TEXT = `
 bb-browser - AI Agent 浏览器自动化工具
@@ -154,30 +146,7 @@ Frame / 对话框：
   config set update-interval <duration>  设置更新检查间隔（30m/6h/1d，范围 1m~30d）
   config unset update-interval 恢复默认 6h
 
-选项：
-  --json               以 JSON 格式输出
-  --port <n>           指定 Chrome CDP 端口
-  --cdp-host <host>    指定 Chrome CDP host（默认 127.0.0.1；WSL2 连 Windows 侧 Chrome）
-  --openclaw           优先复用 OpenClaw 浏览器实例
-  --jq <expr>          对 adapter JSON 结果应用 jq 过滤（仅 site 命令支持）
-  -i, --interactive    只输出可交互元素（snap 命令）
-  -c, --compact        移除空结构节点（snap 命令）
-  -d, --depth <n>      限制树深度（snap 命令）
-  -s, --selector <sel> 限定 CSS 选择器范围（snap 命令）
-  --tab <tabId>        指定操作的标签页 ID
-  --since <seq>        增量查询（network/console/errors/trace events）
-  --type <t>           过滤事件类型（trace events: action/request/response）
-  --filter <str>       URL 或文字过滤（trace events/network requests/cookies）
-  --exclude-static     排除静态资源（trace events/network requests）
-  --limit <n>          限制返回条数
-  --request-id <id>    请求 ID（trace body）
-  --wait-for <js>      press/screenshot/snap/open/click 轮询布尔表达式（异步内容就绪等）
-  --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
-  --full               screenshot 截取整页
-  --wait-network-idle  screenshot/snap/open/click 等待网络空闲（连续 500ms 无在途请求）
-  --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
-  --version, -v        显示版本号
-  --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
+${renderGlobalOptionsHelp()}
 `.trim();
 
 /**
@@ -223,6 +192,7 @@ async function main(): Promise<void> {
 
   setJqExpression(parsed.flags.jq);
   setProtocolWarningSuppressed(parsed.flags.json);
+  setCdpOptions({ host: parsed.flags.cdpHost, port: parsed.flags.port });
 
   // Global --tab / --since come from the parser so `--tab=<id>`, `--since=<seq>`
   // and duplicate flags (last wins) behave consistently (#158).
@@ -651,7 +621,21 @@ async function main(): Promise<void> {
         const method = parsed.flags.method;
         const statusFilter = parsed.flags.status;
         const excludeStatic = parsed.flags.excludeStatic === true;
-        await networkCommand(subCommand, urlOrFilter, { json: parsed.flags.json, abort, body, withBody, tabId: globalTabId, since: globalSince, method, status: statusFilter, excludeStatic });
+        const filter = parsed.flags.filter;
+        const limit = parsed.flags.limit;
+        await networkCommand(subCommand, urlOrFilter, {
+          json: parsed.flags.json,
+          abort,
+          body,
+          withBody,
+          tabId: globalTabId,
+          since: globalSince,
+          method,
+          status: statusFilter,
+          excludeStatic,
+          filter,
+          limit,
+        });
         break;
       }
 

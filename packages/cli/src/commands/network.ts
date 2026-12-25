@@ -26,6 +26,8 @@ export interface NetworkOptions {
   method?: string;
   status?: string;
   excludeStatic?: boolean;
+  filter?: string;
+  limit?: number;
   /** Test seam — production uses the daemon client. */
   send?: (request: Request) => Promise<Response>;
 }
@@ -52,7 +54,8 @@ export async function networkCommand(
     method: "network",
     action: subCommand as "requests" | "route" | "unroute" | "clear",
     url: subCommand === "route" || subCommand === "unroute" ? urlOrFilter : undefined,
-    filter: subCommand === "requests" ? urlOrFilter : undefined,
+    filter: subCommand === "requests" ? (options.filter ?? urlOrFilter) : undefined,
+    limit: subCommand === "requests" ? options.limit : undefined,
     routeOptions: subCommand === "route" ? {
       abort: options.abort,
       body: options.body,

@@ -22,7 +22,7 @@ import {
   isProcessAlive,
   httpJson,
 } from "@bb-browser/shared";
-import { discoverCdpPort, type CdpEndpoint } from "./cdp-discovery.js";
+import { discoverCdpPort, type CdpEndpoint, type DiscoverCdpOptions } from "./cdp-discovery.js";
 
 // ---------------------------------------------------------------------------
 // Cached state
@@ -30,11 +30,21 @@ import { discoverCdpPort, type CdpEndpoint } from "./cdp-discovery.js";
 
 let cachedInfo: DaemonInfo | null = null;
 let daemonReady = false;
+let configuredCdpOptions: Pick<DiscoverCdpOptions, "host" | "port"> = {};
+
+/** Store parsed CLI CDP options so ensureDaemon() passes them to discoverCdpPort(). */
+export function setCdpOptions(options: Pick<DiscoverCdpOptions, "host" | "port">): void {
+  configuredCdpOptions = {
+    ...(options.host !== undefined ? { host: options.host } : {}),
+    ...(options.port !== undefined ? { port: options.port } : {}),
+  };
+}
 
 /** Test-only deterministic cold-cache reset. */
 export function resetDaemonCacheForTests(): void {
   cachedInfo = null;
   daemonReady = false;
+  configuredCdpOptions = {};
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +317,9 @@ export function getDaemonPath(): string {
  * - Checks health via GET /status
  * - If not running, spawns daemon process (detached) and waits for health
  */
-export async function ensureDaemon(): Promise<void> {
+export async function ensureDaemon(
+  cdpOptions?: Pick<DiscoverCdpOptions, "host" | "port">,
+): Promise<void> {
   if (daemonReady && cachedInfo) {
     const warmInfo = cachedInfo;
     // Quick re-check: is it still alive and CDP connected?
@@ -342,7 +354,7 @@ export async function ensureDaemon(): Promise<void> {
   }
 
   // Discover CDP port (auto-launches Chrome if needed)
-  const cdpInfo = await discoverCdpPort();
+  const cdpInfo = await discoverCdpPort({ ...configuredCdpOptions, ...cdpOptions });
   if (!cdpInfo) {
     throw new Error(
       "bb-browser: Cannot find a Chromium-based browser.\n\n" +

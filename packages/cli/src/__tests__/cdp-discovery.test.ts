@@ -21,7 +21,13 @@ import { createServer as createHttpServer, type Server as HttpServer } from "nod
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { canUpgradeWebSocket, CdpHostUnreachableError, discoverCdpPort, tryDevToolsActivePort } from "../cdp-discovery.js";
+import {
+  canUpgradeWebSocket,
+  CdpHostUnreachableError,
+  discoverCdpPort,
+  readExplicitPort,
+  tryDevToolsActivePort,
+} from "../cdp-discovery.js";
 
 // `ws` is not a dependency of this package; it is hoisted from the daemon, and
 // only used here as a stand-in for a Chrome DevTools endpoint.
@@ -304,5 +310,37 @@ describe("--cdp-host argv forms (#83)", () => {
   it("rejects a flag whose value is the next flag", async () => {
     process.argv = [...savedArgv, "--cdp-host", "--port", "9222"];
     await assert.rejects(discoverCdpPort({ launchBrowser: async () => null }), /缺少 host 值/);
+  });
+
+  it("honors --port=9222, --cdp-port=9222, and --cdp-port 9222 in discoverCdpPort", async () => {
+    const server: HttpServer = createHttpServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ Browser: "Chrome/130.0.0.0" }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const livePort = (server.address() as { port: number }).port;
+
+    try {
+      for (const extraArgs of [
+        [`--port=${livePort}`],
+        [`--cdp-port=${livePort}`],
+        ["--cdp-port", String(livePort)],
+        ["--cdp-host=127.0.0.1", `--port=${livePort}`],
+        ["--cdp-host=127.0.0.1", `--cdp-port=${livePort}`],
+      ]) {
+        process.argv = [...savedArgv, ...extraArgs];
+        const endpoint = await discoverCdpPort({ launchBrowser: async () => null });
+        assert.deepEqual(endpoint, { host: "127.0.0.1", port: livePort }, extraArgs.join(" "));
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("readExplicitPort stops at -- and uses last-wins precedence", () => {
+    assert.equal(readExplicitPort(["node", "bb", "--port=9222"]), 9222);
+    assert.equal(readExplicitPort(["node", "bb", "--cdp-port=9333"]), 9333);
+    assert.equal(readExplicitPort(["node", "bb", "--port", "9222", "--cdp-port=9444"]), 9444);
+    assert.equal(readExplicitPort(["node", "bb", "fill", "@1", "--", "--port=9222"]), undefined);
   });
 });

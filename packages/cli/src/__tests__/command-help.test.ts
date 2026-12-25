@@ -1,6 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
+import {
+  COMMAND_REGISTRY,
+  FLAG_BY_NAME,
+  FLAG_REGISTRY,
+  formatFlagLabel,
+  getAllowedFlagTokensForCommand,
+  renderGlobalOptionsHelp,
+} from "../command-registry.js";
+import { parseArgs } from "../parse-args.js";
 
 const CLI_COMMANDS = [
   "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
@@ -96,5 +105,70 @@ describe("per-command help", () => {
     assert.equal(getCommandHelp("snapshot"), getCommandHelp("snap"));
     assert.equal(getCommandHelp("nope"), null);
     assert.equal(getCommandHelp(null), null);
+  });
+
+  it("describes snap -c, --compact accurately in both snap --help and global options", () => {
+    const snapHelp = getCommandHelp("snap")!;
+    const globalOptions = renderGlobalOptionsHelp();
+    for (const [label, text] of [["snap --help", snapHelp], ["global options", globalOptions]] as const) {
+      assert.ok(text.includes("-c, --compact"), `${label} should list -c, --compact`);
+      assert.match(text, /省略 <tag> 后缀/, `${label} should describe omitting <tag> suffixes`);
+      assert.match(text, /截断长度/, `${label} should describe shorter truncation limits`);
+      assert.ok(!text.includes("移除空结构节点"), `${label} must not claim compact removes empty structural nodes`);
+    }
+  });
+
+  it("distinguishes Chrome CDP port from daemon HTTP port in global and daemon help", () => {
+    const globalOptions = renderGlobalOptionsHelp();
+    assert.ok(globalOptions.includes("--cdp-port, --port <n>"));
+    assert.match(globalOptions, /Chrome CDP 端口/);
+    assert.match(globalOptions, /daemon HTTP 端口/);
+
+    const daemonHelp = getCommandHelp("daemon")!;
+    assert.ok(daemonHelp.includes("-p, --port <port>"));
+    assert.match(daemonHelp, /daemon HTTP 监听端口/);
+    assert.ok(daemonHelp.includes("--cdp-port <port>"));
+    assert.match(daemonHelp, /Chrome CDP 端口/);
+  });
+
+  it("keeps global help, per-command help, and parser flag definitions synchronized", () => {
+    const globalOptions = renderGlobalOptionsHelp();
+    for (const def of FLAG_REGISTRY) {
+      if (def.scope === "legacy-passthrough") continue;
+      const label = formatFlagLabel(def, true);
+      assert.ok(
+        globalOptions.includes(label),
+        `global help missing flag label ${label} from FLAG_REGISTRY`,
+      );
+    }
+
+    for (const [cmdName, def] of Object.entries(COMMAND_REGISTRY)) {
+      const help = getCommandHelp(cmdName)!;
+      assert.ok(help, `missing help for ${cmdName}`);
+      const allowed = getAllowedFlagTokensForCommand(cmdName)!;
+      assert.ok(allowed, `missing allowed flags for ${cmdName}`);
+
+      for (const opt of def.options ?? []) {
+        const flagName = typeof opt === "string"
+          ? opt
+          : "flag" in opt
+            ? opt.flag
+            : null;
+        if (!flagName) continue;
+        const flagDef = FLAG_BY_NAME[flagName];
+        assert.ok(flagDef, `unknown flag ${flagName} in COMMAND_REGISTRY.${cmdName}`);
+        assert.ok(help.includes(flagDef.name), `${cmdName} --help should include ${flagDef.name}`);
+        assert.ok(allowed.has(flagDef.name), `allowed set for ${cmdName} should include ${flagDef.name}`);
+
+        // Verify parseArgs accepts the flag on this command with a valid sample value.
+        const sampleArgs = flagDef.type === "boolean"
+          ? [cmdName, flagDef.name]
+          : [cmdName, flagDef.name, flagDef.type === "int" ? "5" : "sample"];
+        assert.doesNotThrow(
+          () => parseArgs(["node", "bb-browser", ...sampleArgs]),
+          `parseArgs should accept ${sampleArgs.join(" ")}`,
+        );
+      }
+    }
   });
 });

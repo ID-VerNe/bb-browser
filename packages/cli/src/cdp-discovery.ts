@@ -69,10 +69,33 @@ function execFileAsync(command: string, args: string[], timeout: number): Promis
   });
 }
 
-function getArgValue(flag: string): string | undefined {
-  const index = process.argv.indexOf(flag);
-  if (index < 0) return undefined;
-  return process.argv[index + 1];
+function readArgValue(
+  argv: readonly string[],
+  flags: readonly string[],
+): { present: boolean; value?: string } {
+  const args = argv.slice(2);
+  let present = false;
+  let value: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break;
+
+    for (const flag of flags) {
+      if (arg === flag) {
+        present = true;
+        value = i + 1 < args.length ? args[++i] : undefined;
+        break;
+      }
+      if (arg.startsWith(`${flag}=`)) {
+        present = true;
+        value = arg.slice(flag.length + 1);
+        break;
+      }
+    }
+  }
+
+  return { present, value };
 }
 
 async function tryOpenClaw(): Promise<CdpEndpoint | null> {
@@ -373,7 +396,7 @@ async function resolveExplicitHost(host: string, port: number | undefined): Prom
   throw new CdpHostUnreachableError(host, targetPort);
 }
 
-const MISSING_CDP_HOST = "--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）";
+const MISSING_CDP_HOST = "--cdp-host 缺少 host 值（用法：--cdp-host <host> --cdp-port <n>）";
 
 /**
  * Reads `--cdp-host` in both spellings. The `=` form matters more than it looks:
@@ -381,16 +404,29 @@ const MISSING_CDP_HOST = "--cdp-host 缺少 host 值（用法：--cdp-host <host
  * chain and silently drive the wrong browser — exactly the failure this flag
  * exists to prevent. A flag with no value is an error, never "absent".
  */
-function readExplicitHost(): string | undefined {
-  const inlineArg = process.argv.find((arg) => arg.startsWith("--cdp-host="));
-  const flagIndex = process.argv.indexOf("--cdp-host");
-  if (!inlineArg && flagIndex < 0) return undefined;
+function readExplicitHost(argv: readonly string[] = process.argv): string | undefined {
+  const { present, value } = readArgValue(argv, ["--cdp-host"]);
+  if (!present) return undefined;
 
-  const raw = (inlineArg ? inlineArg.slice("--cdp-host=".length) : process.argv[flagIndex + 1])?.trim();
+  const raw = value?.trim();
   if (!raw || raw.startsWith("-")) {
     throw new Error(MISSING_CDP_HOST);
   }
   return raw;
+}
+
+/**
+ * Reads `--cdp-port` or `--port` in both `--flag=value` and `--flag value`
+ * spellings (last occurrence wins, stopping at `--`).
+ */
+export function readExplicitPort(argv: readonly string[] = process.argv): number | undefined {
+  const { present, value } = readArgValue(argv, ["--cdp-port", "--port"]);
+  if (!present || value === undefined) return undefined;
+
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const port = Number(trimmed);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : undefined;
 }
 
 export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise<CdpEndpoint | null> {
@@ -403,7 +439,7 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
   // 也正因如此它排在 BB_BROWSER_CDP_URL 之前：显式 flag 被环境变量静默覆盖，
   // 等于这条边界不存在。
   const explicitHost = options.host ?? readExplicitHost();
-  const explicitPort = options.port ?? Number.parseInt(getArgValue("--port") ?? "", 10);
+  const explicitPort = options.port ?? readExplicitPort();
   if (explicitHost) {
     if (process.env.BB_BROWSER_CDP_URL) {
       warn(
@@ -437,11 +473,11 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
     } catch {}
   }
 
-  // 优先级2: 命令行 --port（探不到就继续往下走 —— 与 --cdp-host 的硬失败不同）
-  if (Number.isInteger(explicitPort) && explicitPort > 0 && await canConnect("127.0.0.1", explicitPort)) {
-    return { host: "127.0.0.1", port: explicitPort };
-  }
-  if (Number.isInteger(explicitPort) && explicitPort > 0) {
+  // 优先级2: 命令行 --cdp-port / --port（探不到就继续往下走 —— 与 --cdp-host 的硬失败不同）
+  if (explicitPort !== undefined && Number.isInteger(explicitPort) && explicitPort > 0) {
+    if (await canConnect("127.0.0.1", explicitPort)) {
+      return { host: "127.0.0.1", port: explicitPort };
+    }
     const viaActivePort = await tryDevToolsActivePort("127.0.0.1", explicitPort);
     if (viaActivePort) return viaActivePort;
   }

@@ -48,38 +48,35 @@ describe("parseArgs (#158)", () => {
     assert.equal(parsed.flags.tab, "abc");
   });
 
-  it("parses known boolean flags", () => {
-    const parsed = parse(
+  it("parses known boolean flags on commands that support them", () => {
+    const snap = parse(
       "--json",
       "--openclaw",
       "--no-auto-update",
       "-i",
       "-c",
-      "--full",
       "--wait-network-idle",
-      "--exclude-static",
-      "--abort",
-      "--with-body",
-      "--clear",
       "-h",
       "-v",
       "snap",
     );
-    assert.equal(parsed.command, "snap");
-    assert.equal(parsed.flags.json, true);
-    assert.equal(parsed.flags.openclaw, true);
-    assert.equal(parsed.flags.noAutoUpdate, true);
-    assert.equal(parsed.flags.interactive, true);
-    assert.equal(parsed.flags.compact, true);
-    assert.equal(parsed.flags.full, true);
-    assert.equal(parsed.flags.waitNetworkIdle, true);
-    assert.equal(parsed.flags.excludeStatic, true);
-    assert.equal(parsed.flags.abort, true);
-    assert.equal(parsed.flags.withBody, true);
-    assert.equal(parsed.flags.clear, true);
-    assert.equal(parsed.flags.help, true);
-    assert.equal(parsed.flags.version, true);
-    assert.deepEqual(parsed.args, []);
+    assert.equal(snap.command, "snap");
+    assert.equal(snap.flags.json, true);
+    assert.equal(snap.flags.openclaw, true);
+    assert.equal(snap.flags.noAutoUpdate, true);
+    assert.equal(snap.flags.interactive, true);
+    assert.equal(snap.flags.compact, true);
+    assert.equal(snap.flags.waitNetworkIdle, true);
+    assert.equal(snap.flags.help, true);
+    assert.equal(snap.flags.version, true);
+    assert.deepEqual(snap.args, []);
+
+    assert.equal(parse("screenshot", "--full", "--tab", "t1").flags.full, true);
+    const net = parse("network", "requests", "--exclude-static", "--abort", "--with-body", "--tab", "t1");
+    assert.equal(net.flags.excludeStatic, true);
+    assert.equal(net.flags.abort, true);
+    assert.equal(net.flags.withBody, true);
+    assert.equal(parse("console", "--clear", "--tab", "t1").flags.clear, true);
   });
 
   it("parses --scoped as a boolean flag for eval (#181)", () => {
@@ -92,54 +89,91 @@ describe("parseArgs (#158)", () => {
     );
   });
 
-  it("maps every known value flag to its existing field", () => {
-    const parsed = parse(
+  it("maps every known value flag to its existing field on commands that support it", () => {
+    const snap = parse(
       "snap",
-      "--jq", ".data",
       "--port", "9222",
       "--cdp-host", "10.0.0.5",
       "--depth", "3",
       "--selector", ".x",
-      "--days", "7",
-      "--id", "42",
       "--tab", "t1",
-      "--domain", "example.com",
       "--wait-for", "true",
       "--timeout", "5000",
-      "--nth", "1",
-      "--args", '{"a":1}',
+    );
+    assert.deepEqual(snap.args, []);
+    assert.equal(snap.flags.port, 9222);
+    assert.equal(snap.flags.cdpHost, "10.0.0.5");
+    assert.equal(snap.flags.depth, 3);
+    assert.equal(snap.flags.selector, ".x");
+    assert.equal(snap.flags.tab, "t1");
+    assert.equal(snap.flags.waitFor, "true");
+    assert.equal(snap.flags.timeoutRaw, "5000");
+
+    const site = parse("site", "recommend", "--jq", ".data", "--days", "7", "--id", "42");
+    assert.equal(site.flags.json, true, "--jq implies --json");
+    assert.equal(site.flags.jq, ".data");
+    assert.equal(site.flags.days, 7);
+    assert.equal(site.flags.id, "42");
+
+    const evalParsed = parse("eval", "1+1", "--domain", "example.com", "--args", '{"a":1}');
+    assert.equal(evalParsed.flags.domain, "example.com");
+    assert.equal(evalParsed.flags.args, '{"a":1}');
+
+    const upload = parse("upload", "input[type=file]", "a.pdf", "--nth", "1", "--tab", "t1");
+    assert.equal(upload.flags.nth, 1);
+
+    const net = parse(
+      "network", "requests",
       "--since", "9",
       "--method", "GET",
       "--status", "200",
-      "--type", "request",
       "--filter", "api",
       "--limit", "5",
-      "--request-id", "r1",
       "--body", '{"ok":true}',
+      "--tab", "t1",
     );
-    assert.deepEqual(parsed.args, []);
-    assert.equal(parsed.flags.json, true, "--jq implies --json");
-    assert.equal(parsed.flags.jq, ".data");
-    assert.equal(parsed.flags.port, 9222);
-    assert.equal(parsed.flags.cdpHost, "10.0.0.5");
-    assert.equal(parsed.flags.depth, 3);
-    assert.equal(parsed.flags.selector, ".x");
-    assert.equal(parsed.flags.days, 7);
-    assert.equal(parsed.flags.id, "42");
-    assert.equal(parsed.flags.tab, "t1");
-    assert.equal(parsed.flags.domain, "example.com");
-    assert.equal(parsed.flags.waitFor, "true");
-    assert.equal(parsed.flags.timeoutRaw, "5000");
-    assert.equal(parsed.flags.nth, 1);
-    assert.equal(parsed.flags.args, '{"a":1}');
-    assert.equal(parsed.flags.since, "9");
-    assert.equal(parsed.flags.method, "GET");
-    assert.equal(parsed.flags.status, "200");
-    assert.equal(parsed.flags.type, "request");
-    assert.equal(parsed.flags.filter, "api");
-    assert.equal(parsed.flags.limit, 5);
-    assert.equal(parsed.flags["request-id"], "r1");
-    assert.equal(parsed.flags.body, '{"ok":true}');
+    assert.equal(net.flags.since, "9");
+    assert.equal(net.flags.method, "GET");
+    assert.equal(net.flags.status, "200");
+    assert.equal(net.flags.filter, "api");
+    assert.equal(net.flags.limit, 5);
+    assert.equal(net.flags.body, '{"ok":true}');
+
+    const trace = parse("trace", "body", "--type", "request", "--request-id", "r1");
+    assert.equal(trace.flags.type, "request");
+    assert.equal(trace.flags["request-id"], "r1");
+  });
+
+  it("supports --cdp-port as a global alias for --port", () => {
+    assert.equal(parse("snap", "--cdp-port", "9222", "--tab", "t1").flags.port, 9222);
+    assert.equal(parse("snap", "--cdp-port=9333", "--tab", "t1").flags.port, 9333);
+    assert.equal(parse("snap", "--port=9222", "--cdp-port=9444", "--tab", "t1").flags.port, 9444);
+  });
+
+  it("strictly validates integer flags (--port, --cdp-port, --depth, -d, --days, --limit)", () => {
+    for (const [cmd, flag, valid, invalids] of [
+      ["snap", "--port", "9222", ["abc", "0", "-1", "65536", "9222.5", "9222abc", "1e3", "", "   "]],
+      ["snap", "--cdp-port", "9222", ["abc", "0", "-1", "65536", "9222.5", "9222abc", "1e3", "", "   "]],
+      ["snap", "--depth", "0", ["abc", "-1", "1.5", "2px", "1e2", "", "   ", "9007199254740993"]],
+      ["snap", "-d", "3", ["abc", "-1", "1.5", "2px", "", "   "]],
+      ["site", "--days", "7", ["abc", "0", "-1", "7.5", "7d", "1e2", "", "   "]],
+      ["network", "--limit", "10", ["abc", "0", "-5", "1.5", "10abc", "1e2", "", "   ", "9007199254740993"]],
+    ] as const) {
+      assert.doesNotThrow(() => parse(cmd, flag, valid));
+      assert.doesNotThrow(() => parse(cmd, `${flag}=${valid}`));
+      for (const bad of invalids) {
+        assert.throws(
+          () => parse(cmd, flag, bad),
+          new RegExp(`${flag.replace("-", "\\-")} must be `),
+          `${cmd} ${flag} ${JSON.stringify(bad)} should throw`,
+        );
+        assert.throws(
+          () => parse(cmd, `${flag}=${bad}`),
+          new RegExp(`${flag.replace("-", "\\-")} must be `),
+          `${cmd} ${flag}=${JSON.stringify(bad)} should throw`,
+        );
+      }
+    }
   });
 
   it("maps short value flags -d and -s", () => {
@@ -157,22 +191,29 @@ describe("parseArgs (#158)", () => {
   });
 
   it("consumes the next token unconditionally even if it is a known flag", () => {
-    const parsed = parse("fill", "@e", "--timeout", "--json", "--tab", "t1");
+    const parsed = parse("press", "Enter", "--timeout", "--json", "--tab", "t1");
     assert.equal(parsed.flags.timeoutRaw, "--json");
     assert.equal(parsed.flags.json, false, "--json was a value, not a global flag");
     assert.equal(parsed.flags.tab, "t1");
-    assert.deepEqual(parsed.args, ["@e"]);
+    assert.deepEqual(parsed.args, ["Enter"]);
   });
 
-  it("keeps non-site dash tokens as positional args (scroll/fill/type/eval)", () => {
+  it("keeps single-dash positional tokens (scroll/fill/type/eval) while rejecting unknown --flags", () => {
     assert.deepEqual(parse("scroll", "down", "-100", "--tab", "t1").args, ["down", "-100"]);
     assert.deepEqual(parse("fill", "@e", "-hello", "--tab", "t1").args, ["@e", "-hello"]);
     assert.deepEqual(parse("type", "@e", "-foo", "--tab", "t1").args, ["@e", "-foo"]);
     assert.deepEqual(parse("eval", "-1+2", "--tab", "t1").args, ["-1+2"]);
-    assert.deepEqual(parse("fill", "@e", "--bogus", "--tab", "t1").args, ["@e", "--bogus"]);
+    assert.throws(
+      () => parse("fill", "@e", "--bogus", "--tab", "t1"),
+      /Unknown flag: --bogus/,
+    );
+    assert.throws(
+      () => parse("snap", "--compcat", "--tab", "t1"),
+      /Unknown flag: --compcat/,
+    );
   });
 
-  it("does not let unknown dash tokens before a command break command detection", () => {
+  it("does not let unknown single-dash tokens before a command break command detection", () => {
     const parsed = parse("-x", "fill", "@e", "--tab", "t1");
     assert.equal(parsed.command, "fill");
     assert.equal(parsed.commandIndex, 3);
@@ -182,8 +223,6 @@ describe("parseArgs (#158)", () => {
   it("duplicate flags: last one wins", () => {
     const parsed = parse(
       "snap",
-      "--jq", ".a",
-      "--jq", ".b",
       "--tab", "first",
       "--tab", "second",
       "--timeout", "1",
@@ -191,20 +230,27 @@ describe("parseArgs (#158)", () => {
       "--selector", ".one",
       "-s", ".two",
     );
-    assert.equal(parsed.flags.jq, ".b");
-    assert.equal(parsed.flags.json, true);
     assert.equal(parsed.flags.tab, "second");
     assert.equal(parsed.flags.timeoutRaw, "-1");
     assert.equal(parsed.flags.selector, ".two");
+
+    const site = parse("site", "recommend", "--jq", ".a", "--jq", ".b");
+    assert.equal(site.flags.jq, ".b");
+    assert.equal(site.flags.json, true);
   });
 
   it("supports --flag=value for value flags", () => {
-    const parsed = parse("snap", "--tab=abc", "--timeout=5000", "--limit=5", "--jq=.data");
-    assert.equal(parsed.flags.tab, "abc");
-    assert.equal(parsed.flags.timeoutRaw, "5000");
-    assert.equal(parsed.flags.limit, 5);
-    assert.equal(parsed.flags.jq, ".data");
-    assert.equal(parsed.flags.json, true);
+    const snap = parse("snap", "--tab=abc", "--timeout=5000");
+    assert.equal(snap.flags.tab, "abc");
+    assert.equal(snap.flags.timeoutRaw, "5000");
+
+    const net = parse("network", "requests", "--filter=api", "--limit=5", "--tab=abc");
+    assert.equal(net.flags.filter, "api");
+    assert.equal(net.flags.limit, 5);
+
+    const site = parse("site", "twitter/search", "--jq=.data");
+    assert.equal(site.flags.jq, ".data");
+    assert.equal(site.flags.json, true);
   });
 
   it("supports --flag=true|false for boolean flags", () => {
@@ -226,13 +272,61 @@ describe("parseArgs (#158)", () => {
     assert.throws(() => parse("--full="), /Invalid boolean value for --full: ""/);
   });
 
-  it("leaves value unset when a value flag is the last token (preserved behavior)", () => {
-    const parsed = parse("snap", "--tab");
-    assert.equal(parsed.flags.tab, undefined);
-    assert.deepEqual(parsed.args, []);
-    const jqOnly = parse("snap", "--jq");
-    assert.equal(jqOnly.flags.jq, undefined);
-    assert.equal(jqOnly.flags.json, false);
+  it("rejects trailing value flags with no following value", () => {
+    for (const argv of [
+      ["snap", "--tab"],
+      ["network", "requests", "--limit"],
+      ["network", "requests", "--filter"],
+      ["site", "--jq"],
+      ["snap", "--port"],
+      ["snap", "--cdp-port"],
+      ["snap", "--cdp-host"],
+    ]) {
+      const flag = argv[argv.length - 1];
+      assert.throws(
+        () => parse(...argv),
+        new RegExp(`Missing value for ${flag.replace("-", "\\-")}`),
+        `${argv.join(" ")} should throw`,
+      );
+    }
+  });
+
+  it("rejects known flags that do not belong to the active command", () => {
+    assert.throws(
+      () => parse("snap", "--full", "--tab", "t1"),
+      /Flag --full is not supported by command "snap"/,
+    );
+    assert.throws(
+      () => parse("click", "@1", "-c", "--tab", "t1"),
+      /Flag -c is not supported by command "click"/,
+    );
+    assert.throws(
+      () => parse("console", "--limit", "5", "--tab", "t1"),
+      /Flag --limit is not supported by command "console"/,
+    );
+    assert.throws(
+      () => parse("status", "--tab", "t1"),
+      /Flag --tab is not supported by command "status"/,
+    );
+    assert.throws(
+      () => parse("snap", "--jq", ".x", "--tab", "t1"),
+      /--jq 仅支持 site 命令（当前命令: snap）/,
+    );
+  });
+
+  it("preserves passthrough mode for daemon options", () => {
+    const run = parse("daemon", "run", "--host", "0.0.0.0", "--port", "19824", "--cdp-port", "9222", "--no-chrome");
+    assert.equal(run.command, "daemon");
+    assert.equal(run.flags.port, 9222);
+    assert.ok(run.args.includes("run"));
+    assert.ok(run.args.includes("--host"));
+    assert.ok(run.args.includes("0.0.0.0"));
+    assert.ok(run.args.includes("--no-chrome"));
+
+    const fg = parse("daemon", "--foreground", "--hub", "https://hub.example.com", "--hub-token", "tok");
+    assert.equal(fg.command, "daemon");
+    assert.ok(fg.args.includes("--foreground"));
+    assert.ok(fg.args.includes("--hub"));
   });
 
   it("treats everything after `--` as positional verbatim", () => {
@@ -244,6 +338,10 @@ describe("parseArgs (#158)", () => {
     const multiple = parse("fill", "@e", "--", "--", "-x", "--timeout", "5");
     assert.deepEqual(multiple.args, ["@e", "--", "-x", "--timeout", "5"]);
     assert.equal(multiple.flags.timeoutRaw, undefined);
+
+    const dashHello = parse("fill", "@e", "--tab", "t1", "--", "-hello");
+    assert.deepEqual(dashHello.args, ["@e", "-hello"]);
+    assert.equal(dashHello.flags.tab, "t1");
   });
 
   it("keeps site unknown flags as passthrough args while consuming known global flags", () => {
@@ -260,6 +358,10 @@ describe("parseArgs (#158)", () => {
     // --flag=value 同名布尔选项对 site 只是 adapter 参数，不按全局布尔校验。
     const passthrough = parse("site", "some/adapter", "--full=all", "--json=1");
     assert.deepEqual(passthrough.args, ["some/adapter", "--full=all", "--json=1"]);
+
+    // 外部命令的整型 flag（如 --limit all）在 site 上透传给 adapter，不误报。
+    const foreignInt = parse("site", "some/adapter", "--limit", "all");
+    assert.deepEqual(foreignInt.args, ["some/adapter", "--limit", "all"]);
   });
 });
 

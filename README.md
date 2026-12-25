@@ -260,10 +260,10 @@ bb-browser download '@3' ./hero.png --tab 8c08   # 按快照 ref 下载图片
 
 `snap` 输出的 ref 从 0 起始（形如 `button [ref=0]`），命令行中用 `@0` 或 `0` 引用；
 `snap -c/--compact` 会省略 `<tag>` 后缀，并把文本/名称的截断长度分别从 120/80 缩短到
-80/50（不会移除空结构节点）。`network requests` 使用位置参数过滤（如
-`bb-browser network requests "api" --tab 8c08`）；全局 `--filter` / `--limit` 在 CLI 侧仅由
-`cookies` 与 `trace events` 读取（`network` / `console` / `errors` 的 daemon 侧虽支持
-`filter`/`limit` 字段，CLI 目前未透传）。
+80/50（不会移除空结构节点）。`network requests` 同时支持位置参数与命名选项过滤和限流（如
+`bb-browser network requests "api" --tab 8c08` 或
+`bb-browser network requests --filter "api" --limit 10 --tab 8c08`）；`cookies` 支持
+`--filter`，`trace events` 支持 `--filter` / `--limit`。
 
 `network requests --with-body` 在文本模式下仅预览请求体 / 响应体的前 200 字符；超过 200 字符时
 输出 `…（已截断，共 N 字符，用 --json 查看完整内容）`。需要完整 body 时请加 `--json`。
@@ -370,12 +370,13 @@ bb-browser daemon run --host 127.0.0.1            # 等价写法
 bb-browser，想用 Windows 侧已登录的 Chrome），显式指定 CDP host：
 
 ```bash
-bb-browser --cdp-host 172.20.144.1 --port 9222 open https://example.com
+bb-browser --cdp-host 172.20.144.1 --cdp-port 9222 open https://example.com
+# 等价写法：支持 --cdp-port=9222 / --port=9222 / --port 9222（daemon 子命令的 -p/--port 另指 daemon HTTP 端口）
 ```
 
 - 显式 `--cdp-host` 优先于 `BB_BROWSER_CDP_URL`。
 - 指定了 `--cdp-host` 就连不上**硬失败**，不会退回本地浏览器 —— 否则会静默控制错的
-  那个浏览器；只给 `--port` 时仍保持旧的「探不到就回退」行为。
+  那个浏览器；只给 `--cdp-port` / `--port` 时仍保持旧的「探不到就回退」行为。
 - host 不是回环地址时会向 stderr 打一行警告：能访问那个 host 的一方都能控制这个浏览器。
 - Windows 侧 Chrome 需要 `--remote-debugging-port=9222 --remote-debugging-address=0.0.0.0`，
   并在防火墙放行（WSL2 若不通，用 `netsh interface portproxy` 转发）。

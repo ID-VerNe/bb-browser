@@ -1,25 +1,25 @@
 /**
  * CLI 全局参数解析（纯函数，可单测）。
  *
- * #158：旧实现用 skipNext + `args.indexOf(arg)`，并且把任何以 `-` 开头的 token
- * 当成未知 flag 丢弃（site 除外），导致：
- *   - `scroll down -100` 的 `-100` 被吞掉，静默按默认 300px 执行；
- *   - `fill @e -hello` / `type @e -foo` / `eval "-1+2"` 丢值；
- *   - `fill @e --json` 的值被当成全局 --json（可用 `--` 终止符规避）；
- *   - `--tab=<id>` / `--timeout=<ms>` / `--flag=value` 不支持；
- *   - `--full=true|false` 被忽略。
- *
- * 现在的规则：
+ * 所有 flag 与命令支持关系统一来自 `command-registry.ts`：
  * 1. 已知带值 flag 无条件消费下一个 token 作为值（即使它以 `-` 开头）；支持
- *    `--flag=value`；重复出现时最后一个生效。缺少值（flag 在末尾）时不赋值，
- *    保持原有行为。
- * 2. 已知布尔 flag 支持 `--flag=true|false`，其他值抛错（main 会捕获并报错）。
- * 3. `--` 之后的 token 全部按位置参数原样处理。
- * 4. 未知 `-...` token：site 命令透传给 adapter；其它命令作为位置参数保留
- *    （由具体命令校验，如 scroll 的负数校验），且不参与 command 识别。
+ *    `--flag=value`；重复出现时最后一个生效；缺少值（flag 在末尾）直接报错。
+ * 2. 整型 flag（--port/--cdp-port/--depth/-d/--days/--limit/--nth）使用严格
+ *    整数校验，拒绝 NaN、小数、尾随字符、科学计数法与越界值。
+ * 3. 已知布尔 flag 支持 `--flag=true|false`，其他值抛错（site passthrough 除外）。
+ * 4. `--` 之后的 token 全部按位置参数原样处理。
+ * 5. 未知 `--...` flag 与不属于当前命令的已知 flag 直接报错；`site` 与 `daemon`
+ *    透传模式保留原始参数；单个短横线 token（如 `-100`、`-hello`）保留为位置参数。
  */
 
 import { normalizeCommand } from "./command-alias.js";
+import {
+  FLAG_BY_TOKEN,
+  PASSTHROUGH_COMMANDS,
+  getAllowedFlagTokensForCommand,
+  parseStrictInt,
+  type FlagDef,
+} from "./command-registry.js";
 
 export interface ParsedArgs {
   command: string | null;
@@ -73,76 +73,7 @@ export interface ParsedArgs {
   };
 }
 
-interface ValueFlagSpec {
-  field: string;
-  parse?: (raw: string) => number;
-  /** --jq implies --json output. */
-  alsoJson?: boolean;
-}
-
-interface BooleanFlagSpec {
-  field: string;
-}
-
-const toInt = (raw: string): number => parseInt(raw, 10);
-
-/** Strict 0-based selector index parser for --nth (#182). */
-function parseNonNegativeIndex(raw: string): number {
-  const value = Number(raw);
-  if (raw.trim() === "" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`--nth must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  }
-  return value;
-}
-
-/** 带值 flag 表：token → 字段映射（保留既有映射）。 */
-const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
-  "--jq": { field: "jq", alsoJson: true },
-  "--port": { field: "port", parse: toInt },
-  "--cdp-host": { field: "cdpHost" },
-  "--depth": { field: "depth", parse: toInt },
-  "-d": { field: "depth", parse: toInt },
-  "--selector": { field: "selector" },
-  "-s": { field: "selector" },
-  "--days": { field: "days", parse: toInt },
-  "--id": { field: "id" },
-  "--tab": { field: "tab" },
-  "--domain": { field: "domain" },
-  "--wait-for": { field: "waitFor" },
-  "--timeout": { field: "timeoutRaw" },
-  "--nth": { field: "nth", parse: parseNonNegativeIndex },
-  "--args": { field: "args" },
-  "--since": { field: "since" },
-  "--method": { field: "method" },
-  "--status": { field: "status" },
-  "--type": { field: "type" },
-  "--filter": { field: "filter" },
-  "--limit": { field: "limit", parse: toInt },
-  "--request-id": { field: "request-id" },
-  "--body": { field: "body" },
-};
-
-/** 布尔 flag 表：token → 字段映射。 */
-const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
-  "--json": { field: "json" },
-  "--openclaw": { field: "openclaw" },
-  "--help": { field: "help" },
-  "-h": { field: "help" },
-  "--version": { field: "version" },
-  "-v": { field: "version" },
-  "--no-auto-update": { field: "noAutoUpdate" },
-  "--interactive": { field: "interactive" },
-  "-i": { field: "interactive" },
-  "--compact": { field: "compact" },
-  "-c": { field: "compact" },
-  "--full": { field: "full" },
-  "--scoped": { field: "scoped" },
-  "--wait-network-idle": { field: "waitNetworkIdle" },
-  "--exclude-static": { field: "excludeStatic" },
-  "--abort": { field: "abort" },
-  "--with-body": { field: "withBody" },
-  "--clear": { field: "clear" },
-};
+const SITE_ALLOWED_FLAGS = getAllowedFlagTokensForCommand("site")!;
 
 /**
  * Parse process.argv-style argv. `commandIndex` stays an absolute index into
@@ -164,6 +95,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
     },
   };
   const flags = result.flags as unknown as Record<string, unknown>;
+  const seenFlags: Array<{ token: string; def: FlagDef }> = [];
+  const unknownLongFlags: string[] = [];
 
   const pushPositional = (token: string, index: number): void => {
     if (result.command === null) {
@@ -193,12 +126,15 @@ export function parseArgs(argv: string[]): ParsedArgs {
       const name = eq === -1 ? arg : arg.slice(0, eq);
       const inline = eq === -1 ? undefined : arg.slice(eq + 1);
 
-      if (Object.hasOwn(BOOLEAN_FLAGS, name)) {
-        const spec = BOOLEAN_FLAGS[name];
+      const def = Object.hasOwn(FLAG_BY_TOKEN, name) ? FLAG_BY_TOKEN[name] : undefined;
+
+      if (def && def.type === "boolean") {
         if (inline === undefined) {
-          flags[spec.field] = true;
+          flags[def.field] = true;
+          seenFlags.push({ token: name, def });
         } else if (inline === "true" || inline === "false") {
-          flags[spec.field] = inline === "true";
+          flags[def.field] = inline === "true";
+          seenFlags.push({ token: name, def });
         } else if (result.command === "site") {
           // site 把 adapter 自定义参数（含 --flag=value 形式）原样透传；不要在
           // 这里替 adapter 校验同名布尔选项。
@@ -211,34 +147,83 @@ export function parseArgs(argv: string[]): ParsedArgs {
         continue;
       }
 
-      if (Object.hasOwn(VALUE_FLAGS, name)) {
-        const spec = VALUE_FLAGS[name];
-        let raw: string | undefined;
+      if (def) {
+        let raw: string;
         if (inline !== undefined) {
           raw = inline;
         } else if (i + 1 < args.length) {
           // Consume the very next token unconditionally, even if it starts
           // with `-` (e.g. `--timeout -1`, `--wait-for -x`).
           raw = args[++i];
+        } else {
+          throw new Error(`Missing value for ${name}`);
         }
-        if (raw !== undefined) {
-          flags[spec.field] = spec.parse ? spec.parse(raw) : raw;
-          if (spec.alsoJson) flags.json = true;
+
+        if (def.type === "int") {
+          try {
+            flags[def.field] = parseStrictInt(raw, name, def.intRange!);
+          } catch (error) {
+            if (result.command === "site" && !SITE_ALLOWED_FLAGS.has(name)) {
+              // On `site`, foreign numeric flags (e.g. an adapter's own `--limit all`)
+              // are passed through verbatim instead of failing CLI validation.
+              if (inline !== undefined) {
+                result.args.push(arg);
+              } else {
+                result.args.push(name, raw);
+              }
+              continue;
+            }
+            throw error;
+          }
+        } else {
+          flags[def.field] = raw;
         }
-        // Missing value (flag at end of argv): leave the field unset, matching
-        // the previous parser instead of throwing.
+        if (def.alsoJson) flags.json = true;
+        seenFlags.push({ token: name, def });
         continue;
       }
 
-      // Unknown `-...` token: `site` passes adapter flags through via args;
-      // other commands also keep it as a positional arg (negative numbers,
-      // `-hello`, ...) so the command itself can validate it. Never treat it
-      // as the command token.
+      // Unknown `-...` token:
+      // - `site` and `daemon` pass unknown flags through via args / raw argv.
+      // - Non-passthrough commands reject unknown `--...` flags after the loop,
+      //   while keeping single-dash tokens (negative numbers `-100`, `-hello`)
+      //   as positional args for command-level validation.
+      if (name.startsWith("--")) {
+        unknownLongFlags.push(name);
+      }
       result.args.push(arg);
       continue;
     }
 
     pushPositional(arg, i);
+  }
+
+  const isPassthrough = result.command !== null && PASSTHROUGH_COMMANDS.has(result.command);
+
+  if (!isPassthrough) {
+    if (unknownLongFlags.length > 0) {
+      throw new Error(`Unknown flag: ${unknownLongFlags[0]}`);
+    }
+
+    if (result.command !== null) {
+      const allowed = getAllowedFlagTokensForCommand(result.command);
+      if (allowed !== null) {
+        for (const { token, def } of seenFlags) {
+          if (!allowed.has(token)) {
+            if (def.name === "--jq") {
+              throw new Error(`--jq 仅支持 site 命令（当前命令: ${result.command}）`);
+            }
+            throw new Error(`Flag ${token} is not supported by command "${result.command}"`);
+          }
+        }
+      }
+    } else if (!result.flags.help && !result.flags.version) {
+      for (const { token, def } of seenFlags) {
+        if (def.scope !== "global") {
+          throw new Error(`Flag ${token} requires a command`);
+        }
+      }
+    }
   }
 
   return result;
