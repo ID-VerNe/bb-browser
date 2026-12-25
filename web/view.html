@@ -8,7 +8,7 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; }
 #app { display: flex; flex-direction: column; height: 100%; }
-#toolbar { display: flex; align-items: center; gap: 8px; padding: 0 12px; height: 32px; background: #1a1a1a; flex-shrink: 0; }
+#toolbar { display: flex; align-items: center; gap: 8px; padding: 4px 12px; min-height: 32px; background: #1a1a1a; flex-shrink: 0; }
 #toolbar button { padding: 4px 14px; border: 1px solid #2a8c4a; border-radius: 4px; background: #1a5c2e; color: #8f8; cursor: pointer; font-size: 13px; }
 #toolbar button:hover { background: #1f6b35; }
 #toolbar button.connected { border-color: #8c2a2a; background: #5c1a1a; color: #e0e0e0; }
@@ -24,8 +24,8 @@ html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0
   align-items: center;
   background: #1a1a1a;
   border-bottom: 1px solid #333;
-  height: 36px;
-  padding: 0 8px;
+  min-height: 36px;
+  padding: 4px 8px;
   gap: 2px;
   overflow-x: auto;
   flex-shrink: 0;
@@ -111,12 +111,14 @@ html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0
   color: #888;
   font-size: 14px;
   cursor: pointer;
+  flex-shrink: 0;
 }
 
 .nav-btn:hover { background: #333; color: #fff; }
 
 #url-input {
   flex: 1;
+  min-width: 0;
   height: 30px;
   background: #252525;
   border: 1px solid #444;
@@ -124,10 +126,19 @@ html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0
   color: #e0e0e0;
   font-size: 13px;
   padding: 0 10px;
-  outline: none;
 }
 
 #url-input:focus { border-color: #4a9eff; }
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid #79b8ff;
+  outline-offset: 2px;
+}
 
 /* Video container */
 #video-container { flex: 1; display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; background: #000; }
@@ -165,12 +176,12 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
 
 /* Status bar */
 #status-bar {
-  height: 24px;
+  min-height: 32px;
   background: #1a1a1a;
   border-top: 1px solid #333;
   display: flex;
   align-items: center;
-  padding: 0 12px;
+  padding: 4px 12px;
   font-size: 11px;
   color: #666;
   flex-shrink: 0;
@@ -194,7 +205,8 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
 }
 
 #debug-toggle {
-  height: 18px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0 8px;
   background: #252525;
   border: 1px solid #444;
@@ -243,7 +255,8 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
 #debug-header strong { margin-right: auto; }
 
 .debug-action {
-  height: 22px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0 8px;
   background: #17283a;
   border: 1px solid #35506d;
