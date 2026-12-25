@@ -3351,6 +3351,13 @@ export async function dispatchRequest(
       const pattern = request.pattern ?? request.sourcePattern;
       if (!pattern) return fail("Missing search pattern");
 
+      let regex: RegExp;
+      try {
+        regex = new RegExp(pattern, "gi");
+      } catch (err) {
+        return fail(`Invalid regex pattern: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
       const seq = tab.recordAction({ action: "source", url: `grep ${pattern}` });
 
       // Get all frames and their resources
@@ -3372,37 +3379,53 @@ export async function dispatchRequest(
       }
       collectScripts(frameTree);
 
-      // Search each script
-      const sourceResults: { url: string; matches: string[] }[] = [];
-      for (const script of scripts) {
-        try {
-          const { content } = await cdp.sessionCommand<{ content: string }>(
-            target.id, "Page.getResourceContent",
-            { frameId: script.frameId, url: script.url }
-          );
-          if (!content) continue;
+      // Search each script with bounded concurrency while preserving script order
+      const SOURCE_GREP_CONCURRENCY = 8;
+      const indexedResults: Array<{ url: string; matches: string[] } | undefined> = new Array(scripts.length);
+      let nextIndex = 0;
 
-          // Find all lines containing the pattern
-          const regex = new RegExp(pattern, "gi");
-          const lines = content.split("\n");
-          const matches: string[] = [];
-          for (const line of lines) {
-            if (regex.test(line)) {
-              // Extract a short context around the match (trim to 200 chars)
-              const trimmed = line.trim().slice(0, 200);
-              matches.push(trimmed);
-              regex.lastIndex = 0; // Reset regex state
+      const workerCount = Math.min(SOURCE_GREP_CONCURRENCY, scripts.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const idx = nextIndex++;
+          if (idx >= scripts.length) return;
+          const script = scripts[idx];
+          try {
+            const { content } = await cdp.sessionCommand<{ content: string }>(
+              target.id, "Page.getResourceContent",
+              { frameId: script.frameId, url: script.url }
+            );
+            if (!content) continue;
+
+            // Find all lines containing the pattern
+            regex.lastIndex = 0;
+            const lines = content.split("\n");
+            const matches: string[] = [];
+            for (const line of lines) {
+              if (regex.test(line)) {
+                // Extract a short context around the match (trim to 200 chars)
+                const trimmed = line.trim().slice(0, 200);
+                matches.push(trimmed);
+                regex.lastIndex = 0; // Reset regex state
+              }
             }
+            if (matches.length > 0) {
+              // Shorten URL for display
+              const shortUrl = script.url.replace(/^https?:\/\/[^/]+/, "");
+              indexedResults[idx] = { url: shortUrl, matches };
+            }
+          } catch {
+            // Skip scripts that can't be fetched (e.g., cross-origin)
+            continue;
           }
-          if (matches.length > 0) {
-            // Shorten URL for display
-            const shortUrl = script.url.replace(/^https?:\/\/[^/]+/, "");
-            sourceResults.push({ url: shortUrl, matches });
-          }
-        } catch {
-          // Skip scripts that can't be fetched (e.g., cross-origin)
-          continue;
         }
+      });
+
+      await Promise.all(workers);
+
+      const sourceResults: { url: string; matches: string[] }[] = [];
+      for (const entry of indexedResults) {
+        if (entry) sourceResults.push(entry);
       }
 
       return ok({ tab: shortId, seq, sourceResults });

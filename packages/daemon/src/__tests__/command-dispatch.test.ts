@@ -120,6 +120,10 @@ class FakeCdp {
   ) => Promise<{ data: string }>;
   /** Result returned by Page.getLayoutMetrics. */
   layoutMetrics: Record<string, unknown> = {};
+  /** Result returned by Page.getResourceTree. */
+  resourceTree: Record<string, unknown> = { frame: { id: "main-frame" }, resources: [] };
+  /** Optional handler for Page.getResourceContent. */
+  resourceContentHandler?: (params: { frameId: string; url: string }) => Promise<{ content: string }>;
   private pressCount = 0;
 
   constructor() {
@@ -275,6 +279,15 @@ class FakeCdp {
     }
     if (method === "Page.getLayoutMetrics") {
       return this.layoutMetrics as T;
+    }
+    if (method === "Page.getResourceTree") {
+      return { frameTree: this.resourceTree } as T;
+    }
+    if (method === "Page.getResourceContent") {
+      if (this.resourceContentHandler) {
+        return (await this.resourceContentHandler(params as { frameId: string; url: string })) as T;
+      }
+      return { content: "" } as T;
     }
     if (method === "Runtime.callFunctionOn") {
       const fn = String(params.functionDeclaration ?? "");
@@ -2234,5 +2247,139 @@ describe("dispatchRequest eval scope (#181)", () => {
 
     assert.match(response.error?.message ?? "", /--scoped must be a boolean, got "true"/);
     assert.equal(cdp.evalTimeouts.length, 0, "no Runtime.evaluate may be sent for invalid scoped");
+  });
+});
+
+describe("dispatchRequest source grep", () => {
+  it("caps concurrent Page.getResourceContent calls at 8 and preserves collectScripts order", async () => {
+    const cdp = fakeConnection();
+    const totalScripts = 20;
+    cdp.resourceTree = {
+      frame: { id: "main-frame" },
+      resources: [
+        { type: "Stylesheet", url: "https://example.com/app.css" },
+        { type: "Script", url: "data:text/javascript,const needle = 1;" },
+        ...Array.from({ length: totalScripts }, (_, i) => ({
+          type: "Script",
+          url: `https://example.com/js/chunk-${String(i).padStart(2, "0")}.js`,
+        })),
+      ],
+    };
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    cdp.resourceContentHandler = async ({ url }) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      const match = /chunk-(\d+)\.js$/.exec(url);
+      const idx = match ? Number(match[1]) : 0;
+      // Earlier scripts resolve slower than later scripts to force out-of-order replies.
+      const delayMs = (totalScripts - idx) * 2;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      inFlight -= 1;
+      return {
+        content: `const header = ${idx};\n  const hit_${idx} = "NEEDLE_${idx}";\nconst second_${idx} = "needle_again";`,
+      };
+    };
+
+    const response = await dispatchRequest(cdp, {
+      method: "source",
+      action: "grep",
+      pattern: "needle",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(peakInFlight, 8, "peak concurrency must be bounded at 8");
+    const results = response.result?.sourceResults;
+    assert.ok(Array.isArray(results));
+    assert.equal(results.length, totalScripts);
+    for (let i = 0; i < totalScripts; i += 1) {
+      const padded = String(i).padStart(2, "0");
+      assert.equal(results[i].url, `/js/chunk-${padded}.js`);
+      assert.deepEqual(results[i].matches, [
+        `const hit_${i} = "NEEDLE_${i}";`,
+        `const second_${i} = "needle_again";`,
+      ]);
+    }
+  });
+
+  it("skips failed script fetches cleanly without aborting sibling workers", async () => {
+    const cdp = fakeConnection();
+    cdp.resourceTree = {
+      frame: { id: "main-frame" },
+      resources: [
+        { type: "Script", url: "https://example.com/a.js" },
+        { type: "Script", url: "https://cdn.other.test/cross-origin.js" },
+        { type: "Script", url: "https://example.com/empty.js" },
+      ],
+      childFrames: [
+        {
+          frame: { id: "child-frame" },
+          resources: [
+            { type: "Script", url: "https://example.com/b.js" },
+          ],
+        },
+      ],
+    };
+
+    const longLine = `  ${"x".repeat(190)}apiToken${"y".repeat(50)}  `;
+    cdp.resourceContentHandler = async ({ frameId, url }) => {
+      if (url.includes("cross-origin")) {
+        throw new Error("No resource with given URL found");
+      }
+      if (url.includes("empty")) {
+        return { content: "" };
+      }
+      if (url.endsWith("/a.js")) {
+        return { content: longLine };
+      }
+      return { content: `// frame=${frameId}\nconst token = "apiToken";` };
+    };
+
+    const response = await dispatchRequest(cdp, {
+      method: "source",
+      action: "grep",
+      pattern: "apiToken",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.deepEqual(response.result?.sourceResults, [
+      { url: "/a.js", matches: [longLine.trim().slice(0, 200)] },
+      { url: "/b.js", matches: ['const token = "apiToken";'] },
+    ]);
+  });
+
+  it("returns a clear error on invalid regex syntax before querying CDP", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "source",
+      action: "grep",
+      pattern: "[unclosed",
+    } satisfies Request);
+
+    assert.match(response.error?.message ?? "", /Invalid regex pattern:/);
+    assert.equal(
+      cdp.commands.filter((cmd) => cmd.method === "Page.getResourceTree").length,
+      0,
+      "must not call Page.getResourceTree when regex is invalid",
+    );
+  });
+
+  it("handles zero scripts without calling Page.getResourceContent", async () => {
+    const cdp = fakeConnection();
+    cdp.resourceTree = { frame: { id: "main-frame" }, resources: [] };
+
+    const response = await dispatchRequest(cdp, {
+      method: "source",
+      action: "grep",
+      pattern: "anything",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.deepEqual(response.result?.sourceResults, []);
+    assert.equal(
+      cdp.commands.filter((cmd) => cmd.method === "Page.getResourceContent").length,
+      0,
+    );
   });
 });
