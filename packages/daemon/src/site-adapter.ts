@@ -641,9 +641,20 @@ export async function executeSiteAdapter(
     );
   }
 
-  // Validate required args
+  // Validate required args (accepting canonical legacy aliases for query/count)
+  // and optional @meta patterns before touching any tab or CDP
   for (const [argName, argDef] of Object.entries(site.args)) {
-    if (argDef.required && !args[argName]) {
+    const aliasValue: unknown =
+      argName === "query"
+        ? (args.keyword || args.q)
+        : argName === "count"
+          ? (args.max || args.limit)
+          : undefined;
+    const rawValue: unknown =
+      args[argName] !== undefined && args[argName] !== ""
+        ? args[argName]
+        : aliasValue;
+    if (argDef.required && !rawValue) {
       const usage = Object.keys(site.args).map(a => {
         const def = site.args[a];
         return def.required ? `<${a}>` : `[${a}]`;
@@ -651,6 +662,21 @@ export async function executeSiteAdapter(
       throw new Error(
         `Missing required argument "${argName}". Usage: bb-browser site ${name} ${usage}`,
       );
+    }
+    if (argDef.pattern !== undefined && rawValue !== undefined && rawValue !== "") {
+      let regex: RegExp;
+      try {
+        regex = new RegExp(argDef.pattern);
+      } catch (err) {
+        throw new Error(
+          `Invalid pattern "${argDef.pattern}" for argument "${argName}" in site adapter "${name}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (typeof rawValue !== "string" || !regex.test(rawValue)) {
+        throw new Error(
+          `Invalid argument "${argName}" for site adapter "${name}": value does not match pattern ${argDef.pattern}`,
+        );
+      }
     }
   }
 

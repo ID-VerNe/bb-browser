@@ -18,6 +18,7 @@ import {
   waitForSiteReady,
   type SiteMeta,
 } from "../site-adapter.js";
+import { parseSiteMeta } from "@bb-browser/shared";
 
 interface PageProbe {
   href: string;
@@ -594,6 +595,178 @@ describe("executeSiteAdapter", () => {
     }
   });
 });
+
+  it("validates arguments against @meta pattern before calling CDP", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"instagram/follow","domain":"www.instagram.com","args":{"user_id":{"required":true,"description":"pk","pattern":"^\\\\d+$"},"count":{"required":false,"pattern":"^\\\\d+$"}}}\n*/\nasync function(args) { return { followed: args.user_id }; }`,
+    );
+    try {
+      const parsed = await parseSiteMeta(filePath, "local");
+      assert.ok(parsed);
+      assert.equal(parsed.args.user_id?.pattern, "^\\d+$");
+      assert.equal(parsed.args.count?.pattern, "^\\d+$");
+
+      const fake = new FakeSiteCdp();
+      fake.addPage("ig-tab", "https://www.instagram.com/", {
+        href: "https://www.instagram.com/",
+        ready: "complete",
+      });
+
+      // Path traversal payload must be rejected before any CDP interaction
+      await assert.rejects(
+        executeSiteAdapter(
+          fake as unknown as CdpConnection,
+          "instagram/follow",
+          { user_id: "../../../../test-marker#" },
+          undefined,
+          { sites: [parsed], readyTimeoutMs: 100, pollMs: 5 },
+        ),
+        /Invalid argument "user_id" for site adapter "instagram\/follow"/,
+      );
+      assert.equal(fake.evaluatedScripts.length, 0);
+      assert.equal(fake.browserCalls.length, 0);
+      assert.equal(fake.attached.length, 0);
+
+      // Invalid optional argument is also rejected before CDP
+      await assert.rejects(
+        executeSiteAdapter(
+          fake as unknown as CdpConnection,
+          "instagram/follow",
+          { user_id: "22326145", count: "20&extra=1" },
+          undefined,
+          { sites: [parsed], readyTimeoutMs: 100, pollMs: 5 },
+        ),
+        /Invalid argument "count" for site adapter "instagram\/follow"/,
+      );
+      assert.equal(fake.evaluatedScripts.length, 0);
+
+      // Invalid legacy alias for count is also rejected against count's pattern before CDP
+      await assert.rejects(
+        executeSiteAdapter(
+          fake as unknown as CdpConnection,
+          "instagram/follow",
+          { user_id: "22326145", limit: "20&extra=1" },
+          undefined,
+          { sites: [parsed], readyTimeoutMs: 100, pollMs: 5 },
+        ),
+        /Invalid argument "count" for site adapter "instagram\/follow"/,
+      );
+      assert.equal(fake.evaluatedScripts.length, 0);
+
+      // Valid required argument with omitted optional argument succeeds
+      const ok = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "instagram/follow",
+        { user_id: "22326145" },
+        undefined,
+        { sites: [parsed], readyTimeoutMs: 100, pollMs: 5 },
+      );
+      assert.deepEqual(ok.result, { followed: "22326145" });
+      assert.equal(fake.evaluatedScripts.length, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-string arguments and invalid regex patterns before CDP evaluation", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/bad-re","domain":"demo.example","args":{"id":{"required":true,"pattern":"[unterminated"}}}\n*/\nasync function(args) { return args; }`,
+    );
+    try {
+      const parsed = await parseSiteMeta(filePath, "local");
+      assert.ok(parsed);
+
+      const fake = new FakeSiteCdp();
+      await assert.rejects(
+        executeSiteAdapter(
+          fake as unknown as CdpConnection,
+          "demo/bad-re",
+          { id: "123" },
+          undefined,
+          { sites: [parsed], readyTimeoutMs: 100, pollMs: 5 },
+        ),
+        /Invalid pattern "\[unterminated" for argument "id"/,
+      );
+      assert.equal(fake.evaluatedScripts.length, 0);
+
+      const numericMeta = demoMeta(filePath, {
+        name: "demo/num",
+        args: { id: { required: true, pattern: "^\\d+$" } },
+      });
+      await assert.rejects(
+        executeSiteAdapter(
+          fake as unknown as CdpConnection,
+          "demo/num",
+          { id: 123 as unknown as string },
+          undefined,
+          { sites: [numericMeta], readyTimeoutMs: 100, pollMs: 5 },
+        ),
+        /Invalid argument "id" for site adapter "demo\/num"/,
+      );
+      assert.equal(fake.evaluatedScripts.length, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("unwraps __pinix_site_result carrier by default and preserves it when rawEnvelope is true", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/pinix","domain":"demo.example","args":{}}\n*/\nasync function() { return { __pinix_site_result: { version: "pinix.site-adapter-result.v1", metadata: { completeness: "complete" } }, data: { count: 1, posts: [{ title: "Hello HN" }] } }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("t1", "https://demo.example/", { href: "https://demo.example/", ready: "complete" });
+      const meta = demoMeta(filePath, { name: "demo/pinix" });
+
+      const unwrapped = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/pinix",
+        {},
+        undefined,
+        { sites: [meta], readyTimeoutMs: 500, pollMs: 5 },
+      );
+      assert.deepEqual(unwrapped.result, { count: 1, posts: [{ title: "Hello HN" }] });
+
+      const raw = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/pinix",
+        {},
+        undefined,
+        { sites: [meta], readyTimeoutMs: 500, pollMs: 5, rawEnvelope: true },
+      );
+      assert.deepEqual(raw.result, {
+        __pinix_site_result: { version: "pinix.site-adapter-result.v1", metadata: { completeness: "complete" } },
+        data: { count: 1, posts: [{ title: "Hello HN" }] },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts legacy keyword/q aliases for required query argument", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/search","domain":"demo.example","args":{"query":{"required":true}}}\n*/\nasync function(args) { return { received: args.query || args.keyword || args.q }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("t1", "https://demo.example/", { href: "https://demo.example/", ready: "complete" });
+      const meta = demoMeta(filePath, {
+        name: "demo/search",
+        args: { query: { required: true } },
+      });
+
+      const res = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/search",
+        { keyword: "legacy-search" },
+        undefined,
+        { sites: [meta], readyTimeoutMs: 500, pollMs: 5 },
+      );
+      assert.deepEqual(res.result, { received: "legacy-search" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
 describe("waitForSiteReady", () => {
   it("reports the last observed document on timeout", async () => {

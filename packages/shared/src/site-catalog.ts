@@ -13,6 +13,8 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 export interface SiteArgDef {
   required?: boolean;
   description?: string;
+  /** Optional regular expression pattern that non-empty string arguments must match. */
+  pattern?: string;
 }
 
 export interface SiteMeta {
@@ -106,17 +108,29 @@ export function parseSiteMetaContent(
         description?: string;
         domain?: string;
         startPath?: unknown;
-        args?: Record<string, SiteArgDef>;
+        args?: unknown;
         capabilities?: string[];
         readOnly?: boolean;
         example?: string;
       };
+      const parsedArgs: Record<string, SiteArgDef> = {};
+      if (metaJson.args && typeof metaJson.args === "object" && !Array.isArray(metaJson.args)) {
+        for (const [argName, rawDef] of Object.entries(metaJson.args as Record<string, unknown>)) {
+          if (!rawDef || typeof rawDef !== "object" || Array.isArray(rawDef)) continue;
+          const def = rawDef as Record<string, unknown>;
+          const argDef: SiteArgDef = {};
+          if (typeof def.required === "boolean") argDef.required = def.required;
+          if (typeof def.description === "string") argDef.description = def.description;
+          if (typeof def.pattern === "string") argDef.pattern = def.pattern;
+          parsedArgs[argName] = argDef;
+        }
+      }
       return {
         name: metaJson.name || defaultName,
         description: metaJson.description || "",
         domain: metaJson.domain || "",
         startPath: typeof metaJson.startPath === "string" ? metaJson.startPath : undefined,
-        args: metaJson.args || {},
+        args: parsedArgs,
         capabilities: metaJson.capabilities,
         readOnly: metaJson.readOnly,
         example: metaJson.example,
