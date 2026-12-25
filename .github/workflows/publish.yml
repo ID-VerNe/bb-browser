@@ -41,7 +41,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 # Serialised, never cancelled: two near-simultaneous runs would otherwise both
 # stamp a version from the wall clock and race on the same dist-tag. Queued runs
@@ -51,10 +51,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  prepare-and-build:
     runs-on: ubuntu-latest
     # `workflow_run` fires for failures too; only a green CI may ship.
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    outputs:
+      mode: ${{ steps.prepare.outputs.mode }}
+      skip: ${{ steps.decide.outputs.skip }}
+      version: ${{ steps.prepare.outputs.version || steps.version.outputs.value }}
+      tag: ${{ steps.prepare.outputs.tag || steps.version.outputs.tag }}
+      commit: ${{ steps.pack.outputs.commit }}
+      tarball_name: ${{ steps.pack.outputs.tarball_name }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -110,19 +117,6 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Repairing release for $TAG (commit $(git rev-parse --short HEAD)); no npm publish, no new tag."
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
 
       - name: Decide whether to publish
         id: decide
@@ -196,23 +190,32 @@ jobs:
             exit 1
           fi
           echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           echo "Publishing $VERSION"
+
+      - name: Set up pnpm
+        if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
+        run: pnpm install --frozen-lockfile
 
       - name: Set version
         # Only the root package is published; this rewrites package.json in the
         # runner and is not committed back, so the repo keeps the last released
         # version as its placeholder.
-        if: ${{ steps.prepare.outputs.mode != 'repair' && steps.decide.outputs.skip != 'true' }}
-        run: npm pkg set version="${{ steps.version.outputs.value }}"
-
-      - name: Set version from repaired tag
-        # Repair mode: the version comes from the existing tag. Like the normal
-        # step, this rewrites package.json in the runner only and is not
-        # committed back, so the repo's placeholder version stays untouched.
-        if: steps.prepare.outputs.mode == 'repair'
+        if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
         env:
-          REPAIR_VERSION: ${{ steps.prepare.outputs.version }}
-        run: npm pkg set version="${REPAIR_VERSION}"
+          TARGET_VERSION: ${{ steps.prepare.outputs.version || steps.version.outputs.value }}
+        run: npm pkg set version="${TARGET_VERSION}"
 
       - name: Build
         if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
@@ -222,16 +225,127 @@ jobs:
         if: ${{ steps.prepare.outputs.mode != 'repair' && steps.decide.outputs.skip != 'true' }}
         run: npm pack --dry-run
 
-      - name: Publish to npm
-        if: ${{ steps.prepare.outputs.mode != 'repair' && !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
-        run: pnpm publish --no-git-checks --access public --tag latest
+      - name: Package tarball
+        id: pack
+        if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARGET_VERSION: ${{ steps.prepare.outputs.version || steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          TARBALL="id-verne-bb-browser-${TARGET_VERSION}.tgz"
+          # Pack into the runner temp dir so the working tree stays clean.
+          npm pack --pack-destination "$RUNNER_TEMP"
+          ASSET="$RUNNER_TEMP/$TARBALL"
+          if [ ! -f "$ASSET" ]; then
+            echo "::error::expected tarball $TARBALL not found after npm pack"
+            ls -la "$RUNNER_TEMP"
+            exit 1
+          fi
+          COMMIT="$(git rev-parse HEAD)"
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+          echo "tarball_name=$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "Packed $TARBALL for commit $COMMIT"
+
+      - name: Print repair dry-run plan
+        if: ${{ steps.prepare.outputs.mode == 'repair' && inputs.dry_run == true }}
+        env:
+          TAG: ${{ steps.prepare.outputs.tag }}
+          ASSET: ${{ steps.pack.outputs.asset }}
+          COMMIT: ${{ steps.pack.outputs.commit }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$RUNNER_TEMP/release-notes-$TAG.md"
+          # Dry run: do not call GitHub at all. Print the plan for both cases
+          # (missing release vs. release missing the asset); a live run decides
+          # which one applies.
+          echo "::group::dry run: planned GitHub release commands (not executed)"
+          echo "If the release does not exist:"
+          echo "  gh release create \"$TAG\" \"$ASSET\" --target \"$COMMIT\" --title \"$TAG\" --notes-file \"$NOTES_FILE\""
+          echo "If the release exists but the asset is missing:"
+          echo "  gh release upload \"$TAG\" \"$ASSET\" --clobber"
+          echo "::endgroup::"
+
+      - name: Upload tarball artifact
+        if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tarball
+          path: ${{ steps.pack.outputs.asset }}
+          if-no-files-found: error
+
+  publish-npm:
+    needs: prepare-and-build
+    runs-on: ubuntu-latest
+    if: ${{ needs.prepare-and-build.outputs.mode == 'normal' && needs.prepare-and-build.outputs.skip != 'true' && inputs.dry_run != true }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Set up Node.js
+        # Node 24 ships npm >= 11.5.1 required for OIDC trusted publishing.
+        # Omit registry-url so setup-node does not write an empty _authToken
+        # into .npmrc; package.json publishConfig supplies the registry URL.
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download release tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: release-tarball
+          path: ${{ runner.temp }}/release
+
+      - name: Publish to npm
+        env:
+          TARBALL_NAME: ${{ needs.prepare-and-build.outputs.tarball_name }}
+        run: |
+          set -euo pipefail
+          npm --version
+          TARBALL="${RUNNER_TEMP}/release/${TARBALL_NAME}"
+          if [ ! -f "$TARBALL" ]; then
+            echo "::error::expected tarball $TARBALL not found"
+            ls -la "${RUNNER_TEMP}/release"
+            exit 1
+          fi
+          npm publish "$TARBALL" --provenance --access public --tag latest
+
+  github-release:
+    needs: [prepare-and-build, publish-npm]
+    runs-on: ubuntu-latest
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        needs.prepare-and-build.result == 'success' &&
+        inputs.dry_run != true &&
+        (
+          (needs.prepare-and-build.outputs.mode == 'normal' && needs.prepare-and-build.outputs.skip != 'true' && needs.publish-npm.result == 'success') ||
+          needs.prepare-and-build.outputs.mode == 'repair'
+        )
+      }}
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        if: needs.prepare-and-build.outputs.mode == 'normal'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-and-build.outputs.commit }}
+          fetch-depth: 1
+
+      - name: Download release tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: release-tarball
+          path: ${{ runner.temp }}/release
 
       - name: Tag the commit
-        if: ${{ steps.prepare.outputs.mode != 'repair' && !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
+        if: needs.prepare-and-build.outputs.mode == 'normal'
+        env:
+          TAG: ${{ needs.prepare-and-build.outputs.tag }}
         run: |
-          TAG="v${{ steps.version.outputs.value }}"
+          set -euo pipefail
           # Check the remote, not just the local repo: a fresh checkout has no
           # tags copied locally unless they were fetched, so `git rev-parse
           # --verify` would happily let us re-tag something origin already has —
@@ -268,96 +382,21 @@ jobs:
           echo "::error::could not push tag $TAG after 3 attempts"
           exit 1
 
-      - name: Package tarball for release
-        id: pack
-        if: ${{ steps.prepare.outputs.mode != 'repair' && !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
-        run: |
-          VERSION="${{ steps.version.outputs.value }}"
-          TARBALL="id-verne-bb-browser-$VERSION.tgz"
-          # Pack into the runner temp dir so the working tree stays clean.
-          npm pack --pack-destination "$RUNNER_TEMP"
-          ASSET="$RUNNER_TEMP/$TARBALL"
-          if [ ! -f "$ASSET" ]; then
-            echo "::error::expected tarball $TARBALL not found after npm pack"
-            ls -la "$RUNNER_TEMP"
-            exit 1
-          fi
-          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
-          echo "Packed $(basename "$ASSET")"
-
-      - name: Package tarball for repair
-        id: pack-repair
-        # Repair packs even in dry_run: the tarball name is part of the plan we
-        # print; only the GitHub calls are withheld in dry_run.
-        if: steps.prepare.outputs.mode == 'repair'
-        env:
-          REPAIR_VERSION: ${{ steps.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          VERSION="$REPAIR_VERSION"
-          TARBALL="id-verne-bb-browser-$VERSION.tgz"
-          npm pack --pack-destination "$RUNNER_TEMP"
-          ASSET="$RUNNER_TEMP/$TARBALL"
-          if [ ! -f "$ASSET" ]; then
-            echo "::error::expected tarball $TARBALL not found after npm pack"
-            ls -la "$RUNNER_TEMP"
-            exit 1
-          fi
-          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
-          echo "Packed $(basename "$ASSET")"
-
-      - name: Create GitHub Release with tarball
-        if: ${{ steps.prepare.outputs.mode != 'repair' && !inputs.dry_run && steps.decide.outputs.skip != 'true' }}
+      - name: Create or repair GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          VERSION="${{ steps.version.outputs.value }}"
-          TAG="v$VERSION"
-          ASSET="${{ steps.pack.outputs.asset }}"
-          COMMIT="$(git rev-parse HEAD)"
-          TARBALL="$(basename "$ASSET")"
-
-          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
-          {
-            echo "## bb-browser $VERSION"
-            echo
-            echo "- Install: \`npm install -g @id-verne/bb-browser@$VERSION\`"
-            echo "- Commit: $COMMIT"
-          } > "$NOTES_FILE"
-
-          # Idempotent: an existing release with the asset attached is a green
-          # no-op; a release missing the asset gets it uploaded with --clobber.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists"
-            if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$TARBALL"; then
-              echo "Asset $TARBALL already attached; nothing to do"
-              exit 0
-            fi
-            echo "Release exists but asset missing; uploading with --clobber"
-            gh release upload "$TAG" "$ASSET" --clobber
-            exit 0
-          fi
-
-          echo "Creating release $TAG for $COMMIT"
-          gh release create "$TAG" "$ASSET" \
-            --target "$COMMIT" \
-            --title "$TAG" \
-            --notes-file "$NOTES_FILE"
-
-      - name: Repair GitHub Release
-        if: steps.prepare.outputs.mode == 'repair'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPAIR_TAG: ${{ steps.prepare.outputs.tag }}
-          REPAIR_VERSION: ${{ steps.prepare.outputs.version }}
-          ASSET: ${{ steps.pack-repair.outputs.asset }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          TAG: ${{ needs.prepare-and-build.outputs.tag }}
+          COMMIT: ${{ needs.prepare-and-build.outputs.commit }}
+          TARBALL_NAME: ${{ needs.prepare-and-build.outputs.tarball_name }}
         run: |
           set -euo pipefail
-          TAG="$REPAIR_TAG"
-          VERSION="$REPAIR_VERSION"
-          TARBALL="$(basename "$ASSET")"
-          COMMIT="$(git rev-parse HEAD)"
+          ASSET="${RUNNER_TEMP}/release/${TARBALL_NAME}"
+          if [ ! -f "$ASSET" ]; then
+            echo "::error::expected tarball $ASSET not found"
+            ls -la "${RUNNER_TEMP}/release"
+            exit 1
+          fi
 
           NOTES_FILE="$RUNNER_TEMP/release-notes-$TAG.md"
           {
@@ -367,34 +406,22 @@ jobs:
             echo "- Commit: $COMMIT"
           } > "$NOTES_FILE"
 
-          if [ "$DRY_RUN" = "true" ]; then
-            # Dry run: do not call GitHub at all. Print the plan for both cases
-            # (missing release vs. release missing the asset); the real run below
-            # decides which one applies.
-            echo "::group::dry run: planned GitHub release commands (not executed)"
-            echo "If the release does not exist:"
-            echo "  gh release create \"$TAG\" \"$ASSET\" --target \"$COMMIT\" --title \"$TAG\" --notes-file \"$NOTES_FILE\""
-            echo "If the release exists but the asset is missing:"
-            echo "  gh release upload \"$TAG\" \"$ASSET\" --clobber"
-            echo "::endgroup::"
-            exit 0
-          fi
-
           # Idempotent: an existing release with the asset attached is a green
           # no-op; a release missing the asset gets it uploaded with --clobber.
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $TAG already exists"
-            if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$TARBALL"; then
-              echo "Asset $TARBALL already attached; nothing to do"
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx "$TARBALL_NAME"; then
+              echo "Asset $TARBALL_NAME already attached; nothing to do"
               exit 0
             fi
             echo "Release exists but asset missing; uploading with --clobber"
-            gh release upload "$TAG" "$ASSET" --clobber
+            gh release upload "$TAG" "$ASSET" --clobber --repo "$GITHUB_REPOSITORY"
             exit 0
           fi
 
           echo "Creating release $TAG for $COMMIT"
           gh release create "$TAG" "$ASSET" \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$COMMIT" \
             --title "$TAG" \
             --notes-file "$NOTES_FILE"
