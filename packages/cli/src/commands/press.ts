@@ -11,7 +11,9 @@ import {
   type Response,
 } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate } from "../wait-for.js";
 import { printResultWarning } from "../result-warning.js";
@@ -105,23 +107,19 @@ export async function pressCommand(
   };
 
   const response: Response = await send(request);
+  unwrapCommandResponse(response, "press failed");
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      const displayKey = key
-        ? modifiers.length > 0
-          ? `${modifiers.join("+")}+${key}`
-          : key
-        : modifiers.join("+");
-      console.log(`已按下: ${displayKey}`);
-      // Paste-limit / other non-fatal daemon notes go to stderr so stdout
-      // stays parseable; --json already includes `result.warning`.
-      printResultWarning(response, { json: options.json });
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
-    }
+    const displayKey = key
+      ? modifiers.length > 0
+        ? `${modifiers.join("+")}+${key}`
+        : key
+      : modifiers.join("+");
+    console.log(`已按下: ${displayKey}`);
+    // Paste-limit / other non-fatal daemon notes go to stderr so stdout
+    // stays parseable; --json already includes `result.warning`.
+    printResultWarning(response, { json: options.json });
   }
 }

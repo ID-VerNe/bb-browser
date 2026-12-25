@@ -12,6 +12,8 @@
     "build": "tsup",
     "dev": "tsup --watch",
     "test": "tsx --test src/__tests__/*.test.ts",
+    "test:unit": "tsx --test $(find src/__tests__ -maxdepth 1 -name '*.test.ts' ! -name '*.browser.test.ts' | sort)",
+    "test:browser": "tsx --test src/__tests__/*.browser.test.ts",
     "test:drift": "tsx --test src/__tests__/protocol-drift.test.ts",
     "lint": "eslint src tsup.config.ts --ignore-pattern 'src/**/*.d.ts'",
     "typecheck": "tsc --noEmit"

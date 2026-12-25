@@ -130,3 +130,24 @@ test("--cdp-host 是 CLI 全局 flag，它的值不能被当成位置参数（#8
     status: "FAIL",
   });
 });
+
+test("legacy search/limit flags map to canonical query/count when declared in argDefs", () => {
+  const searchArgs = { query: { required: true }, count: { required: false } };
+  assert.deepEqual(parseSiteArgs(["--keyword", "AI", "--max", "5"], searchArgs), {
+    query: "AI",
+    count: "5",
+  });
+  assert.deepEqual(parseSiteArgs(["--q=agents", "--limit=10"], searchArgs), {
+    query: "agents",
+    count: "10",
+  });
+  // Canonical flag wins if both canonical and legacy are supplied
+  assert.deepEqual(parseSiteArgs(["--query", "new", "--keyword", "old"], searchArgs), {
+    query: "new",
+  });
+  // --raw-envelope is ignored without consuming positional args
+  assert.deepEqual(parseSiteArgs(["--raw-envelope", "hello", "10"], searchArgs), {
+    query: "hello",
+    count: "10",
+  });
+});

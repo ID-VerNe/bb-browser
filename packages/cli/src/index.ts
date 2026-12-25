@@ -717,6 +717,7 @@ async function main(): Promise<void> {
         await siteCommand(parsed.args, {
           json: parsed.flags.json,
           jq: parsed.flags.jq,
+          rawEnvelope: parsed.flags.rawEnvelope,
           days: parsed.flags.days,
           tabId: globalTabId,
           openclaw: parsed.flags.openclaw,

@@ -11,7 +11,23 @@
     },
     "test": {
       "dependsOn": ["build"],
+      "outputs": [],
+      "passThroughEnv": [
+        "BB_FIXTURE_READY_TIMEOUT_MS",
+        "BB_PAGE_READY_TIMEOUT_MS"
+      ]
+    },
+    "test:unit": {
+      "dependsOn": ["build"],
       "outputs": []
+    },
+    "test:browser": {
+      "dependsOn": ["build"],
+      "outputs": [],
+      "passThroughEnv": [
+        "BB_FIXTURE_READY_TIMEOUT_MS",
+        "BB_PAGE_READY_TIMEOUT_MS"
+      ]
     },
     "typecheck": {
       "dependsOn": ["^build"],

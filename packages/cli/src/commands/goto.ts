@@ -7,12 +7,17 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 
 export interface GotoOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
 }
 
 export async function gotoCommand(
@@ -23,7 +28,8 @@ export async function gotoCommand(
     throw new Error("Missing URL parameter");
   }
 
-  await ensureDaemonRunning();
+  const ensure = options.ensure ?? ensureDaemonRunning;
+  await ensure();
 
   const request: Request = {
     method: "goto",
@@ -31,18 +37,15 @@ export async function gotoCommand(
     tabId: options.tabId,
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
+  const result = unwrapCommandResponse(response, "goto failed");
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      console.log(`tab: ${response.result.tab}`);
-      console.log(`url: ${response.result.url}`);
-      printResultWarning(response);
-    } else {
-      console.error(`Error: ${response.error?.message}`);
-      process.exit(1);
-    }
+    console.log(`tab: ${result.tab}`);
+    console.log(`url: ${result.url}`);
+    printResultWarning(response);
   }
 }

@@ -37,6 +37,7 @@ export interface ParsedArgs {
     tab?: string;
     days?: number;
     jq?: string;
+    rawEnvelope?: boolean;
     openclaw?: boolean;
     port?: number;
     cdpHost?: string;
@@ -125,6 +126,7 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
 /** 布尔 flag 表：token → 字段映射。 */
 const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--json": { field: "json" },
+  "--raw-envelope": { field: "rawEnvelope" },
   "--openclaw": { field: "openclaw" },
   "--help": { field: "help" },
   "-h": { field: "help" },

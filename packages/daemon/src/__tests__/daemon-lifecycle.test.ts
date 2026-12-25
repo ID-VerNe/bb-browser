@@ -14,13 +14,19 @@ import {
   spawn,
   type ChildProcess,
 } from "node:child_process";
-import { readFile, unlink } from "node:fs/promises";
-import { existsSync, mkdirSync } from "node:fs";
+import { readFile, stat, unlink } from "node:fs/promises";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { BUILD_VERSION, PROTOCOL_VERSION } from "@bb-browser/shared";
+import { parseOptions } from "../index.js";
+import {
+  buildStreamerSpawnConfig,
+  parseStreamerHelpForTurnCredMode,
+  redactStreamerArgs,
+} from "../hub-bridge.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -290,5 +296,184 @@ describe("daemon lifecycle (no Chrome needed)", () => {
     assert.notEqual(info2.pid, pid1, "new daemon should have different PID");
     assert.notEqual(info2.token, token1, "new daemon should have different token");
     assert.equal(info2.port, ports2.daemonPort);
+  });
+
+  it("does not log plaintext Bearer token to stderr and keeps daemon.json 0o600", async () => {
+    const { daemonPort, cdpPort } = nextPorts();
+    await cleanupDaemonJson();
+    fakeCdp = await startFakeCdp(cdpPort);
+    daemon = spawnDaemon(daemonPort, cdpPort);
+
+    let stderr = "";
+    daemon.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    const info = await waitForDaemonJson();
+    const token = info.token as string;
+    assert.ok(token.length > 0);
+
+    // Wait briefly for the startup log lines right after writeDaemonJson to flush
+    const deadline = Date.now() + 5000;
+    while (!stderr.includes("HTTP server listening") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    assert.ok(stderr.includes("HTTP server listening"), `expected startup log in stderr, got:\n${stderr}`);
+    assert.ok(!stderr.includes(token), "startup stderr must not leak plaintext Bearer token");
+    assert.match(stderr, /\[Daemon\] Auth token: <redacted>.*daemon\.json/);
+
+    if (process.platform !== "win32") {
+      const mode = (await stat(DAEMON_JSON)).mode & 0o777;
+      assert.equal(mode, 0o600, "daemon.json should be written with 0o600 permissions");
+    }
+  });
+});
+
+describe("parseOptions Hub token environment fallback", () => {
+  it("reads BB_BROWSER_HUB_TOKEN when --hub-token is omitted", () => {
+    const opts = parseOptions(
+      ["--hub", "https://hub.example.com"],
+      { BB_BROWSER_HUB_TOKEN: "bb-secret-token" },
+    );
+    assert.equal(opts.hubUrl, "https://hub.example.com");
+    assert.equal(opts.hubToken, "bb-secret-token");
+  });
+
+  it("falls back to PINIX_HUB_TOKEN and PINIX_TOKEN in priority order", () => {
+    const fromPinixHub = parseOptions(
+      ["--hub", "https://hub.example.com"],
+      { PINIX_HUB_TOKEN: "pinix-hub-secret", PINIX_TOKEN: "pinix-secret" },
+    );
+    assert.equal(fromPinixHub.hubToken, "pinix-hub-secret");
+
+    const fromPinix = parseOptions(
+      ["--hub", "https://hub.example.com"],
+      { PINIX_TOKEN: "pinix-secret" },
+    );
+    assert.equal(fromPinix.hubToken, "pinix-secret");
+
+    const bbWins = parseOptions(
+      ["--hub", "https://hub.example.com"],
+      {
+        BB_BROWSER_HUB_TOKEN: "bb-secret",
+        PINIX_HUB_TOKEN: "pinix-hub-secret",
+        PINIX_TOKEN: "pinix-secret",
+      },
+    );
+    assert.equal(bbWins.hubToken, "bb-secret");
+  });
+
+  it("prefers explicit --hub-token flag over environment variables", () => {
+    const opts = parseOptions(
+      ["--hub", "https://hub.example.com", "--hub-token", "flag-secret"],
+      { BB_BROWSER_HUB_TOKEN: "env-secret" },
+    );
+    assert.equal(opts.hubToken, "flag-secret");
+  });
+});
+
+describe("hub-bridge TURN credential handling", () => {
+  const turnCreds = {
+    url: "turn:relay.example.com:3478",
+    username: "1700000000:bbviewer",
+    password: "super-secret-turn-password",
+  };
+
+  it("redacts --turn-cred values in all flag forms before logging", () => {
+    const separated = redactStreamerArgs([
+      "--api-only",
+      "--turn-url",
+      turnCreds.url,
+      "--turn-user",
+      turnCreds.username,
+      "--turn-cred",
+      turnCreds.password,
+    ]);
+    assert.ok(!separated.join(" ").includes(turnCreds.password));
+    assert.deepEqual(separated.slice(-2), ["--turn-cred", "<redacted>"]);
+
+    const inline = redactStreamerArgs([
+      "--api-only",
+      `--turn-cred=${turnCreds.password}`,
+      `-turn-cred=${turnCreds.password}`,
+      "-turn-cred",
+      turnCreds.password,
+    ]);
+    assert.ok(!inline.join(" ").includes(turnCreds.password));
+    assert.deepEqual(inline, [
+      "--api-only",
+      "--turn-cred=<redacted>",
+      "-turn-cred=<redacted>",
+      "-turn-cred",
+      "<redacted>",
+    ]);
+  });
+
+  it("detects streamer TURN credential mode from --help output", () => {
+    assert.equal(
+      parseStreamerHelpForTurnCredMode("  --turn-cred-file string\n    Path to TURN cred file"),
+      "file",
+    );
+    assert.equal(
+      parseStreamerHelpForTurnCredMode("Environment: BB_VIEWER_TURN_CRED"),
+      "env:BB_VIEWER_TURN_CRED",
+    );
+    assert.equal(
+      parseStreamerHelpForTurnCredMode("Environment: TURN_CRED"),
+      "env:TURN_CRED",
+    );
+    assert.equal(
+      parseStreamerHelpForTurnCredMode("  --turn-cred string\n    TURN password"),
+      "argv",
+    );
+  });
+
+  it("passes TURN password via a 0o600 temp file and removes it on cleanup", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bb-turn-cred-test-"));
+    try {
+      const cfg = buildStreamerSpawnConfig("/fake/bb-viewer", turnCreds, {
+        turnCredMode: "file",
+        credDir: tmpDir,
+        baseEnv: {},
+      });
+
+      assert.ok(cfg.credFilePath, "expected temp credential file path");
+      assert.ok(!cfg.args.includes("--turn-cred"), "must not pass --turn-cred in argv");
+      assert.ok(!cfg.args.join(" ").includes(turnCreds.password), "must not leak password in argv");
+      assert.ok(cfg.args.includes("--turn-cred-file"));
+      assert.equal(readFileSync(cfg.credFilePath, "utf8"), turnCreds.password);
+
+      if (process.platform !== "win32") {
+        const mode = statSync(cfg.credFilePath).mode & 0o777;
+        assert.equal(mode, 0o600, "temp TURN credential file must have mode 0o600");
+      }
+
+      cfg.cleanup();
+      assert.equal(existsSync(cfg.credFilePath), false, "temp TURN credential file must be removed on cleanup");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("passes TURN password via environment variable when streamer supports it", () => {
+    const cfg = buildStreamerSpawnConfig("/fake/bb-viewer", turnCreds, {
+      turnCredMode: "env:BB_VIEWER_TURN_CRED",
+      baseEnv: {},
+    });
+    assert.ok(!cfg.args.includes("--turn-cred"));
+    assert.ok(!cfg.args.join(" ").includes(turnCreds.password));
+    assert.equal(cfg.env.BB_VIEWER_TURN_CRED, turnCreds.password);
+  });
+
+  it("falls back to --turn-cred for older streamer binaries while keeping logs redacted", () => {
+    const cfg = buildStreamerSpawnConfig("/fake/bb-viewer", turnCreds, {
+      turnCredMode: "argv",
+      baseEnv: {},
+    });
+    assert.ok(cfg.args.includes("--turn-cred"));
+    const logged = redactStreamerArgs(cfg.args).join(" ");
+    assert.ok(!logged.includes(turnCreds.password), "redacted log must never contain TURN password");
+    assert.ok(logged.includes("--turn-cred <redacted>"));
   });
 });

@@ -7,10 +7,14 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { emitJsonResponse } from "../json-output.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 
 export interface SourceOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Test seam — production uses the real daemon client. */
+  send?: (request: Request) => Promise<Response>;
 }
 
 export async function sourceCommand(
@@ -25,18 +29,15 @@ export async function sourceCommand(
     tabId: options.tabId,
   };
 
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
+  const data = unwrapCommandResponse(response, "Source command failed");
 
   if (options.json) {
-    console.log(JSON.stringify(response));
+    emitJsonResponse(response);
     return;
   }
 
-  if (response.error) {
-    throw new Error(response.error.message || "Source command failed");
-  }
-
-  const data = response.result;
   const results = (data as any)?.sourceResults || [];
 
   if (results.length === 0) {

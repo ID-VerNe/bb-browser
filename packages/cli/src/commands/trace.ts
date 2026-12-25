@@ -2,10 +2,12 @@
  * trace 命令 - 录制操作 + 网络请求的统一时间线
  */
 
-import type { Request, TraceEntry } from "@bb-browser/shared";
+import type { Request, Response, TraceEntry } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { emitJsonResponse } from "../json-output.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 
-interface TraceOptions {
+export interface TraceOptions {
   json?: boolean;
   tabId?: string | number;
   since?: number | string;
@@ -14,6 +16,8 @@ interface TraceOptions {
   limit?: number;
   requestId?: string;
   excludeStatic?: boolean;
+  /** Test seam — production uses the real daemon client. */
+  send?: (request: Request) => Promise<Response>;
 }
 
 export async function traceCommand(
@@ -40,18 +44,14 @@ export async function traceCommand(
     request.requestId = options.requestId;
   }
 
-  const response = await sendCommand(request as unknown as Request);
+  const send = options.send ?? sendCommand;
+  const response = await send(request as unknown as Request);
+  const data = unwrapCommandResponse(response, "Trace command failed");
 
   if (options.json) {
-    console.log(JSON.stringify(response));
+    emitJsonResponse(response);
     return;
   }
-
-  if (response.error) {
-    throw new Error(response.error.message || "Trace command failed");
-  }
-
-  const data = response.result;
 
   switch (subCommand) {
     case "start": {

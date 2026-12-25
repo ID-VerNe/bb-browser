@@ -763,3 +763,74 @@ describe("hasCdpEndpointMoved (#83)", () => {
     assert.equal(manager.hasCdpEndpointMoved(null, { host: "127.0.0.1", port: 9222 }), false);
   });
 });
+
+describe("daemon Hub token environment passing", () => {
+  it("buildDaemonSpawnSpec omits --hub-token from argv and passes BB_BROWSER_HUB_TOKEN in env", () => {
+    const hubToken = "secret-hub-token-123";
+    const spec = manager.buildDaemonSpawnSpec(
+      "/fake/daemon.js",
+      { host: "127.0.0.1", port: 9222 },
+      {
+        BB_BROWSER_HUB_URL: "https://hub.example.com",
+        PINIX_HUB_TOKEN: hubToken,
+      },
+    );
+
+    assert.ok(spec.args.includes("--hub"));
+    assert.ok(spec.args.includes("https://hub.example.com"));
+    assert.ok(!spec.args.includes("--hub-token"), "must not pass --hub-token in argv");
+    assert.ok(!spec.args.join(" ").includes(hubToken), "must not leak Hub token in argv");
+    assert.equal(spec.env.BB_BROWSER_HUB_TOKEN, hubToken);
+  });
+
+  it("ensureDaemon spawns daemon without --hub-token in argv and sets BB_BROWSER_HUB_TOKEN in env", async () => {
+    const savedHubUrl = process.env.BB_BROWSER_HUB_URL;
+    const savedHubToken = process.env.BB_BROWSER_HUB_TOKEN;
+    const savedPinixHubToken = process.env.PINIX_HUB_TOKEN;
+    const savedPinixToken = process.env.PINIX_TOKEN;
+
+    const hubToken = "super-secret-hub-token";
+    process.env.BB_BROWSER_HUB_URL = "https://hub.example.com";
+    delete process.env.BB_BROWSER_HUB_TOKEN;
+    process.env.PINIX_HUB_TOKEN = hubToken;
+    delete process.env.PINIX_TOKEN;
+
+    // Force ensureDaemon to take the spawn path by removing daemon.json and resetting cache.
+    manager.resetDaemonCacheForTests();
+    rmSync(DAEMON_JSON, { force: true });
+    statusResponse = { running: true, protocolVersion, cdpConnected: true, version: buildVersion };
+
+    let spawnedArgs: readonly string[] = [];
+    let spawnedEnv: NodeJS.ProcessEnv | undefined;
+
+    const fakeSpawn = ((
+      _command: string,
+      args: readonly string[] = [],
+      opts: { env?: NodeJS.ProcessEnv } = {},
+    ) => {
+      spawnedArgs = args;
+      spawnedEnv = opts.env;
+      // Simulate the spawned daemon writing daemon.json pointing at our fakeDaemon.
+      writeFileSync(DAEMON_JSON, JSON.stringify(baseInfo));
+      return { unref() {} };
+    }) as unknown as typeof spawn;
+
+    try {
+      await manager.ensureDaemon({ spawnFn: fakeSpawn });
+    } finally {
+      if (savedHubUrl === undefined) delete process.env.BB_BROWSER_HUB_URL;
+      else process.env.BB_BROWSER_HUB_URL = savedHubUrl;
+      if (savedHubToken === undefined) delete process.env.BB_BROWSER_HUB_TOKEN;
+      else process.env.BB_BROWSER_HUB_TOKEN = savedHubToken;
+      if (savedPinixHubToken === undefined) delete process.env.PINIX_HUB_TOKEN;
+      else process.env.PINIX_HUB_TOKEN = savedPinixHubToken;
+      if (savedPinixToken === undefined) delete process.env.PINIX_TOKEN;
+      else process.env.PINIX_TOKEN = savedPinixToken;
+    }
+
+    assert.ok(spawnedArgs.includes("--hub"), "spawned daemon should receive --hub");
+    assert.ok(!spawnedArgs.includes("--hub-token"), "spawned daemon must not receive --hub-token in argv");
+    assert.ok(!spawnedArgs.join(" ").includes(hubToken), "spawned argv must not contain Hub token");
+    assert.equal(spawnedEnv?.BB_BROWSER_HUB_TOKEN, hubToken, "spawned child env must carry BB_BROWSER_HUB_TOKEN");
+  });
+});

@@ -7,6 +7,7 @@ import path from "path";
 import os from "os";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { CliCommandError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate, waitForNetworkIdle } from "../wait-for.js";
@@ -85,8 +86,9 @@ export async function screenshotCommand(
   };
 
   const response: Response = await send(request);
+  const result = unwrapCommandResponse(response, "screenshot failed");
 
-  if (options.full && response.result && response.result.fullPage !== true) {
+  if (options.full && result.fullPage !== true) {
     // Old daemons ignore unknown request fields and would silently return a
     // viewport-only capture for --full. Fail loudly and point at the restart.
     throw new Error(
@@ -95,27 +97,22 @@ export async function screenshotCommand(
     );
   }
 
-  if (response.result && (response.result?.dataUrl || response.result?.path)) {
-    const dataUrl = response.result.dataUrl as string | undefined;
+  if (!result.dataUrl && !result.path) {
+    throw new CliCommandError("Screenshot returned no image data");
+  }
 
-    if (dataUrl) {
-      saveBase64Image(dataUrl, filePath);
-    }
+  const dataUrl = result.dataUrl as string | undefined;
 
-    if (options.json) {
-      console.log(JSON.stringify({
-        path: filePath,
-        pinixPath: response.result.path,
-      }, null, 2));
-    } else {
-      console.log(`截图已保存: ${filePath}`);
-    }
+  if (dataUrl) {
+    saveBase64Image(dataUrl, filePath);
+  }
+
+  if (options.json) {
+    console.log(JSON.stringify({
+      path: filePath,
+      pinixPath: result.path,
+    }, null, 2));
   } else {
-    if (options.json) {
-      console.log(JSON.stringify(response, null, 2));
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-    }
-    process.exit(1);
+    console.log(`截图已保存: ${filePath}`);
   }
 }

@@ -10,9 +10,10 @@
  */
 
 import { parseArgs } from "node:util";
-import { writeFileSync, unlinkSync, existsSync, readFileSync } from "node:fs";
+import { writeFileSync, unlinkSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import { DAEMON_PORT, DAEMON_HOST } from "@bb-browser/shared";
@@ -49,7 +50,7 @@ interface CdpEndpoint {
 // CLI argument parsing
 // ---------------------------------------------------------------------------
 
-interface DaemonOptions {
+export interface DaemonOptions {
   host: string;
   port: number;
   /** True when `--port` was passed explicitly — then fallback is disabled. */
@@ -61,10 +62,15 @@ interface DaemonOptions {
   hubUrl?: string;
   hubToken?: string;
   noChrome: boolean;
+  noStreamerDownload: boolean;
 }
 
-function parseOptions(): DaemonOptions {
+export function parseOptions(
+  argv: string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonOptions {
   const { values } = parseArgs({
+    args: argv,
     allowPositionals: true,
     options: {
       host: {
@@ -106,6 +112,10 @@ function parseOptions(): DaemonOptions {
         type: "boolean",
         default: false,
       },
+      "no-streamer-download": {
+        type: "boolean",
+        default: false,
+      },
       help: {
         type: "boolean",
         short: "h",
@@ -130,10 +140,13 @@ Options:
       --cdp-ws-url <url>     Browser-level CDP WebSocket URL
       --token <token>        Bearer auth token (auto-generated if empty)
       --hub <url>            Pinix Hub gRPC URL (enables Hub mode)
-      --hub-token <token>    Pinix Hub auth token
+      --hub-token <token>    Pinix Hub auth token (or BB_BROWSER_HUB_TOKEN /
+                             PINIX_HUB_TOKEN / PINIX_TOKEN)
       --no-chrome            Skip auto Chrome management (use external Chrome)
                              (also honours BB_BROWSER_NO_CHROME=1, for spawns that
                              cannot pass flags — e.g. the CLI's ensureDaemon)
+      --no-streamer-download Disable automatic download of the bb-viewer binary
+                             (also honours BB_NO_STREAMER_DOWNLOAD=1)
   -h, --help                 Show this help message
 
 Endpoints:
@@ -176,14 +189,21 @@ Hub mode:
     cdpWsUrl: values["cdp-ws-url"]?.trim() || undefined,
     token,
     hubUrl,
-    hubToken: values["hub-token"]?.trim() || undefined,
+    hubToken:
+      values["hub-token"]?.trim() ||
+      env.BB_BROWSER_HUB_TOKEN?.trim() ||
+      env.PINIX_HUB_TOKEN?.trim() ||
+      env.PINIX_TOKEN?.trim() ||
+      undefined,
     // `--no-chrome` wins; the env fallback exists because `ensureDaemon()`
     // spawns this daemon itself and callers cannot add flags to that spawn
     // (tests, embedding hosts). Without it a spawn meant to run browserless
     // starts a real browser now that discovery works on win32 (#81).
     // The flag has `default: false`, so `??` would never reach the env: it has
     // to be an explicit OR.
-    noChrome: values["no-chrome"] === true || process.env.BB_BROWSER_NO_CHROME === "1",
+noChrome: values["no-chrome"] === true || env.BB_BROWSER_NO_CHROME === "1",
+    noStreamerDownload:
+      values["no-streamer-download"] === true || env.BB_NO_STREAMER_DOWNLOAD === "1",
   };
 }
 
@@ -356,6 +376,11 @@ async function main(): Promise<void> {
     // flag, and a browserless daemon is otherwise indistinguishable in the log.
     console.error("[Daemon] Chrome management disabled (--no-chrome or BB_BROWSER_NO_CHROME=1)");
   }
+  if (options.noStreamerDownload) {
+    console.error(
+      "[Daemon] Automatic bb-viewer download disabled (--no-streamer-download or BB_NO_STREAMER_DOWNLOAD=1)",
+    );
+  }
 
   // A remote --cdp-host can never be served by a locally launched Chrome, so
   // the ownership decision comes before `ensureBinary()` — otherwise a WSL2
@@ -517,7 +542,7 @@ async function main(): Promise<void> {
   console.error(
     `[Daemon] HTTP server listening on http://${options.host}:${boundPort}`,
   );
-  console.error(`[Daemon] Auth token: ${options.token}`);
+  console.error(`[Daemon] Auth token: <redacted> (written to ${DAEMON_JSON})`);
 
   // Phase 2: Connect to CDP asynchronously
   console.error(
@@ -544,6 +569,7 @@ async function main(): Promise<void> {
       hubToken: options.hubToken,
       cdp,
       cdpPort: cdpEndpoint.port,
+      noStreamerDownload: options.noStreamerDownload,
     });
     console.error(`[Daemon] Starting Hub bridge to ${options.hubUrl}`);
     // The Hub does not authenticate callers (Pinix protocol §3.2), so without a
@@ -561,8 +587,20 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
-  console.error("[Daemon] Fatal error:", error);
-  cleanupDaemonJson();
-  process.exit(1);
-});
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectExecution()) {
+  main().catch((error) => {
+    console.error("[Daemon] Fatal error:", error);
+    cleanupDaemonJson();
+    process.exit(1);
+  });
+}

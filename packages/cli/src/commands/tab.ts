@@ -9,7 +9,9 @@
 
 import type { Request, Response, TabInfo } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 
 export interface TabOptions {
   json?: boolean;
@@ -83,44 +85,40 @@ export async function tabCommand(
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  const result = unwrapCommandResponse(response, "tab failed");
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      switch (parsed.action) {
-        case "tab_list": {
-          const tabs = response.result?.tabs ?? [];
-          const activeIndex = response.result?.activeIndex ?? 0;
-          console.log(formatTabList(tabs, activeIndex));
-          break;
-        }
-        case "tab_new": {
-          const url = response.result?.url ?? "about:blank";
-          console.log(`已创建新标签页: ${url}`);
-          break;
-        }
-        case "tab_select": {
-          const shortId = response.result?.tab ?? "";
-          const url = response.result?.url ?? "";
-          const title = response.result?.title || "(无标题)";
-          console.log(`已切换到 [${shortId}] ${url} - ${title}`);
-          // The daemon logs this, but it runs with stdio "ignore" — the text
-          // path is where a human actually sees the caveat (#45 review).
-          if (response.result?.warning) {
-            console.error(`提示：${response.result.warning}`);
-          }
-          if (response.result?.windowRestored === false) {
-            console.error(
-              "提示：窗口位置未能还原（读不到窗口信息或 Browser.setWindowBounds 被拒），窗口可能停在主屏。"
-            );
-          }
-          break;
-        }
+    switch (parsed.action) {
+      case "tab_list": {
+        const tabs = result.tabs ?? [];
+        const activeIndex = result.activeIndex ?? 0;
+        console.log(formatTabList(tabs, activeIndex));
+        break;
       }
-    } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
+      case "tab_new": {
+        const url = result.url ?? "about:blank";
+        console.log(`已创建新标签页: ${url}`);
+        break;
+      }
+      case "tab_select": {
+        const shortId = result.tab ?? "";
+        const url = result.url ?? "";
+        const title = result.title || "(无标题)";
+        console.log(`已切换到 [${shortId}] ${url} - ${title}`);
+        // The daemon logs this, but it runs with stdio "ignore" — the text
+        // path is where a human actually sees the caveat (#45 review).
+        if (result.warning) {
+          console.error(`提示：${result.warning}`);
+        }
+        if (result.windowRestored === false) {
+          console.error(
+            "提示：窗口位置未能还原（读不到窗口信息或 Browser.setWindowBounds 被拒），窗口可能停在主屏。"
+          );
+        }
+        break;
+      }
     }
   }
 }
