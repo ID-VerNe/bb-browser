@@ -49,190 +49,6 @@ export interface CdpTargetInfo {
 }
 
 // ---------------------------------------------------------------------------
-// Stealth — hide headless/automation fingerprints
-// ---------------------------------------------------------------------------
-
-const STEALTH_SCRIPT = `
-(() => {
-  if (window.__bbStealthApplied) return;
-  try { Object.defineProperty(window, '__bbStealthApplied', { value: true, configurable: false }); }
-  catch (e) { window.__bbStealthApplied = true; }
-
-  const define = (obj, name, value) => {
-    try {
-      Object.defineProperty(obj, name, { get: () => value, configurable: true });
-    } catch (e) {}
-  };
-
-  try {
-    define(Navigator.prototype, 'webdriver', false);
-  } catch (e) {}
-  define(navigator, 'webdriver', false);
-  define(navigator, 'languages', ['zh-CN', 'zh', 'en-US', 'en']);
-  define(navigator, 'language', 'zh-CN');
-  define(navigator, 'platform', 'MacIntel');
-  define(navigator, 'hardwareConcurrency', 8);
-  define(navigator, 'deviceMemory', 8);
-
-  const fakePlugin = (name, filename, description) => {
-    const plugin = { name, filename, description, length: 1 };
-    plugin[0] = { type: 'application/pdf', suffixes: 'pdf', description, enabledPlugin: plugin };
-    return plugin;
-  };
-  try {
-    const plugins = [
-      fakePlugin('PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
-      fakePlugin('Chrome PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
-      fakePlugin('Chromium PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
-      fakePlugin('Microsoft Edge PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
-      fakePlugin('WebKit built-in PDF', 'internal-pdf-viewer', 'Portable Document Format'),
-    ];
-    plugins.item = (i) => plugins[i] || null;
-    plugins.namedItem = (name) => plugins.find((p) => p.name === name) || null;
-    plugins.refresh = () => {};
-    Object.setPrototypeOf(plugins, PluginArray.prototype);
-    define(navigator, 'plugins', plugins);
-
-    const mimeTypes = [{
-      type: 'application/pdf',
-      suffixes: 'pdf',
-      description: 'Portable Document Format',
-      enabledPlugin: plugins[0],
-    }];
-    mimeTypes.item = (i) => mimeTypes[i] || null;
-    mimeTypes.namedItem = (name) => mimeTypes.find((m) => m.type === name) || null;
-    Object.setPrototypeOf(mimeTypes, MimeTypeArray.prototype);
-    define(navigator, 'mimeTypes', mimeTypes);
-  } catch (e) {}
-
-  try {
-    window.chrome = window.chrome || {};
-    window.chrome.runtime = window.chrome.runtime || {};
-    window.chrome.app = window.chrome.app || {
-      isInstalled: false,
-      InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-      RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-    };
-    window.chrome.csi = window.chrome.csi || function () { return { onloadT: Date.now(), startE: Date.now() }; };
-    window.chrome.loadTimes = window.chrome.loadTimes || function () { return {}; };
-  } catch (e) {}
-
-  try {
-    const origQuery = navigator.permissions && navigator.permissions.query;
-    if (origQuery) {
-      navigator.permissions.query = (params) =>
-        params && params.name === 'notifications'
-          ? Promise.resolve({ state: Notification.permission || 'prompt', onchange: null })
-          : origQuery.call(navigator.permissions, params);
-    }
-  } catch (e) {}
-
-  const overrideGetParameter = (proto) => {
-    if (!proto || !proto.getParameter) return;
-    const original = proto.getParameter;
-    proto.getParameter = function (param) {
-      if (param === 37445) return 'Intel Inc.';
-      if (param === 37446) return 'Intel Iris OpenGL Engine';
-      return original.apply(this, [param]);
-    };
-  };
-  try { overrideGetParameter(WebGLRenderingContext.prototype); } catch (e) {}
-  try { overrideGetParameter(WebGL2RenderingContext.prototype); } catch (e) {}
-
-  try {
-    if (typeof Notification !== 'undefined') {
-      define(Notification, 'permission', 'default');
-      Notification.requestPermission = function () {
-        return new Promise((resolve) => setTimeout(() => resolve('default'), 120));
-      };
-    }
-  } catch (e) {}
-
-  // Per-session stable seed for canvas/WebGL/audio fingerprint noise
-  const seed = (() => {
-    if (window.__bbSeed !== undefined) return window.__bbSeed;
-    const value = Math.floor(Math.random() * 251) + 1;
-    try { Object.defineProperty(window, '__bbSeed', { value, configurable: false }); } catch (e) { window.__bbSeed = value; }
-    return value;
-  })();
-
-  try {
-    const stamped = new WeakSet();
-    const stampNoise = (canvas) => {
-      if (!canvas || canvas.width <= 0 || canvas.height <= 0) return;
-      if (stamped.has(canvas)) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      try {
-        const x = canvas.width - 1;
-        const y = canvas.height - 1;
-        ctx.save();
-        ctx.globalCompositeOperation = 'source-over';
-        ctx.fillStyle = 'rgba(' + seed + ',' + ((seed * 37) & 255) + ',' + ((seed * 53) & 255) + ',0.005)';
-        ctx.fillRect(x, y, 1, 1);
-        ctx.restore();
-        stamped.add(canvas);
-      } catch (e) {}
-    };
-    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
-    HTMLCanvasElement.prototype.toDataURL = function () {
-      stampNoise(this);
-      return origToDataURL.apply(this, arguments);
-    };
-    const origToBlob = HTMLCanvasElement.prototype.toBlob;
-    if (origToBlob) {
-      HTMLCanvasElement.prototype.toBlob = function () {
-        stampNoise(this);
-        return origToBlob.apply(this, arguments);
-      };
-    }
-    const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
-    CanvasRenderingContext2D.prototype.getImageData = function () {
-      const data = origGetImageData.apply(this, arguments);
-      if (data && data.data && data.data.length >= 4) {
-        const i = data.data.length - 4;
-        data.data[i] = (data.data[i] + seed) & 0xff;
-        data.data[i + 1] = (data.data[i + 1] + ((seed * 37) & 0xff)) & 0xff;
-        data.data[i + 2] = (data.data[i + 2] + ((seed * 53) & 0xff)) & 0xff;
-      }
-      return data;
-    };
-  } catch (e) {}
-
-  try {
-    const audioMutated = new WeakSet();
-    const origGetChannelData = AudioBuffer.prototype.getChannelData;
-    AudioBuffer.prototype.getChannelData = function (channel) {
-      const data = origGetChannelData.call(this, channel);
-      if (data && data.length >= 1 && !audioMutated.has(this)) {
-        data[0] = data[0] + ((seed - 128) * 1e-7);
-        audioMutated.add(this);
-      }
-      return data;
-    };
-  } catch (e) {}
-
-  try {
-    const wrapReadPixels = (proto) => {
-      if (!proto || !proto.readPixels) return;
-      const original = proto.readPixels;
-      proto.readPixels = function () {
-        original.apply(this, arguments);
-        const pixels = arguments[6];
-        if (pixels && pixels.length >= 4) {
-          pixels[0] = (pixels[0] + seed) & 0xff;
-          pixels[1] = (pixels[1] + ((seed * 37) & 0xff)) & 0xff;
-          pixels[2] = (pixels[2] + ((seed * 53) & 0xff)) & 0xff;
-        }
-      };
-    };
-    wrapReadPixels(WebGLRenderingContext.prototype);
-    wrapReadPixels(WebGL2RenderingContext.prototype);
-  } catch (e) {}
-})();
-`;
-
-// ---------------------------------------------------------------------------
 // CDP helpers
 // ---------------------------------------------------------------------------
 
@@ -258,6 +74,14 @@ const CONNECT_ATTEMPT_TIMEOUT_MS = 5000;
  * path is unaffected; this only caps the blocked-renderer wait.
  */
 const ATTACH_ENABLE_TIMEOUT_MS = 5000;
+
+/**
+ * Default upper bound on concurrent tab attachments during `doConnect()`.
+ *
+ * Keeps multi-tab startup and reconnect sub-linear without flooding Chrome's
+ * browser WebSocket with unbounded parallel attach + domain-enable bursts.
+ */
+export const DEFAULT_ATTACH_CONCURRENCY = 6;
 
 function fetchJson(url: string, timeoutMs: number = CONNECT_ATTEMPT_TIMEOUT_MS): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -375,6 +199,11 @@ export interface CdpConnectionOptions {
    * blocked-renderer timeout without waiting seconds.
    */
   attachEnableTimeoutMs?: number;
+  /**
+   * Maximum number of page targets attached concurrently during `doConnect()`.
+   * Defaults to `DEFAULT_ATTACH_CONCURRENCY` (6).
+   */
+  attachConcurrency?: number;
   /** Current managed-Chrome lifecycle state, used for actionable 503 hints. */
   chromeStatus?: () => ManagedChromeStatus | null;
   /** Called after a successful connect/reconnect. */
@@ -456,6 +285,8 @@ export class CdpConnection {
   private readonly commandTimeoutMs: number;
   /** Short budget for one domain enable during attach. */
   private readonly attachEnableTimeoutMs: number;
+  /** Bounded worker-pool size for initial tab attachments in doConnect(). */
+  private readonly attachConcurrency: number;
 
   constructor(
     host: string,
@@ -473,6 +304,10 @@ export class CdpConnection {
     this.connectAttemptTimeoutMs = options.connectAttemptTimeoutMs ?? CONNECT_ATTEMPT_TIMEOUT_MS;
     this.commandTimeoutMs = options.commandTimeoutMs ?? COMMAND_TIMEOUT;
     this.attachEnableTimeoutMs = options.attachEnableTimeoutMs ?? ATTACH_ENABLE_TIMEOUT_MS;
+    this.attachConcurrency =
+      options.attachConcurrency !== undefined && Number.isFinite(options.attachConcurrency)
+        ? Math.max(1, Math.floor(options.attachConcurrency))
+        : DEFAULT_ATTACH_CONCURRENCY;
     this.chromeStatus = options.chromeStatus;
     this.onConnectionSuccess = options.onConnectionSuccess;
     this.onConnectionFailure = options.onConnectionFailure;
@@ -816,11 +651,21 @@ export class CdpConnection {
       this.assertAttemptActive(attemptId);
 
       const pages = (result.targetInfos || []).filter((t) => t.type === "page");
-      for (const page of pages) {
-        await this.attachAndEnable(page.targetId).catch(() => {});
-        // Every iteration yields, so the budget can fire here. Without this the
-        // abandoned attempt would keep attaching, reconcile tab state and resolve
-        // ready-waiters on a socket it no longer owns.
+      if (pages.length > 0) {
+        let nextIndex = 0;
+        const workerCount = Math.min(this.attachConcurrency, pages.length);
+        const worker = async (): Promise<void> => {
+          while (true) {
+            // Check before claiming the next tab so an abandoned attempt stops
+            // scheduling remaining tabs promptly instead of mutating state for
+            // a newer connection.
+            this.assertAttemptActive(attemptId);
+            const index = nextIndex++;
+            if (index >= pages.length) return;
+            await this.attachAndEnable(pages[index].targetId).catch(() => {});
+          }
+        };
+        await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
         this.assertAttemptActive(attemptId);
       }
 
@@ -1583,86 +1428,19 @@ export class CdpConnection {
     // Enable on the explicit session id: if a detach clears
     // `sessions[targetId]` during these awaits, sessionCommand() would fall
     // back into attachAndEnable() and wait on this very in-flight promise.
-    await this.enableSessionDomain(sessionId, "Page.enable");
-    await this.enableSessionDomain(sessionId, "Runtime.enable");
-    await this.enableSessionDomain(sessionId, "Network.enable");
-    await this.enableSessionDomain(sessionId, "DOM.enable");
-    await this.enableSessionDomain(sessionId, "Accessibility.enable");
+    await Promise.allSettled([
+      this.enableSessionDomain(sessionId, "Page.enable"),
+      this.enableSessionDomain(sessionId, "Runtime.enable"),
+      this.enableSessionDomain(sessionId, "Network.enable"),
+      this.enableSessionDomain(sessionId, "DOM.enable"),
+      this.enableSessionDomain(sessionId, "Accessibility.enable"),
+    ]);
     if (!isCurrent()) {
       throw new Error(`Session detached while attaching: ${sessionId}`);
     }
 
     // Re-attaching creates a new session — restore any `network route` rules
     this.reapplyNetworkRoutes(targetId, sessionId);
-
-    // Stealth: only apply to headless Chrome.
-    // Full Chrome (headed or --headless=new with system Chrome) should NOT have
-    // stealth injected — Emulation overrides and addScriptToEvaluateOnNewDocument
-    // are themselves detectable by Google and other anti-bot systems.
-    // CDP alone (without stealth) is fine for Google login.
-    {
-      const versionInfo = await this.browserCommand<{ product?: string; userAgent?: string }>(
-        "Browser.getVersion",
-      ).catch(() => null);
-      const product = String((versionInfo as any)?.product ?? "");
-      // Stealth injection disabled: Emulation overrides and addScriptToEvaluateOnNewDocument
-      // are themselves detectable by anti-bot systems (Google, Cloudflare).
-      // Full Chrome with --headless=new works without stealth.
-      // headless-shell is inherently detectable (missing browser APIs) regardless of stealth.
-      const isHeadlessShell = false;
-
-      if (isHeadlessShell) {
-        // headless-shell exposes "HeadlessChrome" in UA and has 800x600 screen —
-        // these need to be fixed.
-        const versionMatch = product.match(/(\d+\.\d+\.\d+\.\d+)/);
-        const fullVersion = versionMatch ? versionMatch[1] : "149.0.7827.22";
-        const majorVersion = fullVersion.split(".")[0];
-
-        const cleanUA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${fullVersion} Safari/537.36`;
-        await this.sendSessionCommand(sessionId, "Emulation.setUserAgentOverride", {
-          userAgent: cleanUA,
-          acceptLanguage: "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-          platform: "MacIntel",
-          userAgentMetadata: {
-            brands: [
-              { brand: "Chromium", version: majorVersion },
-              { brand: "Google Chrome", version: majorVersion },
-              { brand: "Not.A/Brand", version: "24" },
-            ],
-            fullVersionList: [
-              { brand: "Chromium", version: fullVersion },
-              { brand: "Google Chrome", version: fullVersion },
-              { brand: "Not.A/Brand", version: "24.0.0.0" },
-            ],
-            platform: "macOS",
-            platformVersion: "10.15.7",
-            architecture: "x86",
-            bitness: "64",
-            model: "",
-            mobile: false,
-            wow64: false,
-          },
-        }).catch(() => {});
-
-        await this.sendSessionCommand(sessionId, "Emulation.setDeviceMetricsOverride", {
-          width: 1920,
-          height: 1080,
-          deviceScaleFactor: 1,
-          mobile: false,
-          screenWidth: 1920,
-          screenHeight: 1080,
-        }).catch(() => {});
-
-        await this.sendSessionCommand(sessionId, "Page.addScriptToEvaluateOnNewDocument", {
-          source: STEALTH_SCRIPT,
-        }).catch(() => {});
-        await this.sendSessionCommand(sessionId, "Runtime.evaluate", {
-          expression: STEALTH_SCRIPT,
-          awaitPromise: true,
-          returnByValue: false,
-        }).catch(() => {});
-      }
-    }
 
     return sessionId;
   }
