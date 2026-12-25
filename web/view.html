@@ -9,6 +9,7 @@
 html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; }
 #app { display: flex; flex-direction: column; height: 100%; }
 #toolbar { display: flex; align-items: center; gap: 8px; padding: 0 12px; height: 32px; background: #1a1a1a; flex-shrink: 0; }
+#toolbar h1 { font-size: 13px; font-weight: normal; color: #888; margin-right: auto; }
 #toolbar button { padding: 4px 14px; border: 1px solid #2a8c4a; border-radius: 4px; background: #1a5c2e; color: #8f8; cursor: pointer; font-size: 13px; }
 #toolbar button:hover { background: #1f6b35; }
 #toolbar button.connected { border-color: #8c2a2a; background: #5c1a1a; color: #e0e0e0; }
@@ -193,6 +194,18 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
   margin-left: auto;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 #debug-toggle {
   height: 18px;
   padding: 0 8px;
@@ -265,44 +278,44 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
 </head>
 <body>
 <div id="app">
-  <div id="toolbar">
-    <span style="font-size:13px;color:#888;margin-right:auto">Remote Browser</span>
+  <header id="toolbar">
+    <h1>Remote Browser</h1>
     <button id="btn-connect">Connect</button>
-  </div>
-  <div id="tab-bar">
+  </header>
+  <nav id="tab-bar" aria-label="Browser tabs">
     <button id="new-tab-btn" title="New tab">+</button>
-  </div>
-  <div id="url-bar">
+  </nav>
+  <nav id="url-bar" aria-label="Address bar">
     <button class="nav-btn" id="btn-back" title="Back">&#9664;</button>
     <button class="nav-btn" id="btn-forward" title="Forward">&#9654;</button>
     <button class="nav-btn" id="btn-reload" title="Reload">&#8635;</button>
     <input type="text" id="url-input" placeholder="Enter URL..." />
     <button class="nav-btn" id="btn-go" title="Go">&#10140;</button>
-  </div>
-  <div id="video-container">
+  </nav>
+  <main id="video-container">
     <video id="video" autoplay playsinline muted></video>
     <div id="video-overlay">Click Connect to start</div>
     <div id="input-overlay"></div>
-  </div>
-  <div id="status-bar">
-    <span class="status-dot" id="status-dot"></span>
-    <span id="status-text">Disconnected</span>
+    <textarea id="ime-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+  </main>
+  <footer id="status-bar">
+    <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+    <span id="status-text" role="status" aria-live="polite" aria-atomic="true">Disconnected</span>
+    <div id="status-alert" role="alert" aria-live="assertive" aria-atomic="true" class="sr-only"></div>
     <span id="status-resolution"></span>
     <button id="debug-toggle" type="button" title="Toggle debug panel (Ctrl+Shift+D)">Debug</button>
-  </div>
+  </footer>
 </div>
 
-<div id="debug-panel" hidden>
+<aside id="debug-panel" role="region" aria-labelledby="debug-panel-title" hidden>
   <div id="debug-header">
-    <strong>Debug Events</strong>
+    <strong id="debug-panel-title">Debug Events</strong>
     <span id="debug-count">0 events</span>
     <button class="debug-action" id="debug-copy" type="button">Copy</button>
     <button class="debug-action" id="debug-clear" type="button">Clear</button>
   </div>
   <pre id="debug-log"></pre>
-</div>
-
-<textarea id="ime-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+</aside>
 
 <script type="module">
 // invoke() calls the Hub's clip API endpoint. Works in subdomain mode:
@@ -340,6 +353,7 @@ let isComposing = false;
 // UI elements
 const statusDot = document.getElementById("status-dot");
 const statusText = document.getElementById("status-text");
+const statusAlert = document.getElementById("status-alert");
 const statusRes = document.getElementById("status-resolution");
 const urlInput = document.getElementById("url-input");
 const tabBar = document.getElementById("tab-bar");
@@ -437,10 +451,39 @@ document.addEventListener("keydown", (e) => {
 }, true);
 
 // --- Status ---
-function setStatus(state, text) {
+let alertTimer = null;
+
+function clearAlert() {
+  if (alertTimer !== null) {
+    clearTimeout(alertTimer);
+    alertTimer = null;
+  }
+  statusAlert.textContent = "";
+}
+
+function announceAlert(text) {
+  clearAlert();
+  if (!text) return;
+  alertTimer = setTimeout(() => {
+    alertTimer = null;
+    statusAlert.textContent = text;
+  }, 0);
+}
+
+function setStatus(state, text, options = {}) {
   debugLog("status", "set", { state, text });
   statusDot.className = "status-dot " + state;
-  statusText.textContent = text;
+  if (state === "error") {
+    statusText.setAttribute("aria-live", "off");
+    statusText.textContent = text;
+    announceAlert(text);
+  } else {
+    statusText.setAttribute("aria-live", "polite");
+    statusText.textContent = text;
+    if (!options.preserveAlert) {
+      clearAlert();
+    }
+  }
 }
 
 // Overlay messages by disconnect reason
@@ -451,7 +494,7 @@ const OVERLAY_MESSAGES = {
   init: "Click Connect to start",
 };
 
-function setConnected(state, reason) {
+function setConnected(state, reason, options = {}) {
   connected = state;
   btnConnect.textContent = state ? "Disconnect" : "Connect";
   btnConnect.classList.toggle("connected", state);
@@ -469,7 +512,10 @@ function setConnected(state, reason) {
   if (state) {
     setStatus("connected", "Connected");
   } else {
-    setStatus("", "Disconnected");
+    setStatus("", "Disconnected", { preserveAlert: Boolean(options.preserveAlert) });
+    if (!options.preserveAlert && (reason === "idle" || reason === "network")) {
+      announceAlert(OVERLAY_MESSAGES[reason]);
+    }
   }
 }
 
@@ -945,10 +991,10 @@ async function connect() {
       setStatus("connected", "Connected");
     } else if (state === "failed") {
       setStatus("error", "ICE failed");
-      cleanup("network");
+      cleanup("network", { preserveAlert: true });
     } else if (state === "disconnected") {
       setStatus("error", "ICE disconnected");
-      cleanup("network");
+      cleanup("network", { preserveAlert: true });
     } else if (state === "checking") {
       setStatus("connecting", "ICE: " + state);
     }
@@ -962,7 +1008,7 @@ async function connect() {
   } catch (err) {
     setStatus("error", "SDP error: " + err.message);
     debugLog("webrtc", "set_remote_description_failed", { message: err.message });
-    cleanup();
+    cleanup("user", { preserveAlert: true });
     return;
   }
 
@@ -1017,7 +1063,7 @@ async function connect() {
   } catch (err) {
     setStatus("error", "Answer failed: " + (err.message || err));
     debugLog("webrtc", "answer_send_failed", { message: err.message });
-    cleanup();
+    cleanup("user", { preserveAlert: true });
     return;
   }
 
@@ -1034,18 +1080,18 @@ async function disconnect(reason) {
   cleanup(reason);
 }
 
-function cleanup(reason) {
+function cleanup(reason, options = {}) {
   reason = reason || "user";
   debugLog("webrtc", "cleanup", { reason });
   stopHeartbeat();
-  if (dc) { try { dc.close(); } catch {} dc = null; }
-  if (pc) { try { pc.close(); } catch {} pc = null; }
+  if (dc) { dc.onclose = null; try { dc.close(); } catch {} dc = null; }
+  if (pc) { pc.oniceconnectionstatechange = null; try { pc.close(); } catch {} pc = null; }
   if (videoEl.srcObject) {
     videoEl.srcObject.getTracks().forEach(t => t.stop());
     videoEl.srcObject = null;
   }
   stopTabPolling();
-  setConnected(false, reason);
+  setConnected(false, reason, options);
 }
 
 // --- Heartbeat lifecycle ---
