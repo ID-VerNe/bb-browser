@@ -9,7 +9,7 @@
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { realpathSync } from "node:fs";
+import { createReadStream, realpathSync } from "node:fs";
 import { basename, dirname, join as joinPath, resolve as resolvePath, sep } from "node:path";
 import {
   ALLOWED_SCHEMES_ANY_SOURCE,
@@ -497,5 +497,42 @@ export function isPrivateHost(hostname: string): boolean {
   if (/^f[cd][0-9a-f]{0,3}:/.test(host)) return true;
   if (/^fe[89ab][0-9a-f]{0,3}:/.test(host)) return true;
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// Downloaded binary integrity (SHA-256)
+// ---------------------------------------------------------------------------
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+
+/**
+ * Stream a file on disk through SHA-256 and compare against a pinned hex digest
+ * using constant-time comparison. Fails closed on missing or malformed digests.
+ */
+export async function verifyFileSha256(filePath: string, expectedHex: string): Promise<void> {
+  if (typeof expectedHex !== "string" || !SHA256_HEX_PATTERN.test(expectedHex)) {
+    throw new Error(`Invalid or missing expected SHA-256 checksum for ${basename(filePath)}`);
+  }
+
+  const hash = createHash("sha256");
+  await new Promise<void>((resolve, reject) => {
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk: Buffer | string) => {
+      hash.update(chunk);
+    });
+    stream.on("error", reject);
+    stream.on("end", resolve);
+  });
+
+  const actualDigest = hash.digest();
+  const normalizedExpected = expectedHex.toLowerCase();
+  const expectedDigest = Buffer.from(normalizedExpected, "hex");
+
+  if (actualDigest.length !== expectedDigest.length || !timingSafeEqual(actualDigest, expectedDigest)) {
+    throw new Error(
+      `SHA-256 checksum mismatch for ${basename(filePath)}: ` +
+        `expected ${normalizedExpected}, got ${actualDigest.toString("hex")}`,
+    );
+  }
 }
 

@@ -30,6 +30,7 @@ import path from "node:path";
 import os from "node:os";
 import { Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
 import { resolveSystemBrowser } from "@bb-browser/shared";
+import { verifyFileSha256 } from "./security.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -54,6 +55,18 @@ const LOG_PREFIX = "[Chrome]";
 // ---------------------------------------------------------------------------
 
 type Platform = "linux64" | "linux-arm64" | "mac-arm64" | "mac-x64" | "win64";
+
+/**
+ * Pinned SHA-256 digests for Chrome for Testing `CHROME_VERSION`.
+ * Platforms without a published Chrome for Testing archive stay `null` and fail closed.
+ */
+export const CHROME_SHA256: Record<Platform, string | null> = {
+  linux64: "69d3de016c1e6e0483fe0d78954b66f46fd4404cb5900978a28df22657071194",
+  "linux-arm64": null,
+  "mac-arm64": "276f3791c6f0e7424ffc2e357ef68bdd3740c63d19bbee2ec8fc0fac2c2efd00",
+  "mac-x64": "b2549248aa991d55861240cddcb6e93fb5dc839e5338c6509b709eda014da1ae",
+  win64: "fa4f64512453fdeae34a5e71560e0114eb65fdf6e4f4982c57863721ae770c15",
+};
 
 /**
  * Platform key used by Chrome for Testing.
@@ -214,12 +227,12 @@ function saveVersion(version: string): void {
 // Download
 // ---------------------------------------------------------------------------
 
-function getDownloadUrls(platform: Platform): string[] {
+export function getDownloadUrls(platform: Platform): string[] {
   // Chrome for Testing zip name format
   const zipName = `chrome-${platform}.zip`;
   return [
     `${CHROME_CDN_BASE}/${CHROME_VERSION}/${platform}/${zipName}`,
-    `${CHROME_COS_BASE}/${zipName}`,
+    `${CHROME_COS_BASE}/${CHROME_VERSION}/${zipName}`,
   ];
 }
 
@@ -244,7 +257,17 @@ async function tryFetch(url: string): Promise<Response | null> {
  * the expected path, and doing that through a whole daemon would require
  * hiding the host Chrome.
  */
-export async function downloadAndExtractChrome(platform: Platform): Promise<string> {
+export async function downloadAndExtractChrome(
+  platform: Platform,
+  options: { expectedSha256?: string } = {},
+): Promise<string> {
+  const expectedSha256 = options.expectedSha256 ?? CHROME_SHA256[platform];
+  if (!expectedSha256) {
+    throw new Error(
+      `No pinned SHA-256 checksum configured for Chrome ${CHROME_VERSION} (${platform})`,
+    );
+  }
+
   const zipPath = path.join(BROWSER_DIR, `chrome-${platform}.zip`);
   const targetDir = chromeDir(platform);
 
@@ -254,27 +277,44 @@ export async function downloadAndExtractChrome(platform: Platform): Promise<stri
   }
   mkdirSync(BROWSER_DIR, { recursive: true });
 
-  // Try download sources in order
+  // Try download sources in order; verify SHA-256 before extraction.
   const urls = getDownloadUrls(platform);
-  let resp: Response | null = null;
-
-  for (const url of urls) {
-    console.error(`${LOG_PREFIX} Downloading Chrome ${CHROME_VERSION} (${platform}) from ${new URL(url).host}...`);
-    resp = await tryFetch(url);
-    if (resp) break;
-    console.error(`${LOG_PREFIX} Download failed, trying next source...`);
-  }
-
-  if (!resp) {
-    throw new Error(`Failed to download Chrome from any source`);
-  }
-
-  // Save zip to disk
   const extractDir = targetDir + ".extract";
-  const fileStream = createWriteStream(zipPath);
+  let verified = false;
+  let lastError: unknown = null;
+
   try {
-    // @ts-expect-error ReadableStream vs NodeJS.ReadableStream
-    await pipeline(resp.body, fileStream);
+    for (const url of urls) {
+      const host = new URL(url).host;
+      console.error(`${LOG_PREFIX} Downloading Chrome ${CHROME_VERSION} (${platform}) from ${host}...`);
+      const resp = await tryFetch(url);
+      if (!resp || !resp.body) {
+        console.error(`${LOG_PREFIX} Download failed, trying next source...`);
+        continue;
+      }
+
+      try {
+        await pipeline(resp.body, createWriteStream(zipPath));
+        await verifyFileSha256(zipPath, expectedSha256);
+        verified = true;
+        break;
+      } catch (err) {
+        lastError = err;
+        try {
+          rmSync(zipPath, { force: true });
+        } catch {
+          // Best-effort cleanup before trying the next source.
+        }
+        console.error(
+          `${LOG_PREFIX} Source ${host} failed verification (${err instanceof Error ? err.message : String(err)}), trying next source...`,
+        );
+      }
+    }
+
+    if (!verified) {
+      if (lastError instanceof Error) throw lastError;
+      throw new Error(`Failed to download Chrome from any source`);
+    }
 
     // Extract
     if (existsSync(extractDir)) {

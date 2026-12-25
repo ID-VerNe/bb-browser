@@ -10,10 +10,15 @@
 
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { strToU8, zipSync } from "fflate";
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
 
 // `BROWSER_DIR` is a module constant, so the home has to be in place *before*
 // chrome.ts loads — hence the dynamic import below rather than a static one.
@@ -53,7 +58,9 @@ describe("downloadAndExtractChrome", () => {
       "chrome-win64/locales/en-US.pak": strToU8("locale payload"),
     });
 
-    const binary = await withStubbedFetch(zip, () => downloadAndExtractChrome("win64"));
+    const binary = await withStubbedFetch(zip, () =>
+      downloadAndExtractChrome("win64", { expectedSha256: sha256Hex(zip) }),
+    );
 
     // The path the rest of the daemon looks for — not just "a file exists".
     assert.equal(binary, path.join(targetDir, "chrome.exe"));
@@ -79,7 +86,9 @@ describe("downloadAndExtractChrome", () => {
     const zip = zipSync({ "chrome-win64/chrome.dll": strToU8("dll") });
 
     await assert.rejects(
-      withStubbedFetch(zip, () => downloadAndExtractChrome("win64")),
+      withStubbedFetch(zip, () =>
+        downloadAndExtractChrome("win64", { expectedSha256: sha256Hex(zip) }),
+      ),
       /Chrome binary not found/,
     );
 
@@ -114,11 +123,12 @@ describe("downloadAndExtractChrome", () => {
     // Start from a clean slate so the assertions below can only pass because
     // *this* case cleaned up, not because an earlier one never wrote a zip.
     rmSync(zipPath, { force: true });
+    const payload = strToU8("not a zip at all");
     const original = globalThis.fetch;
-    globalThis.fetch = (async () => new Response(strToU8("not a zip at all"))) as typeof fetch;
+    globalThis.fetch = (async () => new Response(payload)) as typeof fetch;
     try {
       await assert.rejects(
-        downloadAndExtractChrome("win64"),
+        downloadAndExtractChrome("win64", { expectedSha256: sha256Hex(payload) }),
         /Failed to extract chrome-win64\.zip: no zip entries found/,
       );
       // The truncated zip is exactly the case #92 is about: it is written to
