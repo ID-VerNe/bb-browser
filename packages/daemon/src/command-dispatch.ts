@@ -172,7 +172,14 @@ async function withChallengeWarning(
   targetId: string,
   data: ExtResponseData,
 ): Promise<ExtResponseData> {
-  const warning = await detectChallengeWarning(cdp, targetId);
+  const tab = cdp.tabManager?.getTab(targetId);
+  if (tab) {
+    const cached = tab.getCachedChallengeWarning();
+    if (cached.hit) {
+      return cached.warning ? { ...data, warning: cached.warning } : data;
+    }
+  }
+  const warning = await detectChallengeWarning(cdp, targetId, tab);
   return warning ? { ...data, warning } : data;
 }
 
@@ -1957,6 +1964,7 @@ export async function dispatchRequest(
         const newTarget = await cdp.ensurePageTarget(created.targetId);
         await cdp.pageCommand(newTarget.id, "Page.navigate", { url });
         const newTab = cdp.tabManager.getTab(newTarget.id);
+        newTab?.invalidateChallengeCache();
         return ok(await withChallengeWarning(cdp, newTarget.id, {
           url,
           tabId: newTarget.id,
@@ -1966,6 +1974,7 @@ export async function dispatchRequest(
       }
       await cdp.pageCommand(target.id, "Page.navigate", { url });
       tab.refs = {};
+      tab.invalidateChallengeCache();
       return ok(await withChallengeWarning(cdp, target.id, {
         url,
         title: target.title,
@@ -1988,24 +1997,28 @@ export async function dispatchRequest(
       // Wait briefly for navigation
       await new Promise(r => setTimeout(r, 500));
       tab.refs = {};
+      tab.invalidateChallengeCache();
       return ok(await withChallengeWarning(cdp, target.id, { tab: shortId, seq, url }));
     }
 
     case "back": {
       const seq = tab.recordAction({ action: 'back' });
       await cdp.evaluate(target.id, "history.back(); undefined");
+      tab.invalidateChallengeCache();
       return ok({ tab: shortId, seq });
     }
 
     case "forward": {
       const seq = tab.recordAction({ action: 'forward' });
       await cdp.evaluate(target.id, "history.forward(); undefined");
+      tab.invalidateChallengeCache();
       return ok({ tab: shortId, seq });
     }
 
     case "reload": {
       const seq = tab.recordAction({ action: 'reload' });
       await cdp.sessionCommand(target.id, "Page.reload", { ignoreCache: false });
+      tab.invalidateChallengeCache();
       return ok({ tab: shortId, seq });
     }
 
