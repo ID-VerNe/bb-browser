@@ -18,6 +18,7 @@ import { CdpConnection } from "./cdp-connection.js";
 import type { ManagedChromeStatus } from "./chrome-supervisor.js";
 import { dispatchRequest, resolveRequestTimeoutMs } from "./command-dispatch.js";
 import { isPortConflict, selectDaemonPort, type PortSelection } from "./port-selection.js";
+import { timingSafeStringEqual } from "./security.js";
 
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
@@ -214,7 +215,7 @@ export class HttpServer {
   private checkAuth(req: IncomingMessage, res: ServerResponse): boolean {
     if (!this.token) return true;
     const auth = req.headers.authorization ?? "";
-    if (auth === `Bearer ${this.token}`) return true;
+    if (timingSafeStringEqual(auth, `Bearer ${this.token}`)) return true;
     this.sendJson(res, 401, { error: "Unauthorized" });
     return false;
   }
