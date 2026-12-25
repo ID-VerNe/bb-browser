@@ -334,6 +334,12 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     summary: "管理并运行网站 adapter（社区库 + ~/.bb-browser/sites 本地覆盖）。",
     options: [
       ["--jq <expr>", "对 adapter JSON 结果应用 jq 过滤（仅 site 命令支持）"],
+      ["--raw-envelope", "保留 adapter 返回的原始 __pinix_site_result carrier 元数据（默认自动解包 data）"],
+    ],
+    notes: [
+      '报告问题: gh issue create --repo ID-VerNe/bb-browser --title "[adapter-name] 描述"',
+      '     或: bb-browser site github/issue-create ID-VerNe/bb-browser --title "[adapter-name] 描述"',
+      "贡献社区: https://github.com/ID-VerNe/bb-sites",
     ],
   },
   daemon: {

@@ -11,6 +11,7 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -28,6 +29,7 @@ import { strToU8, zipSync } from "fflate";
 
 import {
   chromeBinaryName,
+  createChromeManager,
   detectPlatform,
   extractChromeZip,
   extractZip,
@@ -591,4 +593,73 @@ describe("moveIntoPlace", () => {
       /first attempt failed with EPERM, retry with unknown/,
     );
   });
+});
+
+describe("createChromeManager().launch", () => {
+  let dir: string;
+  let portFile: string;
+  let savedPortFile: Buffer | null;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(os.tmpdir(), "bb-chrome-launch-"));
+    portFile = path.join(
+      process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser"),
+      "browser",
+      "cdp-port",
+    );
+    savedPortFile = existsSync(portFile) ? readFileSync(portFile) : null;
+  });
+
+  afterEach(() => {
+    if (savedPortFile !== null) {
+      writeFileSync(portFile, savedPortFile);
+    } else if (existsSync(portFile)) {
+      rmSync(portFile, { force: true });
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it(
+    "ignores stdout so writing more than 128 KiB does not block the child process",
+    { skip: process.platform === "win32" ? "POSIX script fixture" : false },
+    async () => {
+      const fakeChrome = path.join(dir, "fake-chrome");
+      const escapedNode = process.execPath.replace(/'/g, "'\\''");
+      writeFileSync(
+        fakeChrome,
+        `#!/bin/sh\nexec '${escapedNode}' -e 'process.stdout.write("x".repeat(256 * 1024));'\n`,
+      );
+      chmodSync(fakeChrome, 0o755);
+
+      const manager = createChromeManager({ findSystemChrome: () => fakeChrome });
+      const child = manager.launch(9222, { userDataDir: path.join(dir, "profile") });
+
+      try {
+        assert.equal(child.stdout, null, "managed Chrome stdout must be ignored");
+
+        const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+          (resolve, reject) => {
+            const timer = setTimeout(() => {
+              child.kill("SIGKILL");
+              reject(new Error("managed Chrome child blocked on stdout write"));
+            }, 5000);
+            child.once("error", (err) => {
+              clearTimeout(timer);
+              reject(err);
+            });
+            child.once("exit", (code, signal) => {
+              clearTimeout(timer);
+              resolve({ code, signal });
+            });
+          },
+        );
+
+        assert.deepEqual(result, { code: 0, signal: null });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }
+    },
+  );
 });

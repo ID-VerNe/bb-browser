@@ -5,6 +5,7 @@
 
 import type { Request, Response, ResponseData } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
@@ -55,14 +56,11 @@ export async function clickCommand(
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
 
-  if (!response.result) {
-    console.error(`错误: ${response.error?.message}`);
-    process.exit(1);
-  }
+  const result = unwrapCommandResponse(response, "click failed");
 
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
-      tabId: response.result.tab ?? options.tabId,
+      tabId: result.tab ?? options.tabId,
       timeoutMs,
       send,
       waitFor: options.waitFor,
@@ -75,8 +73,8 @@ export async function clickCommand(
     console.log(JSON.stringify(response, null, 2));
   } else {
     {
-      const role = (response.result as any)?.role ?? "element";
-      const name = (response.result as any)?.name;
+      const role = (result as any)?.role ?? "element";
+      const name = (result as any)?.name;
       if (name) {
         console.log(`已点击: ${role} "${name}"`);
       } else {
@@ -86,7 +84,7 @@ export async function clickCommand(
       // dropped. A replay that did not land is not a command failure — the
       // press was dispatched — but staying silent would report a click that
       // never reached the page as successful (#36).
-      const replay = response.result.replay;
+      const replay = result.replay;
       const warning = replay ? REPLAY_WARNINGS[replay] : undefined;
       if (warning) console.error(warning);
     }

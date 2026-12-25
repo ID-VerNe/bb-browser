@@ -266,7 +266,9 @@ pnpm build
 bash scripts/smoke-packed-artifact.sh
 pnpm typecheck
 pnpm lint
-pnpm test
+pnpm test          # 全量测试（所有包，含 *.browser.test.ts）
+pnpm test:unit     # 仅单元测试（所有包，排除 *.browser.test.ts）
+pnpm test:browser  # 仅真实浏览器测试（packages/daemon 中的 *.browser.test.ts）
 ```
 
 ## 参考

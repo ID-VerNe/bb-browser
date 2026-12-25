@@ -46,6 +46,17 @@ export const CLI_VALUE_FLAGS = new Set([
 ]);
 
 /**
+ * Legacy adapter flag aliases mapped to canonical arg names when the adapter
+ * declares the canonical name (and not the legacy name itself).
+ */
+const LEGACY_ARG_ALIASES: Record<string, string> = {
+  keyword: "query",
+  q: "query",
+  max: "count",
+  limit: "count",
+};
+
+/**
  * 把原始 argv token 解析成 adapter 参数表。
  *
  * @param rawArgs   adapter 名之后的原始 token（顺序保留，未被任何全局解析裁剪过）
@@ -73,6 +84,19 @@ export function parseSiteArgs(rawArgs: string[], argDefs: SiteArgsMeta = {}): Re
           const next = rawArgs[i + 1];
           if (next !== undefined) {
             named[flag] = next;
+            i++;
+          }
+        }
+        continue;
+      }
+      const canonical = Object.hasOwn(LEGACY_ARG_ALIASES, flag) ? LEGACY_ARG_ALIASES[flag] : undefined;
+      if (canonical && Object.hasOwn(argDefs, canonical)) {
+        if (inline !== undefined) {
+          if (named[canonical] === undefined) named[canonical] = inline;
+        } else {
+          const next = rawArgs[i + 1];
+          if (next !== undefined) {
+            if (named[canonical] === undefined) named[canonical] = next;
             i++;
           }
         }

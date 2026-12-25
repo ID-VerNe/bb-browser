@@ -129,6 +129,8 @@ export interface Request {
   siteName?: string;
   /** Site adapter 参数（site_run 命令使用） */
   siteArgs?: Record<string, string>;
+  /** 保留原始 __pinix_site_result carrier 而非默认解包 data（site_run 命令使用） */
+  rawEnvelope?: boolean;
   /** 搜索查询字符串（site_search 命令使用） */
   query?: string;
   /** 是否包含 base64 数据（screenshot 命令使用） */
@@ -458,6 +460,16 @@ export interface ResponseError {
   message: string;
   /** 人类可读提示 */
   hint?: string;
+  /** CDP 连接状态 */
+  connectionState?: string;
+  /** 托管 Chrome 状态 */
+  chromeState?: string;
+  /** 可直接执行的 Chrome 启动命令 */
+  launchCommand?: string;
+  /** 建议用户执行的恢复命令 */
+  action?: string;
+  /** adapter 报错时的反馈提示 */
+  reportHint?: string;
 }
 
 /** 响应类型 — result 和 error 互斥 */
