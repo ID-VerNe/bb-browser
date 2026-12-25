@@ -22,6 +22,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import {
+  canConnect,
   canUpgradeWebSocket,
   CdpHostUnreachableError,
   discoverCdpPort,
@@ -119,6 +120,47 @@ describe("tryDevToolsActivePort liveness (#33)", () => {
 
     const endpoint = await tryDevToolsActivePort("127.0.0.1", port);
     assert.equal(endpoint, null);
+  });
+});
+
+describe("canConnect", () => {
+  it("returns false when the request times out", async () => {
+    const sockets = new Set<import("node:net").Socket>();
+    const server: HttpServer = createHttpServer((_req, _res) => {
+      // Intentionally never respond so AbortSignal.timeout(1200) aborts fetch.
+    });
+    server.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const ok = await canConnect("127.0.0.1", port);
+      assert.equal(ok, false);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("returns false and leaves no active timer when fetch rejects", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error("ECONNREFUSED");
+    }) as typeof fetch;
+
+    try {
+      const activeTimersBefore = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+      const ok = await canConnect("127.0.0.1", 9222);
+      const activeTimersAfter = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+
+      assert.equal(ok, false);
+      assert.equal(activeTimersAfter, activeTimersBefore);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

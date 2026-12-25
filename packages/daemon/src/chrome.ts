@@ -238,14 +238,8 @@ export function getDownloadUrls(platform: Platform): string[] {
 
 async function tryFetch(url: string): Promise<Response | null> {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 30000);
-    try {
-      const resp = await fetch(url, { signal: controller.signal });
-      if (resp.ok && resp.body) return resp;
-    } finally {
-      clearTimeout(timer);
-    }
+    const resp = await fetch(url, { signal: AbortSignal.timeout(30000) });
+    if (resp.ok && resp.body) return resp;
   } catch {}
   return null;
 }
@@ -852,25 +846,17 @@ const child = spawnProcess(binary, args, {
           throw abortError(signal);
         }
         try {
-          const controller = new AbortController();
-          const onAbort = () => controller.abort(signal?.reason);
-          signal?.addEventListener("abort", onAbort, { once: true });
-          const timer = setTimeout(() => controller.abort(), 2000);
-          try {
-            const resp = await fetch(`http://${host}:${port}/json/version`, {
-              signal: controller.signal,
-            });
-            if (resp.ok) {
-              const info = (await resp.json()) as { Browser?: string };
-              if (signal?.aborted) {
-                throw abortError(signal);
-              }
-              console.error(`${LOG_PREFIX} CDP ready: ${info.Browser ?? "unknown"}`);
-              return;
+const timeoutSignal = AbortSignal.timeout(2000);
+          const resp = await fetch(`http://${host}:${port}/json/version`, {
+            signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
+          });
+          if (resp.ok) {
+            const info = (await resp.json()) as { Browser?: string };
+            if (signal?.aborted) {
+              throw abortError(signal);
             }
-          } finally {
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", onAbort);
+            console.error(`${LOG_PREFIX} CDP ready: ${info.Browser ?? "unknown"}`);
+            return;
           }
         } catch {
           if (signal?.aborted) {

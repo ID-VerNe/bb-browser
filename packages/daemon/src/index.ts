@@ -303,17 +303,11 @@ async function discoverCdpPort(host: string, port: number, browserWebSocketUrl?:
 
   // Try connecting to the specified port first
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2000);
-    try {
-      const response = await fetch(`http://${host}:${port}/json/version`, {
-        signal: controller.signal,
-      });
-      if (response.ok) {
-        return { host, port };
-      }
-    } finally {
-      clearTimeout(timer);
+    const response = await fetch(`http://${host}:${port}/json/version`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    if (response.ok) {
+      return { host, port };
     }
   } catch {}
 
@@ -334,17 +328,11 @@ async function discoverCdpPort(host: string, port: number, browserWebSocketUrl?:
       const managedPort = parseInt(rawPort, 10);
       if (Number.isInteger(managedPort) && managedPort > 0) {
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 2000);
-          try {
-            const response = await fetch(`http://127.0.0.1:${managedPort}/json/version`, {
-              signal: controller.signal,
-            });
-            if (response.ok) {
-              return { host: "127.0.0.1", port: managedPort };
-            }
-          } finally {
-            clearTimeout(timer);
+          const response = await fetch(`http://127.0.0.1:${managedPort}/json/version`, {
+            signal: AbortSignal.timeout(2000),
+          });
+          if (response.ok) {
+            return { host: "127.0.0.1", port: managedPort };
           }
         } catch {}
         const managedActivePortEndpoint = tryDevToolsActivePort("127.0.0.1", managedPort);
@@ -428,14 +416,10 @@ async function main(): Promise<void> {
     // not owned by the daemon: never kill it or claim its process exit.
     let chromeAlreadyRunning = false;
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2000);
-      try {
-        const resp = await fetch(`http://${options.cdpHost}:${options.cdpPort}/json/version`, { signal: controller.signal });
-        chromeAlreadyRunning = resp.ok;
-      } finally {
-        clearTimeout(timer);
-      }
+      const resp = await fetch(`http://${options.cdpHost}:${options.cdpPort}/json/version`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      chromeAlreadyRunning = resp.ok;
     } catch {}
 
     if (chromeAlreadyRunning) {
