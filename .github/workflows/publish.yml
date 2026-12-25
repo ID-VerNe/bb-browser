@@ -354,20 +354,33 @@ jobs:
           PKG="@id-verne/bb-browser"
           SPEC="${PKG}@${VERSION}"
           # A freshly published version can take a while to appear in the
-          # registry document, and `dist-tag add` 404s until it does. Wait for
-          # it (up to 10 minutes) instead of racing the publish.
-          for attempt in $(seq 1 30); do
+          # registry document (npm processes provenance publishes async; lag
+          # was 20-35 min on 2026-12-25), and `dist-tag add` 404s until it
+          # does. Wait for it (up to 45 minutes) instead of racing publish.
+          MAX_ATTEMPTS=135
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
             if npm view "$SPEC" version >/dev/null 2>&1; then
               break
             fi
-            if [ "$attempt" -eq 30 ]; then
-              echo "::error::$SPEC is still not visible on the registry after 10 minutes"
+            if [ "$attempt" -eq "$MAX_ATTEMPTS" ]; then
+              echo "::error::$SPEC is still not visible on the registry after 45 minutes"
               exit 1
             fi
-            echo "Attempt $attempt: $SPEC not visible on the registry yet; retrying in 20s"
+            echo "Attempt $attempt/$MAX_ATTEMPTS: $SPEC not visible on the registry yet; retrying in 20s"
             sleep 20
           done
-          npm dist-tag add "$SPEC" latest
+          # Don't let a transient registry error skip the tag update; a real
+          # permission error fails all three attempts and is printed.
+          for attempt in 1 2 3; do
+            if npm dist-tag add "$SPEC" latest; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "dist-tag add failed (attempt $attempt); retrying in 10s"
+            sleep 10
+          done
           npm dist-tag ls "$PKG"
 
   github-release:
