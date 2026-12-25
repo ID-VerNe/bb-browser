@@ -719,6 +719,8 @@ export class HubBridge {
   /**
    * Build the CDP WebSocket URL for the current (or first) page target.
    * Used by stream.start to tell the streamer which tab to connect to.
+   * If Chrome currently has zero page targets, creates a blank page target
+   * so interactive streaming can start without failing.
    */
   private async getCurrentTabCdpUrl(): Promise<string> {
     if (!this.cdp.connected) {
@@ -729,8 +731,20 @@ export class HubBridge {
       ? targets.find((t) => t.id === this.cdp.currentTargetId && t.type === "page")
       : undefined;
     const page = current ?? targets.find((t) => t.type === "page");
-    if (!page) throw new Error("No page target found for streamer");
-    return `ws://${this.cdp.host}:${this.cdp.port}/devtools/page/${page.id}`;
+    if (page) {
+      return `ws://${this.cdp.host}:${this.cdp.port}/devtools/page/${page.id}`;
+    }
+
+    const created = await this.cdp.browserCommand<{ targetId: string }>(
+      "Target.createTarget",
+      { url: "about:blank", background: true },
+    );
+    if (!created?.targetId) {
+      throw new Error("Failed to create blank page target for streamer");
+    }
+    await this.cdp.attachAndEnable(created.targetId);
+    this.cdp.currentTargetId = created.targetId;
+    return `ws://${this.cdp.host}:${this.cdp.port}/devtools/page/${created.targetId}`;
   }
 
   /**

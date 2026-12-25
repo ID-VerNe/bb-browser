@@ -60,6 +60,9 @@ html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0
 .tab.active:hover { background: #333; }
 
 .tab-close {
+  background: none;
+  border: none;
+  padding: 0 2px;
   font-size: 14px;
   line-height: 1;
   color: #666;
@@ -68,6 +71,32 @@ html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0
 }
 
 .tab-close:hover { color: #f55; }
+
+.tab-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #999;
+  font-size: 12px;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.tab-empty-action {
+  padding: 3px 8px;
+  border: 1px solid #444;
+  border-radius: 4px;
+  background: #252525;
+  color: #e0e0e0;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tab-empty-action:hover {
+  background: #333;
+  border-color: #666;
+  color: #fff;
+}
 
 #new-tab-btn {
   width: 28px;
@@ -134,20 +163,59 @@ html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0
 video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000; }
 #ime-input { position: fixed; top: -100px; left: -100px; width: 1px; height: 1px; opacity: 0; }
 
-/* Video overlay (status message when not connected) */
+/* Video overlay (interactive status & action when not connected) */
 #video-overlay {
   position: absolute;
   inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.6);
-  color: #888;
+  background: rgba(0, 0, 0, 0.72);
+  color: #d0d0d0;
   font-size: 14px;
   z-index: 5;
-  pointer-events: none;
+  pointer-events: auto;
 }
 #video-overlay.hidden { display: none; }
+
+#overlay-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: min(420px, calc(100% - 32px));
+  padding: 20px 24px;
+  border-radius: 8px;
+  background: rgba(20, 20, 20, 0.92);
+  border: 1px solid #333;
+  text-align: center;
+}
+
+#overlay-message {
+  color: #d0d0d0;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+#overlay-action {
+  padding: 7px 18px;
+  border: 1px solid #2a8c4a;
+  border-radius: 5px;
+  background: #1a5c2e;
+  color: #9f9;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+#overlay-action:hover:not(:disabled) {
+  background: #1f6b35;
+}
+
+#overlay-action:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 
 /* Input overlay (captures mouse events over video) */
 #input-overlay {
@@ -156,12 +224,7 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
   z-index: 4;
   cursor: default;
 }
-#input-overlay.active { cursor: crosshair; }
-
-/* Tab/URL bar dimming when disconnected */
-#tab-bar.dimmed, #url-bar.dimmed {
-  opacity: 0.5;
-}
+#input-overlay.active { cursor: default; }
 
 /* Status bar */
 #status-bar {
@@ -281,7 +344,12 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
   </div>
   <div id="video-container">
     <video id="video" autoplay playsinline muted></video>
-    <div id="video-overlay">Click Connect to start</div>
+    <div id="video-overlay">
+      <div id="overlay-card">
+        <div id="overlay-message">Click Connect to start</div>
+        <button id="overlay-action" type="button">Connect</button>
+      </div>
+    </div>
     <div id="input-overlay"></div>
   </div>
   <div id="status-bar">
@@ -298,11 +366,12 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: #000
     <span id="debug-count">0 events</span>
     <button class="debug-action" id="debug-copy" type="button">Copy</button>
     <button class="debug-action" id="debug-clear" type="button">Clear</button>
+    <button class="debug-action" id="debug-close" type="button" aria-label="Close debug panel" title="Close (Escape)">&times;</button>
   </div>
   <pre id="debug-log"></pre>
 </div>
 
-<textarea id="ime-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+<textarea id="ime-input" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
 
 <script type="module">
 // invoke() calls the Hub's clip API endpoint. Works in subdomain mode:
@@ -324,16 +393,24 @@ async function invoke(command, input) {
 let pc = null;
 let dc = null;
 let connected = false;
+let connecting = false;
+let lastDisconnectReason = "init";
+let overlayActionMode = "connect";
+let lastTabsError = null;
 let activeTabId = null;
 let lastTabs = [];
 let tabPollTimer = null;
 let lastMouseTraceAt = 0;
+let remoteControlDown = false;
+let remoteShiftDown = false;
 
 let videoEl = document.getElementById("video");
 let btnConnect = document.getElementById("btn-connect");
 let imeInput = document.getElementById("ime-input");
 let videoContainer = document.getElementById("video-container");
 let videoOverlay = document.getElementById("video-overlay");
+let overlayMessage = document.getElementById("overlay-message");
+let overlayActionBtn = document.getElementById("overlay-action");
 let inputOverlay = document.getElementById("input-overlay");
 let isComposing = false;
 
@@ -354,6 +431,7 @@ const debugLogEl = document.getElementById("debug-log");
 const debugCountEl = document.getElementById("debug-count");
 const debugCopyBtn = document.getElementById("debug-copy");
 const debugClearBtn = document.getElementById("debug-clear");
+const debugCloseBtn = document.getElementById("debug-close");
 
 // --- Debug harness ---
 const debugEvents = [];
@@ -413,6 +491,7 @@ function traceMouseMove(detail) {
 setDebugEnabled(debugEnabled, "init");
 
 debugToggleBtn.onclick = () => setDebugEnabled(!debugEnabled, "button");
+debugCloseBtn.onclick = () => setDebugEnabled(false, "close_button");
 debugClearBtn.onclick = () => {
   debugEvents.length = 0;
   debugLog("debug", "clear", { trigger: "button" });
@@ -427,12 +506,18 @@ debugCopyBtn.onclick = async () => {
   }
 };
 
-// Ctrl+Shift+D shortcut
+// Ctrl+Shift+D shortcut and Escape to close debug panel
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey && e.shiftKey && e.code === "KeyD") {
     e.preventDefault();
     e.stopPropagation();
     setDebugEnabled(!debugEnabled, "shortcut");
+    return;
+  }
+  if (e.key === "Escape" && debugEnabled && !e.isComposing) {
+    e.preventDefault();
+    e.stopPropagation();
+    setDebugEnabled(false, "escape");
   }
 }, true);
 
@@ -443,7 +528,7 @@ function setStatus(state, text) {
   statusText.textContent = text;
 }
 
-// Overlay messages by disconnect reason
+// Overlay messages and action labels by disconnect reason
 const OVERLAY_MESSAGES = {
   user: "Disconnected",
   idle: "Stream closed \u2014 tab was inactive",
@@ -451,21 +536,54 @@ const OVERLAY_MESSAGES = {
   init: "Click Connect to start",
 };
 
+const OVERLAY_ACTIONS = {
+  user: "Connect",
+  idle: "Resume",
+  network: "Retry",
+  init: "Connect",
+};
+
+function renderOverlay(message, actionLabel, mode, disabled) {
+  overlayMessage.textContent = message;
+  overlayActionMode = mode || "connect";
+  if (actionLabel) {
+    overlayActionBtn.textContent = actionLabel;
+    overlayActionBtn.hidden = false;
+    overlayActionBtn.disabled = Boolean(disabled);
+  } else {
+    overlayActionBtn.hidden = true;
+    overlayActionBtn.disabled = true;
+  }
+  videoOverlay.classList.remove("hidden");
+}
+
+function showDisconnectedOverlay(reason) {
+  const key = reason && OVERLAY_MESSAGES[reason] ? reason : "init";
+  renderOverlay(OVERLAY_MESSAGES[key], OVERLAY_ACTIONS[key], "connect", false);
+}
+
 function setConnected(state, reason) {
   connected = state;
+  if (state) {
+    connecting = false;
+    lastDisconnectReason = null;
+  } else {
+    connecting = false;
+    lastDisconnectReason = reason || "user";
+    remoteControlDown = false;
+    remoteShiftDown = false;
+  }
   btnConnect.textContent = state ? "Disconnect" : "Connect";
   btnConnect.classList.toggle("connected", state);
   btnConnect.disabled = false;
   // Video overlay
-  videoOverlay.classList.toggle("hidden", state);
-  if (!state) {
-    videoOverlay.textContent = OVERLAY_MESSAGES[reason] || OVERLAY_MESSAGES.init;
+  if (state) {
+    videoOverlay.classList.add("hidden");
+  } else {
+    showDisconnectedOverlay(lastDisconnectReason);
   }
   // Input overlay cursor
   inputOverlay.classList.toggle("active", state);
-  // Tab/URL bar dimming
-  tabBar.classList.toggle("dimmed", !state);
-  document.getElementById("url-bar").classList.toggle("dimmed", !state);
   if (state) {
     setStatus("connected", "Connected");
   } else {
@@ -480,12 +598,55 @@ videoEl.addEventListener("resize", () => {
 });
 
 // --- Tab management ---
+async function createNewTab() {
+  debugLog("tab", "new_click", { activeTabId });
+  try {
+    const result = await invoke("tab_new", {});
+    activeTabId = result.tab || result.id;
+    debugLog("tab", "new_done", { tab: result.tab });
+    // Switch streamer to the new tab
+    if (connected && activeTabId) {
+      try { await invoke("stream.switch", { tab: activeTabId }); } catch {}
+    }
+    await fetchTabs();
+  } catch (err) {
+    debugLog("tab", "new_failed", { message: err.message });
+    setStatus("error", "New tab failed: " + err.message);
+  }
+}
+
 function renderTabs(tabs) {
-  tabBar.querySelectorAll(".tab").forEach(el => el.remove());
+  tabBar.querySelectorAll(".tab, .tab-empty").forEach(el => el.remove());
+
+  if (tabs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "tab-empty";
+    const msg = document.createElement("span");
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "tab-empty-action";
+    if (lastTabsError) {
+      msg.textContent = "Failed to load tabs";
+      action.textContent = "Retry";
+      action.onclick = () => fetchTabs();
+    } else {
+      msg.textContent = "No open tabs";
+      action.textContent = "New Tab";
+      action.onclick = () => createNewTab();
+    }
+    empty.appendChild(msg);
+    empty.appendChild(action);
+    tabBar.insertBefore(empty, newTabBtn);
+    return;
+  }
+
   tabs.forEach(tab => {
     const el = document.createElement("div");
     el.className = "tab" + (tab.tab === activeTabId ? " active" : "");
     el.dataset.id = tab.tab;
+    el.tabIndex = 0;
+    el.setAttribute("role", "tab");
+    el.setAttribute("aria-selected", tab.tab === activeTabId ? "true" : "false");
 
     const title = document.createElement("span");
     title.textContent = tab.title || tab.url || "New Tab";
@@ -493,9 +654,11 @@ function renderTabs(tabs) {
     title.style.textOverflow = "ellipsis";
     el.appendChild(title);
 
-    const close = document.createElement("span");
+    const close = document.createElement("button");
+    close.type = "button";
     close.className = "tab-close";
     close.textContent = "\u00d7";
+    close.setAttribute("aria-label", "Close tab");
     close.onclick = async (e) => {
       e.stopPropagation();
       debugLog("tab", "close_click", { tab: tab.tab });
@@ -511,6 +674,13 @@ function renderTabs(tabs) {
     el.appendChild(close);
 
     el.onclick = () => selectTab(tab.tab);
+    el.onkeydown = (e) => {
+      if (e.target !== el) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectTab(tab.tab);
+      }
+    };
     tabBar.insertBefore(el, newTabBtn);
   });
 }
@@ -519,6 +689,8 @@ async function fetchTabs() {
   try {
     debugLog("api", "fetch_tabs_start", { activeTabId });
     const result = await invoke("tab_list", {});
+    const hadError = lastTabsError !== null;
+    lastTabsError = null;
     const tabs = (result.tabs || []).map((t, i) => ({ ...t, tab: t.tab || t.id, index: i }));
     lastTabs = tabs;
     // Update active tab — find the tab marked active by daemon
@@ -533,13 +705,31 @@ async function fetchTabs() {
     renderTabs(tabs);
     // Update URL bar with active tab's URL (skip if user is editing)
     const activeTab = tabs.find(t => t.tab === activeTabId);
-    if (activeTab && activeTab.url && document.activeElement !== urlInput) {
-      urlInput.value = activeTab.url;
+    if (document.activeElement !== urlInput) {
+      if (activeTab && activeTab.url) {
+        urlInput.value = activeTab.url;
+      } else if (tabs.length === 0) {
+        urlInput.value = "";
+      }
+    }
+    if (hadError) {
+      if (connected) {
+        setStatus("connected", "Connected");
+      } else if (!connecting) {
+        setStatus("", "Disconnected");
+        showDisconnectedOverlay(lastDisconnectReason);
+      }
     }
     debugLog("api", "fetch_tabs_done", { count: tabs.length, activeTabId });
     return tabs;
   } catch (err) {
-    debugLog("api", "fetch_tabs_failed", { message: err.message });
+    const message = err && err.message ? err.message : String(err);
+    lastTabsError = message;
+    debugLog("api", "fetch_tabs_failed", { message });
+    setStatus("error", "Failed to load tabs: " + message);
+    if (!connected && !connecting) {
+      renderOverlay("Failed to load tabs: " + message, "Retry", "retry-tabs", false);
+    }
     // Don't clear existing tabs on error
     renderTabs(lastTabs);
     return lastTabs;
@@ -563,22 +753,7 @@ async function selectTab(tabId) {
   }
 }
 
-newTabBtn.onclick = async () => {
-  debugLog("tab", "new_click", { activeTabId });
-  try {
-    const result = await invoke("tab_new", {});
-    activeTabId = result.tab || result.id;
-    debugLog("tab", "new_done", { tab: result.tab });
-    // Switch streamer to the new tab
-    if (connected && activeTabId) {
-      try { await invoke("stream.switch", { tab: activeTabId }); } catch {}
-    }
-    await fetchTabs();
-  } catch (err) {
-    debugLog("tab", "new_failed", { message: err.message });
-    setStatus("error", "New tab failed: " + err.message);
-  }
-};
+newTabBtn.onclick = () => createNewTab();
 
 // Start tab polling
 function startTabPolling() {
@@ -754,7 +929,8 @@ const SPECIAL_KEYS = {
   ShiftLeft: 0xFFE1, ShiftRight: 0xFFE2,
   ControlLeft: 0xFFE3, ControlRight: 0xFFE4,
   AltLeft: 0xFFE9, AltRight: 0xFFEA,
-  MetaLeft: 0xFFEB, MetaRight: 0xFFEC,
+  // Map macOS Meta (Command) to Linux ControlLeft for the Linux Xvfb Chrome target.
+  MetaLeft: 0xFFE3, MetaRight: 0xFFE3,
   CapsLock: 0xFFE5, NumLock: 0xFF7F, ScrollLock: 0xFF14,
   Insert: 0xFF63, Pause: 0xFF13, PrintScreen: 0xFF61,
   F1: 0xFFBE, F2: 0xFFBF, F3: 0xFFC0, F4: 0xFFC1,
@@ -763,6 +939,24 @@ const SPECIAL_KEYS = {
   Space: 0x0020,
 };
 
+const MAC_EDIT_CHORD_CODES = new Set(["KeyA", "KeyC", "KeyX", "KeyZ"]);
+
+function isViewportFocused() {
+  return document.activeElement === imeInput || document.activeElement === inputOverlay;
+}
+
+function isPasteShortcut(e) {
+  if (e.code !== "KeyV" || e.altKey || e.shiftKey) return false;
+  return (e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey);
+}
+
+function isMacEditChord(e) {
+  if (!e.metaKey || e.ctrlKey || e.altKey) return false;
+  if (!MAC_EDIT_CHORD_CODES.has(e.code)) return false;
+  if (e.shiftKey && e.code !== "KeyZ") return false;
+  return true;
+}
+
 function keyToKeysym(e) {
   if (SPECIAL_KEYS[e.code]) return SPECIAL_KEYS[e.code];
   if (SPECIAL_KEYS[e.key]) return SPECIAL_KEYS[e.key];
@@ -770,7 +964,7 @@ function keyToKeysym(e) {
   if (e.key === "Shift") return 0xFFE1;
   if (e.key === "Control") return 0xFFE3;
   if (e.key === "Alt") return 0xFFE9;
-  if (e.key === "Meta") return 0xFFEB;
+  if (e.key === "Meta") return 0xFFE3;
   // Printable ASCII
   if (e.key.length === 1) {
     const code = e.key.charCodeAt(0);
@@ -844,14 +1038,43 @@ function onContextMenu(e) {
 function onKeyDown(e) {
   if (!connected) return;
   if (e.isComposing || e.keyCode === 229) return;
-  // Don't capture if URL input is focused
-  if (document.activeElement === urlInput) return;
+  // Scope remote keyboard forwarding to active viewport focus so local chrome
+  // (#toolbar, #tab-bar, #url-bar, #status-bar, #debug-panel) keeps native keys.
+  if (!isViewportFocused()) return;
+
+  // Let Cmd+V / Ctrl+V trigger the native paste event on #ime-input.
+  if (isPasteShortcut(e)) {
+    if (remoteControlDown) {
+      sendKeyUp(0xFFE3);
+      remoteControlDown = false;
+    }
+    debugLog("input", "paste_shortcut_passthrough", { code: e.code, meta: e.metaKey, ctrl: e.ctrlKey });
+    return;
+  }
+
   e.preventDefault();
   const ks = keyToKeysym(e);
-  if (ks) {
-    debugLog("input", "key_down", { key: e.key, code: e.code, keysym: ks });
+  if (!ks) return;
+
+  if (isMacEditChord(e)) {
+    const needCtrl = !remoteControlDown;
+    const needShift = e.shiftKey && !remoteShiftDown;
+    if (needCtrl) sendKeyDown(0xFFE3);
+    if (needShift) sendKeyDown(0xFFE1);
+    debugLog("input", "mac_chord_down", { key: e.key, code: e.code, keysym: ks, shift: e.shiftKey });
     sendKeyDown(ks);
+    if (needCtrl) {
+      sendKeyUp(ks);
+      if (needShift) sendKeyUp(0xFFE1);
+      sendKeyUp(0xFFE3);
+    }
+    return;
   }
+
+  if (ks === 0xFFE3 || ks === 0xFFE4) remoteControlDown = true;
+  if (ks === 0xFFE1 || ks === 0xFFE2) remoteShiftDown = true;
+  debugLog("input", "key_down", { key: e.key, code: e.code, keysym: ks });
+  sendKeyDown(ks);
 }
 
 function onKeyUp(e) {
@@ -859,13 +1082,34 @@ function onKeyUp(e) {
   if (e.isComposing || e.keyCode === 229) return;
   const ks = keyToKeysym(e);
   if (!ks) return;
-  // Always forward modifier key releases even when URL input is focused,
-  // so the remote doesn't get stuck with a modifier held down.
   const isModifier = ks >= 0xFFE1 && ks <= 0xFFEE;
-  if (document.activeElement === urlInput && !isModifier) return;
+  if (!isViewportFocused()) {
+    // Always forward modifier key releases even when local chrome is focused
+    // so the remote doesn't get stuck with a modifier held down, without
+    // calling preventDefault() on local controls.
+    if (!isModifier) return;
+    if (ks === 0xFFE3 || ks === 0xFFE4) remoteControlDown = false;
+    if (ks === 0xFFE1 || ks === 0xFFE2) remoteShiftDown = false;
+    debugLog("input", "key_up_modifier", { key: e.key, code: e.code, keysym: ks });
+    sendKeyUp(ks);
+    return;
+  }
+  if (isPasteShortcut(e)) return;
   e.preventDefault();
+  if (ks === 0xFFE3 || ks === 0xFFE4) remoteControlDown = false;
+  if (ks === 0xFFE1 || ks === 0xFFE2) remoteShiftDown = false;
   debugLog("input", "key_up", { key: e.key, code: e.code, keysym: ks });
   sendKeyUp(ks);
+}
+
+function onPaste(e) {
+  if (!connected) return;
+  const text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
+  if (!text) return;
+  e.preventDefault();
+  debugLog("input", "paste", { length: text.length });
+  sendInsertText(text);
+  imeInput.value = "";
 }
 
 function onCompositionStart() { isComposing = true; debugLog("input", "composition_start"); }
@@ -878,10 +1122,10 @@ function onCompositionEnd(e) {
 
 // --- WebRTC ---
 async function connect() {
-  if (connected) return;
+  if (connected || connecting) return;
+  connecting = true;
   btnConnect.disabled = true;
-  videoOverlay.textContent = "Connecting...";
-  videoOverlay.classList.remove("hidden");
+  renderOverlay("Connecting...", "Connecting...", "connect", true);
   setStatus("connecting", "Requesting offer...");
   debugLog("webrtc", "connect_start");
   let offer;
@@ -889,10 +1133,12 @@ async function connect() {
     offer = await invoke("stream.start", {});
     debugLog("webrtc", "offer_received", { sdpBytes: offer.offer_sdp ? offer.offer_sdp.length : 0, candidates: (offer.candidates || []).length });
   } catch (err) {
-    setStatus("error", "Failed: " + (err.message || err));
-    debugLog("webrtc", "offer_failed", { message: err.message });
+    connecting = false;
+    const message = err && err.message ? err.message : String(err);
+    setStatus("error", "Failed: " + message);
+    debugLog("webrtc", "offer_failed", { message });
     btnConnect.disabled = false;
-    videoOverlay.textContent = "Click Connect to start";
+    renderOverlay("Connection failed: " + message, "Retry", "connect", false);
     return;
   }
 
@@ -1038,8 +1284,21 @@ function cleanup(reason) {
   reason = reason || "user";
   debugLog("webrtc", "cleanup", { reason });
   stopHeartbeat();
-  if (dc) { try { dc.close(); } catch {} dc = null; }
-  if (pc) { try { pc.close(); } catch {} pc = null; }
+  if (dc) {
+    dc.onopen = null;
+    dc.onclose = null;
+    try { dc.close(); } catch {}
+    dc = null;
+  }
+  if (pc) {
+    pc.ontrack = null;
+    pc.ondatachannel = null;
+    pc.oniceconnectionstatechange = null;
+    pc.onicegatheringstatechange = null;
+    pc.onicecandidate = null;
+    try { pc.close(); } catch {}
+    pc = null;
+  }
   if (videoEl.srcObject) {
     videoEl.srcObject.getTracks().forEach(t => t.stop());
     videoEl.srcObject = null;
@@ -1077,9 +1336,8 @@ function stopHeartbeat() {
 let hiddenSince = 0; // timestamp when tab became hidden, 0 = visible
 
 document.addEventListener("visibilitychange", () => {
-  if (!connected) return;
-
   if (document.hidden) {
+    if (!connected) return;
     hiddenSince = Date.now();
     debugLog("lifecycle", "tab_hidden", { timeout: IDLE_TIMEOUT_MS });
     // Switch to idle heartbeat — each tick also checks idle timeout
@@ -1094,6 +1352,13 @@ document.addEventListener("visibilitychange", () => {
     sendPing();
   } else {
     hiddenSince = 0;
+    if (!connected) {
+      if (!connecting && lastDisconnectReason === "idle") {
+        debugLog("lifecycle", "idle_auto_resume");
+        connect();
+      }
+      return;
+    }
     debugLog("lifecycle", "tab_visible");
     // Cancel any pending idle — switch back to active heartbeat
     stopHeartbeat();
@@ -1112,6 +1377,7 @@ inputOverlay.addEventListener("contextmenu", onContextMenu);
 document.addEventListener("keydown", onKeyDown);
 document.addEventListener("keyup", onKeyUp);
 
+imeInput.addEventListener("paste", onPaste);
 imeInput.addEventListener("compositionstart", onCompositionStart);
 imeInput.addEventListener("compositionend", onCompositionEnd);
 
@@ -1120,10 +1386,20 @@ btnConnect.addEventListener("click", () => {
   else connect();
 });
 
+overlayActionBtn.addEventListener("click", () => {
+  if (overlayActionMode === "retry-tabs") {
+    fetchTabs();
+  } else if (!connected) {
+    connect();
+  }
+});
+
 // Focus IME input on overlay click + release all modifiers to clear any
 // stuck state from when focus was elsewhere (URL bar, toolbar, etc.)
 inputOverlay.addEventListener("click", () => {
   imeInput.focus();
+  remoteControlDown = false;
+  remoteShiftDown = false;
   const mods = [0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC];
   for (const ks of mods) sendKeyUp(ks);
 });
@@ -1132,6 +1408,8 @@ inputOverlay.addEventListener("click", () => {
 // and other cases where keyUp fires outside our page.
 window.addEventListener("focus", () => {
   if (!connected) return;
+  remoteControlDown = false;
+  remoteShiftDown = false;
   const mods = [0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC];
   for (const ks of mods) sendKeyUp(ks);
 });
@@ -1152,9 +1430,8 @@ window.__bbViewDebug = {
   dump: () => debugEvents.map(debugLine).join("\n"),
 };
 
-// Initial UI state: dim tab/URL bar until connected
-tabBar.classList.add("dimmed");
-document.getElementById("url-bar").classList.add("dimmed");
+// Initial overlay state
+showDisconnectedOverlay("init");
 
 // Initial tab fetch (works even before WebRTC connection)
 fetchTabs();
