@@ -32,6 +32,7 @@ import { cookiesCommand } from "./commands/cookies.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
+import { doctorCommand } from "./commands/doctor.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
@@ -120,6 +121,7 @@ bb-browser - AI Agent 浏览器自动化工具
   tab select <ref>             切换到指定标签页（短 ID / targetId / 索引）
   close                        关闭标签页 (--tab required)
   status                       查看受管浏览器状态
+  doctor                       只读环境/浏览器/CDP/daemon/site 诊断（支持 --json/--cdp-host/--port）
 
 导航：
   back / forward / reload      后退 / 前进 / 刷新 (--tab required)
@@ -247,20 +249,23 @@ async function main(): Promise<void> {
   // Behind the configured update interval (6h default, #199), background
   // refresh and TTY/--json output gates (#38). npm-global installs self-update
   // in a detached worker; --json output stays clean and the foreground command
-  // never waits for npm.
-  const autoUpdateAllowed =
-    !parsed.flags.noAutoUpdate && !isAutoUpdateDisabled();
-  checkForUpdate({
-    currentVersion: VERSION,
-    intervalMs: resolveUpdateInterval().ms,
-    ...updateCheckFlags(parsed.flags, process.stderr.isTTY),
-    ...(autoUpdateAllowed
-      ? {
-          onNewer: (latest: string) =>
-            maybeAutoUpdate({ currentVersion: VERSION, latest }),
-        }
-      : {}),
-  });
+  // never waits for npm. Skip for `doctor` so diagnostics stay strictly
+  // read-only and never spawn background workers.
+  if (parsed.command !== "doctor") {
+    const autoUpdateAllowed =
+      !parsed.flags.noAutoUpdate && !isAutoUpdateDisabled();
+    checkForUpdate({
+      currentVersion: VERSION,
+      intervalMs: resolveUpdateInterval().ms,
+      ...updateCheckFlags(parsed.flags, process.stderr.isTTY),
+      ...(autoUpdateAllowed
+        ? {
+            onNewer: (latest: string) =>
+              maybeAutoUpdate({ currentVersion: VERSION, latest }),
+          }
+        : {}),
+    });
+  }
 
   try {
     // `--jq` 目前只作用于 site adapter 结果；其它命令带 `--jq` 明确报错，
@@ -611,6 +616,34 @@ async function main(): Promise<void> {
 
       case "status": {
         await statusCommand({ json: parsed.flags.json });
+        break;
+      }
+
+      case "doctor": {
+        if (parsed.flags.cdpHost !== undefined && parsed.flags.cdpHost.trim() === "") {
+          throw new CliUsageError(
+            "--cdp-host 缺少 host 值（用法：bb-browser doctor --cdp-host <host> --port <n>）",
+          );
+        }
+        if (
+          parsed.flags.port !== undefined &&
+          (!Number.isInteger(parsed.flags.port) ||
+            parsed.flags.port < 1 ||
+            parsed.flags.port > 65535)
+        ) {
+          throw new CliUsageError(
+            "错误：--port 必须是 1-65535 之间的整数",
+            "用法：bb-browser doctor [--cdp-host <host>] [--port <n>] [--json]",
+          );
+        }
+        const ok = await doctorCommand({
+          json: parsed.flags.json,
+          cdpHost: parsed.flags.cdpHost,
+          port: parsed.flags.port,
+        });
+        if (!ok) {
+          process.exitCode = 1;
+        }
         break;
       }
 

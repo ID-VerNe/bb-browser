@@ -232,6 +232,19 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     usage: ["bb-browser status"],
     summary: "查看受管浏览器与 daemon 状态。",
   },
+  doctor: {
+    usage: ["bb-browser doctor [--cdp-host <host>] [--port <n>] [--json]"],
+    summary:
+      "只读诊断运行环境、浏览器二进制、CDP/WSL2 连通性、daemon 状态与 site adapter 依赖（不启动 daemon 或浏览器）。",
+    options: [
+      ["--cdp-host <host>", "指定待探测的 Chrome CDP host（WSL2 连 Windows 侧 Chrome）"],
+      ["--port <n>", "指定待探测的 Chrome CDP 端口（默认 9222）"],
+    ],
+    notes: [
+      "严格只读：不会启动 daemon、拉起 Chrome、下载浏览器或修改 daemon.json。",
+      "退出码：所有检查为 pass/warn 时返回 0，任一检查为 fail 时返回 1。",
+    ],
+  },
   frame: {
     usage: ["bb-browser frame <selector> --tab <tabId>", "bb-browser frame main --tab <tabId>"],
     summary: "切换到匹配的 iframe；frame main 回到主 frame。",

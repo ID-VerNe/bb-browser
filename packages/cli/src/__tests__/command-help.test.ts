@@ -5,7 +5,7 @@ import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 const CLI_COMMANDS = [
   "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
-  "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
+  "select", "upload", "download", "eval", "daemon", "tab", "status", "doctor", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
   "config", "guide", "star",
 ];
@@ -90,6 +90,15 @@ describe("per-command help", () => {
     assert.match(help, /bb-browser config set update-interval <duration>/);
     assert.match(help, /默认 6h/);
     assert.match(help, /BB_BROWSER_UPDATE_INTERVAL/);
+  });
+
+  it("documents doctor flags and read-only exit semantics", () => {
+    const help = getCommandHelp("doctor")!;
+    assert.match(help, /bb-browser doctor \[--cdp-host <host>\] \[--port <n>\] \[--json\]/);
+    assert.ok(help.includes("--cdp-host <host>"));
+    assert.ok(help.includes("--port <n>"));
+    assert.ok(help.includes("--json"));
+    assert.match(help, /严格只读/);
   });
 
   it("resolves aliases and returns null for unknown commands", () => {
