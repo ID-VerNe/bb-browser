@@ -70,6 +70,13 @@ export interface ParsedArgs {
     abort?: boolean;
     withBody?: boolean;
     clear?: boolean;
+    url?: string;
+    path?: string;
+    expires?: string;
+    sameSite?: string;
+    httpOnly?: boolean;
+    secure?: boolean;
+    all?: boolean;
   };
 }
 
@@ -120,6 +127,10 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--limit": { field: "limit", parse: toInt },
   "--request-id": { field: "request-id" },
   "--body": { field: "body" },
+  "--url": { field: "url" },
+  "--path": { field: "path" },
+  "--expires": { field: "expires" },
+  "--same-site": { field: "sameSite" },
 };
 
 /** 布尔 flag 表：token → 字段映射。 */
@@ -142,6 +153,9 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--abort": { field: "abort" },
   "--with-body": { field: "withBody" },
   "--clear": { field: "clear" },
+  "--http-only": { field: "httpOnly" },
+  "--secure": { field: "secure" },
+  "--all": { field: "all" },
 };
 
 /**

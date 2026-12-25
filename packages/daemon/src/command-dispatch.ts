@@ -16,6 +16,8 @@ import {
   formatEvalTimeoutMessage,
   formatModifierTypoError,
   parseKeyCombo,
+  type CookieInfo,
+  type CookieSameSite,
   type ModifierName,
   type Request,
   type Response,
@@ -23,6 +25,8 @@ import {
   type RefInfo,
   type RootChainStep,
   type SnapshotData,
+  type StorageScope,
+  type StorageStateOrigin,
   type TraceEntry,
   type TraceStatus,
   normalizeNavigationUrl,
@@ -38,6 +42,15 @@ import {
   withRouteLock,
 } from "./network-routes.js";
 import { assertNavigableUrl, assertRemoteUrlPublic, type InvokeSource } from "./security.js";
+import {
+  STATE_SAVE_SECURITY_WARNING,
+  buildStorageEvalExpression,
+  mapCdpCookie,
+  normalizeSameSite,
+  parseHttpOrigin,
+  readAndValidateStateSnapshot,
+  writeStateSnapshotAtomically,
+} from "./state-storage.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
 import {
   armInputProbe,
@@ -3234,27 +3247,607 @@ export async function dispatchRequest(
     // Cookies
     // -----------------------------------------------------------------------
     case "cookies": {
-      const seq = tab.recordAction({ action: "cookies" });
-      const { cookies } = await cdp.sessionCommand<{ cookies: any[] }>(target.id, "Network.getCookies", {});
-      let filtered = cookies;
-      if (request.filter) {
-        const f = request.filter.toLowerCase();
-        filtered = cookies.filter((c: any) =>
-          c.name.toLowerCase().includes(f) || c.domain.toLowerCase().includes(f)
+      const action = (request.action ?? "list").toLowerCase();
+
+      const resolveTabHttpUrl = async (): Promise<{ url: string; origin: string } | null> => {
+        try {
+          const evalRes = await cdp.sessionCommand<{ result?: { value?: unknown } }>(
+            target.id,
+            "Runtime.evaluate",
+            { expression: "window.location.href", returnByValue: true },
+          );
+          if (typeof evalRes.result?.value === "string") {
+            const fromPage = parseHttpOrigin(evalRes.result.value);
+            if (fromPage) return fromPage;
+          }
+        } catch {
+          // fall back to target.url
+        }
+        return parseHttpOrigin(target.url);
+      };
+
+      switch (action) {
+        case "list": {
+          const seq = tab.recordAction({ action: "cookies" });
+          const getParams = request.url ? { urls: [request.url] } : {};
+          const { cookies } = await cdp.sessionCommand<{ cookies: Record<string, unknown>[] }>(
+            target.id,
+            "Network.getCookies",
+            getParams,
+          );
+          let filtered = (cookies ?? []).map(mapCdpCookie);
+          if (request.domain) {
+            const d = request.domain.toLowerCase();
+            filtered = filtered.filter((c) => c.domain.toLowerCase() === d || c.domain.toLowerCase().endsWith(`.${d.replace(/^\./, "")}`));
+          }
+          if (request.filter) {
+            const f = request.filter.toLowerCase();
+            filtered = filtered.filter((c) =>
+              c.name.toLowerCase().includes(f) || c.domain.toLowerCase().includes(f),
+            );
+          }
+          return ok({
+            tab: shortId,
+            seq,
+            cookies: filtered,
+          });
+        }
+
+        case "get": {
+          if (!request.name) return fail("Missing cookie name. Use: cookies get <name> --tab <tabId>");
+          const seq = tab.recordAction({ action: "cookies:get", text: request.name });
+          const getParams = request.url ? { urls: [request.url] } : {};
+          const { cookies } = await cdp.sessionCommand<{ cookies: Record<string, unknown>[] }>(
+            target.id,
+            "Network.getCookies",
+            getParams,
+          );
+          let matches = (cookies ?? []).map(mapCdpCookie).filter((c) => c.name === request.name);
+          if (request.domain) {
+            const d = request.domain.toLowerCase();
+            matches = matches.filter((c) => c.domain.toLowerCase() === d || c.domain.toLowerCase() === `.${d.replace(/^\./, "")}`);
+          }
+          return ok({
+            tab: shortId,
+            seq,
+            cookie: matches[0] ?? null,
+            cookies: matches,
+          });
+        }
+
+        case "set": {
+          if (!request.name) return fail("Missing cookie name. Use: cookies set <name> <value> --tab <tabId>");
+          if (request.value === undefined) return fail("Missing cookie value. Use: cookies set <name> <value> --tab <tabId>");
+          if (request.expires !== undefined && (typeof request.expires !== "number" || !Number.isFinite(request.expires))) {
+            return fail(`Invalid expires value: ${JSON.stringify(request.expires)} (expected Unix timestamp in seconds)`);
+          }
+          let sameSite: CookieSameSite | undefined;
+          if (request.sameSite !== undefined) {
+            try {
+              sameSite = normalizeSameSite(request.sameSite);
+            } catch (err) {
+              return fail(err);
+            }
+          }
+
+          let cookieUrl = request.url;
+          if (!cookieUrl && !request.domain) {
+            const current = await resolveTabHttpUrl();
+            if (!current) {
+              return fail(
+                `Cannot determine cookie URL/domain from current tab (${target.url || "unknown"}). Pass --url or --domain.`,
+              );
+            }
+            cookieUrl = current.url;
+          }
+
+          const seq = tab.recordAction({ action: "cookies:set", text: request.name });
+          const setParams: Record<string, unknown> = {
+            name: request.name,
+            value: String(request.value),
+          };
+          if (cookieUrl) setParams.url = cookieUrl;
+          if (request.domain) setParams.domain = request.domain;
+          if (request.path) setParams.path = request.path;
+          if (request.expires !== undefined) setParams.expires = request.expires;
+          if (request.httpOnly !== undefined) setParams.httpOnly = request.httpOnly;
+          if (request.secure !== undefined) setParams.secure = request.secure;
+          if (sameSite !== undefined) setParams.sameSite = sameSite;
+
+          const setRes = await cdp.sessionCommand<{ success?: boolean }>(
+            target.id,
+            "Network.setCookie",
+            setParams,
+          );
+          if (setRes && setRes.success === false) {
+            return fail(`Failed to set cookie "${request.name}" (rejected by browser)`);
+          }
+
+          // Confirm stored attributes via Network.getCookies when possible
+          let stored: CookieInfo | undefined;
+          try {
+            const lookupUrl =
+              cookieUrl ||
+              `${request.secure ? "https" : "http"}://${request.domain!.replace(/^\./, "")}${request.path || "/"}`;
+            const { cookies } = await cdp.sessionCommand<{ cookies: Record<string, unknown>[] }>(
+              target.id,
+              "Network.getCookies",
+              { urls: [lookupUrl] },
+            );
+            const found = (cookies ?? []).map(mapCdpCookie).find((c) => {
+              if (c.name !== request.name) return false;
+              if (request.domain && c.domain.toLowerCase() !== request.domain.toLowerCase() && c.domain.toLowerCase() !== `.${request.domain.replace(/^\./, "").toLowerCase()}`) {
+                return false;
+              }
+              if (request.path && c.path !== request.path) return false;
+              return true;
+            });
+            stored = found;
+          } catch {
+            // fall back to requested attributes
+          }
+
+          const fallbackDomain =
+            request.domain ??
+            (() => {
+              try {
+                return cookieUrl ? new URL(cookieUrl).hostname : "";
+              } catch {
+                return "";
+              }
+            })();
+
+          const cookie: CookieInfo = stored ?? {
+            name: request.name,
+            value: String(request.value),
+            domain: fallbackDomain,
+            path: request.path ?? "/",
+            expires: request.expires ?? -1,
+            httpOnly: Boolean(request.httpOnly),
+            secure: Boolean(request.secure),
+            ...(sameSite !== undefined ? { sameSite } : {}),
+          };
+
+          return ok({
+            tab: shortId,
+            seq,
+            cookie,
+          });
+        }
+
+        case "delete": {
+          if (!request.name) return fail("Missing cookie name. Use: cookies delete <name> [--domain <d> | --url <u>] --tab <tabId>");
+          let cookieUrl = request.url;
+          if (!cookieUrl && !request.domain) {
+            const current = await resolveTabHttpUrl();
+            if (!current) {
+              return fail(
+                `Cannot determine cookie URL/domain from current tab (${target.url || "unknown"}). Pass --url or --domain.`,
+              );
+            }
+            cookieUrl = current.url;
+          }
+          const seq = tab.recordAction({ action: "cookies:delete", text: request.name });
+          const delParams: Record<string, unknown> = { name: request.name };
+          if (cookieUrl) delParams.url = cookieUrl;
+          if (request.domain) delParams.domain = request.domain;
+          if (request.path) delParams.path = request.path;
+
+          await cdp.sessionCommand(target.id, "Network.deleteCookies", delParams);
+          return ok({
+            tab: shortId,
+            seq,
+            cookieDeleted: {
+              name: request.name,
+              ...(request.domain ? { domain: request.domain } : {}),
+              ...(cookieUrl ? { url: cookieUrl } : {}),
+              ...(request.path ? { path: request.path } : {}),
+            },
+          });
+        }
+
+        case "clear": {
+          if (request.all === true) {
+            const seq = tab.recordAction({ action: "cookies:clear", text: "all" });
+            await cdp.sessionCommand(target.id, "Network.clearBrowserCookies", {});
+            return ok({
+              tab: shortId,
+              seq,
+              cookieCleared: { all: true },
+            });
+          }
+
+          const current = await resolveTabHttpUrl();
+          if (!current) {
+            return fail(
+              `Cannot clear origin cookies on non-HTTP(S) tab (${target.url || "unknown"}). Navigate to an http:// or https:// page, or pass --all to clear the entire browser cookie jar.`,
+            );
+          }
+
+          const seq = tab.recordAction({ action: "cookies:clear", text: "origin" });
+          const { cookies } = await cdp.sessionCommand<{ cookies: Record<string, unknown>[] }>(
+            target.id,
+            "Network.getCookies",
+            { urls: [current.url] },
+          );
+          const list = (cookies ?? []).map(mapCdpCookie);
+          for (const c of list) {
+            const delParams: Record<string, unknown> = { name: c.name };
+            if (c.domain) {
+              delParams.domain = c.domain;
+              if (c.path) delParams.path = c.path;
+            } else {
+              delParams.url = current.url;
+            }
+            await cdp.sessionCommand(target.id, "Network.deleteCookies", delParams);
+          }
+          return ok({
+            tab: shortId,
+            seq,
+            cookieCleared: { all: false, origin: current.origin, count: list.length },
+          });
+        }
+
+        default:
+          return fail(`Unknown cookies subcommand: ${action}. Use: list, get, set, delete, or clear`);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Web Storage (localStorage / sessionStorage)
+    // -----------------------------------------------------------------------
+    case "storage": {
+      const scope = request.scope;
+      if (scope !== "local" && scope !== "session") {
+        return fail(`Invalid storage scope: ${JSON.stringify(scope)}. Use 'local' or 'session'.`);
+      }
+      const action = (request.action ?? "list").toLowerCase();
+      if (!["list", "get", "set", "delete", "clear"].includes(action)) {
+        return fail(`Unknown storage subcommand: ${action}. Use: list, get, set, delete, or clear`);
+      }
+
+      const typedAction = action as "list" | "get" | "set" | "delete" | "clear";
+      if ((typedAction === "get" || typedAction === "set" || typedAction === "delete") && !request.key) {
+        return fail(`Missing key for storage ${scope} ${typedAction}`);
+      }
+      if (typedAction === "set" && request.value === undefined) {
+        return fail(`Missing value for storage ${scope} set <key> <value>`);
+      }
+
+      // Trace-safe: never record raw storage values
+      const seq = tab.recordAction({
+        action: `storage:${scope}:${typedAction}`,
+        ...(request.key ? { text: request.key } : {}),
+      });
+
+      const expression = buildStorageEvalExpression(
+        scope as StorageScope,
+        typedAction,
+        request.key,
+        request.value !== undefined ? String(request.value) : undefined,
+      );
+
+      const evalRes = await cdp.sessionCommand<{
+        result?: { value?: Record<string, unknown> };
+        exceptionDetails?: { text?: string };
+      }>(target.id, "Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+      });
+
+      if (evalRes.exceptionDetails) {
+        return fail(`Failed to access ${scope}Storage: ${evalRes.exceptionDetails.text ?? "evaluation error"}`);
+      }
+
+      const payload = evalRes.result?.value;
+      if (!payload || payload.ok !== true) {
+        const origin = String(payload?.origin ?? "null");
+        const href = String(payload?.href ?? target.url ?? "");
+        const reason = String(payload?.error ?? "storage unavailable");
+        return fail(
+          `Cannot access ${scope}Storage on origin "${origin}" (${href || "unknown URL"}): ${reason}. Navigate to an http:// or https:// page first.`,
         );
+      }
+
+      const origin = String(payload.origin ?? "");
+      if (typedAction === "list") {
+        const entries = (payload.entries ?? {}) as Record<string, string>;
+        const count = typeof payload.count === "number" ? payload.count : Object.keys(entries).length;
+        return ok({
+          tab: shortId,
+          seq,
+          storage: { scope, origin, entries, count },
+        });
+      }
+      if (typedAction === "get") {
+        return ok({
+          tab: shortId,
+          seq,
+          storage: {
+            scope,
+            origin,
+            key: String(payload.key ?? request.key),
+            value: payload.value === null || payload.value === undefined ? null : String(payload.value),
+            exists: Boolean(payload.exists),
+          },
+        });
+      }
+      if (typedAction === "set") {
+        return ok({
+          tab: shortId,
+          seq,
+          storage: {
+            scope,
+            origin,
+            key: String(payload.key ?? request.key),
+            value: String(payload.value ?? request.value),
+          },
+        });
+      }
+      if (typedAction === "delete") {
+        return ok({
+          tab: shortId,
+          seq,
+          storage: {
+            scope,
+            origin,
+            key: String(payload.key ?? request.key),
+            deleted: Boolean(payload.deleted),
+          },
+        });
       }
       return ok({
         tab: shortId,
         seq,
-        cookies: filtered.map((c: any) => ({
+        storage: {
+          scope,
+          origin,
+          clearedCount: typeof payload.clearedCount === "number" ? payload.clearedCount : 0,
+        },
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // State snapshots (Playwright-compatible cookies + origin localStorage)
+    // -----------------------------------------------------------------------
+    case "state": {
+      const action = (request.action ?? "").toLowerCase();
+      if (action !== "save" && action !== "load") {
+        return fail(`Unknown state subcommand: ${request.action ?? "(missing)"}. Use: state save <path> or state load <path>`);
+      }
+      if (!request.path) {
+        return fail(`Missing path parameter. Use: state ${action} <path>`);
+      }
+      const filePath = path.resolve(request.path);
+
+      if (action === "save") {
+        const { cookies: rawCookies } = await cdp.sessionCommand<{ cookies: Record<string, unknown>[] }>(
+          target.id,
+          "Network.getAllCookies",
+          {},
+        );
+        const cookies = (rawCookies ?? []).map(mapCdpCookie);
+
+        // Collect origin localStorage from the requested tab (if --tab given) or all open page targets
+        const targetIdsToInspect: string[] = [];
+        if (tabRef !== undefined && !useCurrentTab) {
+          targetIdsToInspect.push(target.id);
+        } else {
+          const allTargets = (await cdp.getTargets()).filter((t) => t.type === "page");
+          for (const t of allTargets) {
+            if (parseHttpOrigin(t.url)) {
+              targetIdsToInspect.push(t.id);
+            }
+          }
+          if (!targetIdsToInspect.includes(target.id) && parseHttpOrigin(target.url)) {
+            targetIdsToInspect.unshift(target.id);
+          }
+        }
+
+        const originsByKey = new Map<string, Array<{ name: string; value: string }>>();
+        const readExpr = buildStorageEvalExpression("local", "list");
+
+        for (const tid of targetIdsToInspect) {
+          try {
+            if (tid !== target.id) {
+              await cdp.attachAndEnable(tid);
+            }
+            const evalRes = await cdp.sessionCommand<{ result?: { value?: Record<string, unknown> } }>(
+              tid,
+              "Runtime.evaluate",
+              { expression: readExpr, returnByValue: true },
+            );
+            const payload = evalRes.result?.value;
+            if (!payload || payload.ok !== true) continue;
+            const originInfo = parseHttpOrigin(String(payload.origin ?? ""));
+            if (!originInfo) continue;
+            if (originsByKey.has(originInfo.origin)) continue;
+            const entries = (payload.entries ?? {}) as Record<string, string>;
+            const list = Object.entries(entries).map(([name, value]) => ({ name, value }));
+            if (list.length > 0) {
+              originsByKey.set(originInfo.origin, list);
+            }
+          } catch {
+            // Skip tabs that cannot be inspected (closed or restricted)
+          }
+        }
+
+        const origins: StorageStateOrigin[] = Array.from(originsByKey.entries()).map(
+          ([origin, localStorage]) => ({ origin, localStorage }),
+        );
+
+        try {
+          writeStateSnapshotAtomically(filePath, { cookies, origins });
+        } catch (err) {
+          return fail(`Failed to write state snapshot to ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+
+        // Trace-safe: record counts only, never raw cookie or storage values
+        const seq = tab.recordAction({
+          action: "state:save",
+          text: `${cookies.length} cookies, ${origins.length} origins`,
+        });
+
+        return ok({
+          tab: shortId,
+          seq,
+          warning: STATE_SAVE_SECURITY_WARNING,
+          state: {
+            action: "save",
+            path: filePath,
+            cookieCount: cookies.length,
+            originCount: origins.length,
+          },
+        });
+      }
+
+      // action === "load"
+      let snapshot;
+      try {
+        snapshot = readAndValidateStateSnapshot(filePath);
+      } catch (err) {
+        return fail(err);
+      }
+
+      // Validate all origin URLs against navigation policy before applying any mutations
+      for (const originEntry of snapshot.origins) {
+        if (originEntry.localStorage.length === 0) continue;
+        try {
+          await guardNavigationUrl(originEntry.origin, source);
+        } catch (err) {
+          return fail(`Invalid origin "${originEntry.origin}" in state snapshot: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      // 1. Restore cookies via CDP Network.setCookie
+      let restoredCookies = 0;
+      for (const c of snapshot.cookies) {
+        const setParams: Record<string, unknown> = {
           name: c.name,
           value: c.value,
           domain: c.domain,
-          path: c.path,
-          expires: c.expires,
+          path: c.path || "/",
           httpOnly: c.httpOnly,
           secure: c.secure,
-        })),
+        };
+        if (c.expires > 0) {
+          setParams.expires = c.expires;
+        }
+        if (c.sameSite) {
+          setParams.sameSite = c.sameSite;
+        }
+        const setRes = await cdp.sessionCommand<{ success?: boolean }>(
+          target.id,
+          "Network.setCookie",
+          setParams,
+        );
+        if (!setRes || setRes.success !== false) {
+          restoredCookies++;
+        }
+      }
+
+      // 2. Restore origin localStorage
+      const pageTargets = (await cdp.getTargets()).filter((t) => t.type === "page");
+      let restoredOrigins = 0;
+      let storageEntriesRestored = 0;
+
+      const writeOriginEntries = async (
+        tid: string,
+        entries: Array<{ name: string; value: string }>,
+      ): Promise<number> => {
+        const expr = `(() => {
+          try {
+            const items = ${JSON.stringify(entries)};
+            for (const item of items) {
+              window.localStorage.setItem(item.name, item.value);
+            }
+            return { ok: true, count: items.length };
+          } catch (err) {
+            return { ok: false, error: err && err.message ? String(err.message) : String(err) };
+          }
+        })()`;
+        const evalRes = await cdp.sessionCommand<{ result?: { value?: Record<string, unknown> } }>(
+          tid,
+          "Runtime.evaluate",
+          { expression: expr, returnByValue: true },
+        );
+        const payload = evalRes.result?.value;
+        if (!payload || payload.ok !== true) {
+          throw new Error(String(payload?.error ?? "localStorage write failed"));
+        }
+        return typeof payload.count === "number" ? payload.count : entries.length;
+      };
+
+      for (const originEntry of snapshot.origins) {
+        if (originEntry.localStorage.length === 0) continue;
+
+        // Prefer the active/requested target if it is already on the same origin
+        const currentOrigin = parseHttpOrigin(target.url)?.origin;
+        const matchingTarget =
+          currentOrigin === originEntry.origin
+            ? target
+            : pageTargets.find((t) => parseHttpOrigin(t.url)?.origin === originEntry.origin);
+
+        if (matchingTarget) {
+          if (matchingTarget.id !== target.id) {
+            await cdp.attachAndEnable(matchingTarget.id);
+          }
+          const written = await writeOriginEntries(matchingTarget.id, originEntry.localStorage);
+          restoredOrigins++;
+          storageEntriesRestored += written;
+          continue;
+        }
+
+        // Fresh session: open a temporary background tab on the origin, write localStorage, and close it
+        const created = await cdp.browserCommand<{ targetId: string }>(
+          "Target.createTarget",
+          { url: originEntry.origin, background: true },
+        );
+        try {
+          await cdp.attachAndEnable(created.targetId);
+          // Poll briefly until the temporary tab reaches the target origin
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            try {
+              const check = await cdp.sessionCommand<{ result?: { value?: string } }>(
+                created.targetId,
+                "Runtime.evaluate",
+                { expression: "window.location.origin", returnByValue: true },
+              );
+              if (check.result?.value === originEntry.origin) break;
+            } catch {
+              // still navigating
+            }
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          const written = await writeOriginEntries(created.targetId, originEntry.localStorage);
+          restoredOrigins++;
+          storageEntriesRestored += written;
+        } finally {
+          try {
+            await cdp.browserCommand("Target.closeTarget", { targetId: created.targetId });
+          } catch {
+            // ignore cleanup failure
+          }
+        }
+      }
+
+      // Trace-safe: record counts only, never raw cookie or storage values
+      const seq = tab.recordAction({
+        action: "state:load",
+        text: `${restoredCookies} cookies, ${restoredOrigins} origins`,
+      });
+
+      return ok({
+        tab: shortId,
+        seq,
+        state: {
+          action: "load",
+          path: filePath,
+          cookieCount: restoredCookies,
+          originCount: restoredOrigins,
+          storageEntriesRestored,
+        },
       });
     }
 

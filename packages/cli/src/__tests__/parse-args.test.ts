@@ -261,6 +261,61 @@ describe("parseArgs (#158)", () => {
     const passthrough = parse("site", "some/adapter", "--full=all", "--json=1");
     assert.deepEqual(passthrough.args, ["some/adapter", "--full=all", "--json=1"]);
   });
+
+  it("parses cookies write/delete/clear flags", () => {
+    const setParsed = parse(
+      "cookies",
+      "set",
+      "session_id",
+      "secret-val",
+      "--url",
+      "https://example.com/app",
+      "--domain",
+      ".example.com",
+      "--path",
+      "/app",
+      "--expires",
+      "1893456000",
+      "--http-only",
+      "--secure",
+      "--same-site",
+      "Lax",
+      "--tab",
+      "t1",
+      "--json",
+    );
+    assert.equal(setParsed.command, "cookies");
+    assert.deepEqual(setParsed.args, ["set", "session_id", "secret-val"]);
+    assert.equal(setParsed.flags.url, "https://example.com/app");
+    assert.equal(setParsed.flags.domain, ".example.com");
+    assert.equal(setParsed.flags.path, "/app");
+    assert.equal(setParsed.flags.expires, "1893456000");
+    assert.equal(setParsed.flags.httpOnly, true);
+    assert.equal(setParsed.flags.secure, true);
+    assert.equal(setParsed.flags.sameSite, "Lax");
+    assert.equal(setParsed.flags.tab, "t1");
+    assert.equal(setParsed.flags.json, true);
+
+    const clearParsed = parse("cookies", "clear", "--all", "--http-only=false", "--tab=t2");
+    assert.equal(clearParsed.command, "cookies");
+    assert.deepEqual(clearParsed.args, ["clear"]);
+    assert.equal(clearParsed.flags.all, true);
+    assert.equal(clearParsed.flags.httpOnly, false);
+    assert.equal(clearParsed.flags.tab, "t2");
+  });
+
+  it("parses storage and state positional arguments", () => {
+    const storageParsed = parse("storage", "local", "set", "featureFlag", "on", "--tab", "t1", "--json");
+    assert.equal(storageParsed.command, "storage");
+    assert.deepEqual(storageParsed.args, ["local", "set", "featureFlag", "on"]);
+    assert.equal(storageParsed.flags.tab, "t1");
+    assert.equal(storageParsed.flags.json, true);
+
+    const stateParsed = parse("state", "save", "./auth.json", "--json");
+    assert.equal(stateParsed.command, "state");
+    assert.deepEqual(stateParsed.args, ["save", "./auth.json"]);
+    assert.equal(stateParsed.flags.json, true);
+  });
 });
 
 describe("scroll pixel validation (#158)", () => {

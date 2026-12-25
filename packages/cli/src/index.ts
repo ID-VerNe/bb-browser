@@ -29,6 +29,8 @@ import { consoleCommand } from "./commands/console.js";
 import { errorsCommand } from "./commands/errors.js";
 import { traceCommand } from "./commands/trace.js";
 import { cookiesCommand } from "./commands/cookies.js";
+import { storageCommand } from "./commands/storage.js";
+import { stateCommand } from "./commands/state.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
@@ -69,7 +71,7 @@ const TAB_REQUIRED_COMMANDS = new Set([
   "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
   "press", "scroll", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
-  "goto", "cookies", "source",
+  "goto", "cookies", "storage", "source",
 ]);
 
 const HELP_TEXT = `
@@ -136,7 +138,9 @@ Frame / 对话框：
                                拦截请求：阻断或改写响应 (--tab required)
   network unroute              移除所有拦截规则 (--tab required)
   network clear                清空请求记录 (--tab required)
-  cookies [--filter <str>]     查看页面 cookies (--tab required)
+  cookies [list|get|set|delete|clear]  查看或修改 cookies（支持 --http-only/--secure/--same-site） (--tab required)
+  storage <local|session> [list|get|set|delete|clear]  查看或修改 Web Storage (--tab required)
+  state <save|load> <path> [--tab <id>]  保存/恢复 Playwright 兼容的会话状态快照（cookies + localStorage）
   source grep <pattern>        搜索已加载 JS 源码 (--tab required)
   console [--clear]            查看/清空控制台 (--tab required)
   errors [--clear]             查看/清空 JS 错误 (--tab required)
@@ -668,11 +672,34 @@ async function main(): Promise<void> {
       }
 
       case "cookies": {
-        const f = parsed.flags as Record<string, unknown>;
-        await cookiesCommand({
+        await cookiesCommand(parsed.args, {
           json: parsed.flags.json,
           tabId: globalTabId,
-          filter: f.filter as string | undefined,
+          filter: parsed.flags.filter,
+          url: parsed.flags.url,
+          domain: parsed.flags.domain,
+          path: parsed.flags.path,
+          expires: parsed.flags.expires,
+          httpOnly: parsed.flags.httpOnly,
+          secure: parsed.flags.secure,
+          sameSite: parsed.flags.sameSite,
+          all: parsed.flags.all,
+        });
+        break;
+      }
+
+      case "storage": {
+        await storageCommand(parsed.args, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+        });
+        break;
+      }
+
+      case "state": {
+        await stateCommand(parsed.args, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
         });
         break;
       }

@@ -86,6 +86,8 @@ export const REMOTE_ALLOWED_COMMANDS = [
  *
  * - `eval`      arbitrary JS in the page = read any origin the browser holds
  * - `cookies`   HttpOnly cookies, unreachable from page JS on purpose
+ * - `storage`   localStorage/sessionStorage contents, often carries auth tokens
+ * - `state`     reads/writes local snapshot files containing live session secrets
  * - `source`    raw page source, incl. inline secrets
  * - `network`   request/response bodies and headers (Set-Cookie, Authorization)
  * - `trace`     recorded network + console stream
@@ -97,6 +99,8 @@ export const REMOTE_ALLOWED_COMMANDS = [
 export const REMOTE_SENSITIVE_COMMANDS = [
   "eval",
   "cookies",
+  "storage",
+  "state",
   "source",
   "network",
   "trace",

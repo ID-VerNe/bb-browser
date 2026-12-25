@@ -6,7 +6,7 @@ const CLI_COMMANDS = [
   "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
-  "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
+  "dialog", "network", "console", "errors", "cookies", "storage", "state", "source", "trace", "site",
   "config", "guide", "star",
 ];
 
@@ -90,6 +90,23 @@ describe("per-command help", () => {
     assert.match(help, /bb-browser config set update-interval <duration>/);
     assert.match(help, /默认 6h/);
     assert.match(help, /BB_BROWSER_UPDATE_INTERVAL/);
+  });
+
+  it("documents cookies write/delete/clear, storage, and state commands", () => {
+    const cookiesHelp = getCommandHelp("cookies")!;
+    for (const token of ["cookies get", "cookies set", "cookies delete", "cookies clear", "--http-only", "--secure", "--same-site", "--all"]) {
+      assert.ok(cookiesHelp.includes(token), `cookies help missing ${token}`);
+    }
+
+    const storageHelp = getCommandHelp("storage")!;
+    for (const token of ["storage local", "storage session", "get <key>", "set <key> <value>", "delete <key>", "clear"]) {
+      assert.ok(storageHelp.includes(token), `storage help missing ${token}`);
+    }
+
+    const stateHelp = getCommandHelp("state")!;
+    for (const token of ["state save <path>", "state load <path>", "0600"]) {
+      assert.ok(stateHelp.includes(token), `state help missing ${token}`);
+    }
   });
 
   it("resolves aliases and returns null for unknown commands", () => {

@@ -287,11 +287,58 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
   },
   cookies: {
-    usage: ["bb-browser cookies [--filter <str>] --tab <tabId>"],
-    summary: "查看当前页面可访问的 cookies。",
+    usage: [
+      "bb-browser cookies [--filter <str>] --tab <tabId>",
+      "bb-browser cookies list [--filter <str>] [--domain <d>] [--url <u>] --tab <tabId>",
+      "bb-browser cookies get <name> [--domain <d>] [--url <u>] --tab <tabId>",
+      "bb-browser cookies set <name> <value> [--url <u>] [--domain <d>] [--path <p>] [--expires <ts>] [--http-only] [--secure] [--same-site Strict|Lax|None] --tab <tabId>",
+      "bb-browser cookies delete <name> [--domain <d>] [--url <u>] [--path <p>] --tab <tabId>",
+      "bb-browser cookies clear [--all] --tab <tabId>",
+    ],
+    summary: "查看、读取、写入（含 HttpOnly）、删除或清空 cookies。不带子命令默认执行 list；clear 默认只清当前 tab 源，传 --all 清空全部浏览器 cookies。",
     options: [
-      ["--filter <str>", "按名称/值/域名过滤"],
+      ["--filter <str>", "list：按名称或域名过滤"],
+      ["--url <url>", "get/set/delete：指定 cookie URL 作用域"],
+      ["--domain <domain>", "list/get/set/delete：指定 cookie 域名"],
+      ["--path <path>", "set/delete：指定 cookie 路径（默认 /）"],
+      ["--expires <ts>", "set：过期时间（Unix 秒时间戳或 ISO 日期）"],
+      ["--http-only", "set：标记为 HttpOnly cookie"],
+      ["--secure", "set：标记为 Secure cookie"],
+      ["--same-site <policy>", "set：SameSite 策略（Strict | Lax | None）"],
+      ["--all", "clear：清空整个浏览器 cookie jar（默认仅清当前 tab 源）"],
       TAB_OPTION,
+    ],
+  },
+  storage: {
+    usage: [
+      "bb-browser storage local [list] --tab <tabId>",
+      "bb-browser storage local get <key> --tab <tabId>",
+      "bb-browser storage local set <key> <value> --tab <tabId>",
+      "bb-browser storage local delete <key> --tab <tabId>",
+      "bb-browser storage local clear --tab <tabId>",
+      "bb-browser storage session [list|get|set|delete|clear] ... --tab <tabId>",
+    ],
+    summary: "查看或修改目标 tab 当前源的 localStorage / sessionStorage。",
+    args: [
+      ["scope", "作用域：local 或 session"],
+      ["action", "子命令：list（默认）、get、set、delete、clear"],
+      ["key", "存储键名（get/set/delete 必填）"],
+      ["value", "存储值（set 必填）"],
+    ],
+    options: [TAB_OPTION],
+  },
+  state: {
+    usage: [
+      "bb-browser state save <path> [--tab <tabId>]",
+      "bb-browser state load <path> [--tab <tabId>]",
+    ],
+    summary: "保存或恢复 Playwright storageState 兼容格式的会话快照（cookies + origins localStorage）。save 以 0600 权限原子写入；load 在应用前校验文件大小与结构。",
+    args: [
+      ["action", "子命令：save 或 load"],
+      ["path", "快照 JSON 文件路径"],
+    ],
+    options: [
+      ["--tab <tabId>", "可选，限定导出或优先恢复的标签页"],
     ],
   },
   source: {

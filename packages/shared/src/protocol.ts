@@ -38,6 +38,8 @@ export type ActionType =
   | "site_search"
   | "goto"
   | "cookies"
+  | "storage"
+  | "state"
   | "source"
   | "upload"
   | "download";
@@ -141,7 +143,66 @@ export interface Request {
   files?: string[] | string;
   /** 选择器命中多个元素时选择第几个（0 起始，upload 操作使用；#182） */
   nth?: number;
+  /** Cookie 名称（cookies get/set/delete 使用） */
+  name?: string;
+  /** Cookie 过期时间戳，Unix 秒（cookies set 使用） */
+  expires?: number;
+  /** Cookie HttpOnly 标志（cookies set 使用） */
+  httpOnly?: boolean;
+  /** Cookie Secure 标志（cookies set 使用） */
+  secure?: boolean;
+  /** Cookie SameSite 属性（cookies set 使用） */
+  sameSite?: CookieSameSite;
+  /** 清空全部浏览器 cookies（cookies clear --all 使用） */
+  all?: boolean;
+  /** Web Storage 作用域：local 或 session（storage 命令使用） */
+  scope?: StorageScope;
   // sourceCommand and sourcePattern are declared above with other deprecated aliases
+}
+
+export type CookieSameSite = "Strict" | "Lax" | "None";
+
+export type StorageScope = "local" | "session";
+
+export interface CookieInfo {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires: number;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite?: CookieSameSite;
+}
+
+export interface StorageStateOrigin {
+  origin: string;
+  localStorage: Array<{ name: string; value: string }>;
+}
+
+export interface StorageStateSnapshot {
+  cookies: CookieInfo[];
+  origins: StorageStateOrigin[];
+}
+
+export interface StorageResultData {
+  scope: StorageScope;
+  origin: string;
+  entries?: Record<string, string>;
+  key?: string;
+  value?: string | null;
+  exists?: boolean;
+  deleted?: boolean;
+  count?: number;
+  clearedCount?: number;
+}
+
+export interface StateResultData {
+  action: "save" | "load";
+  path: string;
+  cookieCount: number;
+  originCount: number;
+  storageEntriesRestored?: number;
 }
 
 /**
@@ -430,7 +491,17 @@ export interface ResponseData {
   /** Trace response body (trace body command) */
   traceBody?: { requestId: string; body: string; base64Encoded: boolean; requestBody?: string };
   /** Cookies for the current page (cookies command) */
-  cookies?: Array<{ name: string; value: string; domain: string; path: string; expires: number; httpOnly: boolean; secure: boolean }>;
+  cookies?: CookieInfo[];
+  /** Single cookie returned by cookies get/set */
+  cookie?: CookieInfo | null;
+  /** Cookie deletion result (cookies delete) */
+  cookieDeleted?: { name: string; domain?: string; url?: string; path?: string };
+  /** Cookie clear result (cookies clear) */
+  cookieCleared?: { count?: number; origin?: string; all: boolean };
+  /** Web storage result (storage command) */
+  storage?: StorageResultData;
+  /** Session state snapshot result (state save/load command) */
+  state?: StateResultData;
   /** Source grep results (source command) */
   sourceResults?: Array<{ url: string; matches: string[] }>;
   /** 上传的文件路径列表（upload 命令返回） */
