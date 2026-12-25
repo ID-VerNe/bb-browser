@@ -14,11 +14,17 @@ import {
   renameSync,
   rmSync,
   createWriteStream,
-  statSync,
-  readdirSync as readdirSyncNative,
   unlinkSync,
 } from "node:fs";
-import { readFile as readFileAsync } from "node:fs/promises";
+import {
+  lstat as lstatAsync,
+  mkdir as mkdirAsync,
+  readdir as readdirAsync,
+  readFile as readFileAsync,
+  stat as statAsync,
+  unlink as unlinkAsync,
+  writeFile as writeFileAsync,
+} from "node:fs/promises";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { join, dirname, resolve, extname } from "node:path";
@@ -93,7 +99,35 @@ const HEARTBEAT_INTERVAL_MS = 15000;
 const STREAMER_PORT = "3334";
 const STREAMER_API_BASE = `http://127.0.0.1:${STREAMER_PORT}`;
 
-const PINIX_DATA_ROOT = join(process.env.PINIX_HOME || join(homedir(), ".pinix"), "data");
+export const DEFAULT_MAX_DATA_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const DEFAULT_MAX_CLIP_DATA_BYTES = 50 * 1024 * 1024; // 50 MiB
+export const GRPC_FRAME_OVERHEAD_BYTES = 1 * 1024 * 1024; // 1 MiB framing overhead
+const MAX_GRPC_READ_BYTES = 0xffffffff;
+
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return fallback;
+  return parsed;
+}
+
+export function getMaxDataFileBytes(env: NodeJS.ProcessEnv = process.env): number {
+  return parsePositiveIntEnv(env.BB_MAX_DATA_FILE_BYTES, DEFAULT_MAX_DATA_FILE_BYTES);
+}
+
+export function getMaxClipDataBytes(env: NodeJS.ProcessEnv = process.env): number {
+  return parsePositiveIntEnv(env.BB_MAX_CLIP_DATA_BYTES, DEFAULT_MAX_CLIP_DATA_BYTES);
+}
+
+export function getGrpcReadMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  return Math.min(getMaxDataFileBytes(env) + GRPC_FRAME_OVERHEAD_BYTES, MAX_GRPC_READ_BYTES);
+}
+
+function getPinixDataRoot(env: NodeJS.ProcessEnv = process.env): string {
+  return join(env.PINIX_HOME || join(homedir(), ".pinix"), "data");
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -636,14 +670,35 @@ function encodeOutput(value: unknown): Uint8Array {
 // Clip Data file I/O
 // ---------------------------------------------------------------------------
 
-function clipDataDir(clipName: string): string {
+export interface DataCommandEntry {
+  name: string;
+  path: string;
+  type: "directory" | "file";
+  size: number;
+  mime: string;
+}
+
+export interface DataCommandStat {
+  size: number;
+  mime: string;
+  modified: string;
+}
+
+export interface DataCommandResult {
+  content?: Uint8Array;
+  uri?: string;
+  entries?: DataCommandEntry[];
+  stat?: DataCommandStat;
+}
+
+function clipDataDir(clipName: string, env: NodeJS.ProcessEnv = process.env): string {
   // This daemon only registers the browser clip, so any other alias is a
   // caller-supplied attempt to reach a sibling clip's data directory.
   const alias = sanitizeClipName(clipName);
   if (alias !== BROWSER_CLIP_ALIAS) {
     throw new Error(`Unknown clip: ${alias}`);
   }
-  return resolveWithinRoot(PINIX_DATA_ROOT, alias);
+  return resolveWithinRoot(getPinixDataRoot(env), alias);
 }
 
 function guessMime(name: string): string {
@@ -657,7 +712,56 @@ function guessMime(name: string): string {
   return map[ext] || "application/octet-stream";
 }
 
-async function handleDataCommand(cmd: DataCommand): Promise<Uint8Array> {
+async function computeDirectoryBytes(dirPath: string): Promise<number> {
+  let entries;
+  try {
+    entries = await readdirAsync(dirPath, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw err;
+  }
+
+  let total = 0;
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const entryPath = join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      total += await computeDirectoryBytes(entryPath);
+    } else if (entry.isFile()) {
+      try {
+        const info = await lstatAsync(entryPath);
+        if (info.isFile()) total += info.size;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    }
+  }
+  return total;
+}
+
+const clipWriteChains = new Map<string, Promise<void>>();
+
+async function withClipWriteLock<T>(clipDir: string, fn: () => Promise<T>): Promise<T> {
+  const prev = clipWriteChains.get(clipDir) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolveLock) => { release = resolveLock; });
+  const next = prev.then(() => gate, () => gate);
+  clipWriteChains.set(clipDir, next);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (clipWriteChains.get(clipDir) === next) {
+      clipWriteChains.delete(clipDir);
+    }
+  }
+}
+
+export async function handleDataCommand(
+  cmd: DataCommand,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DataCommandResult> {
   const clipName = cmd.clipName?.trim() || "";
   const operation = cmd.operation?.trim().toLowerCase() || "";
   const dataPath = cmd.path?.trim() || "";
@@ -668,45 +772,81 @@ async function handleDataCommand(cmd: DataCommand): Promise<Uint8Array> {
 
   // `resolveWithinRoot` is the single source of truth for containment
   // (lexical + symlink); no second, weaker path check.
-  const dataDir = clipDataDir(clipName);
+  const dataDir = clipDataDir(clipName, env);
   const fullPath = dataPath ? resolveWithinRoot(dataDir, dataPath) : dataDir;
+  const maxFileBytes = getMaxDataFileBytes(env);
 
   switch (operation) {
     case "read": {
+      const info = await statAsync(fullPath);
+      if (info.size > maxFileBytes) {
+        throw new Error(
+          `Data file too large to read (${info.size} bytes exceeds limit of ${maxFileBytes} bytes)`,
+        );
+      }
       const content = await readFileAsync(fullPath);
-      return textEncoder.encode(JSON.stringify({ content: Buffer.from(content).toString("base64") }));
+      return { content: new Uint8Array(content.buffer, content.byteOffset, content.byteLength) };
     }
     case "write": {
-      mkdirSync(dirname(fullPath), { recursive: true });
-      writeFileSync(fullPath, cmd.content);
-      const uri = `pinix://${clipName}/${dataPath}`;
-      return textEncoder.encode(JSON.stringify({ uri }));
+      const content = cmd.content ?? new Uint8Array(0);
+      if (content.byteLength > maxFileBytes) {
+        throw new Error(
+          `Data payload too large (${content.byteLength} bytes exceeds limit of ${maxFileBytes} bytes)`,
+        );
+      }
+      const maxClipBytes = getMaxClipDataBytes(env);
+      await withClipWriteLock(dataDir, async () => {
+        let existingBytes = 0;
+        try {
+          const existingStat = await lstatAsync(fullPath);
+          if (existingStat.isFile()) {
+            existingBytes = existingStat.size;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+
+        const currentClipBytes = await computeDirectoryBytes(dataDir);
+        const projectedClipBytes = Math.max(0, currentClipBytes - existingBytes) + content.byteLength;
+        if (projectedClipBytes > maxClipBytes) {
+          throw new Error(
+            `Clip data quota exceeded (${projectedClipBytes} bytes would exceed limit of ${maxClipBytes} bytes)`,
+          );
+        }
+
+        await mkdirAsync(dirname(fullPath), { recursive: true });
+        await writeFileAsync(fullPath, content);
+      });
+      return { uri: `pinix://${clipName}/${dataPath}` };
     }
     case "list": {
-      mkdirSync(fullPath, { recursive: true });
-      const entries = readdirSyncNative(fullPath, { withFileTypes: true }).map(e => {
-        const entryPath = dataPath ? `${dataPath}/${e.name}` : e.name;
-        let size = 0;
-        try { size = statSync(join(fullPath, e.name)).size; } catch {}
-        return {
-          name: e.name,
-          path: `pinix://${clipName}/${entryPath}`,
-          type: e.isDirectory() ? "directory" : "file",
-          size,
-          mime: e.isDirectory() ? "" : guessMime(e.name),
-        };
-      });
-      return textEncoder.encode(JSON.stringify({ entries }));
+      await mkdirAsync(fullPath, { recursive: true });
+      const dirEntries = await readdirAsync(fullPath, { withFileTypes: true });
+      const entries: DataCommandEntry[] = await Promise.all(
+        dirEntries.map(async (e) => {
+          const entryPath = dataPath ? `${dataPath}/${e.name}` : e.name;
+          let size = 0;
+          try { size = (await statAsync(join(fullPath, e.name))).size; } catch {}
+          return {
+            name: e.name,
+            path: `pinix://${clipName}/${entryPath}`,
+            type: e.isDirectory() ? "directory" : "file",
+            size,
+            mime: e.isDirectory() ? "" : guessMime(e.name),
+          };
+        }),
+      );
+      return { entries };
     }
     case "delete": {
-      unlinkSync(fullPath);
-      return textEncoder.encode(JSON.stringify({ uri: `pinix://${clipName}/${dataPath}` }));
+      await unlinkAsync(fullPath);
+      return { uri: `pinix://${clipName}/${dataPath}` };
     }
     case "stat": {
-      const info = statSync(fullPath);
-      return textEncoder.encode(JSON.stringify({
+      const info = await statAsync(fullPath);
+      return {
         stat: { size: info.size, mime: guessMime(dataPath), modified: info.mtime.toISOString() },
-      }));
+      };
     }
     default:
       throw new Error(`Unsupported data operation: ${operation}`);
@@ -814,8 +954,12 @@ export class HubBridge {
 
   private createProviderClient(): ProviderClient {
     // createGrpcTransport speaks HTTP/2 internally; httpVersion is not part of
-    // its options type.
-    const transport = createGrpcTransport({ baseUrl: this.hubUrl });
+// its options type. Bound incoming message size so oversized Hub frames are
+    // rejected at the transport layer before buffering in JS.
+    const transport = createGrpcTransport({
+      baseUrl: this.hubUrl,
+      readMaxBytes: getGrpcReadMaxBytes(),
+    });
     return createClient(HubService, transport) as unknown as ProviderClient;
   }
 
@@ -1089,8 +1233,8 @@ await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
       // token cannot be verified on this path. When one is configured this
       // fails with a diagnosable error; otherwise data I/O proceeds as usual.
       assertDataCommandTokenUnsupported();
-      const output = await handleDataCommand(cmd);
-      this.sendDataResult(queue, requestId, output, undefined);
+      const result = await handleDataCommand(cmd);
+      this.sendDataResult(queue, requestId, result, undefined);
     } catch (err) {
       this.sendDataResult(queue, requestId, undefined, err);
     }
@@ -1243,36 +1387,37 @@ await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
   // Result senders
   // ---------------------------------------------------------------------------
 
-  private sendDataResult(queue: AsyncMessageQueue<ProviderMessage>, requestId: string, output: Uint8Array | undefined, error: unknown): void {
+  private sendDataResult(
+    queue: AsyncMessageQueue<ProviderMessage>,
+    requestId: string,
+    result: DataCommandResult | undefined,
+    error: unknown,
+  ): void {
     try {
       const hubError = error
         ? create(HubErrorSchema, { code: "internal", message: error instanceof Error ? error.message : String(error) })
         : undefined;
-      let parsed: Record<string, unknown> = {};
-      if (output) {
-        try { parsed = JSON.parse(textDecoder.decode(output)); } catch {}
-      }
       queue.push(create(ProviderMessageSchema, {
         payload: {
           case: "dataResult",
           value: create(DataResultSchema, {
             requestId,
-            content: parsed.content ? new Uint8Array(Buffer.from(parsed.content as string, "base64")) : undefined,
-            uri: (parsed.uri as string) || "",
-            entries: Array.isArray(parsed.entries)
-              ? (parsed.entries as Array<Record<string, unknown>>).map(e => create(DataEntrySchema, {
-                  name: (e.name as string) || "",
-                  path: (e.path as string) || "",
-                  type: (e.type as string) || "file",
-                  size: BigInt((e.size as number) || 0),
-                  mime: (e.mime as string) || "",
+            content: result?.content,
+            uri: result?.uri || "",
+            entries: result?.entries
+              ? result.entries.map((e) => create(DataEntrySchema, {
+                  name: e.name,
+                  path: e.path,
+                  type: e.type,
+                  size: BigInt(e.size),
+                  mime: e.mime,
                 }))
               : [],
-            stat: parsed.stat
+            stat: result?.stat
               ? create(DataStatSchema, {
-                  size: BigInt(((parsed.stat as Record<string, unknown>).size as number) || 0),
-                  mime: ((parsed.stat as Record<string, unknown>).mime as string) || "",
-                  modified: ((parsed.stat as Record<string, unknown>).modified as string) || "",
+                  size: BigInt(result.stat.size),
+                  mime: result.stat.mime,
+                  modified: result.stat.modified,
                 })
               : undefined,
             error: hubError,
