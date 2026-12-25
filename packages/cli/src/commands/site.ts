@@ -30,7 +30,7 @@ import {
 import { resolveSiteErrorHint } from "../site-errors.js";
 import { join, relative } from "node:path";
 import { homedir } from "node:os";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 const BB_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
 const LOCAL_SITES_DIR = join(BB_DIR, "sites");
@@ -45,9 +45,49 @@ const LEGACY_COMMUNITY_REPO_SLUG = "epiral/bb-sites";
 /** 人读提示里用的短路径（和原来一致） */
 const COMMUNITY_SITES_DISPLAY = "~/.bb-browser/bb-sites";
 
+const UNSAFE_GIT_HELPER_PATTERN = /^(?:ext|fd)::/i;
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * 校验社区库地址（`BB_SITES_REPO` 或显式传入的 targetUrl）。
+ *
+ * 允许 HTTPS / SSH（`git@host:owner/repo.git`、`ssh://...`）/ 本地路径 / `file://`，
+ * 拒绝控制字符与 NUL 字节、前导 `-`（git 选项注入）以及不安全的 git remote helper（`ext::`、`fd::`）。
+ */
+export function validateCommunityRepoUrl(rawUrl: string): string {
+  if (hasControlCharacters(rawUrl)) {
+    throw new Error("无效的社区库地址（BB_SITES_REPO）：不能包含控制字符或 NUL 字节");
+  }
+  const url = rawUrl.trim();
+  if (!url) {
+    throw new Error("无效的社区库地址（BB_SITES_REPO）：地址不能为空");
+  }
+  if (url.startsWith("-")) {
+    throw new Error(`无效的社区库地址（BB_SITES_REPO）：不能以 "-" 开头（${url}）`);
+  }
+  if (UNSAFE_GIT_HELPER_PATTERN.test(url)) {
+    throw new Error(`无效的社区库地址（BB_SITES_REPO）：禁止使用不安全的 git remote helper（${url}）`);
+  }
+  return url;
+}
+
 /** 社区库地址：默认维护 fork，`BB_SITES_REPO` 可覆盖到企业镜像 / 自建源 */
 export function getCommunityRepo(env: NodeJS.ProcessEnv = process.env): string {
-  return env.BB_SITES_REPO?.trim() || COMMUNITY_REPO;
+  const raw = env.BB_SITES_REPO;
+  if (raw === undefined) return COMMUNITY_REPO;
+  if (hasControlCharacters(raw)) {
+    return validateCommunityRepoUrl(raw);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return COMMUNITY_REPO;
+  return validateCommunityRepoUrl(trimmed);
 }
 
 /** adapter 报错时给出的 issue 提交方式（指向维护 fork，#136） */
@@ -338,6 +378,11 @@ function formatGitCommand(args: string[]): string {
   return `git ${args.join(" ")}`;
 }
 
+/** `site update` 首次克隆社区 adapter 库要执行的 git argv（带 `--` 防止选项注入） */
+export function getSiteUpdateCloneArgs(repo: string, targetDir: string): string[] {
+  return ["clone", "--", validateCommunityRepoUrl(repo), targetDir];
+}
+
 /**
  * `site update` 更新社区 adapter 库要执行的 git argv。
  *
@@ -572,9 +617,13 @@ export function migrateCommunitySitesRemote(
     previous = null;
   }
 
+  const targetUrl = options.targetUrl !== undefined
+    ? validateCommunityRepoUrl(options.targetUrl)
+    : getCommunityRepo();
+
   const decision = planRemoteMigration(
     previous ?? "",
-    options.targetUrl ?? getCommunityRepo(),
+    targetUrl,
     options.legacyUrl ?? LEGACY_COMMUNITY_REPO,
   );
   if (!decision.args) {
@@ -701,31 +750,20 @@ export function startSilentUpdate(
   return true;
 }
 
-export interface CloneCommunitySitesDeps {
-  execFile?: (
-    file: string,
-    args: readonly string[],
-    options: { stdio: "pipe" },
-  ) => unknown;
-}
-
-export function getCommunitySitesCloneArgs(communityRepo: string, targetDir: string): string[] {
-  return ["clone", "--", communityRepo, targetDir];
-}
-
-export function cloneCommunitySites(
-  communityRepo: string,
-  targetDir: string = COMMUNITY_SITES_DIR,
-  deps: CloneCommunitySitesDeps = {},
-): void {
-  const run = deps.execFile ?? execFileSync;
-  run("git", getCommunitySitesCloneArgs(communityRepo, targetDir), { stdio: "pipe" });
-}
-
 function siteUpdate(options: SiteOptions = {}): void {
-  mkdirSync(BB_DIR, { recursive: true });
-  const communityRepo = getCommunityRepo();
   const updateMode = existsSync(join(COMMUNITY_SITES_DIR, ".git")) ? "pull" : "clone";
+  let communityRepo: string;
+  try {
+    communityRepo = getCommunityRepo();
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (options.json) {
+      exitJsonError(message, { updateMode });
+    }
+    console.error(`[error] ${message}`);
+    process.exit(1);
+  }
+  mkdirSync(BB_DIR, { recursive: true });
   let sourceMigration: RemoteMigrationResult | null = null;
 
   if (updateMode === "pull") {
@@ -783,8 +821,9 @@ function siteUpdate(options: SiteOptions = {}): void {
     if (!options.json) {
       console.log(`克隆社区 adapter 库: ${communityRepo}`);
     }
+    const cloneArgs = getSiteUpdateCloneArgs(communityRepo, COMMUNITY_SITES_DIR);
     try {
-      cloneCommunitySites(communityRepo, COMMUNITY_SITES_DIR);
+      runGitSync(cloneArgs, BB_DIR);
       if (!options.json) {
         console.log("克隆完成。");
         console.log("");
@@ -792,12 +831,12 @@ function siteUpdate(options: SiteOptions = {}): void {
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      const manualAction = `git clone ${communityRepo} ~/.bb-browser/bb-sites`;
+      const manualAction = formatGitCommand(["clone", "--", communityRepo, COMMUNITY_SITES_DISPLAY]);
       if (options.json) {
         exitJsonError(`克隆失败: ${message}`, { action: manualAction, updateMode });
       }
-      console.error(`克隆失败: ${e instanceof Error ? e.message : e}`);
-      console.error(`  手动修复: git clone ${communityRepo} ~/.bb-browser/bb-sites`);
+      console.error(`克隆失败: ${message}`);
+      console.error(`  手动修复: ${manualAction}`);
       process.exit(1);
     }
   }
