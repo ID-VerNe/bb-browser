@@ -13,6 +13,7 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -25,9 +26,11 @@ import { join } from "node:path";
 import {
   CommunityRepoMigrationError,
   GIT_LOCK_RETRY_DELAY_MS,
+  cloneCommunitySites,
   formatSourceMigration,
   getAdapterReportHint,
   getCommunityRepo,
+  getCommunitySitesCloneArgs,
   getSilentUpdatePullArgs,
   getSiteUpdatePullCommands,
   isGitLockConflict,
@@ -773,5 +776,71 @@ describe("site update 源迁移集成（旧 bare → clone → 维护 fork bare�
     const updated = runCommunitySitesUpdate(ownClone);
     assert.equal(updated.branch, "main");
     assert.equal(readFileSync(join(ownClone, "sites.txt"), "utf8").trim(), "v-fork");
+  });
+});
+
+describe("cloneCommunitySites (no shell interpolation)", () => {
+  it("passes git clone args via execFileSync argv with -- separator", () => {
+    let capturedFile = "";
+    let capturedArgs: readonly string[] = [];
+    let capturedOptions: { stdio: "pipe" } | undefined;
+
+    const repo = "https://example.com/$(id)/repo.git";
+    const targetDir = "/tmp/dir with spaces/`uname`";
+
+    assert.deepEqual(getCommunitySitesCloneArgs(repo, targetDir), [
+      "clone",
+      "--",
+      repo,
+      targetDir,
+    ]);
+
+    cloneCommunitySites(repo, targetDir, {
+      execFile: (file, args, options) => {
+        capturedFile = file;
+        capturedArgs = args;
+        capturedOptions = options;
+      },
+    });
+
+    assert.equal(capturedFile, "git");
+    assert.deepEqual(capturedArgs, ["clone", "--", repo, targetDir]);
+    assert.deepEqual(capturedOptions, { stdio: "pipe" });
+  });
+
+  const hasGit = spawnSync("git", ["--version"], { encoding: "utf8" }).status === 0;
+  const skip = hasGit ? false : "git 不可用";
+
+  it("clones into a path containing spaces and shell metacharacters without invoking a shell", { skip }, () => {
+    const root = mkdtempSync(join(tmpdir(), "bb-site-clone-safe-"));
+    try {
+      const bare = join(root, "repo.git");
+      const seed = join(root, "seed");
+      const marker = join(root, "pwned");
+      const target = join(root, `target $(touch ${marker})`);
+
+      runGit(["init", "--bare", bare], root);
+      runGit(["symbolic-ref", "HEAD", "refs/heads/main"], bare);
+
+      mkdirSync(seed);
+      runGit(["init"], seed);
+      runGit(["checkout", "-b", "main"], seed);
+      writeFileSync(join(seed, "hello.txt"), "ok\n");
+      runGit(["add", "-A"], seed);
+      runGit([...GIT_IDENTITY, "commit", "-m", "init"], seed);
+      runGit(["remote", "add", "origin", bare], seed);
+      runGit(["push", "origin", "main"], seed);
+
+      cloneCommunitySites(bare, target);
+
+      assert.equal(readFileSync(join(target, "hello.txt"), "utf8").trim(), "ok");
+      assert.equal(
+        existsSync(marker),
+        false,
+        "shell metacharacters in clone target path must not execute",
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
   });
 });
