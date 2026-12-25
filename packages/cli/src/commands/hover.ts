@@ -5,6 +5,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 
@@ -39,21 +40,17 @@ export async function hoverCommand(
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  const result = unwrapCommandResponse(response, "hover failed");
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else {
-    if (response.result) {
-      const role = (response.result as any)?.role ?? "element";
-      const name = (response.result as any)?.name;
-      if (name) {
-        console.log(`已悬停: ${role} "${name}"`);
-      } else {
-        console.log(`已悬停: ${role}`);
-      }
+    const role = (result as any)?.role ?? "element";
+    const name = (result as any)?.name;
+    if (name) {
+      console.log(`已悬停: ${role} "${name}"`);
     } else {
-      console.error(`错误: ${response.error?.message}`);
-      process.exit(1);
+      console.log(`已悬停: ${role}`);
     }
   }
 }

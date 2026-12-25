@@ -7,6 +7,13 @@
  * 绕过 `--json` 机器可读错误契约。
  */
 
+import {
+  DaemonHttpError,
+  type Response,
+  type ResponseData,
+  type ResponseError,
+} from "@bb-browser/shared";
+
 /**
  * 参数校验 / 用法错误。`usage` 是可选的第二行用法提示，文本路径原样打印，
  * JSON 错误只携带 `message`（与现有 catch 块形状一致）。
@@ -24,22 +31,38 @@ export class CliUsageError extends Error {
 /**
  * 命令执行失败时可附带的机器可读上下文（#208）。
  *
- * 典型场景：`open` 已经创建并导航了新标签页，但随后的 `--wait-for` 超时；
- * 此时错误消息之外还需要把 tab 短 ID 交还给调用方，否则 tab 会成为无法
- * `close` / 继续等待的孤儿。字段均为可选；空值不输出到 JSON。
+ * 典型场景：
+ * - `open` 已创建并导航新标签页，但随后的 `--wait-for` 超时，需交还 `tab`/`tabId`；
+ * - daemon HTTP 503 或结构化错误返回 `hint` / `connectionState` / `chromeState` /
+ *   `launchCommand` / `action` / `reportHint`。
+ * 字段均为可选；空值不输出到 JSON。
  */
 export interface CliErrorContext {
   /** daemon 分配的短标签页 ID（如 `abcd`）。 */
   tab?: string;
   /** 完整 CDP target id，仅在与短 ID 不同且可用时附带。 */
   tabId?: string;
+  /** 人类可读恢复提示 */
+  hint?: string;
+  /** CDP 连接状态 */
+  connectionState?: string;
+  /** 托管 Chrome 状态 */
+  chromeState?: string;
+  /** 可直接执行的 Chrome 启动命令 */
+  launchCommand?: string;
+  /** 建议用户执行的恢复命令 */
+  action?: string;
+  /** adapter 报错时的反馈提示 */
+  reportHint?: string;
+  /** `site update` 失败时的更新模式（pull / clone） */
+  updateMode?: string;
 }
 
 /**
  * 命令已开始执行（通常已产生副作用，如创建 tab）后抛出的失败。
  *
  * 与 `CliUsageError` 区分：它不是参数校验问题，因此不走用法提示渲染；
- * `context` 会被顶层 catch 合并进 JSON 错误对象，并在文本模式追加 `tab:` 行。
+ * `context` 会被顶层 catch 合并进 JSON 错误对象，并在文本模式追加可读提示行。
  * 原始错误通过 `cause` 保留（如 wait-for 的超时错误）。
  */
 export class CliCommandError extends Error {
@@ -52,31 +75,95 @@ export class CliCommandError extends Error {
   }
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function buildCliErrorContext(source: Record<string, unknown>): CliErrorContext | undefined {
+  const tab = nonEmptyString(source.tab);
+  const tabId = nonEmptyString(source.tabId);
+  const hint = nonEmptyString(source.hint);
+  const connectionState = nonEmptyString(source.connectionState);
+  const chromeState = nonEmptyString(source.chromeState);
+  const launchCommand = nonEmptyString(source.launchCommand);
+  const action = nonEmptyString(source.action);
+  const reportHint = nonEmptyString(source.reportHint);
+  const updateMode = nonEmptyString(source.updateMode);
+
+  const context: CliErrorContext = {};
+  if (tab) context.tab = tab;
+  if (tabId) context.tabId = tabId;
+  if (hint) context.hint = hint;
+  if (connectionState) context.connectionState = connectionState;
+  if (chromeState) context.chromeState = chromeState;
+  if (launchCommand) context.launchCommand = launchCommand;
+  if (action) context.action = action;
+  if (reportHint) context.reportHint = reportHint;
+  if (updateMode) context.updateMode = updateMode;
+
+  return Object.keys(context).length > 0 ? context : undefined;
+}
+
 /**
- * 从任意抛出值中提取 tab 上下文。
+ * 从 daemon 的 `ResponseError` 构造 `CliCommandError`，保留全部结构化字段。
+ */
+export function cliErrorFromResponseError(
+  error?: ResponseError,
+  fallbackMessage = "Command failed",
+  extraContext?: CliErrorContext,
+): CliCommandError {
+  const message = nonEmptyString(error?.message) ?? fallbackMessage;
+  const fromResponse = error
+    ? buildCliErrorContext(error as unknown as Record<string, unknown>)
+    : undefined;
+  const merged: CliErrorContext = {
+    ...fromResponse,
+    ...extraContext,
+  };
+  return new CliCommandError(message, merged);
+}
+
+/**
+ * 校验 daemon `Response`：若存在 `response.error` 或缺少 `response.result`，
+ * 抛出携带结构化上下文的 `CliCommandError`，交由顶层统一渲染与设置退出码。
+ */
+export function unwrapCommandResponse(
+  response: Response,
+  fallbackMessage = "Command failed",
+): ResponseData {
+  if (response.error || !response.result) {
+    throw cliErrorFromResponseError(response.error, fallbackMessage);
+  }
+  return response.result;
+}
+
+/**
+ * 从任意抛出值中提取结构化错误上下文。
  *
- * 优先读取 `CliCommandError.context`；同时兼容命令代码直接在裸 Error 上
- * 附加 `tab` / `tabId` 字段的写法，方便后续命令（click/snap 等）复用同一
- * 渲染通道而不必强制改用包装类。
+ * 支持 `CliCommandError.context`、`DaemonHttpError`（含跨 bundle 同名实例）
+ * 以及直接在 Error 上附加结构化字段的写法。
  */
 export function extractCliErrorContext(error: unknown): CliErrorContext | undefined {
   if (!error || typeof error !== "object") return undefined;
 
-  const record = error as {
-    context?: unknown;
-    tab?: unknown;
-    tabId?: unknown;
-  };
+  if (error instanceof DaemonHttpError) {
+    return buildCliErrorContext({
+      hint: error.hint,
+      connectionState: error.connectionState,
+      chromeState: error.chromeState,
+      launchCommand: error.launchCommand,
+      action: error.action,
+      reportHint: error.reportHint,
+    });
+  }
+
+  const record = error as Record<string, unknown>;
   const source: Record<string, unknown> =
-    record.context && typeof record.context === "object"
+    record.context && typeof record.context === "object" && !Array.isArray(record.context)
       ? (record.context as Record<string, unknown>)
       : record;
 
-  const tab = typeof source.tab === "string" && source.tab.length > 0 ? source.tab : undefined;
-  const tabId =
-    typeof source.tabId === "string" && source.tabId.length > 0 ? source.tabId : undefined;
-
-  return tab || tabId ? { tab, tabId } : undefined;
+  return buildCliErrorContext(source);
 }
 
 /**
@@ -104,7 +191,7 @@ export function isJqSupportedCommand(command: string | null | undefined): boolea
 /**
  * JSON 错误载荷（沿用 main catch 块 `{ error: { message } }` 形状）。
  *
- * 有 `context` 且字段非空时，把 `tab` / `tabId` 合并进同一个 `error` 对象；
+ * 有 `context` 且字段非空时，把结构化字段平铺合并进同一个 `error` 对象；
  * 无 context（含 `undefined`）时输出与历史完全一致，便于既有调用方与快照测试。
  */
 export function renderCliErrorJson(message: string, context?: CliErrorContext): string {
@@ -113,6 +200,13 @@ export function renderCliErrorJson(message: string, context?: CliErrorContext): 
   // tabId is the full target id; when it duplicates the short id there is no
   // second identifier to expose.
   if (context?.tabId && context.tabId !== context.tab) error.tabId = context.tabId;
+  if (context?.hint) error.hint = context.hint;
+  if (context?.connectionState) error.connectionState = context.connectionState;
+  if (context?.chromeState) error.chromeState = context.chromeState;
+  if (context?.launchCommand) error.launchCommand = context.launchCommand;
+  if (context?.action) error.action = context.action;
+  if (context?.reportHint) error.reportHint = context.reportHint;
+  if (context?.updateMode) error.updateMode = context.updateMode;
   return JSON.stringify({ error });
 }
 
@@ -122,11 +216,19 @@ export function renderCliUsageText(error: CliUsageError): string[] {
 }
 
 /**
- * 通用命令失败的文本行：首行保持历史的 `错误：<message>`，仅在携带 tab
- * 上下文时追加一行可直接复制的 `tab: <id>`（#208）。
+ * 通用命令失败的文本行：首行保持历史的 `错误：<message>`，随后按需追加
+ * `Hint:`、`Launch:`、`Action:`、`Report:` 与 `tab:` 行。
  */
 export function renderCliFailureLines(message: string, context?: CliErrorContext): string[] {
-  const lines = [`错误：${message}`];
+  let displayMessage = message;
+  if (context?.hint && displayMessage.endsWith(`\n${context.hint}`)) {
+    displayMessage = displayMessage.slice(0, -(context.hint.length + 1));
+  }
+  const lines = [`错误：${displayMessage}`];
+  if (context?.hint) lines.push(`Hint: ${context.hint}`);
+  if (context?.launchCommand) lines.push(`Launch: ${context.launchCommand}`);
+  if (context?.action) lines.push(`Action: ${context.action}`);
+  if (context?.reportHint) lines.push(`Report: ${context.reportHint}`);
   if (context?.tab) lines.push(`tab: ${context.tab}`);
   return lines;
 }

@@ -458,6 +458,16 @@ export interface ResponseError {
   message: string;
   /** 人类可读提示 */
   hint?: string;
+  /** CDP 连接状态 */
+  connectionState?: string;
+  /** 托管 Chrome 状态 */
+  chromeState?: string;
+  /** 可直接执行的 Chrome 启动命令 */
+  launchCommand?: string;
+  /** 建议用户执行的恢复命令 */
+  action?: string;
+  /** adapter 报错时的反馈提示 */
+  reportHint?: string;
 }
 
 /** 响应类型 — result 和 error 互斥 */

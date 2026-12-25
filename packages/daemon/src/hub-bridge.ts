@@ -974,13 +974,29 @@ export class HubBridge {
   }
 
   /**
+   * Ensure CDP is connected before serving a Hub request. When the reconnect
+   * window expires, enrich the thrown error with `describeUnavailable()` so
+   * remote callers see the real disconnect reason and recovery guidance.
+   */
+  private async ensureCdpConnected(): Promise<void> {
+    if (this.cdp.connected) return;
+    try {
+      await this.cdp.waitForCommandWindow();
+    } catch {
+      const unavailable = this.cdp.describeUnavailable();
+      const parts = [`Chrome not connected (CDP at ${unavailable.context})`];
+      if (unavailable.hint) parts.push(unavailable.hint);
+      if (unavailable.launchCommand) parts.push(`Launch: ${unavailable.launchCommand}`);
+      throw new Error(parts.join("\n"));
+    }
+  }
+
+  /**
    * Build the CDP WebSocket URL for the current (or first) page target.
    * Used by stream.start to tell the streamer which tab to connect to.
    */
   private async getCurrentTabCdpUrl(): Promise<string> {
-    if (!this.cdp.connected) {
-      await this.cdp.waitForCommandWindow();
-    }
+    await this.ensureCdpConnected();
     const targets = await this.cdp.getTargets();
     const current = this.cdp.currentTargetId
       ? targets.find((t) => t.id === this.cdp.currentTargetId && t.type === "page")
@@ -995,9 +1011,7 @@ export class HubBridge {
    * Used by stream.switch to tell the streamer which tab to connect to.
    */
   private async getTabCdpUrl(tabRef: string): Promise<string> {
-    if (!this.cdp.connected) {
-      await this.cdp.waitForCommandWindow();
-    }
+    await this.ensureCdpConnected();
     // Resolve short ID to full target ID
     const resolvedId = this.cdp.tabManager.resolveShortId(tabRef);
     const targetId = resolvedId || tabRef;
@@ -1017,9 +1031,7 @@ export class HubBridge {
     if (!cmd) throw new Error(`Unknown browser command: ${cmdName}`);
 
     // Wait for CDP to be ready
-    if (!this.cdp.connected) {
-      await this.cdp.waitForCommandWindow();
-    }
+    await this.ensureCdpConnected();
 
     const { tab, ...rest } = input;
     const mapped: Record<string, unknown> = { ...rest };

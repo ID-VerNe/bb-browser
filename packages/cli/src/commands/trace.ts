@@ -5,6 +5,7 @@
 import type { Request, Response, TraceEntry } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 
 export interface TraceOptions {
   json?: boolean;
@@ -45,17 +46,12 @@ export async function traceCommand(
 
   const send = options.send ?? sendCommand;
   const response = await send(request as unknown as Request);
+  const data = unwrapCommandResponse(response, "Trace command failed");
 
   if (options.json) {
     emitJsonResponse(response);
     return;
   }
-
-  if (response.error) {
-    throw new Error(response.error.message || "Trace command failed");
-  }
-
-  const data = response.result;
 
   switch (subCommand) {
     case "start": {

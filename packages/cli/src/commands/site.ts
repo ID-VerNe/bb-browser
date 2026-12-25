@@ -19,6 +19,12 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { handleJqResponse, sendCommand } from "../client.js";
+import {
+  CliCommandError,
+  CliUsageError,
+  cliErrorFromResponseError,
+  unwrapCommandResponse,
+} from "../cli-errors.js";
 import { getHistoryDomains } from "../history-sqlite.js";
 import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
 import {
@@ -142,11 +148,6 @@ interface SiteRecommendation {
     description: string;
     example: string;
   }>;
-}
-
-function exitJsonError(error: string, extra: Record<string, unknown> = {}): never {
-  console.log(JSON.stringify({ success: false, error, ...extra }, null, 2));
-  process.exit(1);
 }
 
 /**
@@ -289,16 +290,10 @@ async function siteList(options: SiteOptions): Promise<void> {
     method: "site_list",
   } as Request);
 
-  if (resp.error) {
-    if (options.json) {
-      exitJsonError(resp.error.message || "site_list failed");
-    }
-    console.error(`[error] site list: ${resp.error.message || "failed"}`);
-    process.exit(1);
-  }
+  const result = unwrapCommandResponse(resp, "site_list failed");
 
   const sites: Array<{ name: string; description: string; domain: string; source: string }> =
-    (resp.result as any)?.sites || [];
+    (result as any)?.sites || [];
 
   if (sites.length === 0) {
     if (options.json) {
@@ -341,16 +336,10 @@ async function siteSearch(query: string, options: SiteOptions): Promise<void> {
     query,
   } as Request);
 
-  if (resp.error) {
-    if (options.json) {
-      exitJsonError(resp.error.message || "site_search failed");
-    }
-    console.error(`[error] site search: ${resp.error.message || "failed"}`);
-    process.exit(1);
-  }
+  const result = unwrapCommandResponse(resp, "site_search failed");
 
   const matches: Array<{ name: string; description: string; domain: string; source: string }> =
-    (resp.result as any)?.sites || [];
+    (result as any)?.sites || [];
 
   if (matches.length === 0) {
     if (options.json) {
@@ -757,11 +746,7 @@ function siteUpdate(options: SiteOptions = {}): void {
     communityRepo = getCommunityRepo();
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
-    if (options.json) {
-      exitJsonError(message, { updateMode });
-    }
-    console.error(`[error] ${message}`);
-    process.exit(1);
+    throw new CliCommandError(message, { updateMode }, { cause: e });
   }
   mkdirSync(BB_DIR, { recursive: true });
   let sourceMigration: RemoteMigrationResult | null = null;
@@ -787,12 +772,7 @@ function siteUpdate(options: SiteOptions = {}): void {
         ? e.args
         : ["remote", "set-url", "origin", communityRepo];
       const action = `cd ${COMMUNITY_SITES_DISPLAY} && ${formatGitCommand(migrationArgs)}`;
-      if (options.json) {
-        exitJsonError(`切换社区库源失败: ${message}`, { action, updateMode });
-      }
-      console.error(`切换社区库源失败: ${message}`);
-      console.error(`  手动修复: ${action}`);
-      process.exit(1);
+      throw new CliCommandError(`切换社区库源失败: ${message}`, { action, updateMode }, { cause: e });
     }
     // 默认给 main 的两条命令：detached HEAD 时 action 仍是可执行的修复步骤
     let commands = getSiteUpdatePullCommands("main");
@@ -810,12 +790,7 @@ function siteUpdate(options: SiteOptions = {}): void {
       const action = message.includes(DETACHED_HEAD_ERROR)
         ? `cd ${COMMUNITY_SITES_DISPLAY} && git checkout main && ${steps}`
         : `cd ${COMMUNITY_SITES_DISPLAY} && ${steps}`;
-      if (options.json) {
-        exitJsonError(`更新失败: ${message}`, { action, updateMode });
-      }
-      console.error(`更新失败: ${message}`);
-      console.error(`  手动修复: ${action}`);
-      process.exit(1);
+      throw new CliCommandError(`更新失败: ${message}`, { action, updateMode }, { cause: e });
     }
   } else {
     if (!options.json) {
@@ -831,13 +806,8 @@ function siteUpdate(options: SiteOptions = {}): void {
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      const manualAction = formatGitCommand(["clone", "--", communityRepo, COMMUNITY_SITES_DISPLAY]);
-      if (options.json) {
-        exitJsonError(`克隆失败: ${message}`, { action: manualAction, updateMode });
-      }
-      console.error(`克隆失败: ${message}`);
-      console.error(`  手动修复: ${manualAction}`);
-      process.exit(1);
+const manualAction = formatGitCommand(["clone", "--", communityRepo, COMMUNITY_SITES_DISPLAY]);
+      throw new CliCommandError(`克隆失败: ${message}`, { action: manualAction, updateMode }, { cause: e });
     }
   }
 
@@ -864,13 +834,10 @@ async function siteInfo(name: string, options: SiteOptions): Promise<void> {
     siteName: name,
   } as Request);
 
-  if (resp.error) {
-    if (options.json) {
-      exitJsonError(resp.error.message || `adapter "${name}" not found`, { action: "bb-browser site list" });
-    }
-    console.error(`[error] site info: ${resp.error.message || `adapter "${name}" not found`}.`);
-    console.error("  Try: bb-browser site list");
-    process.exit(1);
+  if (resp.error || !resp.result) {
+    throw cliErrorFromResponseError(resp.error, `adapter "${name}" not found`, {
+      action: "bb-browser site list",
+    });
   }
 
   const site = resp.result as any;
@@ -1003,12 +970,9 @@ async function siteRun(
     } as Request);
     const site = infoResp.result ? (infoResp.result as any) : null;
     if (!site) {
-      if (options.json) {
-        exitJsonError(`site "${name}" not found`, { action: "bb-browser site list" });
-      }
-      console.error(`[error] site: "${name}" not found.`);
-      console.error("  Try: bb-browser site list");
-      process.exit(1);
+      throw cliErrorFromResponseError(infoResp.error, `site "${name}" not found`, {
+        action: "bb-browser site list",
+      });
     }
 
     // Parse args for openclaw (need arg names from site meta)
@@ -1018,7 +982,7 @@ async function siteRun(
     // This is a CLI-only fallback path
     const siteJsPath = findLocalSiteFile(name);
     if (!siteJsPath) {
-      exitJsonError(`Cannot find JS file for "${name}" locally (openclaw requires local files)`);
+      throw new CliCommandError(`Cannot find JS file for "${name}" locally (openclaw requires local files)`);
     }
 
     const jsContent = readFileSync(siteJsPath, "utf-8");
@@ -1057,17 +1021,7 @@ async function siteRun(
       const errObj = parsed as { error: string; hint?: string; action?: string };
       const { hint, action } = resolveSiteErrorHint(errObj, site.domain, "your OpenClaw browser");
       const reportHint = getAdapterReportHint(name);
-
-      if (options.json) {
-        console.log(JSON.stringify({ error: { message: errObj.error }, hint, ...(action ? { action } : {}), reportHint }));
-      } else {
-        console.error(`[error] site ${name}: ${errObj.error}`);
-        if (hint) console.error(`  Hint: ${hint}`);
-        if (action) console.error(`  Action: ${action}`);
-        console.error(`  Report: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
-        console.error(`     or: bb-browser site github/issue-create ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
-      }
-      process.exit(1);
+      throw new CliCommandError(errObj.error, { hint, action, reportHint });
     }
 
     if (options.jq) {
@@ -1113,16 +1067,9 @@ async function siteRun(
     ...(options.tabId !== undefined ? { tabId: options.tabId } : {}),
   } as Request);
 
-  if (resp.error) {
-    if (options.json) {
-      console.log(JSON.stringify({ error: { message: resp.error.message || "site_run failed" } }));
-    } else {
-      console.error(`[error] site ${name}: ${resp.error.message || "site_run failed"}`);
-    }
-    process.exit(1);
-  }
+  const runResult = unwrapCommandResponse(resp, "site_run failed");
 
-  const result = resp.result?.result;
+  const result = runResult.result;
   if (result === undefined || result === null) {
     if (options.json) {
       console.log(JSON.stringify({ result: null }));
@@ -1147,17 +1094,7 @@ async function siteRun(
     const domain = infoResp.result ? (infoResp.result as any)?.domain : undefined;
     const { hint, action } = resolveSiteErrorHint(errObj, domain);
     const reportHint = getAdapterReportHint(name);
-
-    if (options.json) {
-      console.log(JSON.stringify({ error: { message: errObj.error }, hint, ...(action ? { action } : {}), reportHint }));
-    } else {
-      console.error(`[error] site ${name}: ${errObj.error}`);
-      if (hint) console.error(`  Hint: ${hint}`);
-      if (action) console.error(`  Action: ${action}`);
-      console.error(`  Report: gh issue create --repo ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
-      console.error(`     or: bb-browser site github/issue-create ${COMMUNITY_REPO_SLUG} --title "[${name}] ..."`);
-    }
-    process.exit(1);
+    throw new CliCommandError(errObj.error, { hint, action, reportHint });
   }
 
   if (options.jq) {
@@ -1215,23 +1152,19 @@ export async function siteCommand(
     case "list":   await siteList(options); break;
     case "search":
       if (!args[1]) {
-        if (options.json) {
-          exitJsonError("site search: <query> is required.", { action: "bb-browser site list" });
-        }
-        console.error("[error] site search: <query> is required.");
-        console.error("  Usage: bb-browser site search <query>");
-        process.exit(1);
+        throw new CliUsageError(
+          "site search: <query> is required.",
+          "  Usage: bb-browser site search <query>",
+        );
       }
       await siteSearch(args[1], options);
       break;
     case "info":
       if (!args[1]) {
-        if (options.json) {
-          exitJsonError("site info: <name> is required.", { action: "bb-browser site list" });
-        }
-        console.error("[error] site info: <name> is required.");
-        console.error("  Usage: bb-browser site info <name>");
-        process.exit(1);
+        throw new CliUsageError(
+          "site info: <name> is required.",
+          "  Usage: bb-browser site info <name>",
+        );
       }
       await siteInfo(args[1], options);
       break;
@@ -1241,13 +1174,10 @@ export async function siteCommand(
     case "update":  siteUpdate(options); break;
     case "run":
       if (!args[1]) {
-        if (options.json) {
-          exitJsonError("site run: <name> is required.", { action: "bb-browser site list" });
-        }
-        console.error("[error] site run: <name> is required.");
-        console.error("  Usage: bb-browser site run <name> [args...]");
-        console.error("  Try: bb-browser site list");
-        process.exit(1);
+        throw new CliUsageError(
+          "site run: <name> is required.",
+          "  Usage: bb-browser site run <name> [args...]\n  Try: bb-browser site list",
+        );
       }
       await siteRun(args[1], sliceAfter(options.rawArgs, args[1]) ?? args.slice(2), options);
       break;
@@ -1255,15 +1185,10 @@ export async function siteCommand(
       if (subCommand.includes("/")) {
         await siteRun(subCommand, sliceAfter(options.rawArgs, subCommand) ?? args.slice(1), options);
       } else {
-        if (options.json) {
-          exitJsonError(`site: unknown subcommand "${subCommand}".`, {
-            action: "bb-browser site --help",
-          });
-        }
-        console.error(`[error] site: unknown subcommand "${subCommand}".`);
-        console.error("  Available: list, info, recommend, search, run, update");
-        console.error("  Try: bb-browser site --help");
-        process.exit(1);
+        throw new CliUsageError(
+          `site: unknown subcommand "${subCommand}".`,
+          "  Available: list, info, recommend, search, run, update\n  Try: bb-browser site --help",
+        );
       }
       break;
   }

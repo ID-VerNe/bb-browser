@@ -57,9 +57,11 @@ export {
 } from "./key-combo.js";
 
 export {
+  type DaemonHttpErrorDetails,
   type DaemonInfo,
   DAEMON_DIR,
   DAEMON_JSON,
+  DaemonHttpError,
   DaemonTimeoutError,
   readDaemonJson,
   isProcessAlive,

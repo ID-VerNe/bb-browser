@@ -6,6 +6,7 @@
 import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 
@@ -43,16 +44,14 @@ export async function downloadCommand(
       : { url: source }),
   };
 
-  const send = options.send ?? sendCommand;
+const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  const result = unwrapCommandResponse(response, "download failed");
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
-  } else if (response.result) {
-    const info = response.result.downloadedImage;
-    console.log(`已下载图片至: ${info?.path ?? absolutePath} (${info?.bytes ?? "?"} bytes)`);
   } else {
-    console.error(`错误: ${response.error?.message}`);
-    process.exit(1);
+    const info = result.downloadedImage;
+    console.log(`已下载图片至: ${info?.path ?? absolutePath} (${info?.bytes ?? "?"} bytes)`);
   }
 }

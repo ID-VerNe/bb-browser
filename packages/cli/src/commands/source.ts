@@ -8,6 +8,7 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 
 export interface SourceOptions {
   json?: boolean;
@@ -30,17 +31,13 @@ export async function sourceCommand(
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
+  const data = unwrapCommandResponse(response, "Source command failed");
 
   if (options.json) {
     emitJsonResponse(response);
     return;
   }
 
-  if (response.error) {
-    throw new Error(response.error.message || "Source command failed");
-  }
-
-  const data = response.result;
   const results = (data as any)?.sourceResults || [];
 
   if (results.length === 0) {
