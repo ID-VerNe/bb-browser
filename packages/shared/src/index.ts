@@ -85,3 +85,24 @@ export {
   parseUrlScheme,
   stripUrlIgnoredChars,
 } from "./url-normalization.js";
+
+export {
+  type ComposeSiteScriptOptions,
+  type GetAllSitesOptions,
+  type SiteArgDef,
+  type SiteDirectories,
+  type SiteMeta,
+  composeSiteScript,
+  findMatchingSites,
+  getAllSites,
+  getRegistrableDomain,
+  getSiteDirectories,
+  isSiteAdapterFile,
+  matchSiteDomain,
+  normalizeHostname,
+  parseSiteMeta,
+  readSiteHelperScript,
+  scanSites,
+  stripSiteMeta,
+  stripWww,
+} from "./site-adapter.js";

@@ -3,12 +3,17 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as shared from "@bb-browser/shared";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 import {
   buildSiteStartUrl,
+  composeSiteScript,
   executeSiteAdapter,
+  getAllSites,
   isContextLostError,
+  parseSiteMeta,
+  scanSites,
   waitForSiteReady,
   type SiteMeta,
 } from "../site-adapter.js";
@@ -428,5 +433,44 @@ describe("waitForSiteReady", () => {
     );
     assert.equal(outcome.ready, false);
     assert.equal(outcome.href, "chrome-error://chromewebdata/");
+  });
+});
+
+describe("shared site-adapter delegation", () => {
+  it("imports scanning and script-composition helpers directly from @bb-browser/shared", () => {
+    assert.equal(getAllSites, shared.getAllSites);
+    assert.equal(scanSites, shared.scanSites);
+    assert.equal(parseSiteMeta, shared.parseSiteMeta);
+    assert.equal(composeSiteScript, shared.composeSiteScript);
+  });
+
+  it("prepends sibling _helper.js when executing an adapter and excludes _helper.js from scanSites", async () => {
+    const { dir } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/with-helper","domain":"demo.example","args":{}}\n*/\nasync function() { return { value: helperValue() }; }`,
+    );
+    try {
+      writeFileSync(join(dir, "_helper.js"), "function helperValue() { return 42; }\n", "utf-8");
+
+      const scanned = scanSites(dir, "local");
+      assert.equal(scanned.some((s) => s.name.includes("_helper")), false);
+      assert.equal(scanned.length, 1);
+
+      const fake = new FakeSiteCdp();
+      fake.addPage("ready-tab", "https://demo.example/page", {
+        href: "https://demo.example/page",
+        ready: "complete",
+      });
+
+      const result = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/with-helper",
+        {},
+        undefined,
+        { sites: scanned, readyTimeoutMs: 100, pollMs: 5 },
+      );
+      assert.deepEqual(result.result, { value: 42 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

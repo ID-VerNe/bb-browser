@@ -17,24 +17,40 @@
  *   ~/.bb-browser/bb-sites/    社区 adapter（bb-browser site update 拉取）
  */
 
-import type { Request, Response } from "@bb-browser/shared";
+import {
+  composeSiteScript,
+  findMatchingSites,
+  getAllSites,
+  getSiteDirectories,
+  parseSiteMeta,
+  scanSites,
+  type Request,
+  type Response,
+  type SiteMeta,
+} from "@bb-browser/shared";
 import { handleJqResponse, sendCommand } from "../client.js";
-import { getHistoryDomains } from "../history-sqlite.js";
+import {
+  queryHistoryDomains,
+  type HistoryDomainResult,
+  type HistoryQueryResult,
+  type HistoryQueryStatus,
+} from "../history-sqlite.js";
 import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
-  readdirSync,
 } from "node:fs";
 import { resolveSiteErrorHint } from "../site-errors.js";
-import { join, relative } from "node:path";
-import { homedir } from "node:os";
+import { join } from "node:path";
 import { execSync, spawn, spawnSync } from "node:child_process";
 
-const BB_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
-const LOCAL_SITES_DIR = join(BB_DIR, "sites");
-const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
+export { composeSiteScript, getAllSites, parseSiteMeta, scanSites };
+
+const {
+  bbDir: BB_DIR,
+  localSitesDir: LOCAL_SITES_DIR,
+  communitySitesDir: COMMUNITY_SITES_DIR,
+} = getSiteDirectories();
 /** 维护中的社区 adapter 库；上游 `epiral/bb-sites` 已停更（#136） */
 const COMMUNITY_REPO = "https://github.com/ID-VerNe/bb-sites.git";
 /** 提示 / issue 命令里用的 owner/repo 短路径 */
@@ -68,32 +84,12 @@ export interface SiteOptions {
   rawArgs?: string[];
 }
 
-/** Adapter 参数定义 */
-interface ArgDef {
-  required?: boolean;
-  description?: string;
-}
-
-/** Adapter 元数据 */
-interface SiteMeta {
-  name: string;
-  description: string;
-  domain: string;
-  startPath?: string;
-  args: Record<string, ArgDef>;
-  capabilities?: string[];
-  readOnly?: boolean;
-  example?: string;
-  filePath: string;
-  source: "local" | "community";
-}
-
-interface HistoryDomain {
+export interface HistoryDomain {
   domain: string;
   visits: number;
 }
 
-interface SiteRecommendation {
+export interface SiteRecommendation {
   domain: string;
   visits: number;
   adapterCount: number;
@@ -104,102 +100,23 @@ interface SiteRecommendation {
   }>;
 }
 
+export interface SiteRecommendDiagnostic {
+  status: Exclude<HistoryQueryStatus, "ok">;
+  message: string;
+  hint: string;
+  error?: string;
+}
+
+export interface SiteRecommendOutput {
+  days: number;
+  available: SiteRecommendation[];
+  not_available: HistoryDomain[];
+  diagnostic?: SiteRecommendDiagnostic;
+}
+
 function exitJsonError(error: string, extra: Record<string, unknown> = {}): never {
   console.log(JSON.stringify({ success: false, error, ...extra }, null, 2));
   process.exit(1);
-}
-
-/**
- * 从 JS 文件的 /* @meta JSON * / 块解析元数据
- */
-function parseSiteMeta(filePath: string, source: "local" | "community"): SiteMeta | null {
-  let content: string;
-  try {
-    content = readFileSync(filePath, "utf-8");
-  } catch {
-    return null;
-  }
-
-  // 从文件路径推断默认 name
-  const sitesDir = source === "local" ? LOCAL_SITES_DIR : COMMUNITY_SITES_DIR;
-  const relPath = relative(sitesDir, filePath);
-  const defaultName = relPath.replace(/\.js$/, "").replace(/\\/g, "/");
-
-  // 解析 /* @meta { ... } */ 块
-  const metaMatch = content.match(/\/\*\s*@meta\s*\n([\s\S]*?)\*\//);
-  if (metaMatch) {
-    try {
-      const metaJson = JSON.parse(metaMatch[1]);
-      return {
-        name: metaJson.name || defaultName,
-        description: metaJson.description || "",
-        domain: metaJson.domain || "",
-        startPath: typeof metaJson.startPath === "string" ? metaJson.startPath : undefined,
-        args: metaJson.args || {},
-        capabilities: metaJson.capabilities,
-        readOnly: metaJson.readOnly,
-        example: metaJson.example,
-        filePath,
-        source,
-      };
-    } catch {
-      // JSON 解析失败，回退到 @tag 模式
-    }
-  }
-
-  // 回退：解析 // @tag 格式（兼容旧格式）
-  const meta: SiteMeta = {
-    name: defaultName,
-    description: "",
-    domain: "",
-    args: {},
-    filePath,
-    source,
-  };
-
-  const tagPattern = /\/\/\s*@(\w+)[ \t]+(.*)/g;
-  let match;
-  while ((match = tagPattern.exec(content)) !== null) {
-    const [, key, value] = match;
-    switch (key) {
-      case "name": meta.name = value.trim(); break;
-      case "description": meta.description = value.trim(); break;
-      case "domain": meta.domain = value.trim(); break;
-      case "args":
-        for (const arg of value.trim().split(/[,\s]+/).filter(Boolean)) {
-          meta.args[arg] = { required: true };
-        }
-        break;
-      case "example": meta.example = value.trim(); break;
-    }
-  }
-
-  return meta;
-}
-
-/**
- * 扫描目录下所有 .js 文件
- */
-function scanSites(dir: string, source: "local" | "community"): SiteMeta[] {
-  if (!existsSync(dir)) return [];
-  const sites: SiteMeta[] = [];
-
-  function walk(currentDir: string): void {
-    let entries;
-    try { entries = readdirSync(currentDir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const fullPath = join(currentDir, entry.name);
-      if (entry.isDirectory() && !entry.name.startsWith(".")) {
-        walk(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".js")) {
-        const meta = parseSiteMeta(fullPath, source);
-        if (meta) sites.push(meta);
-      }
-    }
-  }
-
-  walk(dir);
-  return sites;
 }
 
 /**
@@ -209,7 +126,7 @@ export function getSiteHintForDomain(url: string): string | null {
   try {
     const hostname = new URL(url).hostname;
     const sites = getAllSites();
-    const matched = sites.filter(s => s.domain && (hostname === s.domain || hostname.endsWith("." + s.domain)));
+    const matched = findMatchingSites(hostname, sites);
     if (matched.length === 0) return null;
     const names = matched.map(s => s.name);
     const example = matched[0].example || `bb-browser site ${names[0]}`;
@@ -220,17 +137,14 @@ export function getSiteHintForDomain(url: string): string | null {
 }
 
 /**
- * 获取所有 adapter（私有优先）
+ * Compose an adapter script for OpenClaw `evaluate --fn` using the shared
+ * composer (strips `@meta` and prepends sibling `_helper.js` if present).
  */
-function getAllSites(): SiteMeta[] {
-  const community = scanSites(COMMUNITY_SITES_DIR, "community");
-  const local = scanSites(LOCAL_SITES_DIR, "local");
-
-  const byName = new Map<string, SiteMeta>();
-  for (const s of community) byName.set(s.name, s);
-  for (const s of local) byName.set(s.name, s);
-
-  return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+export function composeOpenClawSiteScript(
+  siteJsPath: string,
+  argMap: Record<string, string>,
+): string {
+  return composeSiteScript(siteJsPath, argMap, { mode: "function" });
 }
 
 /**
@@ -847,47 +761,118 @@ async function siteInfo(name: string, options: SiteOptions): Promise<void> {
   console.log(`只读：${site.readOnly ? "是" : "否"}`);
 }
 
-async function siteRecommend(options: SiteOptions): Promise<void> {
-  const days = options.days ?? 30;
-  const historyDomains: HistoryDomain[] = getHistoryDomains(days);
-  const sites = getAllSites();
-  const sitesByDomain = new Map<string, SiteMeta[]>();
+export function buildSiteRecommendations(
+  historyResult: HistoryQueryResult<HistoryDomainResult>,
+  sites: readonly SiteMeta[],
+  days: number,
+): SiteRecommendOutput {
+  if (historyResult.status === "no_history_file") {
+    return {
+      days,
+      available: [],
+      not_available: [],
+      diagnostic: {
+        status: "no_history_file",
+        message: "未找到受支持的本地浏览器历史记录文件（Chrome / Edge / Brave / Arc）。",
+        hint: "运行 bb-browser site list 查看所有可用的 site adapter，或先在浏览器中访问常用网站。",
+      },
+    };
+  }
 
-  for (const site of sites) {
-    if (!site.domain) continue;
-    const domain = site.domain.toLowerCase();
-    const existing = sitesByDomain.get(domain) || [];
-    existing.push(site);
-    sitesByDomain.set(domain, existing);
+  if (historyResult.status === "read_error") {
+    const detail = historyResult.error ? `（${historyResult.error}）` : "";
+    return {
+      days,
+      available: [],
+      not_available: [],
+      diagnostic: {
+        status: "read_error",
+        message: `无法读取浏览器历史记录数据库${detail}。`,
+        hint: "如果浏览器正在锁定历史文件，请稍后或关闭浏览器后重试；也可以先运行 bb-browser site list 查看全部 adapter。",
+        ...(historyResult.error ? { error: historyResult.error } : {}),
+      },
+    };
   }
 
   const available: SiteRecommendation[] = [];
   const notAvailable: HistoryDomain[] = [];
 
-  for (const item of historyDomains) {
-    const adapters = sitesByDomain.get(item.domain.toLowerCase());
-    if (adapters && adapters.length > 0) {
-      const sortedAdapters = [...adapters].sort((a, b) => a.name.localeCompare(b.name));
+  for (const item of historyResult.items) {
+    const matchedAdapters = findMatchingSites(item.domain, sites);
+    if (matchedAdapters.length > 0) {
       available.push({
         domain: item.domain,
         visits: item.visits,
-        adapterCount: sortedAdapters.length,
-        adapters: sortedAdapters.map((site) => ({
+        adapterCount: matchedAdapters.length,
+        adapters: matchedAdapters.map((site) => ({
           name: site.name,
           description: site.description,
           example: site.example || `bb-browser site ${site.name}`,
         })),
       });
-    } else if (item.visits >= 5 && item.domain && !item.domain.includes('localhost') && item.domain.includes('.')) {
-      notAvailable.push(item);
+    } else if (item.visits >= 5 && item.domain && !item.domain.includes("localhost") && item.domain.includes(".")) {
+      notAvailable.push({ domain: item.domain, visits: item.visits });
     }
   }
 
-  const jsonData = {
+  return {
     days,
     available,
     not_available: notAvailable,
   };
+}
+
+export function formatSiteRecommendText(data: SiteRecommendOutput): string {
+  const lines: string[] = [];
+
+  if (data.diagnostic) {
+    lines.push(`⚠️ ${data.diagnostic.message}`);
+    lines.push("");
+    lines.push(`💡 ${data.diagnostic.hint}`);
+    lines.push("  查看所有 adapter: bb-browser site list");
+    lines.push("  按关键词搜索:     bb-browser site search <query>");
+    return lines.join("\n");
+  }
+
+  lines.push(`基于你最近 ${data.days} 天的浏览记录：`);
+  lines.push("");
+
+  lines.push("🎯 你常用这些网站，可以直接用：");
+  lines.push("");
+  if (data.available.length === 0) {
+    lines.push("  （暂无匹配的 adapter）");
+    lines.push("  试试运行 bb-browser site list 查看全部可用 adapter，或 bb-browser site update 更新社区库。");
+  } else {
+    for (const item of data.available) {
+      lines.push(`  ${item.domain.padEnd(20)} ${item.visits} 次访问    ${item.adapterCount} 个命令`);
+      lines.push(`    试试: ${item.adapters[0]?.example || `bb-browser site ${item.adapters[0]?.name || ""}`}`);
+      lines.push("");
+    }
+  }
+
+  lines.push("📋 你常用但还没有 adapter：");
+  lines.push("");
+  if (data.not_available.length === 0) {
+    lines.push("  （暂无）");
+  } else {
+    for (const item of data.not_available) {
+      lines.push(`  ${item.domain.padEnd(20)} ${item.visits} 次访问`);
+    }
+  }
+
+  lines.push("");
+  lines.push('💡 跟你的 AI Agent 说 "把 notion.so CLI 化"，它就能自动完成。');
+  lines.push("");
+  lines.push(`所有分析纯本地完成。用 --days 7 只看最近一周。`);
+
+  return lines.join("\n");
+}
+
+async function siteRecommend(options: SiteOptions): Promise<void> {
+  const days = options.days ?? 30;
+  const historyResult = await queryHistoryDomains(days);
+  const sites = getAllSites();
+  const jsonData = buildSiteRecommendations(historyResult, sites, days);
 
   if (options.jq) {
     handleJqResponse({ result: jsonData as any });
@@ -898,35 +883,7 @@ async function siteRecommend(options: SiteOptions): Promise<void> {
     return;
   }
 
-  console.log(`基于你最近 ${days} 天的浏览记录：`);
-  console.log();
-
-  console.log("🎯 你常用这些网站，可以直接用：");
-  console.log();
-  if (available.length === 0) {
-    console.log("  （暂无匹配的 adapter）");
-  } else {
-    for (const item of available) {
-      console.log(`  ${item.domain.padEnd(20)} ${item.visits} 次访问    ${item.adapterCount} 个命令`);
-      console.log(`    试试: ${item.adapters[0]?.example || `bb-browser site ${item.adapters[0]?.name || ""}`}`);
-      console.log();
-    }
-  }
-
-  console.log("📋 你常用但还没有 adapter：");
-  console.log();
-  if (notAvailable.length === 0) {
-    console.log("  （暂无）");
-  } else {
-    for (const item of notAvailable) {
-      console.log(`  ${item.domain.padEnd(20)} ${item.visits} 次访问`);
-    }
-  }
-
-  console.log();
-  console.log('💡 跟你的 AI Agent 说 "把 notion.so CLI 化"，它就能自动完成。');
-  console.log();
-  console.log(`所有分析纯本地完成。用 --days 7 只看最近一周。`);
+  console.log(formatSiteRecommendText(jsonData));
 }
 
 async function siteRun(
@@ -961,9 +918,7 @@ async function siteRun(
       exitJsonError(`Cannot find JS file for "${name}" locally (openclaw requires local files)`);
     }
 
-    const jsContent = readFileSync(siteJsPath, "utf-8");
-    const jsBody = jsContent.replace(/\/\*\s*@meta[\s\S]*?\*\//, "").trim();
-    const argsJson = JSON.stringify(argMap);
+    const wrappedFn = composeOpenClawSiteScript(siteJsPath, argMap);
 
     const { ocGetTabs, ocFindTabByDomain, ocOpenTab, ocEvaluate } = await import("../openclaw-bridge.js");
 
@@ -990,7 +945,6 @@ async function siteRun(
       targetId = tabs[0].targetId;
     }
 
-    const wrappedFn = `async () => { const __fn = ${jsBody}; return await __fn(${argsJson}); }`;
     const parsed = ocEvaluate(targetId, wrappedFn);
 
     if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
