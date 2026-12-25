@@ -24,10 +24,14 @@ import {
 
 type JsonObject = Record<string, unknown>;
 
+/** One in-flight browser-level command, bound to the socket that sent it. */
 interface PendingCommand {
+  socket: WebSocket;
+  method: string;
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
-  method: string;
+  /** Cancel the timeout timer and drop the registry entry. */
+  cleanup: () => void;
 }
 
 /** One in-flight session command, bound to the socket that sent it. */
@@ -47,190 +51,6 @@ export interface CdpTargetInfo {
   title: string;
   url: string;
 }
-
-// ---------------------------------------------------------------------------
-// Stealth — hide headless/automation fingerprints
-// ---------------------------------------------------------------------------
-
-const STEALTH_SCRIPT = `
-(() => {
-  if (window.__bbStealthApplied) return;
-  try { Object.defineProperty(window, '__bbStealthApplied', { value: true, configurable: false }); }
-  catch (e) { window.__bbStealthApplied = true; }
-
-  const define = (obj, name, value) => {
-    try {
-      Object.defineProperty(obj, name, { get: () => value, configurable: true });
-    } catch (e) {}
-  };
-
-  try {
-    define(Navigator.prototype, 'webdriver', false);
-  } catch (e) {}
-  define(navigator, 'webdriver', false);
-  define(navigator, 'languages', ['zh-CN', 'zh', 'en-US', 'en']);
-  define(navigator, 'language', 'zh-CN');
-  define(navigator, 'platform', 'MacIntel');
-  define(navigator, 'hardwareConcurrency', 8);
-  define(navigator, 'deviceMemory', 8);
-
-  const fakePlugin = (name, filename, description) => {
-    const plugin = { name, filename, description, length: 1 };
-    plugin[0] = { type: 'application/pdf', suffixes: 'pdf', description, enabledPlugin: plugin };
-    return plugin;
-  };
-  try {
-    const plugins = [
-      fakePlugin('PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
-      fakePlugin('Chrome PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
-      fakePlugin('Chromium PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
-      fakePlugin('Microsoft Edge PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
-      fakePlugin('WebKit built-in PDF', 'internal-pdf-viewer', 'Portable Document Format'),
-    ];
-    plugins.item = (i) => plugins[i] || null;
-    plugins.namedItem = (name) => plugins.find((p) => p.name === name) || null;
-    plugins.refresh = () => {};
-    Object.setPrototypeOf(plugins, PluginArray.prototype);
-    define(navigator, 'plugins', plugins);
-
-    const mimeTypes = [{
-      type: 'application/pdf',
-      suffixes: 'pdf',
-      description: 'Portable Document Format',
-      enabledPlugin: plugins[0],
-    }];
-    mimeTypes.item = (i) => mimeTypes[i] || null;
-    mimeTypes.namedItem = (name) => mimeTypes.find((m) => m.type === name) || null;
-    Object.setPrototypeOf(mimeTypes, MimeTypeArray.prototype);
-    define(navigator, 'mimeTypes', mimeTypes);
-  } catch (e) {}
-
-  try {
-    window.chrome = window.chrome || {};
-    window.chrome.runtime = window.chrome.runtime || {};
-    window.chrome.app = window.chrome.app || {
-      isInstalled: false,
-      InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-      RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-    };
-    window.chrome.csi = window.chrome.csi || function () { return { onloadT: Date.now(), startE: Date.now() }; };
-    window.chrome.loadTimes = window.chrome.loadTimes || function () { return {}; };
-  } catch (e) {}
-
-  try {
-    const origQuery = navigator.permissions && navigator.permissions.query;
-    if (origQuery) {
-      navigator.permissions.query = (params) =>
-        params && params.name === 'notifications'
-          ? Promise.resolve({ state: Notification.permission || 'prompt', onchange: null })
-          : origQuery.call(navigator.permissions, params);
-    }
-  } catch (e) {}
-
-  const overrideGetParameter = (proto) => {
-    if (!proto || !proto.getParameter) return;
-    const original = proto.getParameter;
-    proto.getParameter = function (param) {
-      if (param === 37445) return 'Intel Inc.';
-      if (param === 37446) return 'Intel Iris OpenGL Engine';
-      return original.apply(this, [param]);
-    };
-  };
-  try { overrideGetParameter(WebGLRenderingContext.prototype); } catch (e) {}
-  try { overrideGetParameter(WebGL2RenderingContext.prototype); } catch (e) {}
-
-  try {
-    if (typeof Notification !== 'undefined') {
-      define(Notification, 'permission', 'default');
-      Notification.requestPermission = function () {
-        return new Promise((resolve) => setTimeout(() => resolve('default'), 120));
-      };
-    }
-  } catch (e) {}
-
-  // Per-session stable seed for canvas/WebGL/audio fingerprint noise
-  const seed = (() => {
-    if (window.__bbSeed !== undefined) return window.__bbSeed;
-    const value = Math.floor(Math.random() * 251) + 1;
-    try { Object.defineProperty(window, '__bbSeed', { value, configurable: false }); } catch (e) { window.__bbSeed = value; }
-    return value;
-  })();
-
-  try {
-    const stamped = new WeakSet();
-    const stampNoise = (canvas) => {
-      if (!canvas || canvas.width <= 0 || canvas.height <= 0) return;
-      if (stamped.has(canvas)) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      try {
-        const x = canvas.width - 1;
-        const y = canvas.height - 1;
-        ctx.save();
-        ctx.globalCompositeOperation = 'source-over';
-        ctx.fillStyle = 'rgba(' + seed + ',' + ((seed * 37) & 255) + ',' + ((seed * 53) & 255) + ',0.005)';
-        ctx.fillRect(x, y, 1, 1);
-        ctx.restore();
-        stamped.add(canvas);
-      } catch (e) {}
-    };
-    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
-    HTMLCanvasElement.prototype.toDataURL = function () {
-      stampNoise(this);
-      return origToDataURL.apply(this, arguments);
-    };
-    const origToBlob = HTMLCanvasElement.prototype.toBlob;
-    if (origToBlob) {
-      HTMLCanvasElement.prototype.toBlob = function () {
-        stampNoise(this);
-        return origToBlob.apply(this, arguments);
-      };
-    }
-    const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
-    CanvasRenderingContext2D.prototype.getImageData = function () {
-      const data = origGetImageData.apply(this, arguments);
-      if (data && data.data && data.data.length >= 4) {
-        const i = data.data.length - 4;
-        data.data[i] = (data.data[i] + seed) & 0xff;
-        data.data[i + 1] = (data.data[i + 1] + ((seed * 37) & 0xff)) & 0xff;
-        data.data[i + 2] = (data.data[i + 2] + ((seed * 53) & 0xff)) & 0xff;
-      }
-      return data;
-    };
-  } catch (e) {}
-
-  try {
-    const audioMutated = new WeakSet();
-    const origGetChannelData = AudioBuffer.prototype.getChannelData;
-    AudioBuffer.prototype.getChannelData = function (channel) {
-      const data = origGetChannelData.call(this, channel);
-      if (data && data.length >= 1 && !audioMutated.has(this)) {
-        data[0] = data[0] + ((seed - 128) * 1e-7);
-        audioMutated.add(this);
-      }
-      return data;
-    };
-  } catch (e) {}
-
-  try {
-    const wrapReadPixels = (proto) => {
-      if (!proto || !proto.readPixels) return;
-      const original = proto.readPixels;
-      proto.readPixels = function () {
-        original.apply(this, arguments);
-        const pixels = arguments[6];
-        if (pixels && pixels.length >= 4) {
-          pixels[0] = (pixels[0] + seed) & 0xff;
-          pixels[1] = (pixels[1] + ((seed * 37) & 0xff)) & 0xff;
-          pixels[2] = (pixels[2] + ((seed * 53) & 0xff)) & 0xff;
-        }
-      };
-    };
-    wrapReadPixels(WebGLRenderingContext.prototype);
-    wrapReadPixels(WebGL2RenderingContext.prototype);
-  } catch (e) {}
-})();
-`;
 
 // ---------------------------------------------------------------------------
 // CDP helpers
@@ -634,14 +454,9 @@ export class CdpConnection {
     this.socket = null;
     this._connected = false;
 
-    for (const p of this.pending.values()) {
-      p.reject(new Error("CDP connection closed"));
-    }
-    this.pending.clear();
-
-    // A session command promised a reply from *this* socket. Once it is gone
-    // no reply can arrive, so settle those promises now instead of leaving the
-    // caller (and its message listener) waiting forever.
+    // Settle browser-level and session-level commands bound to this socket.
+    // Each entry's cleanup cancels its timeout timer and drops its map entry.
+    this.rejectPendingCommands(socket ?? undefined);
     this.rejectSessionCommands(socket ?? undefined);
 
     // Sessions died with the socket, and target ids change when Chrome comes
@@ -656,6 +471,22 @@ export class CdpConnection {
     try {
       socket?.close();
     } catch {}
+  }
+
+  /**
+   * Settle every browser-level command sent on `socket` (all of them when no
+   * socket is given). Each entry's cleanup cancels its timer and drops its
+   * registry entry, so a dead socket never leaves stale timers or waiters.
+   */
+  private rejectPendingCommands(socket?: WebSocket): void {
+    const entries = [...this.pending.values()].filter(
+      (entry) => !socket || entry.socket === socket,
+    );
+    const error = new Error("CDP connection closed");
+    for (const entry of entries) {
+      entry.cleanup();
+      entry.reject(error);
+    }
   }
 
   /**
@@ -1145,7 +976,8 @@ export class CdpConnection {
     const id = message.id as number;
     const p = this.pending.get(id);
     if (p) {
-      this.pending.delete(id);
+      if (p.socket !== ws) return;
+      p.cleanup();
       if (message.error) {
         p.reject(
           new Error(
@@ -1595,75 +1427,8 @@ export class CdpConnection {
     // Re-attaching creates a new session — restore any `network route` rules
     this.reapplyNetworkRoutes(targetId, sessionId);
 
-    // Stealth: only apply to headless Chrome.
-    // Full Chrome (headed or --headless=new with system Chrome) should NOT have
-    // stealth injected — Emulation overrides and addScriptToEvaluateOnNewDocument
-    // are themselves detectable by Google and other anti-bot systems.
-    // CDP alone (without stealth) is fine for Google login.
-    {
-      const versionInfo = await this.browserCommand<{ product?: string; userAgent?: string }>(
-        "Browser.getVersion",
-      ).catch(() => null);
-      const product = String((versionInfo as any)?.product ?? "");
-      // Stealth injection disabled: Emulation overrides and addScriptToEvaluateOnNewDocument
-      // are themselves detectable by anti-bot systems (Google, Cloudflare).
-      // Full Chrome with --headless=new works without stealth.
-      // headless-shell is inherently detectable (missing browser APIs) regardless of stealth.
-      const isHeadlessShell = false;
-
-      if (isHeadlessShell) {
-        // headless-shell exposes "HeadlessChrome" in UA and has 800x600 screen —
-        // these need to be fixed.
-        const versionMatch = product.match(/(\d+\.\d+\.\d+\.\d+)/);
-        const fullVersion = versionMatch ? versionMatch[1] : "149.0.7827.22";
-        const majorVersion = fullVersion.split(".")[0];
-
-        const cleanUA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${fullVersion} Safari/537.36`;
-        await this.sendSessionCommand(sessionId, "Emulation.setUserAgentOverride", {
-          userAgent: cleanUA,
-          acceptLanguage: "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-          platform: "MacIntel",
-          userAgentMetadata: {
-            brands: [
-              { brand: "Chromium", version: majorVersion },
-              { brand: "Google Chrome", version: majorVersion },
-              { brand: "Not.A/Brand", version: "24" },
-            ],
-            fullVersionList: [
-              { brand: "Chromium", version: fullVersion },
-              { brand: "Google Chrome", version: fullVersion },
-              { brand: "Not.A/Brand", version: "24.0.0.0" },
-            ],
-            platform: "macOS",
-            platformVersion: "10.15.7",
-            architecture: "x86",
-            bitness: "64",
-            model: "",
-            mobile: false,
-            wow64: false,
-          },
-        }).catch(() => {});
-
-        await this.sendSessionCommand(sessionId, "Emulation.setDeviceMetricsOverride", {
-          width: 1920,
-          height: 1080,
-          deviceScaleFactor: 1,
-          mobile: false,
-          screenWidth: 1920,
-          screenHeight: 1080,
-        }).catch(() => {});
-
-        await this.sendSessionCommand(sessionId, "Page.addScriptToEvaluateOnNewDocument", {
-          source: STEALTH_SCRIPT,
-        }).catch(() => {});
-        await this.sendSessionCommand(sessionId, "Runtime.evaluate", {
-          expression: STEALTH_SCRIPT,
-          awaitPromise: true,
-          returnByValue: false,
-        }).catch(() => {});
-      }
-    }
-
+    // Stealth injection is intentionally disabled: Emulation overrides and
+    // Page.addScriptToEvaluateOnNewDocument are detectable by anti-bot systems.
     return sessionId;
   }
 
@@ -1798,17 +1563,46 @@ export class CdpConnection {
   // ---------------------------------------------------------------------------
 
   /** Send a browser-level CDP command. */
-  async browserCommand<T = unknown>(method: string, params: JsonObject = {}): Promise<T> {
-    if (!this.socket) throw new Error("CDP not connected");
+  browserCommand<T = unknown>(
+    method: string,
+    params: JsonObject = {},
+    timeoutMs?: number,
+  ): Promise<T> {
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("CDP connection closed"));
+    }
+    const budget = timeoutMs ?? this.commandTimeoutMs;
     const id = this.nextId++;
     const payload = JSON.stringify({ id, method, params });
     return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        timer = undefined;
+        this.pending.delete(id);
+      };
+
       this.pending.set(id, {
+        socket,
+        method,
         resolve: resolve as (v: unknown) => void,
         reject,
-        method,
+        cleanup,
       });
-      this.socket!.send(payload);
+
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`${method}: timed out after ${budget}ms`));
+      }, budget);
+      timer.unref?.();
+
+      try {
+        socket.send(payload);
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
     });
   }
 

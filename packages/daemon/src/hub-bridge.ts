@@ -35,12 +35,12 @@ import {
   HubErrorSchema,
 } from "@pinixai/hub-client";
 
-import { COMMANDS, commandToJsonSchema } from "@bb-browser/shared";
-import type { Request } from "@bb-browser/shared";
+import { COMMANDS, commandToJsonSchema, formatEvalTimeoutMessage } from "@bb-browser/shared";
+import type { Request, Response } from "@bb-browser/shared";
 import { DAEMON_DIR as SHARED_DAEMON_DIR } from "@bb-browser/shared";
 
 import { CdpConnection } from "./cdp-connection.js";
-import { dispatchRequest } from "./command-dispatch.js";
+import { dispatchRequest, resolveRequestTimeoutMs } from "./command-dispatch.js";
 import {
   assertDataCommandTokenUnsupported,
   assertHubCommandAllowed,
@@ -72,9 +72,13 @@ const BROWSER_CLIP_DOMAIN = "\u6d4f\u89c8\u5668";
 const RECONNECT_DELAY_MS = 5000;
 const REGISTER_TIMEOUT_MS = 10000;
 const HEARTBEAT_INTERVAL_MS = 15000;
+const HEARTBEAT_TIMEOUT_MS = 45000;
+export const MAX_OUTBOUND_QUEUE_SIZE = 256;
 
 const STREAMER_PORT = "3334";
 const STREAMER_API_BASE = `http://127.0.0.1:${STREAMER_PORT}`;
+const STREAMER_HEALTH_TIMEOUT_MS = 10000;
+const STREAMER_HEALTH_POLL_MS = 300;
 
 const PINIX_DATA_ROOT = join(process.env.PINIX_HOME || join(homedir(), ".pinix"), "data");
 
@@ -113,7 +117,45 @@ const CLIP_VERSION = readPackageVersion();
 // ---------------------------------------------------------------------------
 
 let streamerProcess: ChildProcess | null = null;
+let streamerStartPromise: Promise<void> | null = null;
+let streamerGeneration = 0;
+let wakeStreamerPoll: (() => void) | null = null;
 let activeHubUrl: string | null = null;
+
+interface StreamerDeps {
+  ensureBinary: () => Promise<string>;
+  fetchTurnCredentials: () => Promise<TurnCredentials | null>;
+  spawn: (bin: string, args: string[]) => ChildProcess;
+  fetchHealth: () => Promise<{ ok: boolean }>;
+  healthTimeoutMs: number;
+  healthPollMs: number;
+}
+
+const defaultStreamerDeps: StreamerDeps = {
+  ensureBinary: () => ensureStreamerBinary(),
+  fetchTurnCredentials: () => fetchTurnCredentials(),
+  spawn: (bin, args) => spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }),
+  fetchHealth: () => fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) }),
+  healthTimeoutMs: STREAMER_HEALTH_TIMEOUT_MS,
+  healthPollMs: STREAMER_HEALTH_POLL_MS,
+};
+
+let streamerDeps: StreamerDeps = { ...defaultStreamerDeps };
+
+/** Test-only hook for injecting streamer sidecar dependencies and inspecting state. */
+export const __streamerTestHooks = {
+  setDeps(overrides: Partial<StreamerDeps>): void {
+    streamerDeps = { ...defaultStreamerDeps, ...overrides };
+  },
+  reset(): void {
+    stopStreamer();
+    streamerStartPromise = null;
+    streamerDeps = { ...defaultStreamerDeps };
+  },
+  getProcess(): ChildProcess | null {
+    return streamerProcess;
+  },
+};
 
 interface TurnCredentials {
   url: string;
@@ -200,17 +242,43 @@ function generateTurnCredentials(secret: string, ttlSeconds = 86400): { username
   return { username, password };
 }
 
-async function ensureStreamer(): Promise<void> {
-  if (streamerProcess && !streamerProcess.killed) {
-    try {
-      const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
-      if (resp.ok) return;
-    } catch {}
-    try { streamerProcess.kill(); } catch {}
+function killStreamerChild(child: ChildProcess): void {
+  if (!child.killed) {
+    try { child.kill(); } catch {}
+  }
+  if (streamerProcess === child) {
     streamerProcess = null;
   }
+}
 
-  const bin = await ensureStreamerBinary();
+export async function ensureStreamer(): Promise<void> {
+  if (streamerStartPromise) return streamerStartPromise;
+  const startPromise = startStreamerNow().finally(() => {
+    if (streamerStartPromise === startPromise) {
+      streamerStartPromise = null;
+    }
+  });
+  streamerStartPromise = startPromise;
+  return startPromise;
+}
+
+async function startStreamerNow(): Promise<void> {
+  const gen = streamerGeneration;
+  if (streamerProcess && !streamerProcess.killed) {
+    try {
+      const resp = await streamerDeps.fetchHealth();
+      if (resp.ok) return;
+    } catch {}
+    if (gen !== streamerGeneration) {
+      throw new Error("Streamer stopped during startup");
+    }
+    killStreamerChild(streamerProcess);
+  }
+
+  const bin = await streamerDeps.ensureBinary();
+  if (gen !== streamerGeneration) {
+    throw new Error("Streamer stopped during startup");
+  }
 
   // Streamer no longer needs --cdp-port; daemon provides CDP WebSocket URLs
   // via the /command endpoint.
@@ -219,18 +287,32 @@ async function ensureStreamer(): Promise<void> {
   // TURN relay for WebRTC NAT traversal.
   // Fetch temporary credentials from Hub API (secret stays server-side).
   // Fall back to env vars for standalone (no-hub) mode.
-  const turnCreds = await fetchTurnCredentials();
+  const turnCreds = await streamerDeps.fetchTurnCredentials();
+  if (gen !== streamerGeneration) {
+    throw new Error("Streamer stopped during startup");
+  }
   if (turnCreds) {
     args.push("--turn-url", turnCreds.url, "--turn-user", turnCreds.username, "--turn-cred", turnCreds.password);
   }
 
   console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${args.join(" ")}`);
-  const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const child = streamerDeps.spawn(bin, args);
   streamerProcess = child;
+
+  let childExited = false;
+  let exitReason = "";
+  const notifyExit = (reason: string) => {
+    if (!childExited) {
+      childExited = true;
+      exitReason = reason;
+    }
+    if (streamerProcess === child) streamerProcess = null;
+    wakeStreamerPoll?.();
+  };
 
   child.on("error", (err) => {
     console.error(`${LOG_PREFIX} [streamer] spawn error: ${err.message}`);
-    if (streamerProcess === child) streamerProcess = null;
+    notifyExit(`error: ${err.message}`);
   });
   child.stdout?.on("data", (d: Buffer) => {
     for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${line}`);
@@ -238,22 +320,64 @@ async function ensureStreamer(): Promise<void> {
   child.stderr?.on("data", (d: Buffer) => {
     for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${line}`);
   });
-  child.on("exit", (code) => {
+  child.on("exit", (code, signal) => {
     console.error(`${LOG_PREFIX} [streamer] exited with code ${code}`);
-    if (streamerProcess === child) streamerProcess = null;
+    notifyExit(signal ? `signal ${signal}` : `code ${code}`);
   });
 
-  const deadline = Date.now() + 10000;
+  const deadline = Date.now() + streamerDeps.healthTimeoutMs;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 300));
+    if (gen !== streamerGeneration) {
+      killStreamerChild(child);
+      throw new Error("Streamer stopped during startup");
+    }
+    if (childExited) {
+      throw new Error(`Streamer exited during startup (${exitReason})`);
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        wakeStreamerPoll = null;
+        resolve();
+      }, Math.min(streamerDeps.healthPollMs, remaining));
+      wakeStreamerPoll = () => {
+        clearTimeout(timer);
+        wakeStreamerPoll = null;
+        resolve();
+      };
+    });
+    if (gen !== streamerGeneration) {
+      killStreamerChild(child);
+      throw new Error("Streamer stopped during startup");
+    }
+    if (childExited) {
+      throw new Error(`Streamer exited during startup (${exitReason})`);
+    }
     try {
-      const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
+      const resp = await streamerDeps.fetchHealth();
+      if (gen !== streamerGeneration) {
+        killStreamerChild(child);
+        throw new Error("Streamer stopped during startup");
+      }
+      if (childExited) {
+        throw new Error(`Streamer exited during startup (${exitReason})`);
+      }
       if (resp.ok) {
         console.error(`${LOG_PREFIX} Streamer ready at port ${STREAMER_PORT}`);
         return;
       }
-    } catch {}
+    } catch {
+      if (gen !== streamerGeneration) {
+        killStreamerChild(child);
+        throw new Error("Streamer stopped during startup");
+      }
+      if (childExited) {
+        throw new Error(`Streamer exited during startup (${exitReason})`);
+      }
+    }
   }
+  killStreamerChild(child);
   throw new Error("Streamer did not become healthy in 10s");
 }
 
@@ -272,9 +396,13 @@ async function streamerCommand(path: string, body?: unknown): Promise<unknown> {
 }
 
 export function stopStreamer(): void {
-  if (streamerProcess && !streamerProcess.killed) {
-    console.error(`${LOG_PREFIX} Stopping streamer`);
-    try { streamerProcess.kill(); } catch {}
+  streamerGeneration += 1;
+  wakeStreamerPoll?.();
+  if (streamerProcess) {
+    if (!streamerProcess.killed) {
+      console.error(`${LOG_PREFIX} Stopping streamer`);
+      try { streamerProcess.kill(); } catch {}
+    }
     streamerProcess = null;
   }
 }
@@ -478,17 +606,29 @@ async function handleDataCommand(cmd: DataCommand): Promise<Uint8Array> {
 // AsyncMessageQueue
 // ---------------------------------------------------------------------------
 
-class AsyncMessageQueue<T> implements AsyncIterable<T>, AsyncIterator<T> {
+export class AsyncMessageQueue<T> implements AsyncIterable<T>, AsyncIterator<T> {
   private readonly values: T[] = [];
   private readonly waiters: Array<{ resolve: (r: IteratorResult<T>) => void; reject: (e: unknown) => void }> = [];
   private closed = false;
   private failed: Error | null = null;
+  private readonly maxSize: number;
+
+  constructor(maxSize = MAX_OUTBOUND_QUEUE_SIZE) {
+    this.maxSize = maxSize;
+  }
+
+  get size(): number {
+    return this.values.length;
+  }
 
   push(value: T): void {
     if (this.closed) throw new Error("queue is closed");
     if (this.failed) throw this.failed;
     const w = this.waiters.shift();
     if (w) { w.resolve({ done: false, value }); return; }
+    if (this.values.length >= this.maxSize) {
+      throw new Error(`queue is full (max ${this.maxSize})`);
+    }
     this.values.push(value);
   }
 
@@ -520,7 +660,7 @@ class AsyncMessageQueue<T> implements AsyncIterable<T>, AsyncIterator<T> {
 // ProviderStream bridge
 // ---------------------------------------------------------------------------
 
-interface ProviderClient {
+export interface ProviderClient {
   providerStream(request: AsyncIterable<ProviderMessage>, options?: CallOptions): AsyncIterable<HubMessage>;
 }
 
@@ -530,6 +670,13 @@ export interface HubBridgeOptions {
   cdp: CdpConnection;
   /** @deprecated No longer used by streamer; kept for backward compat. */
   cdpPort?: number;
+  /** Optional overrides for heartbeat, reconnect, queue cap, command timeout, and gRPC client (used in tests). */
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  reconnectDelayMs?: number;
+  maxQueueSize?: number;
+  commandTimeoutMs?: number;
+  clientFactory?: (hubUrl: string) => ProviderClient;
 }
 
 export class HubBridge {
@@ -539,11 +686,23 @@ export class HubBridge {
   private readonly hubUrl: string;
   private readonly hubToken: string | undefined;
   private readonly cdp: CdpConnection;
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly reconnectDelayMs: number;
+  private readonly maxQueueSize: number;
+  private readonly commandTimeoutMs: number | undefined;
+  private readonly clientFactory: ((hubUrl: string) => ProviderClient) | undefined;
 
   constructor(options: HubBridgeOptions) {
     this.hubUrl = options.hubUrl;
     this.hubToken = options.hubToken;
     this.cdp = options.cdp;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
+    this.reconnectDelayMs = options.reconnectDelayMs ?? RECONNECT_DELAY_MS;
+    this.maxQueueSize = options.maxQueueSize ?? MAX_OUTBOUND_QUEUE_SIZE;
+    this.commandTimeoutMs = options.commandTimeoutMs;
+    this.clientFactory = options.clientFactory;
     activeHubUrl = options.hubUrl;
   }
 
@@ -569,27 +728,44 @@ export class HubBridge {
     console.error(`${LOG_PREFIX} Connecting to ${this.hubUrl}`);
     // createGrpcTransport speaks HTTP/2 internally; httpVersion is not part of
     // its options type.
-    const transport = createGrpcTransport({ baseUrl: this.hubUrl });
-    const client = createClient(HubService, transport) as unknown as ProviderClient;
+    const client = this.clientFactory
+      ? this.clientFactory(this.hubUrl)
+      : (createClient(HubService, createGrpcTransport({ baseUrl: this.hubUrl })) as unknown as ProviderClient);
 
     const ac = new AbortController();
     this.abortController = ac;
 
-    const queue = new AsyncMessageQueue<ProviderMessage>();
+    const queue = new AsyncMessageQueue<ProviderMessage>(this.maxQueueSize);
+    let lastPongAt = Date.now();
     const heartbeat = setInterval(() => {
       if (ac.signal.aborted) return;
+      if (Date.now() - lastPongAt >= this.heartbeatTimeoutMs) {
+        const timeoutErr = new Error(`Heartbeat pong timed out after ${this.heartbeatTimeoutMs}ms`);
+        console.error(`${LOG_PREFIX} ${timeoutErr.message}, aborting stream`);
+        queue.fail(timeoutErr);
+        ac.abort(timeoutErr);
+        return;
+      }
       try {
         queue.push(create(ProviderMessageSchema, {
           payload: { case: "ping", value: create(HeartbeatSchema, { sentAtUnixMs: BigInt(Date.now()) }) },
         }));
-      } catch {}
-    }, HEARTBEAT_INTERVAL_MS);
+      } catch (err) {
+        if (!ac.signal.aborted) {
+          console.error(`${LOG_PREFIX} Failed to enqueue heartbeat ping: ${err instanceof Error ? err.message : err}`);
+          queue.fail(err);
+          ac.abort(err);
+        }
+      }
+    }, this.heartbeatIntervalMs);
+    heartbeat.unref?.();
 
     let registerAccepted = false;
     const registerTimeout = setTimeout(() => {
       if (registerAccepted || ac.signal.aborted) return;
       ac.abort();
     }, REGISTER_TIMEOUT_MS);
+    registerTimeout.unref?.();
 
     try {
       const callOpts = this.getCallOptions(ac.signal);
@@ -617,6 +793,7 @@ export class HubBridge {
               throw new Error(msg.payload.value.message || "Registration rejected");
             }
             registerAccepted = true;
+            lastPongAt = Date.now();
             this.clearReconnect();
             console.error(`${LOG_PREFIX} Registered browser clip (${BROWSER_COMMAND_NAMES.length} commands) at ${this.hubUrl}`);
             break;
@@ -630,7 +807,10 @@ export class HubBridge {
             break;
           }
           case "invokeInput": break;
-          case "pong": break;
+          case "pong": {
+            lastPongAt = Date.now();
+            break;
+          }
           case "getClipWebCommand": {
             void this.handleGetClipWeb(queue, msg.payload.value);
             break;
@@ -771,9 +951,30 @@ export class HubBridge {
       ...(tab !== undefined ? { tabId: tab } : {}),
     } as Request;
 
-    const response = await dispatchRequest(this.cdp, request, { source: "hub" });
-    if (response.error) throw new Error(response.error.message || "Command failed");
-    return response.result ?? {};
+    const commandTimeoutMs = this.commandTimeoutMs ?? resolveRequestTimeoutMs(request);
+    let commandTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const dispatchPromise = dispatchRequest(this.cdp, request, { source: "hub" });
+      dispatchPromise.catch(() => {});
+      const timeout = new Promise<Response>((resolve) => {
+        commandTimer = setTimeout(() => {
+          resolve({
+            error: {
+              message:
+                request.method === "eval"
+                  ? formatEvalTimeoutMessage(commandTimeoutMs)
+                  : "Command timeout",
+            },
+          });
+        }, commandTimeoutMs);
+        commandTimer.unref?.();
+      });
+      const response = await Promise.race([dispatchPromise, timeout]);
+      if (response.error) throw new Error(response.error.message || "Command failed");
+      return response.result ?? {};
+    } finally {
+      if (commandTimer) clearTimeout(commandTimer);
+    }
   }
 
 
@@ -905,15 +1106,19 @@ export class HubBridge {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const code = message === "Invalid path" ? "invalid_argument" : "not_found";
-      queue.push(create(ProviderMessageSchema, {
-        payload: {
-          case: "getClipWebResult",
-          value: {
-            requestId,
-            error: { code, message },
+      try {
+        queue.push(create(ProviderMessageSchema, {
+          payload: {
+            case: "getClipWebResult",
+            value: {
+              requestId,
+              error: { code, message },
+            },
           },
-        },
-      }));
+        }));
+      } catch (e) {
+        if (!this.stopped) console.error(`${LOG_PREFIX} Failed to send getClipWeb error: ${e instanceof Error ? e.message : e}`);
+      }
     }
   }
 
@@ -987,8 +1192,9 @@ export class HubBridge {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer || this.stopped) return;
-    console.error(`${LOG_PREFIX} Reconnecting in ${RECONNECT_DELAY_MS}ms`);
-    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect(); }, RECONNECT_DELAY_MS);
+    console.error(`${LOG_PREFIX} Reconnecting in ${this.reconnectDelayMs}ms`);
+    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect(); }, this.reconnectDelayMs);
+    this.reconnectTimer.unref?.();
   }
 
   private clearReconnect(): void {
