@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
@@ -8,8 +9,11 @@ import { TabStateManager } from "../tab-state.js";
 import {
   buildSiteStartUrl,
   executeSiteAdapter,
+  getAllSites,
+  invalidateSiteCache,
   isContextLostError,
   waitForSiteReady,
+  type SiteFsOps,
   type SiteMeta,
 } from "../site-adapter.js";
 
@@ -409,6 +413,361 @@ describe("executeSiteAdapter", () => {
       assert.equal(fake.evaluatedScripts.length, 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads _helper.js asynchronously when present alongside the adapter", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/with-helper","domain":"demo.example","args":{}}\n*/\nasync function() { return { greeting: helperGreet("world") }; }`,
+    );
+    writeFileSync(
+      join(dir, "_helper.js"),
+      `function helperGreet(name) { return "hello " + name; }`,
+      "utf-8",
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("ready-tab", "https://demo.example/page", {
+        href: "https://demo.example/page",
+        ready: "complete",
+      });
+
+      const result = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/with-helper",
+        {},
+        undefined,
+        {
+          sites: [demoMeta(filePath, { name: "demo/with-helper", startPath: undefined })],
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        },
+      );
+
+      assert.deepEqual(result.result, { greeting: "hello world" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("getAllSites cache and async discovery", () => {
+  function createCountingFs(): {
+    fsOps: SiteFsOps;
+    counts: { readFile: number; readdir: number; stat: number };
+    readFiles: string[];
+    readDirs: string[];
+    resetCounts: () => void;
+  } {
+    const counts = { readFile: 0, readdir: 0, stat: 0 };
+    const readFiles: string[] = [];
+    const readDirs: string[] = [];
+    const fsOps: SiteFsOps = {
+      readFile: async (filePath, encoding) => {
+        counts.readFile += 1;
+        readFiles.push(filePath);
+        return readFile(filePath, encoding);
+      },
+      readdir: async (dirPath, options) => {
+        counts.readdir += 1;
+        readDirs.push(dirPath);
+        return readdir(dirPath, options);
+      },
+      stat: async (targetPath) => {
+        counts.stat += 1;
+        return stat(targetPath);
+      },
+    };
+    return {
+      fsOps,
+      counts,
+      readFiles,
+      readDirs,
+      resetCounts: () => {
+        counts.readFile = 0;
+        counts.readdir = 0;
+        counts.stat = 0;
+        readFiles.length = 0;
+        readDirs.length = 0;
+      },
+    };
+  }
+
+  function writeAdapter(
+    rootDir: string,
+    relPath: string,
+    content: string,
+    mtimeSec?: number,
+  ): string {
+    const fullPath = join(rootDir, relPath);
+    mkdirSync(join(fullPath, ".."), { recursive: true });
+    writeFileSync(fullPath, content, "utf-8");
+    if (mtimeSec !== undefined) {
+      utimesSync(fullPath, mtimeSec, mtimeSec);
+    }
+    return fullPath;
+  }
+
+  it("serves metadata from cache on unchanged directories without re-reading files", async () => {
+    invalidateSiteCache();
+    const root = mkdtempSync(join(tmpdir(), "bb-site-cache-hit-"));
+    const communityDir = join(root, "bb-sites");
+    const localDir = join(root, "sites");
+    try {
+      writeAdapter(
+        communityDir,
+        "alpha/search.js",
+        `/* @meta\n{"name":"alpha/search","description":"Search Alpha","domain":"alpha.example","args":{}}\n*/\nasync function() {}`,
+      );
+      writeAdapter(
+        localDir,
+        "beta/info.js",
+        `/* @meta\n{"name":"beta/info","description":"Info Beta","domain":"beta.example","args":{}}\n*/\nasync function() {}`,
+      );
+
+      const spy = createCountingFs();
+      const first = await getAllSites({ communityDir, localDir, fs: spy.fsOps });
+      assert.deepEqual(first.map((s) => s.name), ["alpha/search", "beta/info"]);
+      assert.equal(spy.counts.readFile, 2);
+      assert.ok(spy.counts.readdir >= 4);
+
+      spy.resetCounts();
+      const second = await getAllSites({ communityDir, localDir, fs: spy.fsOps });
+      assert.deepEqual(second, first);
+      assert.equal(spy.counts.readFile, 0, "should not re-read unchanged adapter files");
+      assert.equal(spy.counts.readdir, 0, "should not re-list unchanged directories");
+    } finally {
+      invalidateSiteCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refreshes only edited files when mtimeMs changes and picks up added or removed files", async () => {
+    invalidateSiteCache();
+    const root = mkdtempSync(join(tmpdir(), "bb-site-cache-edit-"));
+    const communityDir = join(root, "bb-sites");
+    const localDir = join(root, "sites");
+    try {
+      const unchangedPath = writeAdapter(
+        localDir,
+        "demo/keep.js",
+        `/* @meta\n{"name":"demo/keep","description":"Keep v1","domain":"keep.example","args":{}}\n*/\nasync function() {}`,
+        1_700_000_000,
+      );
+      const editedPath = writeAdapter(
+        localDir,
+        "demo/edit.js",
+        `/* @meta\n{"name":"demo/edit","description":"Edit v1","domain":"edit.example","args":{}}\n*/\nasync function() {}`,
+        1_700_000_000,
+      );
+
+      const spy = createCountingFs();
+      const first = await getAllSites({ communityDir, localDir, fs: spy.fsOps });
+      assert.equal(first.find((s) => s.name === "demo/edit")?.description, "Edit v1");
+
+      // Edit only demo/edit.js and bump its mtime
+      writeFileSync(
+        editedPath,
+        `/* @meta\n{"name":"demo/edit","description":"Edit v2","domain":"edit.example","args":{}}\n*/\nasync function() {}`,
+        "utf-8",
+      );
+      utimesSync(editedPath, 1_700_000_010, 1_700_000_010);
+
+      spy.resetCounts();
+      const second = await getAllSites({ communityDir, localDir, fs: spy.fsOps });
+      assert.equal(second.find((s) => s.name === "demo/edit")?.description, "Edit v2");
+      assert.equal(second.find((s) => s.name === "demo/keep")?.description, "Keep v1");
+      assert.deepEqual(spy.readFiles, [editedPath], "should re-read only the edited file");
+      assert.ok(!spy.readFiles.includes(unchangedPath));
+
+      // Add a new adapter file and bump the directory mtime explicitly
+      const addedPath = writeAdapter(
+        localDir,
+        "demo/added.js",
+        `/* @meta\n{"name":"demo/added","description":"Added","domain":"added.example","args":{}}\n*/\nasync function() {}`,
+        1_700_000_020,
+      );
+      utimesSync(join(localDir, "demo"), 1_700_000_020, 1_700_000_020);
+
+      spy.resetCounts();
+      const third = await getAllSites({ communityDir, localDir, fs: spy.fsOps });
+      assert.deepEqual(third.map((s) => s.name), ["demo/added", "demo/edit", "demo/keep"]);
+      assert.deepEqual(spy.readFiles, [addedPath], "should read only the newly added file");
+
+      // Remove the added adapter and bump the directory mtime
+      rmSync(addedPath);
+      utimesSync(join(localDir, "demo"), 1_700_000_030, 1_700_000_030);
+
+      spy.resetCounts();
+      const fourth = await getAllSites({ communityDir, localDir, fs: spy.fsOps });
+      assert.deepEqual(fourth.map((s) => s.name), ["demo/edit", "demo/keep"]);
+      assert.equal(spy.counts.readFile, 0, "removing a file should not re-read unchanged files");
+    } finally {
+      invalidateSiteCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves local-over-community override precedence", async () => {
+    invalidateSiteCache();
+    const root = mkdtempSync(join(tmpdir(), "bb-site-precedence-"));
+    const communityDir = join(root, "bb-sites");
+    const localDir = join(root, "sites");
+    try {
+      const communityFile = writeAdapter(
+        communityDir,
+        "news/top.js",
+        `/* @meta\n{"name":"news/top","description":"Community version","domain":"news.example","args":{}}\n*/\nasync function() {}`,
+      );
+      const localFile = writeAdapter(
+        localDir,
+        "news/top.js",
+        `/* @meta\n{"name":"news/top","description":"Local override","domain":"news.example","args":{}}\n*/\nasync function() {}`,
+      );
+
+      const sites = await getAllSites({ communityDir, localDir });
+      assert.equal(sites.length, 1);
+      assert.equal(sites[0].source, "local");
+      assert.equal(sites[0].description, "Local override");
+      assert.equal(sites[0].filePath, localFile);
+
+      // Removing the local override falls back to the community adapter
+      rmSync(localFile);
+      utimesSync(join(localDir, "news"), 1_700_000_050, 1_700_000_050);
+      const afterRemove = await getAllSites({ communityDir, localDir });
+      assert.equal(afterRemove.length, 1);
+      assert.equal(afterRemove[0].source, "community");
+      assert.equal(afterRemove[0].description, "Community version");
+      assert.equal(afterRemove[0].filePath, communityFile);
+    } finally {
+      invalidateSiteCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("forces a fresh disk scan after explicit invalidateSiteCache()", async () => {
+    invalidateSiteCache();
+    const root = mkdtempSync(join(tmpdir(), "bb-site-invalidate-"));
+    const communityDir = join(root, "bb-sites");
+    const localDir = join(root, "sites");
+    try {
+      writeAdapter(
+        communityDir,
+        "svc/list.js",
+        `/* @meta\n{"name":"svc/list","description":"List","domain":"svc.example","args":{}}\n*/\nasync function() {}`,
+      );
+
+      const spy = createCountingFs();
+      await getAllSites({ communityDir, localDir, fs: spy.fsOps });
+      assert.equal(spy.counts.readFile, 1);
+
+      spy.resetCounts();
+      await getAllSites({ communityDir, localDir, fs: spy.fsOps });
+      assert.equal(spy.counts.readFile, 0);
+      assert.equal(spy.counts.readdir, 0);
+
+      invalidateSiteCache();
+
+      spy.resetCounts();
+      const refreshed = await getAllSites({ communityDir, localDir, fs: spy.fsOps });
+      assert.equal(refreshed.length, 1);
+      assert.equal(spy.counts.readFile, 1, "invalidateSiteCache() must force re-reading files");
+      assert.ok(spy.counts.readdir >= 2, "invalidateSiteCache() must force re-listing directories");
+    } finally {
+      invalidateSiteCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates concurrent cache refreshes into a single in-flight scan", async () => {
+    invalidateSiteCache();
+    const root = mkdtempSync(join(tmpdir(), "bb-site-dedup-"));
+    const communityDir = join(root, "bb-sites");
+    const localDir = join(root, "sites");
+    try {
+      writeAdapter(
+        communityDir,
+        "dup/one.js",
+        `/* @meta\n{"name":"dup/one","description":"One","domain":"dup.example","args":{}}\n*/\nasync function() {}`,
+      );
+
+      let releaseRead!: () => void;
+      const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      let readFileCalls = 0;
+
+      const fsOps: Partial<SiteFsOps> = {
+        readFile: async (filePath, encoding) => {
+          readFileCalls += 1;
+          await readGate;
+          return readFile(filePath, encoding);
+        },
+      };
+
+      const p1 = getAllSites({ communityDir, localDir, fs: fsOps });
+      const p2 = getAllSites({ communityDir, localDir, fs: fsOps });
+      const p3 = getAllSites({ communityDir, localDir, fs: fsOps });
+
+      // Yield to let the first scan reach readFile
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(readFileCalls, 1, "concurrent callers must share one in-flight scan");
+
+      releaseRead();
+      const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+      assert.equal(readFileCalls, 1);
+      assert.deepEqual(r1.map((s) => s.name), ["dup/one"]);
+      assert.deepEqual(r2, r1);
+      assert.deepEqual(r3, r1);
+      assert.notEqual(r1, r2, "callers should receive independent arrays");
+    } finally {
+      invalidateSiteCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("handles missing directories, unreadable files, and malformed @meta gracefully", async () => {
+    invalidateSiteCache();
+    const root = mkdtempSync(join(tmpdir(), "bb-site-edge-"));
+    const missingCommunity = join(root, "does-not-exist-community");
+    const missingLocal = join(root, "does-not-exist-local");
+    try {
+      const empty = await getAllSites({ communityDir: missingCommunity, localDir: missingLocal });
+      assert.deepEqual(empty, []);
+
+      const localDir = join(root, "sites");
+      const brokenFile = writeAdapter(
+        localDir,
+        "bad/unreadable.js",
+        `/* @meta\n{"name":"bad/unreadable"}\n*/`,
+      );
+      writeAdapter(
+        localDir,
+        "legacy/fallback.js",
+        `/* @meta\n{not valid json\n*/\n// @name legacy/custom\n// @description Legacy desc\n// @domain legacy.example\n// @args q, limit\nasync function() {}`,
+      );
+
+      const sites = await getAllSites({
+        communityDir: missingCommunity,
+        localDir,
+        fs: {
+          readFile: async (filePath, encoding) => {
+            if (filePath === brokenFile) {
+              throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+            }
+            return readFile(filePath, encoding);
+          },
+        },
+      });
+
+      assert.equal(sites.length, 1);
+      assert.equal(sites[0].name, "legacy/custom");
+      assert.equal(sites[0].description, "Legacy desc");
+      assert.equal(sites[0].domain, "legacy.example");
+      assert.deepEqual(sites[0].args, { q: { required: true }, limit: { required: true } });
+    } finally {
+      invalidateSiteCache();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

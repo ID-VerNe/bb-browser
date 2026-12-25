@@ -6,7 +6,8 @@
  * for tab_list/tab_new/eval.
  */
 
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import type { Dirent } from "node:fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { homedir } from "node:os";
 import type { CdpConnection } from "./cdp-connection.js";
@@ -54,6 +55,21 @@ export interface ExecuteSiteAdapterOptions {
   readyTimeoutMs?: number;
   /** Override the page-ready poll interval (tests). */
   pollMs?: number;
+}
+
+export interface SiteFsOps {
+  readFile: (path: string, encoding: "utf-8") => Promise<string>;
+  readdir: (path: string, options: { withFileTypes: true }) => Promise<Dirent[]>;
+  stat: (path: string) => Promise<{ mtimeMs: number; size: number; isDirectory: () => boolean }>;
+}
+
+export interface GetAllSitesOptions {
+  /** Override the local adapters directory (tests). */
+  localDir?: string;
+  /** Override the community adapters directory (tests). */
+  communityDir?: string;
+  /** Override fs/promises operations (tests). */
+  fs?: Partial<SiteFsOps>;
 }
 
 // ---------------------------------------------------------------------------
@@ -182,22 +198,64 @@ export async function waitForSiteReady(
 }
 
 // ---------------------------------------------------------------------------
-// Scanning & parsing
+// Scanning, parsing & mtime-validated cache
 // ---------------------------------------------------------------------------
+
+interface CachedDirEntry {
+  mtimeMs: number;
+  subdirs: string[];
+  jsFiles: string[];
+}
+
+interface CachedFileEntry {
+  mtimeMs: number;
+  size: number;
+  meta: SiteMeta;
+}
+
+interface DirTreeCache {
+  exists: boolean;
+  dirs: Map<string, CachedDirEntry>;
+  files: Map<string, CachedFileEntry>;
+}
+
+const DEFAULT_FS_OPS: SiteFsOps = {
+  readFile: (filePath, encoding) => readFile(filePath, encoding),
+  readdir: (dirPath, options) => readdir(dirPath, options),
+  stat: (targetPath) => stat(targetPath),
+};
+
+const dirTreeCache = new Map<string, DirTreeCache>();
+const inFlightScans = new Map<string, Promise<SiteMeta[]>>();
+let cacheGeneration = 0;
+
+/**
+ * Explicitly clear all cached site adapter metadata and directory listings.
+ * Can be invoked after `site update` or in tests.
+ */
+export function invalidateSiteCache(): void {
+  cacheGeneration += 1;
+  dirTreeCache.clear();
+  inFlightScans.clear();
+}
 
 /**
  * Parse @meta JSON block from a site adapter JS file.
  * Falls back to legacy // @tag format.
  */
-function parseSiteMeta(filePath: string, source: "local" | "community"): SiteMeta | null {
+async function parseSiteMeta(
+  filePath: string,
+  source: "local" | "community",
+  sitesDir: string,
+  fsOps: SiteFsOps,
+): Promise<SiteMeta | null> {
   let content: string;
   try {
-    content = readFileSync(filePath, "utf-8");
+    content = await fsOps.readFile(filePath, "utf-8");
   } catch {
     return null;
   }
 
-  const sitesDir = source === "local" ? LOCAL_SITES_DIR : COMMUNITY_SITES_DIR;
   const relPath = relative(sitesDir, filePath);
   const defaultName = relPath.replace(/\.js$/, "").replace(/\\/g, "/");
 
@@ -254,42 +312,175 @@ function parseSiteMeta(filePath: string, source: "local" | "community"): SiteMet
 }
 
 /**
- * Walk a directory tree and collect all .js site adapter files.
+ * Walk a directory tree asynchronously and collect all .js site adapter files,
+ * reusing cached directory listings and parsed SiteMeta entries whose mtimeMs
+ * values are unchanged.
  */
-function scanSites(dir: string, source: "local" | "community"): SiteMeta[] {
-  if (!existsSync(dir)) return [];
-  const sites: SiteMeta[] = [];
-
-  function walk(currentDir: string): void {
-    let entries;
-    try { entries = readdirSync(currentDir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const fullPath = join(currentDir, entry.name);
-      if (entry.isDirectory() && !entry.name.startsWith(".")) {
-        walk(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".js")) {
-        const meta = parseSiteMeta(fullPath, source);
-        if (meta) sites.push(meta);
-      }
+async function scanSites(
+  dir: string,
+  source: "local" | "community",
+  fsOps: SiteFsOps,
+  generation: number,
+): Promise<SiteMeta[]> {
+  const cacheKey = `${source}\0${dir}`;
+  let rootStat;
+  try {
+    rootStat = await fsOps.stat(dir);
+  } catch {
+    if (generation === cacheGeneration) {
+      dirTreeCache.set(cacheKey, {
+        exists: false,
+        dirs: new Map(),
+        files: new Map(),
+      });
     }
+    return [];
   }
 
-  walk(dir);
+  if (!rootStat.isDirectory()) {
+    if (generation === cacheGeneration) {
+      dirTreeCache.set(cacheKey, {
+        exists: false,
+        dirs: new Map(),
+        files: new Map(),
+      });
+    }
+    return [];
+  }
+
+  const prevCache = dirTreeCache.get(cacheKey);
+  const nextDirs = new Map<string, CachedDirEntry>();
+  const nextFiles = new Map<string, CachedFileEntry>();
+  const sites: SiteMeta[] = [];
+
+  async function walk(
+    currentDir: string,
+    knownStat?: { mtimeMs: number; size: number; isDirectory: () => boolean },
+  ): Promise<void> {
+    let dirStat = knownStat;
+    if (!dirStat) {
+      try {
+        dirStat = await fsOps.stat(currentDir);
+      } catch {
+        return;
+      }
+      if (!dirStat.isDirectory()) return;
+    }
+
+    const cachedDir = prevCache?.dirs.get(currentDir);
+    let subdirs: string[];
+    let jsFiles: string[];
+
+    if (cachedDir && cachedDir.mtimeMs === dirStat.mtimeMs) {
+      subdirs = cachedDir.subdirs;
+      jsFiles = cachedDir.jsFiles;
+    } else {
+      let entries: Dirent[];
+      try {
+        entries = await fsOps.readdir(currentDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      subdirs = [];
+      jsFiles = [];
+      for (const entry of entries) {
+        const fullPath = join(currentDir, entry.name);
+        if (entry.isDirectory() && !entry.name.startsWith(".")) {
+          subdirs.push(fullPath);
+        } else if (entry.isFile() && entry.name.endsWith(".js")) {
+          jsFiles.push(fullPath);
+        }
+      }
+    }
+
+    nextDirs.set(currentDir, { mtimeMs: dirStat.mtimeMs, subdirs, jsFiles });
+
+    await Promise.all([
+      ...jsFiles.map(async (filePath) => {
+        let fileStat;
+        try {
+          fileStat = await fsOps.stat(filePath);
+        } catch {
+          return;
+        }
+        const cachedFile = prevCache?.files.get(filePath);
+        if (
+          cachedFile &&
+          cachedFile.mtimeMs === fileStat.mtimeMs &&
+          cachedFile.size === fileStat.size
+        ) {
+          nextFiles.set(filePath, cachedFile);
+          sites.push(cachedFile.meta);
+          return;
+        }
+        const meta = await parseSiteMeta(filePath, source, dir, fsOps);
+        if (meta) {
+          nextFiles.set(filePath, {
+            mtimeMs: fileStat.mtimeMs,
+            size: fileStat.size,
+            meta,
+          });
+          sites.push(meta);
+        }
+      }),
+      ...subdirs.map((subdir) => walk(subdir)),
+    ]);
+  }
+
+  await walk(dir, rootStat);
+
+  if (generation === cacheGeneration) {
+    dirTreeCache.set(cacheKey, {
+      exists: true,
+      dirs: nextDirs,
+      files: nextFiles,
+    });
+  }
+
   return sites;
 }
 
 /**
  * Get all site adapters. Local sites override community ones on name collision.
+ * Concurrent calls share a single in-flight async scan.
  */
-export function getAllSites(): SiteMeta[] {
-  const community = scanSites(COMMUNITY_SITES_DIR, "community");
-  const local = scanSites(LOCAL_SITES_DIR, "local");
+export async function getAllSites(options: GetAllSitesOptions = {}): Promise<SiteMeta[]> {
+  const communityDir = options.communityDir ?? COMMUNITY_SITES_DIR;
+  const localDir = options.localDir ?? LOCAL_SITES_DIR;
+  const flightKey = `${communityDir}\0${localDir}`;
 
-  const byName = new Map<string, SiteMeta>();
-  for (const s of community) byName.set(s.name, s);
-  for (const s of local) byName.set(s.name, s);
+  const existing = inFlightScans.get(flightKey);
+  if (existing) {
+    return existing.then((list) => [...list]);
+  }
 
-  return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+  const fsOps: SiteFsOps = options.fs
+    ? { ...DEFAULT_FS_OPS, ...options.fs }
+    : DEFAULT_FS_OPS;
+  const generation = cacheGeneration;
+
+  const scanPromise = (async () => {
+    const [community, local] = await Promise.all([
+      scanSites(communityDir, "community", fsOps, generation),
+      scanSites(localDir, "local", fsOps, generation),
+    ]);
+
+    const byName = new Map<string, SiteMeta>();
+    for (const s of community) byName.set(s.name, s);
+    for (const s of local) byName.set(s.name, s);
+
+    return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+  })();
+
+  inFlightScans.set(flightKey, scanPromise);
+  try {
+    const result = await scanPromise;
+    return [...result];
+  } finally {
+    if (inFlightScans.get(flightKey) === scanPromise) {
+      inFlightScans.delete(flightKey);
+    }
+  }
 }
 
 /**
@@ -337,7 +528,7 @@ export async function executeSiteAdapter(
   tabId?: string | number,
   options: ExecuteSiteAdapterOptions = {},
 ): Promise<SiteRunResult> {
-  const sites = options.sites ?? getAllSites();
+  const sites = options.sites ?? await getAllSites();
   const site = sites.find(s => s.name === name);
 
   if (!site) {
@@ -469,10 +660,14 @@ export async function executeSiteAdapter(
   // functions (e.g. findTransactionIdGenerator for Twitter) are available.
   const adapterDir = join(site.filePath, "..");
   const helperPath = join(adapterDir, "_helper.js");
-  const helperScript = existsSync(helperPath)
-    ? readFileSync(helperPath, "utf-8") + "\n"
-    : "";
-  const jsContent = readFileSync(site.filePath, "utf-8");
+  const [helperContent, jsContent] = await Promise.all([
+    readFile(helperPath, "utf-8").catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === "ENOENT") return null;
+      throw err;
+    }),
+    readFile(site.filePath, "utf-8"),
+  ]);
+  const helperScript = helperContent !== null ? helperContent + "\n" : "";
   const jsBody = jsContent.replace(/\/\*\s*@meta[\s\S]*?\*\//, "").trim();
   const argsJson = JSON.stringify(args);
   const script = `(async function(){${helperScript}\nreturn (${jsBody})(${argsJson});})()`;
