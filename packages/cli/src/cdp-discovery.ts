@@ -214,12 +214,11 @@ async function tryOpenClaw(): Promise<CdpEndpoint | null> {
   return null;
 }
 
-async function canConnect(host: string, port: number): Promise<boolean> {
+export async function canConnect(host: string, port: number): Promise<boolean> {
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 1200);
-    const response = await fetch(`http://${host}:${port}/json/version`, { signal: controller.signal });
-    clearTimeout(timeout);
+    const response = await fetch(`http://${host}:${port}/json/version`, {
+      signal: AbortSignal.timeout(1200),
+    });
     return response.ok;
   } catch {
     return false;
