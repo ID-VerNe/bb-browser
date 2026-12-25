@@ -16,7 +16,13 @@ import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
-import { DAEMON_PORT, DAEMON_HOST } from "@bb-browser/shared";
+import {
+  type CdpEndpoint,
+  DAEMON_HOST,
+  DAEMON_PORT,
+  isLocalHost,
+  tryDevToolsActivePortSync,
+} from "@bb-browser/shared";
 import { HttpServer } from "./http-server.js";
 import { CdpConnection } from "./cdp-connection.js";
 import { TabStateManager } from "./tab-state.js";
@@ -29,7 +35,7 @@ import {
   findSystemChrome,
 } from "./chrome.js";
 import { ManagedChromeSupervisor } from "./chrome-supervisor.js";
-import { isLocalHost, shouldManageChrome } from "./chrome-management.js";
+import { shouldManageChrome } from "./chrome-management.js";
 import { cleanupStaleDaemon } from "./stale-daemon.js";
 
 // ---------------------------------------------------------------------------
@@ -39,12 +45,6 @@ import { cleanupStaleDaemon } from "./stale-daemon.js";
 const DAEMON_DIR = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
 const DAEMON_JSON = path.join(DAEMON_DIR, "daemon.json");
 const DEFAULT_CDP_PORT = 9222;
-
-interface CdpEndpoint {
-  host: string;
-  port: number;
-  browserWebSocketUrl?: string;
-}
 
 // ---------------------------------------------------------------------------
 // CLI argument parsing
@@ -240,62 +240,6 @@ function cleanupDaemonJson(): void {
 // CDP port discovery (simplified — daemon is told the port)
 // ---------------------------------------------------------------------------
 
-function defaultDevToolsActivePortFiles(): string[] {
-  if (process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE) {
-    return [process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE];
-  }
-
-  const home = os.homedir();
-  if (process.platform === "darwin") {
-    return [
-      path.join(home, "Library/Application Support/Google/Chrome/DevToolsActivePort"),
-      path.join(home, "Library/Application Support/Google/Chrome Beta/DevToolsActivePort"),
-      path.join(home, "Library/Application Support/Google/Chrome Canary/DevToolsActivePort"),
-      path.join(home, "Library/Application Support/Microsoft Edge/DevToolsActivePort"),
-      path.join(home, "Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort"),
-    ];
-  }
-
-  if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA ?? "";
-    return [
-      path.join(localAppData, "Google/Chrome/User Data/DevToolsActivePort"),
-      path.join(localAppData, "Microsoft/Edge/User Data/DevToolsActivePort"),
-      path.join(localAppData, "BraveSoftware/Brave-Browser/User Data/DevToolsActivePort"),
-    ].filter((file) => path.isAbsolute(file));
-  }
-
-  return [
-    path.join(home, ".config/google-chrome/DevToolsActivePort"),
-    path.join(home, ".config/chromium/DevToolsActivePort"),
-    path.join(home, ".config/microsoft-edge/DevToolsActivePort"),
-    path.join(home, ".config/BraveSoftware/Brave-Browser/DevToolsActivePort"),
-  ];
-}
-
-function tryDevToolsActivePort(host: string, port: number): CdpEndpoint | null {
-  if (!isLocalHost(host)) return null;
-
-  for (const file of defaultDevToolsActivePortFiles()) {
-    try {
-      const [rawPort, rawPath] = readFileSync(file, "utf8").trim().split(/\r?\n/);
-      const activePort = parseInt(rawPort ?? "", 10);
-      const browserPath = rawPath?.trim();
-      if (activePort !== port || !browserPath?.startsWith("/devtools/browser")) {
-        continue;
-      }
-
-      return {
-        host,
-        port,
-        browserWebSocketUrl: `ws://${host}:${port}${browserPath}`,
-      };
-    } catch {}
-  }
-
-  return null;
-}
-
 async function discoverCdpPort(host: string, port: number, browserWebSocketUrl?: string): Promise<CdpEndpoint> {
   if (browserWebSocketUrl) {
     return { host, port, browserWebSocketUrl };
@@ -311,7 +255,7 @@ async function discoverCdpPort(host: string, port: number, browserWebSocketUrl?:
     }
   } catch {}
 
-  const activePortEndpoint = tryDevToolsActivePort(host, port);
+  const activePortEndpoint = tryDevToolsActivePortSync(host, port);
   if (activePortEndpoint) {
     return activePortEndpoint;
   }
@@ -335,7 +279,7 @@ async function discoverCdpPort(host: string, port: number, browserWebSocketUrl?:
             return { host: "127.0.0.1", port: managedPort };
           }
         } catch {}
-        const managedActivePortEndpoint = tryDevToolsActivePort("127.0.0.1", managedPort);
+        const managedActivePortEndpoint = tryDevToolsActivePortSync("127.0.0.1", managedPort);
         if (managedActivePortEndpoint) {
           return managedActivePortEndpoint;
         }

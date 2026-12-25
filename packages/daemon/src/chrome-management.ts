@@ -8,10 +8,9 @@
  * used to cost a full download and then still fail to connect.
  */
 
-/** Loopback-only check. Shared by the daemon's discovery and Chrome ownership. */
-export function isLocalHost(host: string): boolean {
-  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-}
+import { isLocalHost } from "@bb-browser/shared";
+
+export { isLocalHost };
 
 /**
  * True when the daemon should download/launch/own Chrome.

@@ -77,6 +77,20 @@ export {
 } from "./browser-paths.js";
 
 export {
+  type CdpEndpoint,
+  type DevToolsActivePortFilesOptions,
+  type TryDevToolsActivePortOptions,
+  type TryDevToolsActivePortSyncOptions,
+  type WhichOnPathOptions,
+  defaultDevToolsActivePortFiles,
+  isLocalHost,
+  parseDevToolsActivePort,
+  tryDevToolsActivePort,
+  tryDevToolsActivePortSync,
+  whichOnPath,
+} from "./cdp-discovery.js";
+
+export {
   ALLOWED_SCHEMES_ANY_SOURCE,
   ALLOWED_SCHEMES_LOCAL_ONLY,
   DENIED_SCHEMES,

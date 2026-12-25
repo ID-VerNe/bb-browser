@@ -1,12 +1,21 @@
-import { execFile, execSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { resolveSystemBrowser } from "@bb-browser/shared";
+import {
+  type CdpEndpoint,
+  defaultDevToolsActivePortFiles,
+  isLocalHost,
+  resolveSystemBrowser,
+  tryDevToolsActivePort as tryDevToolsActivePortShared,
+  whichOnPath,
+} from "@bb-browser/shared";
 import { parseOpenClawJson } from "./openclaw-json.js";
+
+export { type CdpEndpoint, defaultDevToolsActivePortFiles, isLocalHost };
 
 const DEFAULT_CDP_PORT = 9222;
 const MANAGED_BROWSER_DIR = path.join(os.homedir(), ".bb-browser", "browser");
@@ -17,12 +26,6 @@ const MAX_FUTURE_CLOCK_SKEW_MS = 5000;
 
 export function getCdpCacheFile(): string {
   return path.join(os.homedir(), ".bb-browser", "cdp-cache.json");
-}
-
-export interface CdpEndpoint {
-  host: string;
-  port: number;
-  browserWebSocketUrl?: string;
 }
 
 /**
@@ -225,78 +228,17 @@ export async function canConnect(host: string, port: number): Promise<boolean> {
   }
 }
 
-export function isLocalHost(host: string): boolean {
-  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-}
-
-export function defaultDevToolsActivePortFiles(): string[] {
-  if (process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE) {
-    return [process.env.BB_BROWSER_DEVTOOLS_ACTIVE_PORT_FILE];
-  }
-
-  const home = os.homedir();
-  if (process.platform === "darwin") {
-    return [
-      path.join(home, "Library/Application Support/Google/Chrome/DevToolsActivePort"),
-      path.join(home, "Library/Application Support/Google/Chrome Beta/DevToolsActivePort"),
-      path.join(home, "Library/Application Support/Google/Chrome Canary/DevToolsActivePort"),
-      path.join(home, "Library/Application Support/Microsoft Edge/DevToolsActivePort"),
-      path.join(home, "Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort"),
-    ];
-  }
-
-  if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA ?? "";
-    return [
-      path.join(localAppData, "Google/Chrome/User Data/DevToolsActivePort"),
-      path.join(localAppData, "Microsoft/Edge/User Data/DevToolsActivePort"),
-      path.join(localAppData, "BraveSoftware/Brave-Browser/User Data/DevToolsActivePort"),
-    ].filter((file) => path.isAbsolute(file));
-  }
-
-  return [
-    path.join(home, ".config/google-chrome/DevToolsActivePort"),
-    path.join(home, ".config/chromium/DevToolsActivePort"),
-    path.join(home, ".config/microsoft-edge/DevToolsActivePort"),
-    path.join(home, ".config/BraveSoftware/Brave-Browser/DevToolsActivePort"),
-  ];
-}
-
 // Exported for tests: the stale-file regression is only observable here, since
 // `discoverCdpPort()` would fall through to launching a real browser.
 export async function tryDevToolsActivePort(host: string, port: number): Promise<CdpEndpoint | null> {
-  if (!isLocalHost(host)) return null;
-
-  for (const file of defaultDevToolsActivePortFiles()) {
-    try {
-      const [rawPort, rawPath] = (await readFile(file, "utf8")).trim().split(/\r?\n/);
-      const activePort = Number.parseInt(rawPort ?? "", 10);
-      const browserPath = rawPath?.trim();
-      if (activePort !== port || !browserPath?.startsWith("/devtools/browser")) {
-        continue;
-      }
-
-      const endpoint: CdpEndpoint = {
-        host,
-        port,
-        browserWebSocketUrl: `ws://${host}:${port}${browserPath}`,
-      };
-
-      // This fallback only runs after `canConnect()` already failed, so the
-      // file is the sole evidence that something is listening — and the file
-      // outlives the process that wrote it (the browser GUID changes on every
-      // launch). Handshake before returning: a stale file must not shadow the
-      // auto-launch fallback further down `discoverCdpPort()`.
-      const wsUrl = endpoint.browserWebSocketUrl;
-      if (!wsUrl || !(await canUpgradeWebSocket(wsUrl))) {
-        continue;
-      }
-
-      return endpoint;
-    } catch {}
-  }
-
-  return null;
+  // This fallback only runs after `canConnect()` already failed, so the
+  // file is the sole evidence that something is listening — and the file
+  // outlives the process that wrote it (the browser GUID changes on every
+  // launch). Handshake before returning: a stale file must not shadow the
+  // auto-launch fallback further down `discoverCdpPort()`.
+  return tryDevToolsActivePortShared(host, port, {
+    verifyLiveness: canUpgradeWebSocket,
+  });
 }
 
 const ACTIVE_PORT_PROBE_TIMEOUT_MS = 1500;
@@ -359,18 +301,6 @@ export async function canUpgradeWebSocket(
     socket.on("error", () => done(false));
     socket.on("close", () => done(false));
   });
-}
-
-function whichOnPath(name: string): string | null {
-  try {
-    const resolved = execSync(`which ${name}`, {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    return resolved || null;
-  } catch {
-    return null;
-  }
 }
 
 export function findBrowserExecutable(): string | null {
