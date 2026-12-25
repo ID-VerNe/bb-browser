@@ -7,14 +7,21 @@
  */
 
 import type { Response } from "@bb-browser/shared";
+import { getCliLocale, type Locale } from "./i18n.js";
+
+const WARNING_PREFIX: Record<Locale, string> = {
+  en: "Hint: ",
+  "zh-CN": "提示：",
+};
 
 export function printResultWarning(
   response: Response,
-  options: { json?: boolean } = {},
+  options: { json?: boolean; locale?: Locale } = {},
 ): void {
   if (options.json) return;
   const warning = response.result?.warning;
   if (typeof warning === "string" && warning.trim().length > 0) {
-    console.error(`提示：${warning}`);
+    const locale = options.locale ?? getCliLocale();
+    console.error(`${WARNING_PREFIX[locale]}${warning}`);
   }
 }

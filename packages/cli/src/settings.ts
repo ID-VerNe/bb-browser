@@ -12,6 +12,27 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CliUsageError } from "./cli-errors.js";
+import {
+  DEFAULT_LOCALE,
+  LOCALE_ENV,
+  LOCALE_KEY,
+  getCliLocale,
+  normalizeLocale,
+  resolveLocale,
+  type Locale,
+  type LocaleResolution,
+  type ResolveLocaleOptions,
+} from "./i18n.js";
+
+export {
+  DEFAULT_LOCALE,
+  LOCALE_ENV,
+  LOCALE_KEY,
+  resolveLocale,
+  type Locale,
+  type LocaleResolution,
+  type ResolveLocaleOptions,
+};
 
 const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -41,11 +62,13 @@ export interface UpdateIntervalResolution {
 export interface LoadConfigResult {
   configPath: string;
   /** Valid, canonical settings parsed from the file. */
-  settings: { updateInterval?: string };
+  settings: { updateInterval?: string; lang?: Locale };
   /** File exists but is not a JSON object. */
   corrupt: boolean;
   /** Stored `updateInterval` failed validation and was ignored. */
   invalidUpdateInterval?: string;
+  /** Stored `lang` failed validation and was ignored. */
+  invalidLang?: string;
 }
 
 export function defaultConfigPath(): string {
@@ -76,15 +99,44 @@ export function formatDuration(ms: number): string {
 
 export const DEFAULT_UPDATE_INTERVAL = formatDuration(DEFAULT_UPDATE_INTERVAL_MS);
 
-export function parseUpdateInterval(raw: string): { value: string; ms: number } {
+export function parseUpdateInterval(
+  raw: string,
+  locale: Locale = getCliLocale(),
+): { value: string; ms: number } {
   const ms = parseDuration(raw);
   if (ms === null) {
+    if (locale === "en") {
+      throw new CliUsageError(
+        `Invalid update interval: ${JSON.stringify(raw)}`,
+        "Format: <positive integer><m|h|d>, range 1m ~ 30d (e.g. 30m, 6h, 1d)",
+      );
+    }
     throw new CliUsageError(
       `无效的更新间隔: ${JSON.stringify(raw)}`,
       "格式：<正整数><m|h|d>，范围 1m ~ 30d（例如 30m、6h、1d）",
     );
   }
   return { value: formatDuration(ms), ms };
+}
+
+export function parseLangSetting(
+  raw: string,
+  locale: Locale = getCliLocale(),
+): Locale {
+  const normalized = normalizeLocale(raw);
+  if (!normalized) {
+    if (locale === "en") {
+      throw new CliUsageError(
+        `Invalid language: ${JSON.stringify(raw)}`,
+        "Supported values: en, zh-CN",
+      );
+    }
+    throw new CliUsageError(
+      `无效的语言设置: ${JSON.stringify(raw)}`,
+      "支持的值：en、zh-CN",
+    );
+  }
+  return normalized;
 }
 
 export function loadConfig(
@@ -113,19 +165,67 @@ export function loadConfig(
     result.corrupt = true;
     return result;
   }
-  const raw = (parsed as Record<string, unknown>).updateInterval;
-  if (raw === undefined) return result;
-  if (typeof raw === "string") {
-    const ms = parseDuration(raw);
-    if (ms !== null) {
-      result.settings.updateInterval = formatDuration(ms);
+  const record = parsed as Record<string, unknown>;
+  const raw = record.updateInterval;
+  if (raw !== undefined) {
+    if (typeof raw === "string") {
+      const ms = parseDuration(raw);
+      if (ms !== null) {
+        result.settings.updateInterval = formatDuration(ms);
+      } else {
+        result.invalidUpdateInterval = raw;
+      }
     } else {
-      result.invalidUpdateInterval = raw;
+      result.invalidUpdateInterval = JSON.stringify(raw);
     }
-  } else {
-    result.invalidUpdateInterval = JSON.stringify(raw);
+  }
+  const rawLang = record.lang;
+  if (rawLang !== undefined) {
+    if (typeof rawLang === "string") {
+      const normalized = normalizeLocale(rawLang);
+      if (normalized) {
+        result.settings.lang = normalized;
+      } else {
+        result.invalidLang = rawLang;
+      }
+    } else {
+      result.invalidLang = JSON.stringify(rawLang);
+    }
   }
   return result;
+}
+
+function writeConfigKey(
+  configPath: string,
+  mutate: (existing: Record<string, unknown>) => void,
+  locale: Locale = getCliLocale(),
+): void {
+  let existing: Record<string, unknown> = {};
+  try {
+    const raw = JSON.parse(readFileSync(configPath, "utf8"));
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      existing = raw as Record<string, unknown>;
+    }
+  } catch {
+    // Missing or corrupt file: start from a clean object.
+  }
+
+  mutate(existing);
+
+  const tmp = `${configPath}.${process.pid}.tmp`;
+  try {
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(tmp, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
+    renameSync(tmp, configPath);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch {}
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      locale === "en"
+        ? `Failed to write config file ${configPath}: ${message}`
+        : `无法写入配置文件 ${configPath}: ${message}`,
+    );
+  }
 }
 
 /**
@@ -137,35 +237,45 @@ export function loadConfig(
 export function writeUpdateInterval(
   value: string | undefined,
   configPath: string = defaultConfigPath(),
+  locale: Locale = getCliLocale({ configPath }),
 ): { value?: string; ms?: number } {
-  const parsed = value === undefined ? undefined : parseUpdateInterval(value);
-  let existing: Record<string, unknown> = {};
-  try {
-    const raw = JSON.parse(readFileSync(configPath, "utf8"));
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      existing = raw as Record<string, unknown>;
-    }
-  } catch {
-    // Missing or corrupt file: start from a clean object.
-  }
-
-  if (parsed) {
-    existing.updateInterval = parsed.value;
-  } else {
-    delete existing.updateInterval;
-  }
-
-  const tmp = `${configPath}.${process.pid}.tmp`;
-  try {
-    mkdirSync(dirname(configPath), { recursive: true });
-    writeFileSync(tmp, `${JSON.stringify(existing, null, 2)}\n`, "utf8");
-    renameSync(tmp, configPath);
-  } catch (error) {
-    try { unlinkSync(tmp); } catch {}
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`无法写入配置文件 ${configPath}: ${message}`);
-  }
+  const parsed = value === undefined ? undefined : parseUpdateInterval(value, locale);
+  writeConfigKey(
+    configPath,
+    (existing) => {
+      if (parsed) {
+        existing.updateInterval = parsed.value;
+      } else {
+        delete existing.updateInterval;
+      }
+    },
+    locale,
+  );
   return parsed ?? {};
+}
+
+/**
+ * Write or remove `lang` in config.json, preserving `updateInterval` and any
+ * unknown keys. `value === undefined` removes the key.
+ */
+export function writeLang(
+  value: string | undefined,
+  configPath: string = defaultConfigPath(),
+  locale: Locale = getCliLocale({ configPath }),
+): { value?: Locale } {
+  const parsed = value === undefined ? undefined : parseLangSetting(value, locale);
+  writeConfigKey(
+    configPath,
+    (existing) => {
+      if (parsed) {
+        existing.lang = parsed;
+      } else {
+        delete existing.lang;
+      }
+    },
+    locale,
+  );
+  return parsed ? { value: parsed } : {};
 }
 
 export interface ResolveUpdateIntervalOptions {
@@ -183,6 +293,7 @@ export function resolveUpdateInterval(
 ): UpdateIntervalResolution {
   const env = options.env ?? process.env;
   const configPath = options.configPath ?? defaultConfigPath();
+  const locale = getCliLocale({ env, configPath });
   const warnings: string[] = [];
 
   const rawEnv = env[UPDATE_INTERVAL_ENV];
@@ -198,19 +309,28 @@ export function resolveUpdateInterval(
       };
     }
     warnings.push(
-      `忽略无效的 ${UPDATE_INTERVAL_ENV}=${JSON.stringify(rawEnv)}（格式：<正整数><m|h|d>，范围 1m ~ 30d）`,
+      locale === "en"
+        ? `Ignoring invalid ${UPDATE_INTERVAL_ENV}=${JSON.stringify(rawEnv)} (format: <positive integer><m|h|d>, range 1m ~ 30d)`
+        : `忽略无效的 ${UPDATE_INTERVAL_ENV}=${JSON.stringify(rawEnv)}（格式：<正整数><m|h|d>，范围 1m ~ 30d）`,
     );
   }
 
   const loaded = loadConfig(configPath);
   if (loaded.corrupt) {
-    warnings.push(`配置文件 ${configPath} 无法解析，已使用默认值`);
+    warnings.push(
+      locale === "en"
+        ? `Config file ${configPath} could not be parsed; using default`
+        : `配置文件 ${configPath} 无法解析，已使用默认值`,
+    );
   }
   if (loaded.invalidUpdateInterval !== undefined) {
     warnings.push(
-      `忽略无效的配置 updateInterval=${JSON.stringify(loaded.invalidUpdateInterval)}（格式：<正整数><m|h|d>，范围 1m ~ 30d）`,
+      locale === "en"
+        ? `Ignoring invalid config updateInterval=${JSON.stringify(loaded.invalidUpdateInterval)} (format: <positive integer><m|h|d>, range 1m ~ 30d)`
+        : `忽略无效的配置 updateInterval=${JSON.stringify(loaded.invalidUpdateInterval)}（格式：<正整数><m|h|d>，范围 1m ~ 30d）`,
     );
   }
+  const sep = locale === "en" ? "; " : "；";
   if (loaded.settings.updateInterval) {
     const ms = parseDuration(loaded.settings.updateInterval)!;
     return {
@@ -219,7 +339,7 @@ export function resolveUpdateInterval(
       source: "config",
       default: DEFAULT_UPDATE_INTERVAL,
       configPath,
-      ...(warnings.length ? { warning: warnings.join("；") } : {}),
+      ...(warnings.length ? { warning: warnings.join(sep) } : {}),
     };
   }
   return {
@@ -228,6 +348,6 @@ export function resolveUpdateInterval(
     source: "default",
     default: DEFAULT_UPDATE_INTERVAL,
     configPath,
-    ...(warnings.length ? { warning: warnings.join("；") } : {}),
+    ...(warnings.length ? { warning: warnings.join(sep) } : {}),
   };
 }

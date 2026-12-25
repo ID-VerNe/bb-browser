@@ -29,7 +29,7 @@ import {
 } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import type { TabState } from "./tab-state.js";
-import { getAllSites, executeSiteAdapter } from "./site-adapter.js";
+import { getAllSites, executeSiteAdapter, matchSiteSearch } from "./site-adapter.js";
 import {
   createRoute,
   removeRoute,
@@ -3350,13 +3350,9 @@ export async function dispatchRequest(
     }
 
     case "site_search": {
-      const query = (request.query || "").toLowerCase();
+      const query = request.query || "";
       const sites = getAllSites();
-      const matches = sites.filter(s =>
-        s.name.toLowerCase().includes(query) ||
-        s.description?.toLowerCase().includes(query) ||
-        s.domain?.toLowerCase().includes(query),
-      );
+      const matches = sites.filter((s) => matchSiteSearch(s, query));
       return ok({
         sites: matches.map(s => ({
           name: s.name, description: s.description, domain: s.domain, source: s.source,

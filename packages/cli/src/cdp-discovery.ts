@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { resolveSystemBrowser } from "@bb-browser/shared";
+import { getCliLocale, type Locale } from "./i18n.js";
 import { parseOpenClawJson } from "./openclaw-json.js";
 
 const DEFAULT_CDP_PORT = 9222;
@@ -37,14 +38,31 @@ export interface DiscoverCdpOptions {
   warn?: (message: string) => void;
 }
 
-/**
- * `--cdp-host` was given but nothing answered. Thrown instead of returning
- * `null` because `null` means "keep falling back" to the caller — and falling
- * back here would silently attach to a *different* (local) browser.
- */
-export class CdpHostUnreachableError extends Error {
-  constructor(host: string, port: number) {
-    super(
+interface CdpDiscoveryMessages {
+  hostUnreachable: (host: string, port: number) => string;
+  missingCdpHost: string;
+  ignoringEnvCdpUrl: (host: string) => string;
+  nonLoopbackWarning: (host: string) => string;
+}
+
+const CDP_DISCOVERY_MESSAGES: Record<Locale, CdpDiscoveryMessages> = {
+  en: {
+    hostUnreachable: (host, port) =>
+      `bb-browser: Cannot connect to Chrome CDP specified by --cdp-host: ${host}:${port}\n\n` +
+      "When --cdp-host is set, bb-browser will not fall back to a local browser to avoid silently controlling the wrong browser.\n\n" +
+      "Please check:\n" +
+      `  1. Remote Chrome is launched with --remote-debugging-port=${port} (and --remote-debugging-address=0.0.0.0 for remote access)\n` +
+      `  2. The port is reachable: curl http://${host}:${port}/json/version\n` +
+      "  3. Firewall / port forwarding allows access (WSL2 to Windows: netsh interface portproxy)\n\n" +
+      "To use a local browser instead, omit --cdp-host.",
+    missingCdpHost: "--cdp-host requires a host value (usage: --cdp-host <host> --port <n>)",
+    ignoringEnvCdpUrl: (host) =>
+      `bb-browser: Ignoring BB_BROWSER_CDP_URL because --cdp-host ${host} was explicitly specified.`,
+    nonLoopbackWarning: (host) =>
+      `bb-browser: --cdp-host ${host} is not a local loopback address — anyone able to reach that host can control this browser.`,
+  },
+  "zh-CN": {
+    hostUnreachable: (host, port) =>
       `bb-browser: 连不上 --cdp-host 指定的 Chrome CDP：${host}:${port}\n\n` +
       "已指定 --cdp-host 时不会退回本地浏览器 —— 那会静默控制错的浏览器。\n\n" +
       "请检查：\n" +
@@ -52,7 +70,22 @@ export class CdpHostUnreachableError extends Error {
       `  2. 端口是否可达：curl http://${host}:${port}/json/version\n` +
       "  3. 防火墙/端口转发是否放行（WSL2 连 Windows 侧：netsh interface portproxy）\n\n" +
       "要用本地浏览器，请去掉 --cdp-host。",
-    );
+    missingCdpHost: "--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）",
+    ignoringEnvCdpUrl: (host) =>
+      `bb-browser: 忽略 BB_BROWSER_CDP_URL —— 已指定 --cdp-host ${host}，显式参数优先。`,
+    nonLoopbackWarning: (host) =>
+      `bb-browser: --cdp-host ${host} 不是本机地址 —— 任何能访问该 host 的一方都能控制这个浏览器。`,
+  },
+};
+
+/**
+ * `--cdp-host` was given but nothing answered. Thrown instead of returning
+ * `null` because `null` means "keep falling back" to the caller — and falling
+ * back here would silently attach to a *different* (local) browser.
+ */
+export class CdpHostUnreachableError extends Error {
+  constructor(host: string, port: number, locale: Locale = getCliLocale()) {
+    super(CDP_DISCOVERY_MESSAGES[locale].hostUnreachable(host, port));
     this.name = "CdpHostUnreachableError";
   }
 }
@@ -373,14 +406,6 @@ async function resolveExplicitHost(host: string, port: number | undefined): Prom
   throw new CdpHostUnreachableError(host, targetPort);
 }
 
-const MISSING_CDP_HOST = "--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）";
-
-/**
- * Reads `--cdp-host` in both spellings. The `=` form matters more than it looks:
- * an unparsed `--cdp-host=10.0.0.9` would fall through to the local fallback
- * chain and silently drive the wrong browser — exactly the failure this flag
- * exists to prevent. A flag with no value is an error, never "absent".
- */
 function readExplicitHost(): string | undefined {
   const inlineArg = process.argv.find((arg) => arg.startsWith("--cdp-host="));
   const flagIndex = process.argv.indexOf("--cdp-host");
@@ -388,7 +413,7 @@ function readExplicitHost(): string | undefined {
 
   const raw = (inlineArg ? inlineArg.slice("--cdp-host=".length) : process.argv[flagIndex + 1])?.trim();
   if (!raw || raw.startsWith("-")) {
-    throw new Error(MISSING_CDP_HOST);
+    throw new Error(CDP_DISCOVERY_MESSAGES[getCliLocale()].missingCdpHost);
   }
   return raw;
 }
@@ -396,6 +421,7 @@ function readExplicitHost(): string | undefined {
 export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise<CdpEndpoint | null> {
   const launchBrowser = options.launchBrowser ?? launchManagedBrowser;
   const warn = options.warn ?? ((message: string) => console.error(message));
+  const messages = CDP_DISCOVERY_MESSAGES[getCliLocale()];
 
   // 优先级0: 命令行 --cdp-host —— 显式 host 是最硬的边界，命中即终局：
   // 不再往下走任何本地回退（env / 托管端口文件 / 缓存 / OpenClaw / 拉起浏览器），
@@ -406,14 +432,10 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
   const explicitPort = options.port ?? Number.parseInt(getArgValue("--port") ?? "", 10);
   if (explicitHost) {
     if (process.env.BB_BROWSER_CDP_URL) {
-      warn(
-        `bb-browser: 忽略 BB_BROWSER_CDP_URL —— 已指定 --cdp-host ${explicitHost}，显式参数优先。`,
-      );
+      warn(messages.ignoringEnvCdpUrl(explicitHost));
     }
     if (!isLocalHost(explicitHost)) {
-      warn(
-        `bb-browser: --cdp-host ${explicitHost} 不是本机地址 —— 任何能访问该 host 的一方都能控制这个浏览器。`,
-      );
+      warn(messages.nonLoopbackWarning(explicitHost));
     }
     return resolveExplicitHost(explicitHost, explicitPort);
   }

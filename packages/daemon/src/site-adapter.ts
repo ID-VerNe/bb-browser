@@ -47,6 +47,35 @@ export interface SiteRunResult {
   result: unknown;
 }
 
+/**
+ * Tokenized multi-word search matching for `site_search`.
+ *
+ * Splits the query on whitespace and matches every token (case-insensitively)
+ * across `name`, `description`, `domain`, and argument names/descriptions so
+ * multi-word bilingual queries match regardless of word order.
+ */
+export function matchSiteSearch(
+  site: Pick<SiteMeta, "name" | "description" | "domain" | "args">,
+  query: string,
+): boolean {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+
+  const parts: string[] = [
+    site.name || "",
+    site.description || "",
+    site.domain || "",
+  ];
+  if (site.args && typeof site.args === "object") {
+    for (const [argName, argDef] of Object.entries(site.args)) {
+      parts.push(argName);
+      if (argDef?.description) parts.push(argDef.description);
+    }
+  }
+  const haystack = parts.join(" ").toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
 export interface ExecuteSiteAdapterOptions {
   /** Override the scanned catalog (tests). */
   sites?: SiteMeta[];

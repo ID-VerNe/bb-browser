@@ -7,6 +7,8 @@
  * 绕过 `--json` 机器可读错误契约。
  */
 
+import { getCliLocale, type Locale } from "./i18n.js";
+
 /**
  * 参数校验 / 用法错误。`usage` 是可选的第二行用法提示，文本路径原样打印，
  * JSON 错误只携带 `message`（与现有 catch 块形状一致）。
@@ -121,12 +123,21 @@ export function renderCliUsageText(error: CliUsageError): string[] {
   return error.usage ? [error.message, error.usage] : [error.message];
 }
 
+const FAILURE_PREFIX: Record<Locale, string> = {
+  en: "Error: ",
+  "zh-CN": "错误：",
+};
+
 /**
- * 通用命令失败的文本行：首行保持历史的 `错误：<message>`，仅在携带 tab
- * 上下文时追加一行可直接复制的 `tab: <id>`（#208）。
+ * 通用命令失败的文本行：首行根据解析后的语言渲染前缀（`Error: ` / `错误：`），
+ * 仅在携带 tab 上下文时追加一行可直接复制的 `tab: <id>`（#208）。
  */
-export function renderCliFailureLines(message: string, context?: CliErrorContext): string[] {
-  const lines = [`错误：${message}`];
+export function renderCliFailureLines(
+  message: string,
+  context?: CliErrorContext,
+  locale: Locale = getCliLocale(),
+): string[] {
+  const lines = [`${FAILURE_PREFIX[locale]}${message}`];
   if (context?.tab) lines.push(`tab: ${context.tab}`);
   return lines;
 }

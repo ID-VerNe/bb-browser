@@ -9,6 +9,7 @@ import {
   buildSiteStartUrl,
   executeSiteAdapter,
   isContextLostError,
+  matchSiteSearch,
   waitForSiteReady,
   type SiteMeta,
 } from "../site-adapter.js";
@@ -428,5 +429,38 @@ describe("waitForSiteReady", () => {
     );
     assert.equal(outcome.ready, false);
     assert.equal(outcome.href, "chrome-error://chromewebdata/");
+  });
+});
+
+describe("matchSiteSearch", () => {
+  const bilibiliSearch: SiteMeta = {
+    name: "bilibili/search",
+    description: "搜索B站视频 (Search Bilibili videos: title, author, views, bvid)",
+    domain: "www.bilibili.com",
+    args: {
+      keyword: { required: true, description: "Search keyword / 搜索关键词" },
+      order: { required: false, description: "Sort order: totalrank, click, pubdate" },
+    },
+    filePath: "/tmp/bilibili/search.js",
+    source: "community",
+  };
+
+  it("matches multi-word queries regardless of word order across name, description, domain, and args", () => {
+    assert.equal(matchSiteSearch(bilibiliSearch, "bilibili video"), true);
+    assert.equal(matchSiteSearch(bilibiliSearch, "video bilibili"), true);
+    assert.equal(matchSiteSearch(bilibiliSearch, "B站 视频"), true);
+    assert.equal(matchSiteSearch(bilibiliSearch, "视频 B站"), true);
+    assert.equal(matchSiteSearch(bilibiliSearch, "bilibili pubdate"), true);
+    assert.equal(matchSiteSearch(bilibiliSearch, "bvid search"), true);
+  });
+
+  it("requires all whitespace-separated tokens to match", () => {
+    assert.equal(matchSiteSearch(bilibiliSearch, "bilibili podcast"), false);
+    assert.equal(matchSiteSearch(bilibiliSearch, "youtube video"), false);
+  });
+
+  it("matches empty or whitespace-only queries", () => {
+    assert.equal(matchSiteSearch(bilibiliSearch, ""), true);
+    assert.equal(matchSiteSearch(bilibiliSearch, "   "), true);
   });
 });

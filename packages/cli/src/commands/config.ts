@@ -8,9 +8,16 @@
 
 import { CliUsageError } from "../cli-errors.js";
 import {
+  LOCALE_ENV,
+  LOCALE_KEY,
+  UPDATE_INTERVAL_ENV,
   UPDATE_INTERVAL_KEY,
+  resolveLocale,
   resolveUpdateInterval,
+  writeLang,
   writeUpdateInterval,
+  type Locale,
+  type LocaleResolution,
   type UpdateIntervalResolution,
 } from "../settings.js";
 
@@ -23,28 +30,102 @@ export interface ConfigCommandOptions {
   err?: (line: string) => void;
 }
 
-const USAGE_LINES = [
-  "用法：",
-  "  bb-browser config [list]",
-  "  bb-browser config get update-interval",
-  "  bb-browser config set update-interval <duration>",
-  "  bb-browser config unset update-interval",
-];
+type ConfigKey = typeof UPDATE_INTERVAL_KEY | typeof LOCALE_KEY;
 
-function usageError(message: string): CliUsageError {
-  return new CliUsageError(message, USAGE_LINES.join("\n"));
+interface ConfigMessages {
+  usageLines: string[];
+  missingKey: string;
+  unknownKey: (key: string) => string;
+  missingIntervalValue: string;
+  missingLangValue: string;
+  unknownSubcommand: (sub: string) => string;
+  hintPrefix: string;
+  sourceLabels: {
+    config: string;
+    envUpdateInterval: string;
+    envLang: string;
+    lcAll: string;
+    langEnv: string;
+    default: string;
+  };
+  formatLine: (key: string, value: string, source: string, def: string) => string;
 }
 
-function assertUpdateIntervalKey(key: string | undefined): void {
+const CONFIG_MESSAGES: Record<Locale, ConfigMessages> = {
+  en: {
+    usageLines: [
+      "Usage:",
+      "  bb-browser config [list]",
+      "  bb-browser config get <update-interval|lang>",
+      "  bb-browser config set update-interval <duration>",
+      "  bb-browser config set lang <en|zh-CN>",
+      "  bb-browser config unset <update-interval|lang>",
+    ],
+    missingKey: "Missing config key (supported: update-interval, lang)",
+    unknownKey: (key) => `Unknown config key "${key}" (supported: update-interval, lang)`,
+    missingIntervalValue:
+      "Missing interval value. Usage: bb-browser config set update-interval <duration> (e.g. 30m, 6h, 1d)",
+    missingLangValue:
+      "Missing language value. Usage: bb-browser config set lang <en|zh-CN>",
+    unknownSubcommand: (sub) => `Unknown config subcommand "${sub}"`,
+    hintPrefix: "Hint: ",
+    sourceLabels: {
+      config: "config.json",
+      envUpdateInterval: `env ${UPDATE_INTERVAL_ENV}`,
+      envLang: `env ${LOCALE_ENV}`,
+      lcAll: "env LC_ALL",
+      langEnv: "env LANG",
+      default: "default",
+    },
+    formatLine: (key, value, source, def) =>
+      `${key} = ${value} (source: ${source}, default: ${def})`,
+  },
+  "zh-CN": {
+    usageLines: [
+      "用法：",
+      "  bb-browser config [list]",
+      "  bb-browser config get <update-interval|lang>",
+      "  bb-browser config set update-interval <duration>",
+      "  bb-browser config set lang <en|zh-CN>",
+      "  bb-browser config unset <update-interval|lang>",
+    ],
+    missingKey: "缺少配置项名称（支持：update-interval、lang）",
+    unknownKey: (key) => `未知配置项 "${key}"（支持：update-interval、lang）`,
+    missingIntervalValue:
+      "缺少间隔值。用法：bb-browser config set update-interval <duration>（例如 30m、6h、1d）",
+    missingLangValue:
+      "缺少语言值。用法：bb-browser config set lang <en|zh-CN>",
+    unknownSubcommand: (sub) => `未知的 config 子命令 "${sub}"`,
+    hintPrefix: "提示：",
+    sourceLabels: {
+      config: "config.json",
+      envUpdateInterval: `环境变量 ${UPDATE_INTERVAL_ENV}`,
+      envLang: `环境变量 ${LOCALE_ENV}`,
+      lcAll: "环境变量 LC_ALL",
+      langEnv: "环境变量 LANG",
+      default: "默认值",
+    },
+    formatLine: (key, value, source, def) =>
+      `${key} = ${value}（来源：${source}，默认：${def}）`,
+  },
+};
+
+function usageError(message: string, locale: Locale): CliUsageError {
+  return new CliUsageError(message, CONFIG_MESSAGES[locale].usageLines.join("\n"));
+}
+
+function assertConfigKey(key: string | undefined, locale: Locale): ConfigKey {
+  const m = CONFIG_MESSAGES[locale];
   if (!key) {
-    throw usageError("缺少配置项名称（当前仅支持 update-interval）");
+    throw usageError(m.missingKey, locale);
   }
-  if (key !== UPDATE_INTERVAL_KEY) {
-    throw usageError(`未知配置项 "${key}"（当前仅支持 update-interval）`);
+  if (key !== UPDATE_INTERVAL_KEY && key !== LOCALE_KEY) {
+    throw usageError(m.unknownKey(key), locale);
   }
+  return key;
 }
 
-function payloadOf(resolution: UpdateIntervalResolution): Record<string, unknown> {
+function payloadOfInterval(resolution: UpdateIntervalResolution): Record<string, unknown> {
   return {
     key: UPDATE_INTERVAL_KEY,
     value: resolution.value,
@@ -56,14 +137,44 @@ function payloadOf(resolution: UpdateIntervalResolution): Record<string, unknown
   };
 }
 
-function renderResolution(resolution: UpdateIntervalResolution): string {
+function payloadOfLang(resolution: LocaleResolution): Record<string, unknown> {
+  return {
+    key: LOCALE_KEY,
+    value: resolution.value,
+    source: resolution.source,
+    default: resolution.default,
+    configPath: resolution.configPath,
+    ...(resolution.warning ? { warning: resolution.warning } : {}),
+  };
+}
+
+function renderIntervalResolution(
+  resolution: UpdateIntervalResolution,
+  locale: Locale,
+): string {
+  const m = CONFIG_MESSAGES[locale];
   const source =
     resolution.source === "config"
-      ? "config.json"
+      ? m.sourceLabels.config
       : resolution.source === "env"
-        ? "环境变量 BB_BROWSER_UPDATE_INTERVAL"
-        : "默认值";
-  return `${UPDATE_INTERVAL_KEY} = ${resolution.value}（来源：${source}，默认：${resolution.default}）`;
+        ? m.sourceLabels.envUpdateInterval
+        : m.sourceLabels.default;
+  return m.formatLine(UPDATE_INTERVAL_KEY, resolution.value, source, resolution.default);
+}
+
+function renderLangResolution(resolution: LocaleResolution, locale: Locale): string {
+  const m = CONFIG_MESSAGES[locale];
+  const source =
+    resolution.source === "config"
+      ? m.sourceLabels.config
+      : resolution.source === "env"
+        ? m.sourceLabels.envLang
+        : resolution.source === "lc_all"
+          ? m.sourceLabels.lcAll
+          : resolution.source === "lang_env"
+            ? m.sourceLabels.langEnv
+            : m.sourceLabels.default;
+  return m.formatLine(LOCALE_KEY, resolution.value, source, resolution.default);
 }
 
 export function configCommand(
@@ -77,47 +188,108 @@ export function configCommand(
     configPath: options.configPath,
     env: options.env,
   };
+  let locale = resolveLocale(resolveOptions).value;
 
   const sub = args[0] ?? "list";
-  let resolution: UpdateIntervalResolution;
 
   switch (sub) {
     case "list": {
-      resolution = resolveUpdateInterval(resolveOptions);
-      break;
+      const intervalRes = resolveUpdateInterval(resolveOptions);
+      const langRes = resolveLocale(resolveOptions);
+      locale = langRes.value;
+      if (json) {
+        out(JSON.stringify(payloadOfInterval(intervalRes)));
+        return;
+      }
+      out(renderIntervalResolution(intervalRes, locale));
+      out(renderLangResolution(langRes, locale));
+      const warnings = new Set<string>();
+      if (intervalRes.warning) warnings.add(intervalRes.warning);
+      if (langRes.warning) warnings.add(langRes.warning);
+      for (const w of warnings) {
+        err(`${CONFIG_MESSAGES[locale].hintPrefix}${w}`);
+      }
+      return;
     }
     case "get": {
-      assertUpdateIntervalKey(args[1]);
-      resolution = resolveUpdateInterval(resolveOptions);
-      break;
+      const key = assertConfigKey(args[1], locale);
+      if (key === LOCALE_KEY) {
+        const langRes = resolveLocale(resolveOptions);
+        locale = langRes.value;
+        if (json) {
+          out(JSON.stringify(payloadOfLang(langRes)));
+          return;
+        }
+        out(renderLangResolution(langRes, locale));
+        if (langRes.warning) err(`${CONFIG_MESSAGES[locale].hintPrefix}${langRes.warning}`);
+        return;
+      }
+      const intervalRes = resolveUpdateInterval(resolveOptions);
+      if (json) {
+        out(JSON.stringify(payloadOfInterval(intervalRes)));
+        return;
+      }
+      out(renderIntervalResolution(intervalRes, locale));
+      if (intervalRes.warning) err(`${CONFIG_MESSAGES[locale].hintPrefix}${intervalRes.warning}`);
+      return;
     }
     case "set": {
-      assertUpdateIntervalKey(args[1]);
+      const key = assertConfigKey(args[1], locale);
       const raw = args[2];
-      if (raw === undefined) {
-        throw usageError(
-          "缺少间隔值。用法：bb-browser config set update-interval <duration>（例如 30m、6h、1d）",
-        );
+      if (key === LOCALE_KEY) {
+        if (raw === undefined) {
+          throw usageError(CONFIG_MESSAGES[locale].missingLangValue, locale);
+        }
+        writeLang(raw, options.configPath, locale);
+        const langRes = resolveLocale(resolveOptions);
+        locale = langRes.value;
+        if (json) {
+          out(JSON.stringify(payloadOfLang(langRes)));
+          return;
+        }
+        out(renderLangResolution(langRes, locale));
+        if (langRes.warning) err(`${CONFIG_MESSAGES[locale].hintPrefix}${langRes.warning}`);
+        return;
       }
-      writeUpdateInterval(raw, options.configPath);
-      resolution = resolveUpdateInterval(resolveOptions);
-      break;
+      if (raw === undefined) {
+        throw usageError(CONFIG_MESSAGES[locale].missingIntervalValue, locale);
+      }
+      writeUpdateInterval(raw, options.configPath, locale);
+      const intervalRes = resolveUpdateInterval(resolveOptions);
+      if (json) {
+        out(JSON.stringify(payloadOfInterval(intervalRes)));
+        return;
+      }
+      out(renderIntervalResolution(intervalRes, locale));
+      if (intervalRes.warning) err(`${CONFIG_MESSAGES[locale].hintPrefix}${intervalRes.warning}`);
+      return;
     }
     case "unset": {
-      assertUpdateIntervalKey(args[1]);
-      writeUpdateInterval(undefined, options.configPath);
-      resolution = resolveUpdateInterval(resolveOptions);
-      break;
+      const key = assertConfigKey(args[1], locale);
+      if (key === LOCALE_KEY) {
+        writeLang(undefined, options.configPath, locale);
+        const langRes = resolveLocale(resolveOptions);
+        locale = langRes.value;
+        if (json) {
+          out(JSON.stringify(payloadOfLang(langRes)));
+          return;
+        }
+        out(renderLangResolution(langRes, locale));
+        if (langRes.warning) err(`${CONFIG_MESSAGES[locale].hintPrefix}${langRes.warning}`);
+        return;
+      }
+      writeUpdateInterval(undefined, options.configPath, locale);
+      const intervalRes = resolveUpdateInterval(resolveOptions);
+      if (json) {
+        out(JSON.stringify(payloadOfInterval(intervalRes)));
+        return;
+      }
+      out(renderIntervalResolution(intervalRes, locale));
+      if (intervalRes.warning) err(`${CONFIG_MESSAGES[locale].hintPrefix}${intervalRes.warning}`);
+      return;
     }
     default: {
-      throw usageError(`未知的 config 子命令 "${sub}"`);
+      throw usageError(CONFIG_MESSAGES[locale].unknownSubcommand(sub), locale);
     }
   }
-
-  if (json) {
-    out(JSON.stringify(payloadOf(resolution)));
-    return;
-  }
-  out(renderResolution(resolution));
-  if (resolution.warning) err(`提示：${resolution.warning}`);
 }

@@ -40,8 +40,9 @@ describe("config command text output", () => {
   it("lists the default 6h interval", () => {
     const configPath = freshConfigPath();
     const { out, err } = run([], { configPath, env: {} });
-    assert.equal(out.length, 1);
+    assert.equal(out.length, 2);
     assert.match(out[0], /update-interval = 6h（来源：默认值，默认：6h）/);
+    assert.match(out[1], /lang = zh-CN（来源：默认值，默认：zh-CN）/);
     assert.deepEqual(err, []);
   });
 

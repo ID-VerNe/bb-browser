@@ -5,6 +5,99 @@ import {
   stopDaemonDetailed,
   type StopDaemonOptions,
 } from "../daemon-manager.js";
+import { getCliLocale, type Locale } from "../i18n.js";
+
+interface DaemonStatusMessages {
+  notRunning: string;
+  startHint: string;
+  stopHint: string;
+  runningLabel: string;
+  addressLabel: string;
+  cdpConnectedLabel: string;
+  cdpReconnecting: (attempts: number) => string;
+  cdpLastError: (error: string) => string;
+  uptimeLabel: string;
+  globalSeqLabel: string;
+  yes: string;
+  no: string;
+  unknown: string;
+  tabsHeader: (count: number) => string;
+  noTabs: string;
+  chromeRestarting: (attempt: number) => string;
+  chromeLaunching: (attempt: number) => string;
+  chromeFailed: (lastError: string) => string;
+  unknownError: string;
+  chromeReconnecting: string;
+  chromeDisconnected: string;
+  chromeNeverConnected: string;
+  launchCommandHeader: string;
+}
+
+const DAEMON_STATUS_MESSAGES: Record<Locale, DaemonStatusMessages> = {
+  en: {
+    notRunning: "Daemon not running",
+    startHint: "\n\u{1F4A1} Start: bb-browser daemon start (or foreground: bb-browser daemon --foreground)",
+    stopHint: "\n\u{1F4A1} Stop: bb-browser daemon shutdown",
+    runningLabel: "Daemon running: ",
+    addressLabel: "Address:        ",
+    cdpConnectedLabel: "CDP connected:  ",
+    cdpReconnecting: (attempts) => `CDP reconnecting: attempt ${attempts}`,
+    cdpLastError: (error) => `CDP last error:   ${error}`,
+    uptimeLabel: "Uptime:         ",
+    globalSeqLabel: "Global seq:     ",
+    yes: "yes",
+    no: "no",
+    unknown: "unknown",
+    tabsHeader: (count) => `\nTabs (${count}):`,
+    noTabs: "\nNo tabs",
+    chromeRestarting: (attempt) =>
+      `\n⚠️ Chrome connection lost; managed Chrome is auto-restarting (attempt ${attempt}). Wait a few seconds and retry — no need to restart the daemon.`,
+    chromeLaunching: (attempt) =>
+      `\n⚠️ Chrome is not connected yet; daemon is launching managed Chrome (attempt ${attempt}). Wait a few seconds and retry.`,
+    chromeFailed: (lastError) =>
+      `\n⚠️ Chrome is not connected; managed Chrome recovery failed: ${lastError}`,
+    unknownError: "unknown error",
+    chromeReconnecting:
+      "\n⚠️ Chrome is not connected. The daemon is reconnecting automatically; wait a few seconds and retry — no need to restart the daemon.",
+    chromeDisconnected:
+      "\n⚠️ Chrome connection was lost. If Chrome was started from a temporary shell, it may have exited with that shell; " +
+      "start Chrome persistently in the background with a dedicated profile.",
+    chromeNeverConnected:
+      "\n⚠️ Chrome has not connected yet. Verify Chrome is running with remote debugging enabled; the daemon will keep retrying.",
+    launchCommandHeader: "\nLaunch command you can run directly:",
+  },
+  "zh-CN": {
+    notRunning: "Daemon 未运行",
+    startHint: "\n\u{1F4A1} 启动：bb-browser daemon start（或前台运行：bb-browser daemon --foreground）",
+    stopHint: "\n\u{1F4A1} 停止：bb-browser daemon shutdown",
+    runningLabel: "Daemon 运行中：",
+    addressLabel: "地址：        ",
+    cdpConnectedLabel: "CDP 已连接：  ",
+    cdpReconnecting: (attempts) => `CDP 重连中：  第 ${attempts} 次`,
+    cdpLastError: (error) => `CDP 最近错误：${error}`,
+    uptimeLabel: "运行时间：    ",
+    globalSeqLabel: "全局 seq：    ",
+    yes: "是",
+    no: "否",
+    unknown: "未知",
+    tabsHeader: (count) => `\n标签页 (${count})：`,
+    noTabs: "\n无标签页",
+    chromeRestarting: (attempt) =>
+      `\n⚠️ Chrome 连接中断，托管 Chrome 正在自动重启（第 ${attempt} 次），稍等几秒再试，无需重启 daemon`,
+    chromeLaunching: (attempt) =>
+      `\n⚠️ Chrome 尚未连上，daemon 正在启动专用 Chrome（第 ${attempt} 次），稍等几秒再试`,
+    chromeFailed: (lastError) =>
+      `\n⚠️ Chrome 未连接，专用 Chrome 自动恢复失败：${lastError}`,
+    unknownError: "未知错误",
+    chromeReconnecting: "\n⚠️ Chrome 未连接。daemon 正在自动重连，稍等几秒再试，无需重启 daemon",
+    chromeDisconnected:
+      "\n⚠️ Chrome 连接已中断。如果 Chrome 是从临时 shell 启动的，它可能已随该 shell 会话退出；" +
+      "请用持久后台方式启动带独立 profile 的 Chrome。",
+    chromeNeverConnected:
+      "\n⚠️ Chrome 从未连上。请确认 Chrome 已启动且远程调试端口已开启；daemon 会继续尝试恢复。",
+    launchCommandHeader: "\n可直接执行的启动命令：",
+  },
+};
 
 export interface DaemonOptions {
   json?: boolean;
@@ -67,12 +160,14 @@ export async function statusCommand(
 ): Promise<void> {
   const status = await getDaemonStatus();
 
+  const m = DAEMON_STATUS_MESSAGES[getCliLocale()];
+
   if (!status) {
     if (options.json) {
       console.log(JSON.stringify({ running: false }));
     } else {
-      console.log("Daemon not running");
-      console.log("\n\u{1F4A1} 启动: bb-browser daemon start（或前台运行: bb-browser daemon --foreground）");
+      console.log(m.notRunning);
+      console.log(m.startHint);
     }
     return;
   }
@@ -88,15 +183,15 @@ export async function statusCommand(
   }
 
   // Human-readable output
-  console.log(`Daemon running: ${status.running ? "yes" : "no"}`);
-  console.log(`Address:        ${address ?? "unknown"}`);
-  console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
+  console.log(`${m.runningLabel}${status.running ? m.yes : m.no}`);
+  console.log(`${m.addressLabel}${address ?? m.unknown}`);
+  console.log(`${m.cdpConnectedLabel}${status.cdpConnected ? m.yes : m.no}`);
   if (!status.cdpConnected && status.cdpReconnecting) {
-    console.log(`CDP reconnecting: attempt ${status.cdpReconnectAttempts ?? 0}`);
-    if (status.lastCdpError) console.log(`CDP last error:   ${status.lastCdpError}`);
+    console.log(m.cdpReconnecting((status.cdpReconnectAttempts as number | undefined) ?? 0));
+    if (status.lastCdpError) console.log(m.cdpLastError(String(status.lastCdpError)));
   }
-  console.log(`Uptime:         ${formatUptime(status.uptime as number)}`);
-  console.log(`Global seq:     ${status.currentSeq ?? "N/A"}`);
+  console.log(`${m.uptimeLabel}${formatUptime(status.uptime as number)}`);
+  console.log(`${m.globalSeqLabel}${status.currentSeq ?? "N/A"}`);
 
   const tabs = status.tabs as Array<{
     shortId: string;
@@ -108,7 +203,7 @@ export async function statusCommand(
   }> | undefined;
 
   if (tabs && tabs.length > 0) {
-    console.log(`\nTabs (${tabs.length}):`);
+    console.log(m.tabsHeader(tabs.length));
     for (const tab of tabs) {
       const active = tab.targetId === status.currentTargetId ? " *" : "";
       console.log(
@@ -116,7 +211,7 @@ export async function statusCommand(
       );
     }
   } else {
-    console.log("\nNo tabs");
+    console.log(m.noTabs);
   }
 
   if (status.cdpConnected === false) {
@@ -145,31 +240,24 @@ export async function statusCommand(
         : Math.max(chrome?.launchAttempts ?? 1, 1);
       console.log(
         everConnected
-          ? `\n⚠️ Chrome 连接中断，托管 Chrome 正在自动重启（第 ${attempt} 次），稍等几秒再试，无需重启 daemon`
-          : `\n⚠️ Chrome 尚未连上，daemon 正在启动专用 Chrome（第 ${attempt} 次），稍等几秒再试`,
+          ? m.chromeRestarting(attempt)
+          : m.chromeLaunching(attempt),
       );
     } else if (chrome?.state === "failed") {
-      console.log(
-        `\n⚠️ Chrome 未连接，专用 Chrome 自动恢复失败：${chrome.lastError ?? "未知错误"}`,
-      );
+      console.log(m.chromeFailed(chrome.lastError ?? m.unknownError));
     } else if (reconnecting) {
-      console.log("\n⚠️ Chrome 未连接。daemon 正在自动重连，稍等几秒再试，无需重启 daemon");
+      console.log(m.chromeReconnecting);
     } else if (everConnected) {
-      console.log(
-        "\n⚠️ Chrome 连接已中断。如果 Chrome 是从临时 shell 启动的，它可能已随该 shell 会话退出；" +
-          "请用持久后台方式启动带独立 profile 的 Chrome。",
-      );
+      console.log(m.chromeDisconnected);
     } else {
-      console.log(
-        "\n⚠️ Chrome 从未连上。请确认 Chrome 已启动且远程调试端口已开启；daemon 会继续尝试恢复。",
-      );
+      console.log(m.chromeNeverConnected);
     }
 
     if (launchCommand) {
-      console.log(`\n可直接执行的启动命令：\n${launchCommand}`);
+      console.log(`${m.launchCommandHeader}\n${launchCommand}`);
     }
   } else {
-    console.log("\n\u{1F4A1} 停止: bb-browser daemon shutdown");
+    console.log(m.stopHint);
   }
 }
 
