@@ -19,7 +19,7 @@
  *         chrome | chrome.exe | Google Chrome for Testing   # the binary
  */
 
-import { spawn, execSync, execFileSync, type ChildProcess } from "node:child_process";
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, chmodSync, renameSync, readdirSync, statSync,
   openSync, readSync, closeSync, writeSync,
@@ -29,7 +29,7 @@ import { createWriteStream } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
-import { resolveSystemBrowser } from "@bb-browser/shared";
+import { resolveSystemBrowser, whichOnPath } from "@bb-browser/shared";
 import { verifyFileSha256 } from "./security.js";
 
 // ---------------------------------------------------------------------------
@@ -98,24 +98,14 @@ export function detectPlatform(
 // Candidate tables live in @bb-browser/shared so the CLI and the daemon cannot
 // drift apart again (see #81: the daemon table had no win32 key at all).
 
-function whichOnPath(name: string): string | null {
-  try {
-    const result = execSync(`which ${name} 2>/dev/null`, {
-      encoding: "utf8",
-      timeout: 3000,
-      stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
-    return result || null;
-  } catch {
-    return null;
-  }
-}
-
 export function findSystemChrome(): string | null {
   // Shared probe list with the CLI. Windows entries live here rather than in a
   // duplicate list, which is how win32 ended up with no candidates at all.
   // `browserProbes("win32")` holds no PATH probes, so no `which` is attempted.
-  return resolveSystemBrowser(os.platform(), { exists: existsSync, which: whichOnPath });
+  return resolveSystemBrowser(os.platform(), {
+    exists: existsSync,
+    which: (name) => whichOnPath(name, { timeoutMs: 3000, stderr: "devnull" }),
+  });
 }
 
 /** Dedicated profile owned by the daemon; never the user's everyday profile. */
