@@ -85,3 +85,14 @@ export {
   parseUrlScheme,
   stripUrlIgnoredChars,
 } from "./url-normalization.js";
+
+export {
+  type ArgDef,
+  type SiteMeta,
+  type SiteSource,
+  COMMUNITY_SITES_DIR,
+  LOCAL_SITES_DIR,
+  getAllSites,
+  parseSiteMeta,
+  scanSites,
+} from "./site-meta.js";

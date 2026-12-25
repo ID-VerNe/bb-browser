@@ -17,7 +17,16 @@
  *   ~/.bb-browser/bb-sites/    社区 adapter（bb-browser site update 拉取）
  */
 
-import type { Request, Response } from "@bb-browser/shared";
+import {
+  COMMUNITY_SITES_DIR,
+  DAEMON_DIR,
+  LOCAL_SITES_DIR,
+  getAllSites,
+  scanSites,
+  type Request,
+  type Response,
+  type SiteMeta,
+} from "@bb-browser/shared";
 import { handleJqResponse, sendCommand } from "../client.js";
 import { getHistoryDomains } from "../history-sqlite.js";
 import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
@@ -25,16 +34,10 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  readdirSync,
 } from "node:fs";
 import { resolveSiteErrorHint } from "../site-errors.js";
-import { join, relative } from "node:path";
-import { homedir } from "node:os";
+import { join } from "node:path";
 import { execSync, spawn, spawnSync } from "node:child_process";
-
-const BB_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
-const LOCAL_SITES_DIR = join(BB_DIR, "sites");
-const COMMUNITY_SITES_DIR = join(BB_DIR, "bb-sites");
 /** 维护中的社区 adapter 库；上游 `epiral/bb-sites` 已停更（#136） */
 const COMMUNITY_REPO = "https://github.com/ID-VerNe/bb-sites.git";
 /** 提示 / issue 命令里用的 owner/repo 短路径 */
@@ -68,26 +71,6 @@ export interface SiteOptions {
   rawArgs?: string[];
 }
 
-/** Adapter 参数定义 */
-interface ArgDef {
-  required?: boolean;
-  description?: string;
-}
-
-/** Adapter 元数据 */
-interface SiteMeta {
-  name: string;
-  description: string;
-  domain: string;
-  startPath?: string;
-  args: Record<string, ArgDef>;
-  capabilities?: string[];
-  readOnly?: boolean;
-  example?: string;
-  filePath: string;
-  source: "local" | "community";
-}
-
 interface HistoryDomain {
   domain: string;
   visits: number;
@@ -110,99 +93,6 @@ function exitJsonError(error: string, extra: Record<string, unknown> = {}): neve
 }
 
 /**
- * 从 JS 文件的 /* @meta JSON * / 块解析元数据
- */
-function parseSiteMeta(filePath: string, source: "local" | "community"): SiteMeta | null {
-  let content: string;
-  try {
-    content = readFileSync(filePath, "utf-8");
-  } catch {
-    return null;
-  }
-
-  // 从文件路径推断默认 name
-  const sitesDir = source === "local" ? LOCAL_SITES_DIR : COMMUNITY_SITES_DIR;
-  const relPath = relative(sitesDir, filePath);
-  const defaultName = relPath.replace(/\.js$/, "").replace(/\\/g, "/");
-
-  // 解析 /* @meta { ... } */ 块
-  const metaMatch = content.match(/\/\*\s*@meta\s*\n([\s\S]*?)\*\//);
-  if (metaMatch) {
-    try {
-      const metaJson = JSON.parse(metaMatch[1]);
-      return {
-        name: metaJson.name || defaultName,
-        description: metaJson.description || "",
-        domain: metaJson.domain || "",
-        startPath: typeof metaJson.startPath === "string" ? metaJson.startPath : undefined,
-        args: metaJson.args || {},
-        capabilities: metaJson.capabilities,
-        readOnly: metaJson.readOnly,
-        example: metaJson.example,
-        filePath,
-        source,
-      };
-    } catch {
-      // JSON 解析失败，回退到 @tag 模式
-    }
-  }
-
-  // 回退：解析 // @tag 格式（兼容旧格式）
-  const meta: SiteMeta = {
-    name: defaultName,
-    description: "",
-    domain: "",
-    args: {},
-    filePath,
-    source,
-  };
-
-  const tagPattern = /\/\/\s*@(\w+)[ \t]+(.*)/g;
-  let match;
-  while ((match = tagPattern.exec(content)) !== null) {
-    const [, key, value] = match;
-    switch (key) {
-      case "name": meta.name = value.trim(); break;
-      case "description": meta.description = value.trim(); break;
-      case "domain": meta.domain = value.trim(); break;
-      case "args":
-        for (const arg of value.trim().split(/[,\s]+/).filter(Boolean)) {
-          meta.args[arg] = { required: true };
-        }
-        break;
-      case "example": meta.example = value.trim(); break;
-    }
-  }
-
-  return meta;
-}
-
-/**
- * 扫描目录下所有 .js 文件
- */
-function scanSites(dir: string, source: "local" | "community"): SiteMeta[] {
-  if (!existsSync(dir)) return [];
-  const sites: SiteMeta[] = [];
-
-  function walk(currentDir: string): void {
-    let entries;
-    try { entries = readdirSync(currentDir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const fullPath = join(currentDir, entry.name);
-      if (entry.isDirectory() && !entry.name.startsWith(".")) {
-        walk(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".js")) {
-        const meta = parseSiteMeta(fullPath, source);
-        if (meta) sites.push(meta);
-      }
-    }
-  }
-
-  walk(dir);
-  return sites;
-}
-
-/**
  * 根据 URL 检查是否有对应的 site adapter，返回提示文本
  */
 export function getSiteHintForDomain(url: string): string | null {
@@ -217,20 +107,6 @@ export function getSiteHintForDomain(url: string): string | null {
   } catch {
     return null;
   }
-}
-
-/**
- * 获取所有 adapter（私有优先）
- */
-function getAllSites(): SiteMeta[] {
-  const community = scanSites(COMMUNITY_SITES_DIR, "community");
-  const local = scanSites(LOCAL_SITES_DIR, "local");
-
-  const byName = new Map<string, SiteMeta>();
-  for (const s of community) byName.set(s.name, s);
-  for (const s of local) byName.set(s.name, s);
-
-  return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /**
@@ -702,7 +578,7 @@ export function startSilentUpdate(
 }
 
 function siteUpdate(options: SiteOptions = {}): void {
-  mkdirSync(BB_DIR, { recursive: true });
+  mkdirSync(DAEMON_DIR, { recursive: true });
   const communityRepo = getCommunityRepo();
   const updateMode = existsSync(join(COMMUNITY_SITES_DIR, ".git")) ? "pull" : "clone";
   let sourceMigration: RemoteMigrationResult | null = null;
