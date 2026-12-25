@@ -3443,7 +3443,9 @@ export async function dispatchRequest(
       const args = request.siteArgs || {};
       if (!name) return fail("Missing siteName");
       try {
-        const result = await executeSiteAdapter(cdp, name, args, request.tabId);
+        const result = await executeSiteAdapter(cdp, name, args, request.tabId, {
+          rawEnvelope: request.rawEnvelope,
+        });
         return ok({
           tab: result.tab,
           result: result.result,

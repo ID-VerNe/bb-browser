@@ -17,7 +17,7 @@
  *   ~/.bb-browser/bb-sites/    社区 adapter（bb-browser site update 拉取）
  */
 
-import type { Request, Response } from "@bb-browser/shared";
+import { unwrapPinixSiteResult, type Request, type Response } from "@bb-browser/shared";
 import { handleJqResponse, sendCommand } from "../client.js";
 import {
   CliCommandError,
@@ -109,9 +109,29 @@ export interface SiteOptions {
   tabId?: string | number;
   days?: number;
   jq?: string;
+  rawEnvelope?: boolean;
   openclaw?: boolean;
   /** 原始 argv（不含 node 与脚本路径）。全局 parseArgs 会丢弃未识别的 --flag，adapter 参数必须从这里取 */
   rawArgs?: string[];
+}
+
+/**
+ * Normalize `--jq` expressions for site results.
+ * Only strip a legacy leading `.data.` prefix when the payload itself does NOT
+ * contain an own `data` property (e.g. unwrapped results vs. `--raw-envelope`
+ * carriers or payloads with their own `data` key).
+ */
+export function normalizeSiteJqExpr(parsed: unknown, jqExpr: string): string {
+  if (
+    jqExpr.startsWith(".data.") &&
+    (parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      !Object.hasOwn(parsed as Record<string, unknown>, "data"))
+  ) {
+    return jqExpr.replace(/^\.data\./, ".");
+  }
+  return jqExpr;
 }
 
 /** Adapter 参数定义 */
@@ -1015,7 +1035,8 @@ async function siteRun(
     }
 
     const wrappedFn = `async () => { const __fn = ${jsBody}; return await __fn(${argsJson}); }`;
-    const parsed = ocEvaluate(targetId, wrappedFn);
+    const rawParsed = ocEvaluate(targetId, wrappedFn);
+    const parsed = unwrapPinixSiteResult(rawParsed, options.rawEnvelope === true);
 
     if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
       const errObj = parsed as { error: string; hint?: string; action?: string };
@@ -1026,7 +1047,7 @@ async function siteRun(
 
     if (options.jq) {
       const { applyJq } = await import("../jq.js");
-      const expr = options.jq.replace(/^\.data\./, '.');
+      const expr = normalizeSiteJqExpr(parsed, options.jq);
       const results = applyJq(parsed, expr);
       for (const r of results) {
         console.log(typeof r === "string" ? r : JSON.stringify(r));
@@ -1065,6 +1086,7 @@ async function siteRun(
     siteName: name,
     siteArgs: argMap,
     ...(options.tabId !== undefined ? { tabId: options.tabId } : {}),
+    ...(options.rawEnvelope ? { rawEnvelope: true } : {}),
   } as Request);
 
   const runResult = unwrapCommandResponse(resp, "site_run failed");
@@ -1086,6 +1108,7 @@ async function siteRun(
   } catch {
     parsed = result;
   }
+  parsed = unwrapPinixSiteResult(parsed, options.rawEnvelope === true);
 
   // Check for adapter-returned error
   if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
@@ -1099,7 +1122,7 @@ async function siteRun(
 
   if (options.jq) {
     const { applyJq } = await import("../jq.js");
-    const expr = options.jq.replace(/^\.data\./, '.');
+    const expr = normalizeSiteJqExpr(parsed, options.jq);
     const results = applyJq(parsed, expr);
     for (const r of results) {
       console.log(typeof r === "string" ? r : JSON.stringify(r));
@@ -1130,6 +1153,10 @@ export async function siteCommand(
   bb-browser site <name> [args...]          运行 adapter（简写）
   bb-browser site run <name> [args...]      运行 adapter
   bb-browser site update                    更新社区 adapter 库 (git clone / fetch+merge)
+
+选项:
+  --jq <expr>                               对 adapter JSON 结果应用 jq 过滤
+  --raw-envelope                            保留原始 __pinix_site_result carrier 元数据（默认解包 data）
 
 目录:
   ${LOCAL_SITES_DIR}      私有 adapter（优先）

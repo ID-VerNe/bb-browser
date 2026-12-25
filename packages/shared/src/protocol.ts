@@ -129,6 +129,8 @@ export interface Request {
   siteName?: string;
   /** Site adapter 参数（site_run 命令使用） */
   siteArgs?: Record<string, string>;
+  /** 保留原始 __pinix_site_result carrier 而非默认解包 data（site_run 命令使用） */
+  rawEnvelope?: boolean;
   /** 搜索查询字符串（site_search 命令使用） */
   query?: string;
   /** 是否包含 base64 数据（screenshot 命令使用） */

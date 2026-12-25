@@ -9,6 +9,7 @@
 import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { join, relative } from "node:path";
 import { homedir } from "node:os";
+import { unwrapPinixSiteResult } from "@bb-browser/shared";
 import type { CdpConnection } from "./cdp-connection.js";
 
 // ---------------------------------------------------------------------------
@@ -54,6 +55,8 @@ export interface ExecuteSiteAdapterOptions {
   readyTimeoutMs?: number;
   /** Override the page-ready poll interval (tests). */
   pollMs?: number;
+  /** Preserve raw __pinix_site_result carrier instead of unwrapping `data`. */
+  rawEnvelope?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -349,9 +352,13 @@ export async function executeSiteAdapter(
     );
   }
 
-  // Validate required args
+  // Validate required args (accept canonical legacy aliases for query/count)
   for (const [argName, argDef] of Object.entries(site.args)) {
     if (argDef.required && !args[argName]) {
+      const aliasSatisfied =
+        (argName === "query" && Boolean(args.keyword || args.q)) ||
+        (argName === "count" && Boolean(args.max || args.limit));
+      if (aliasSatisfied) continue;
       const usage = Object.keys(site.args).map(a => {
         const def = site.args[a];
         return def.required ? `<${a}>` : `[${a}]`;
@@ -502,6 +509,6 @@ export async function executeSiteAdapter(
 
   return {
     tab: shortId,
-    result,
+    result: unwrapPinixSiteResult(result, options.rawEnvelope === true),
   };
 }

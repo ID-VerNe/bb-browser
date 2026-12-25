@@ -87,3 +87,9 @@ export {
   parseUrlScheme,
   stripUrlIgnoredChars,
 } from "./url-normalization.js";
+
+export {
+  type PinixSiteResultCarrier,
+  isPinixSiteResultCarrier,
+  unwrapPinixSiteResult,
+} from "./pinix-carrier.js";
