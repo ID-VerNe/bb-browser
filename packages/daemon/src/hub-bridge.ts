@@ -765,10 +765,20 @@ export class HubBridge {
     }
 
     const { tab, ...rest } = input;
+    const mapped: Record<string, unknown> = { ...rest };
+    if (cmd.method === "network" && mapped.httpMethod === undefined && mapped.method !== undefined) {
+      mapped.httpMethod = mapped.method;
+    }
+    if (cmd.method === "trace") {
+      if (mapped.traceType === undefined && mapped.type !== undefined) {
+        mapped.traceType = mapped.type;
+      }
+      delete mapped.type;
+    }
     const request: Request = {
-      method: cmd.method as Request["method"],
-      ...rest,
+      ...mapped,
       ...(tab !== undefined ? { tabId: tab } : {}),
+      method: cmd.method as Request["method"],
     } as Request;
 
     const response = await dispatchRequest(this.cdp, request, { source: "hub" });

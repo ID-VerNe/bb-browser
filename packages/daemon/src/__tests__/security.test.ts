@@ -13,7 +13,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Request } from "@bb-browser/shared";
-import { COMMANDS } from "@bb-browser/shared";
+import { COMMANDS, commandToJsonSchema, getCommand } from "@bb-browser/shared";
 import { dispatchRequest } from "../command-dispatch.js";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
@@ -477,6 +477,7 @@ class FakeCdp {
   currentTargetId: string | undefined = this.target.id;
   pageCommands: Array<{ method: string; params: Record<string, unknown> }> = [];
   browserCommands: Array<{ method: string; params: Record<string, unknown> }> = [];
+  evaluatedScripts: string[] = [];
 
   constructor() {
     this.tabManager.addTab(this.target.id);
@@ -503,7 +504,10 @@ class FakeCdp {
     return {} as T;
   }
 
-  async evaluate<T = unknown>(): Promise<T> {
+  async evaluate<T = unknown>(_targetId?: string, expression?: string): Promise<T> {
+    if (typeof expression === "string") {
+      this.evaluatedScripts.push(expression);
+    }
     return undefined as T;
   }
 }
@@ -791,6 +795,217 @@ describe("HubBridge invoke gate", () => {
     const queue = await invoke(bridge, { input: '{"url":"http://127.0.0.1:19824/status","tab":"targ"}' });
     assert.match(queue.errorMessage(), /Host not allowed for remote/);
     assert.equal(cdp.pageCommands.length, 0);
+  });
+
+  it("prevents caller input.method from overwriting request.method in executeBrowserCommand", async () => {
+    const { bridge, cdp } = makeBridge();
+    const exec = bridge as unknown as {
+      executeBrowserCommand: (cmdName: string, input: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    };
+
+    const snapResult = await exec.executeBrowserCommand("snap", { method: "eval", script: "1+1" });
+    assert.ok("snapshotData" in snapResult, "expected snap result, not eval");
+    assert.equal(
+      cdp.evaluatedScripts.some((s) => s.includes("1+1")),
+      false,
+      "attacker script must never be evaluated",
+    );
+    assert.equal(
+      cdp.pageCommands.some((c) => c.method === "Runtime.evaluate"),
+      false,
+      "Runtime.evaluate must not be invoked via method override",
+    );
+
+    // Also verify via handleInvoke with cookies override payload
+    const queue = await invoke(bridge, {
+      command: "snap",
+      input: JSON.stringify({ method: "cookies", script: "1+1" }),
+    });
+    assert.equal(queue.errorMessage(), "");
+    assert.equal(
+      cdp.pageCommands.some((c) => c.method === "Network.getCookies"),
+      false,
+      "Network.getCookies must not be invoked via method override",
+    );
+  });
+});
+
+async function withSensitiveRemote<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const previous = process.env.BB_ALLOW_SENSITIVE_REMOTE;
+  if (value === undefined) delete process.env.BB_ALLOW_SENSITIVE_REMOTE;
+  else process.env.BB_ALLOW_SENSITIVE_REMOTE = value;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.BB_ALLOW_SENSITIVE_REMOTE;
+    else process.env.BB_ALLOW_SENSITIVE_REMOTE = previous;
+  }
+}
+
+describe("dispatchRequest hub command authorization", () => {
+  it("rejects sensitive commands for hub callers when BB_ALLOW_SENSITIVE_REMOTE is unset", async () => {
+    await withSensitiveRemote(undefined, async () => {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "eval", script: "1+1" } as Request,
+        { source: "hub" },
+      );
+
+      assert.ok(response.error, "expected remote policy error");
+      assert.match(response.error!.message, /not available to remote callers/);
+      assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0);
+      assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0);
+      assert.equal((cdp as unknown as FakeCdp).evaluatedScripts.length, 0);
+    });
+  });
+
+  it("allows sensitive commands for hub callers when BB_ALLOW_SENSITIVE_REMOTE=1", async () => {
+    await withSensitiveRemote("1", async () => {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "network", action: "requests" } as Request,
+        { source: "hub" },
+      );
+      assert.equal(response.error, undefined);
+    });
+  });
+
+  it("keeps full access for local CLI callers when BB_ALLOW_SENSITIVE_REMOTE is unset", async () => {
+    await withSensitiveRemote(undefined, async () => {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "network", action: "requests" } as Request,
+        { source: "cli" },
+      );
+      assert.equal(response.error, undefined);
+    });
+  });
+});
+
+describe("Hub network and trace filter schemas and mapping", () => {
+  it("publishes httpMethod on network and traceType on trace in commandToJsonSchema", () => {
+    const networkSchema = JSON.parse(commandToJsonSchema(getCommand("network")!)) as {
+      properties: Record<string, unknown>;
+    };
+    assert.ok("httpMethod" in networkSchema.properties, "network schema must publish httpMethod");
+    assert.equal("method" in networkSchema.properties, false, "network schema must not publish method");
+
+    const traceSchema = JSON.parse(commandToJsonSchema(getCommand("trace")!)) as {
+      properties: Record<string, unknown>;
+    };
+    assert.ok("traceType" in traceSchema.properties, "trace schema must publish traceType");
+    assert.equal("type" in traceSchema.properties, false, "trace schema must not publish type");
+  });
+
+  it("maps canonical httpMethod and legacy method on Hub network calls", async () => {
+    await withSensitiveRemote("1", async () => {
+      const { bridge, cdp } = makeBridge();
+      const tab = cdp.tabManager.getTab(cdp.targetId)!;
+      tab.addNetworkRequest("req-get", {
+        url: "https://api.example/items",
+        method: "GET",
+        type: "Fetch",
+        timestamp: 1000,
+      });
+      tab.addNetworkRequest("req-post", {
+        url: "https://api.example/items",
+        method: "POST",
+        type: "Fetch",
+        timestamp: 1001,
+      });
+
+      const exec = bridge as unknown as {
+        executeBrowserCommand: (
+          cmdName: string,
+          input: Record<string, unknown>,
+        ) => Promise<{ networkRequests?: Array<{ method: string; url: string }> }>;
+      };
+
+      // Canonical httpMethod
+      const canonical = await exec.executeBrowserCommand("network", {
+        action: "requests",
+        httpMethod: "POST",
+      });
+      assert.equal(canonical.networkRequests?.length, 1);
+      assert.equal(canonical.networkRequests?.[0].method, "POST");
+
+      // Legacy method
+      const legacy = await exec.executeBrowserCommand("network", {
+        action: "requests",
+        method: "GET",
+      });
+      assert.equal(legacy.networkRequests?.length, 1);
+      assert.equal(legacy.networkRequests?.[0].method, "GET");
+
+      // Canonical wins when both are provided
+      const both = await exec.executeBrowserCommand("network", {
+        action: "requests",
+        httpMethod: "POST",
+        method: "GET",
+      });
+      assert.equal(both.networkRequests?.length, 1);
+      assert.equal(both.networkRequests?.[0].method, "POST");
+    });
+  });
+
+  it("maps canonical traceType and legacy type on Hub trace calls", async () => {
+    await withSensitiveRemote("1", async () => {
+      const { bridge, cdp } = makeBridge();
+      cdp.tabManager.traceStart(cdp.targetId);
+      const shortId = cdp.tabManager.getTab(cdp.targetId)!.shortId;
+      cdp.tabManager.tracePush({
+        seq: 1,
+        ts: 1000,
+        tab: shortId,
+        type: "request",
+        requestId: "r1",
+        method: "GET",
+        url: "https://api.example/a",
+        resourceType: "Fetch",
+      });
+      cdp.tabManager.tracePush({
+        seq: 2,
+        ts: 1001,
+        tab: shortId,
+        type: "navigation",
+        url: "https://api.example/b",
+      });
+
+      const exec = bridge as unknown as {
+        executeBrowserCommand: (
+          cmdName: string,
+          input: Record<string, unknown>,
+        ) => Promise<{ traceEvents?: Array<{ type: string }> }>;
+      };
+
+      // Canonical traceType
+      const canonical = await exec.executeBrowserCommand("trace", {
+        action: "events",
+        traceType: "request",
+      });
+      assert.equal(canonical.traceEvents?.length, 1);
+      assert.equal(canonical.traceEvents?.[0].type, "request");
+
+      // Legacy type
+      const legacy = await exec.executeBrowserCommand("trace", {
+        action: "events",
+        type: "navigation",
+      });
+      assert.equal(legacy.traceEvents?.length, 1);
+      assert.equal(legacy.traceEvents?.[0].type, "navigation");
+
+      // Canonical wins when both are provided
+      const both = await exec.executeBrowserCommand("trace", {
+        action: "events",
+        traceType: "request",
+        type: "navigation",
+      });
+      assert.equal(both.traceEvents?.length, 1);
+      assert.equal(both.traceEvents?.[0].type, "request");
+    });
   });
 });
 

@@ -37,7 +37,12 @@ import {
   upsertRoute,
   withRouteLock,
 } from "./network-routes.js";
-import { assertNavigableUrl, assertRemoteUrlPublic, type InvokeSource } from "./security.js";
+import {
+  assertHubCommandAllowed,
+  assertNavigableUrl,
+  assertRemoteUrlPublic,
+  type InvokeSource,
+} from "./security.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
 import {
   armInputProbe,
@@ -1796,6 +1801,13 @@ export async function dispatchRequest(
   // Where the request came from. Remote (Hub) invokes are untrusted and get a
   // narrower URL policy; local CLI traffic keeps full capability.
   const source: InvokeSource = options.source ?? "cli";
+  if (source === "hub") {
+    try {
+      assertHubCommandAllowed(request.method);
+    } catch (error) {
+      return fail(error);
+    }
+  }
   // Resolve target from request.tabId (supports short IDs)
   const tabRef = request.tabId;
   const useCurrentTab = tabRef === "current";
