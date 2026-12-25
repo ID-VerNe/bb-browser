@@ -506,6 +506,8 @@ class FakeCdp {
 
   async waitUntilReady(): Promise<void> {}
 
+  async attachAndEnable(): Promise<void> {}
+
   async getTargets(): Promise<CdpTargetInfo[]> {
     return [this.target];
   }
@@ -526,6 +528,10 @@ class FakeCdp {
   }
 
   async evaluate<T = unknown>(): Promise<T> {
+    return undefined as T;
+  }
+
+  async evaluateJsonSafe<T = unknown>(): Promise<T> {
     return undefined as T;
   }
 }
@@ -701,6 +707,72 @@ describe("dispatchRequest url policy", () => {
     const navigations = (cdp as unknown as FakeCdp).pageCommands.filter((c) => c.method === "Page.navigate");
     assert.equal(navigations.length, 1);
     assert.equal(navigations[0].params.url, "https://localhost:3000/app");
+  });
+
+  it("rejects eval with injected domain values for both cli and hub without creating a target", async () => {
+    const injectedDomains = [
+      "127.0.0.1:19824/status#marker",
+      "attacker.com@internal:8080/path",
+      "example.com/path?a=1",
+      "https://example.com",
+      "example.com:443",
+      "example.com?foo=bar",
+      "example.com#frag",
+      "example.com extra",
+      "   ",
+      "[::1]",
+      "..",
+      "example.com..",
+      "127.1",
+    ];
+    for (const source of ["cli", "hub"] as const) {
+      for (const domain of injectedDomains) {
+        const cdp = fakeConnection();
+        const response = await dispatchRequest(
+          cdp,
+          { method: "eval", domain, script: "1+1" } as Request,
+          { source },
+        );
+        assert.ok(response.error, `${source} accepted injected domain ${JSON.stringify(domain)}`);
+        assert.match(response.error!.message, /Invalid domain/);
+        assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `${source}/${domain} called Target.createTarget`);
+        assert.equal((cdp as unknown as FakeCdp).pageCommands.length, 0, `${source}/${domain} reached page CDP`);
+      }
+    }
+  });
+
+  it("rejects remote eval domain routing to loopback hosts when private-network opt-in is unset", async () => {
+    const previous = process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
+    delete process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
+    try {
+      for (const domain of ["127.0.0.1", "localhost", "localhost.", "LOCALHOST"]) {
+        const cdp = fakeConnection();
+        const response = await dispatchRequest(
+          cdp,
+          { method: "eval", domain, script: "1+1" } as Request,
+          { source: "hub" },
+        );
+        assert.ok(response.error, `hub eval accepted private domain ${domain}`);
+        assert.match(response.error!.message, /Host not allowed for remote/);
+        assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `hub eval ${domain} called Target.createTarget`);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
+      else process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE = previous;
+    }
+  });
+
+  it("normalizes mixed-case and trailing-dot eval domains when matching existing tabs", async () => {
+    for (const domain of ["OLD.EXAMPLE", "old.example.", "  Old.Example.  "]) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(
+        cdp,
+        { method: "eval", domain, script: "1+1" } as Request,
+        { source: "cli" },
+      );
+      assert.equal(response.error, undefined, `valid domain ${JSON.stringify(domain)} was rejected: ${response.error?.message}`);
+      assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, `valid domain ${JSON.stringify(domain)} unexpectedly created a target`);
+    }
   });
 });
 
@@ -917,6 +989,41 @@ describe("daemon http server CORS", () => {
 
       const noOrigin = await fetch(`${base}/status`);
       assert.equal(noOrigin.status, 200, "local CLI requests must keep working");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("rejects POST /command eval with injected domain without calling Target.createTarget", async () => {
+    const cdp = fakeConnection();
+    const token = "verify-token";
+    const server = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      token,
+      cdp,
+    });
+    await server.start();
+    const bound = (server as unknown as { server: { address(): { port: number } } }).server.address();
+    const base = `http://127.0.0.1:${bound.port}`;
+    try {
+      const resp = await fetch(`${base}/command`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          id: "verify-1",
+          method: "eval",
+          domain: "127.0.0.1:19824/status#marker",
+          script: "1+1",
+        }),
+      });
+      const body = (await resp.json()) as { error?: { message?: string } };
+      assert.ok(body.error, "expected error response for injected domain");
+      assert.match(body.error.message ?? "", /Invalid domain/);
+      assert.equal((cdp as unknown as FakeCdp).browserCommands.length, 0, "injected domain called Target.createTarget");
     } finally {
       await server.stop();
     }
