@@ -151,12 +151,13 @@ function bounded<T>(promise: Promise<T>, label: string, timeoutMs = 1000): Promi
   });
 }
 
-function makeConnection(port: number): CdpConnection {
+function makeConnection(port: number, commandTimeoutMs?: number): CdpConnection {
   return new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
     // No background retries: an unexpected close must settle the command
     // without a reconnect racing the listener-count assertions.
     autoReconnect: false,
     reconnectDelaysMs: [10000],
+    ...(commandTimeoutMs !== undefined ? { commandTimeoutMs } : {}),
   });
 }
 
@@ -365,6 +366,99 @@ describe("CdpConnection session-command teardown", () => {
       assert.deepEqual(await bounded(outcomeB, "other session reply"), { type: "number", value: 4 });
       assert.equal(socket.listenerCount("message"), baseline);
       assert.equal(cdp.inFlightSessionCommands, 0);
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("rejects browserCommand on a closed socket and clears pending and attaching state", async () => {
+    const fake = await startFakeCdp([]);
+    const cdp = makeConnection(fake.port);
+    try {
+      await cdp.connect();
+      const socket = clientSocket(cdp);
+      // Simulate a socket that is no longer OPEN before the close event fires.
+      Object.defineProperty(socket, "readyState", { value: 3, configurable: true });
+
+      await assert.rejects(
+        () => cdp.browserCommand("Browser.getVersion"),
+        /CDP connection closed/,
+      );
+      assert.equal(cdp.inFlightCommands, 0, "pending must stay empty on closed socket");
+
+      await assert.rejects(
+        () => cdp.attachAndEnable(TARGET_ID),
+        /CDP connection closed/,
+      );
+      assert.equal(cdp.inFlightCommands, 0);
+      assert.equal((cdp as any).attaching.size, 0, "attaching must not wedge on closed socket");
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("rejects browserCommand when socket.send throws and clears pending and attaching state", async () => {
+    const fake = await startFakeCdp([]);
+    const cdp = makeConnection(fake.port);
+    try {
+      await cdp.connect();
+      const socket = clientSocket(cdp);
+      const originalSend = socket.send.bind(socket);
+      socket.send = () => {
+        throw new Error("simulated send failure");
+      };
+
+      await assert.rejects(
+        () => cdp.browserCommand("Browser.getVersion"),
+        /simulated send failure/,
+      );
+      assert.equal(cdp.inFlightCommands, 0, "pending must be cleaned up when send throws");
+
+      await assert.rejects(
+        () => cdp.attachAndEnable(TARGET_ID),
+        /simulated send failure/,
+      );
+      assert.equal(cdp.inFlightCommands, 0);
+      assert.equal((cdp as any).attaching.size, 0, "attaching must be cleared when send throws");
+
+      // Restoring send lets a subsequent retry succeed cleanly.
+      socket.send = originalSend;
+      const session = await bounded(cdp.attachAndEnable(TARGET_ID), "retry attach after send throw");
+      assert.equal(session, `session-${TARGET_ID}-1`);
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("times out stalled browserCommand calls, clears pending and attaching, and allows retries", async () => {
+    const fake = await startFakeCdp([]);
+    const cdp = makeConnection(fake.port, 80);
+    try {
+      await cdp.connect();
+      fake.holdMethods.add("Target.attachToTarget");
+
+      const started = Date.now();
+      const message = await bounded(
+        cdp.attachAndEnable(TARGET_ID).then(
+          () => "resolved",
+          (error: Error) => error.message,
+        ),
+        "attachAndEnable timeout",
+      );
+      assert.equal(message, "Target.attachToTarget: timed out after 80ms");
+      assert.ok(Date.now() - started < 1000, "browserCommand must honor commandTimeoutMs");
+      assert.equal(cdp.inFlightCommands, 0, "pending must be cleared on timeout");
+      assert.equal((cdp as any).attaching.size, 0, "attaching must be cleared on timeout");
+
+      // Once Chrome answers again, a retry must succeed without being wedged.
+      fake.holdMethods.delete("Target.attachToTarget");
+      const session = await bounded(cdp.attachAndEnable(TARGET_ID), "retry attach after timeout");
+      assert.equal(session, `session-${TARGET_ID}-1`);
+      assert.equal(cdp.inFlightCommands, 0);
+      assert.equal((cdp as any).attaching.size, 0);
     } finally {
       cdp.disconnect();
       await fake.close();

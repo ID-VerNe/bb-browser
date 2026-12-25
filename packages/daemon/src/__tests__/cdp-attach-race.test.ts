@@ -38,6 +38,8 @@ interface FakeCdp {
   release(method: string): void;
   /** Emit Target.detachedFromTarget and treat that session as unknown. */
   detach(sessionId: string): void;
+  /** Push an unsolicited CDP event to the connected client(s). */
+  emit(message: Record<string, unknown>): void;
   close(): Promise<void>;
 }
 
@@ -88,6 +90,11 @@ async function startFakeCdp(port: number): Promise<FakeCdp> {
             params: { sessionId },
           }),
         );
+      }
+    },
+    emit(message: Record<string, unknown>) {
+      for (const socket of sockets) {
+        socket.send(JSON.stringify(message));
       }
     },
     async close() {
@@ -271,6 +278,100 @@ describe("CdpConnection attach deduplication", () => {
       // failed one.
       const session = await bounded(cdp.attachAndEnable(TARGET_ID), "fresh attach after detach");
       assert.equal(session, `session-${TARGET_ID}-2`);
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("keeps a replacement session and its execution contexts intact on a late detach for an old session", async () => {
+    const port = PORT + 2;
+    const fake = await startFakeCdp(port);
+    const cdp = makeConnection(port);
+    try {
+      await cdp.connect();
+      const oldSessionId = await bounded(cdp.attachAndEnable(TARGET_ID), "initial attach");
+      assert.equal(oldSessionId, `session-${TARGET_ID}-1`);
+
+      // Start a command on the old session that stays in flight across the swap.
+      fake.holdMethods.add("Runtime.evaluate");
+      const staleCommand = cdp
+        .sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1+1" })
+        .then(
+          () => "resolved",
+          (error: Error) => error.message,
+        );
+      await until(
+        () => fake.held.some((entry) => entry.message.method === "Runtime.evaluate"),
+        "stale command to be in flight on old session",
+      );
+
+      // Cross-origin navigation: Chrome attaches a replacement session BEFORE
+      // delivering Target.detachedFromTarget for the old session.
+      const newSessionId = `session-${TARGET_ID}-replacement`;
+      fake.emit({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: newSessionId,
+          targetInfo: {
+            targetId: TARGET_ID,
+            type: "page",
+            title: "Other Origin",
+            url: "https://other.example/",
+          },
+          waitingForDebugger: false,
+        },
+      });
+      await until(
+        () => (cdp as any).sessions.get(TARGET_ID) === newSessionId,
+        "replacement session to become active",
+      );
+
+      // Populate an execution context on the replacement session.
+      fake.emit({
+        sessionId: newSessionId,
+        method: "Runtime.executionContextCreated",
+        params: {
+          context: {
+            id: 42,
+            auxData: { frameId: "frame-main", isDefault: true },
+          },
+        },
+      });
+      await until(
+        () => (cdp as any).frameExecutionContexts.get(TARGET_ID)?.get("frame-main") === 42,
+        "replacement execution context to be recorded",
+      );
+
+      // Now the late detach for the OLD session arrives.
+      fake.detach(oldSessionId);
+
+      // Pending command on the stale session must still be rejected.
+      const staleOutcome = await bounded(staleCommand, "stale session command rejection");
+      assert.match(staleOutcome, new RegExp(`Session closed: ${oldSessionId}`));
+
+      // Stale session is removed from attachedTargets, but the replacement
+      // session and its execution contexts remain intact.
+      assert.equal(
+        (cdp as any).attachedTargets.has(oldSessionId),
+        false,
+        "stale sessionId must be removed from attachedTargets",
+      );
+      assert.equal(
+        (cdp as any).attachedTargets.get(newSessionId),
+        TARGET_ID,
+        "replacement sessionId must remain in attachedTargets",
+      );
+      assert.equal(
+        (cdp as any).sessions.get(TARGET_ID),
+        newSessionId,
+        "replacement session must not be deleted by a stale detach",
+      );
+      assert.equal(
+        (cdp as any).frameExecutionContexts.get(TARGET_ID)?.get("frame-main"),
+        42,
+        "replacement session execution contexts must not be deleted by a stale detach",
+      );
     } finally {
       cdp.disconnect();
       await fake.close();

@@ -439,4 +439,65 @@ describe("CdpConnection session-command dispatcher", () => {
       await fake.close();
     }
   });
+
+  it("gates concurrent sessionCommand calls until all five domain enables finish", async () => {
+    const port = PORT + 6;
+    const fake = await startFakeCdp(port);
+    const cdp = makeConnection(port);
+    try {
+      await cdp.connect();
+      fake.holdMethods.add("Network.enable");
+
+      // Kick off an attach that will pause at Network.enable (even though
+      // Target.attachedToTarget has already arrived from FakeCdp).
+      const attach = cdp.attachAndEnable(TARGET_ID);
+      await until(
+        () => fake.held.some((entry) => entry.method === "Network.enable"),
+        "Network.enable to be held",
+      );
+
+      // Concurrent sessionCommand calls must wait for all domain enables to
+      // complete before dispatching their own commands over the socket.
+      const evalA = cdp.sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1" });
+      const evalB = cdp.sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "2" });
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(
+        fake.received.some((entry) => entry.method === "Runtime.evaluate"),
+        false,
+        "sessionCommand must not dispatch before domain enables finish",
+      );
+
+      // Release Network.enable so DOM.enable and Accessibility.enable can finish.
+      const heldNetwork = fake.held.find((entry) => entry.method === "Network.enable");
+      assert.ok(heldNetwork, "Network.enable must be held");
+      fake.holdMethods.delete("Network.enable");
+      fake.emit({ id: heldNetwork.id, sessionId: heldNetwork.sessionId, result: {} });
+
+      await bounded(Promise.all([attach, evalA, evalB]), "attach and concurrent commands");
+
+      const firstEvalIndex = fake.received.findIndex(
+        (entry) => entry.method === "Runtime.evaluate",
+      );
+      assert.ok(firstEvalIndex >= 0, "Runtime.evaluate must have been sent");
+      for (const domain of [
+        "Page.enable",
+        "Runtime.enable",
+        "Network.enable",
+        "DOM.enable",
+        "Accessibility.enable",
+      ]) {
+        const enableIndex = fake.received.findIndex((entry) => entry.method === domain);
+        assert.ok(enableIndex >= 0, `${domain} must have been sent`);
+        assert.ok(
+          enableIndex < firstEvalIndex,
+          `${domain} (index ${enableIndex}) must precede Runtime.evaluate (index ${firstEvalIndex})`,
+        );
+      }
+      assert.equal(fake.attachCount, 1, "concurrent commands must share a single attach");
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
 });

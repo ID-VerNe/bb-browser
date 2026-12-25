@@ -25,9 +25,12 @@ import {
 type JsonObject = Record<string, unknown>;
 
 interface PendingCommand {
+  socket: WebSocket;
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
   method: string;
+  /** Cancel the timeout timer and drop the registry entry. */
+  cleanup: () => void;
 }
 
 /** One in-flight session command, bound to the socket that sent it. */
@@ -469,10 +472,7 @@ export class CdpConnection {
     this.socket = null;
     this._connected = false;
 
-    for (const p of this.pending.values()) {
-      p.reject(new Error("CDP connection closed"));
-    }
-    this.pending.clear();
+    this.rejectBrowserCommands(socket ?? undefined);
 
     // A session command promised a reply from *this* socket. Once it is gone
     // no reply can arrive, so settle those promises now instead of leaving the
@@ -491,6 +491,22 @@ export class CdpConnection {
     try {
       socket?.close();
     } catch {}
+  }
+
+  /**
+   * Settle every browser command sent on `socket` (all of them when no socket
+   * is given). Each entry's cleanup cancels its timer and drops its registry
+   * entry, so a dead socket never accumulates waiters across reconnects.
+   */
+  private rejectBrowserCommands(socket?: WebSocket): void {
+    const entries = [...this.pending.values()].filter(
+      (entry) => !socket || entry.socket === socket,
+    );
+    const error = new Error("CDP connection closed");
+    for (const entry of entries) {
+      entry.cleanup();
+      entry.reject(error);
+    }
   }
 
   /**
@@ -878,9 +894,11 @@ export class CdpConnection {
         if (typeof sessionId === "string") {
           const targetId = this.attachedTargets.get(sessionId);
           if (targetId) {
-            this.sessions.delete(targetId);
             this.attachedTargets.delete(sessionId);
-            this.frameExecutionContexts.delete(targetId);
+            if (this.sessions.get(targetId) === sessionId) {
+              this.sessions.delete(targetId);
+              this.frameExecutionContexts.delete(targetId);
+            }
           }
           // Do NOT call tabManager.removeTab() here — detach can happen
           // during same-tab navigation (cross-origin). The tab target still
@@ -954,6 +972,7 @@ export class CdpConnection {
       // also lands here and is ignored. Waiters bound to the dead socket can
       // never be answered, so settle them before returning.
       if (ws !== this.socket) {
+        this.rejectBrowserCommands(ws);
         this.rejectSessionCommands(ws);
         return;
       }
@@ -990,7 +1009,8 @@ export class CdpConnection {
     const id = message.id as number;
     const p = this.pending.get(id);
     if (p) {
-      this.pending.delete(id);
+      if (p.socket !== ws) return;
+      p.cleanup();
       if (message.error) {
         p.reject(
           new Error(
@@ -1421,7 +1441,6 @@ export class CdpConnection {
     );
     const hadTab = this.tabManager.getTab(targetId) !== undefined;
     const sessionId = result.sessionId;
-    this.sessions.set(targetId, sessionId);
     this.attachedTargets.set(sessionId, targetId);
     // A new session re-emits every existing execution context once Runtime is
     // enabled below; drop ids from the old session so a stale frame entry
@@ -1437,13 +1456,17 @@ export class CdpConnection {
       tab.invalidateChallengeCache();
     }
 
-    const isCurrent = () =>
-      this.attachedTargets.get(sessionId) === targetId &&
-      this.sessions.get(targetId) === sessionId;
+    const isCurrent = () => {
+      const activeSession = this.sessions.get(targetId);
+      return (
+        this.attachedTargets.get(sessionId) === targetId &&
+        (activeSession === undefined || activeSession === sessionId)
+      );
+    };
 
     // Enable on the explicit session id: if a detach clears
-    // `sessions[targetId]` during these awaits, sessionCommand() would fall
-    // back into attachAndEnable() and wait on this very in-flight promise.
+// `attachedTargets[sessionId]` during these awaits, sessionCommand() would
+    // wait on this very in-flight promise.
     await Promise.allSettled([
       this.enableSessionDomain(sessionId, "Page.enable"),
       this.enableSessionDomain(sessionId, "Runtime.enable"),
@@ -1454,6 +1477,7 @@ export class CdpConnection {
     if (!isCurrent()) {
       throw new Error(`Session detached while attaching: ${sessionId}`);
     }
+    this.sessions.set(targetId, sessionId);
 
     // Re-attaching creates a new session — restore any `network route` rules
     this.reapplyNetworkRoutes(targetId, sessionId);
@@ -1593,16 +1617,42 @@ export class CdpConnection {
 
   /** Send a browser-level CDP command. */
   async browserCommand<T = unknown>(method: string, params: JsonObject = {}): Promise<T> {
-    if (!this.socket) throw new Error("CDP not connected");
+    const socket = this.socket;
+    if (!socket) throw new Error("CDP not connected");
+    if (socket.readyState !== WebSocket.OPEN) {
+      throw new Error("CDP connection closed");
+    }
+    const budget = this.commandTimeoutMs;
     const id = this.nextId++;
     const payload = JSON.stringify({ id, method, params });
     return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        timer = undefined;
+        this.pending.delete(id);
+      };
+
       this.pending.set(id, {
+        socket,
         resolve: resolve as (v: unknown) => void,
         reject,
         method,
+        cleanup,
       });
-      this.socket!.send(payload);
+
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`${method}: timed out after ${budget}ms`));
+      }, budget);
+      timer.unref?.();
+
+      try {
+        socket.send(payload);
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
     });
   }
 
@@ -1619,6 +1669,10 @@ export class CdpConnection {
     timeoutMs?: number,
   ): Promise<T> {
     if (!this.socket) throw new Error("CDP not connected");
+    const inflight = this.attaching.get(targetId);
+    if (inflight) {
+      await inflight;
+    }
     const sessionId =
       this.sessions.get(targetId) ?? (await this.attachAndEnable(targetId));
     return this.sendSessionCommand<T>(sessionId, method, params, timeoutMs);
