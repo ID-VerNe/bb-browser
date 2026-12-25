@@ -36,6 +36,7 @@ describe("per-command help", () => {
         assert.ok(help.includes(flag), `${command} help missing ${flag}`);
       }
     }
+    assert.ok(getCommandHelp("snap")!.includes("--diff"), "snap help missing --diff");
   });
 
   it("documents that an open wait timeout keeps the tab and prints its id (#208)", () => {

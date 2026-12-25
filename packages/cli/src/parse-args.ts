@@ -34,6 +34,8 @@ export interface ParsedArgs {
     compact: boolean;
     depth?: number;
     selector?: string;
+    /** Return unified diff against the tab's last cached snapshot (snap). */
+    diff?: boolean;
     tab?: string;
     days?: number;
     jq?: string;
@@ -135,6 +137,7 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "-i": { field: "interactive" },
   "--compact": { field: "compact" },
   "-c": { field: "compact" },
+  "--diff": { field: "diff" },
   "--full": { field: "full" },
   "--scoped": { field: "scoped" },
   "--wait-network-idle": { field: "waitNetworkIdle" },

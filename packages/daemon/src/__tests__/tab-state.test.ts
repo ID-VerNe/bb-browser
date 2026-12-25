@@ -805,4 +805,38 @@ describe("TabState", () => {
       assert.equal(mgr.inferTriggerSeq(base + 20_500), recentAction.seq);
     });
   });
+
+  describe("snapshot cache", () => {
+    it("allocates monotonic r1/r2/... revisions and stores only one latest entry per tab", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr, "SNAP_TAB_0001");
+
+      const current = () => tab.lastSnapshot;
+      assert.equal(current(), null);
+      assert.equal(tab.nextSnapshotRevision(), "r1");
+      assert.equal(tab.nextSnapshotRevision(), "r2");
+
+      tab.setSnapshotCache({
+        snapshot: '- button [ref=0] "First" <button>',
+        revision: "r1",
+        url: "https://example.test/a",
+        options: { interactive: false, compact: false },
+        optionsKey: '[false,false,null,null]',
+      });
+      assert.equal(current()?.revision, "r1");
+
+      tab.setSnapshotCache({
+        snapshot: '- button [ref=0] "Second" <button>',
+        revision: "r2",
+        url: "https://example.test/a",
+        options: { interactive: false, compact: false },
+        optionsKey: '[false,false,null,null]',
+      });
+      assert.equal(current()?.revision, "r2");
+      assert.equal(current()?.snapshot, '- button [ref=0] "Second" <button>');
+
+      tab.clearSnapshotCache();
+      assert.equal(current(), null);
+    });
+  });
 });

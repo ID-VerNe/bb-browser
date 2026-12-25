@@ -19,6 +19,8 @@ export interface SnapshotOptions {
   maxDepth?: number;
   /** CSS 选择器范围 */
   selector?: string;
+  /** 仅返回相对上次快照的增量 diff */
+  diff?: boolean;
   tabId?: string | number;
   /** Boolean JS expression polled before the snapshot is taken. */
   waitFor?: string;
@@ -60,6 +62,7 @@ export async function snapshotCommand(
     compact: options.compact,
     maxDepth: options.maxDepth,
     selector: options.selector,
+    ...(options.diff ? { diff: true } : {}),
     tabId: options.tabId,
   };
 
@@ -73,10 +76,29 @@ export async function snapshotCommand(
     if (response.result) {
       console.log(`标题: ${response.result?.title ?? "(无标题)"}`);
       console.log(`URL: ${response.result?.url ?? "(未知)"}`);
-      // 输出 snapshot 文本
-      if (response.result?.snapshotData?.snapshot) {
-        console.log("");
-        console.log(response.result.snapshotData.snapshot);
+      const snapshotData = response.result?.snapshotData;
+      if (snapshotData) {
+        if (snapshotData.fallbackReason) {
+          console.log("");
+          console.log(
+            `Note: ${snapshotData.fallbackReason} (returning full snapshot as ${snapshotData.revision ?? "r1"})`,
+          );
+          if (snapshotData.snapshot) {
+            console.log("");
+            console.log(snapshotData.snapshot);
+          }
+        } else if (snapshotData.changed === false) {
+          console.log("");
+          console.log(
+            `No changes since ${snapshotData.baseRevision ?? snapshotData.revision ?? "previous snapshot"}`,
+          );
+        } else if (snapshotData.diff !== undefined) {
+          console.log("");
+          console.log(snapshotData.diff);
+        } else if (snapshotData.snapshot) {
+          console.log("");
+          console.log(snapshotData.snapshot);
+        }
       }
       printResultWarning(response);
     } else {

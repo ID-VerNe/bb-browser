@@ -62,6 +62,8 @@ export interface Request {
   compact?: boolean;
   /** 限制树深度（snapshot 命令使用） */
   maxDepth?: number;
+  /** 仅返回相对上次快照的增量 diff（snapshot 命令使用） */
+  diff?: boolean;
   /** JavaScript 代码（eval 命令使用） */
   script?: string;
   /** 目标域名（eval 命令使用，自动路由到匹配的 Tab 或新建） */
@@ -200,6 +202,20 @@ export interface SnapshotData {
   snapshot: string;
   /** 元素引用映射，key 为 ref ID */
   refs: Record<string, RefInfo>;
+  /** 本次快照的版本号（例如 r1、r2），仅在 --diff 模式下返回 */
+  revision?: string;
+  /** 对比基准的版本号（例如 r1），仅在 --diff 模式且存在兼容基准时返回 */
+  baseRevision?: string;
+  /** 统一格式的文本 diff（--diff 模式且存在兼容基准时返回） */
+  diff?: string;
+  /** 相对基准是否发生变化（--diff 模式下返回） */
+  changed?: boolean;
+  /** 新增行数（--diff 模式下返回） */
+  added?: number;
+  /** 删除行数（--diff 模式下返回） */
+  removed?: number;
+  /** 无兼容基准而回退完整快照的原因说明（--diff 模式下回退时返回） */
+  fallbackReason?: string;
 }
 
 /** 网络请求信息 */

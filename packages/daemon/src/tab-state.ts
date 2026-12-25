@@ -76,6 +76,27 @@ export type SeqConsoleMessage = ConsoleMessageInfo & { seq: number };
 export type SeqJSError = JSErrorInfo & { seq: number };
 
 // ---------------------------------------------------------------------------
+// Per-tab snapshot cache
+// ---------------------------------------------------------------------------
+
+/** Normalized option signature for snapshot diff baseline compatibility. */
+export interface SnapshotOptionsSignature {
+  interactive: boolean;
+  compact: boolean;
+  maxDepth?: number;
+  selector?: string;
+}
+
+/** Single latest cached snapshot stored per open tab. */
+export interface CachedSnapshot {
+  snapshot: string;
+  revision: string;
+  url: string;
+  options: SnapshotOptionsSignature;
+  optionsKey: string;
+}
+
+// ---------------------------------------------------------------------------
 // Per-tab state
 // ---------------------------------------------------------------------------
 
@@ -108,6 +129,12 @@ export class TabState {
 
   /** Element refs from the most recent snapshot. */
   refs: Record<string, RefInfo> = {};
+
+  /** Most recent cached snapshot for incremental `snap --diff` comparisons. */
+  lastSnapshot: CachedSnapshot | null = null;
+
+  /** Per-tab monotonic counter for snapshot revisions (r1, r2, ...). */
+  private snapshotRevisionCounter = 0;
 
   /** Active frame ID for iframe navigation, null = main frame. */
   activeFrameId: string | null = null;
@@ -393,6 +420,23 @@ export class TabState {
 
   clearErrors(): void {
     this.jsErrors.clear();
+  }
+
+  // --------------- Snapshot cache helpers ---------------
+
+  /** Allocate the next per-tab snapshot revision ID (r1, r2, ...). */
+  nextSnapshotRevision(): string {
+    return `r${++this.snapshotRevisionCounter}`;
+  }
+
+  /** Replace the tab's single cached snapshot baseline. */
+  setSnapshotCache(entry: CachedSnapshot): void {
+    this.lastSnapshot = entry;
+  }
+
+  /** Drop the cached snapshot baseline (on tab close or URL navigation). */
+  clearSnapshotCache(): void {
+    this.lastSnapshot = null;
   }
 }
 

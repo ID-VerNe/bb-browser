@@ -40,6 +40,11 @@ import {
 import { assertNavigableUrl, assertRemoteUrlPublic, type InvokeSource } from "./security.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
 import {
+  areSnapshotsEquivalent,
+  computeSnapshotDiff,
+  normalizeSnapshotOptions,
+} from "./snapshot-diff.js";
+import {
   armInputProbe,
   captureWindowBounds,
   ensureSoftFocus,
@@ -685,12 +690,11 @@ async function captureHiddenTabScreenshot(
   );
 }
 
-async function buildSnapshot(
+async function captureRawSnapshot(
   cdp: CdpConnection,
   targetId: string,
-  tab: TabState,
   request: Request,
-): Promise<SnapshotData> {
+): Promise<{ snapshot: string; refs: Record<string, RefInfo> }> {
   const script = loadBuildDomTreeScript();
   const rootSelector = request.selector?.trim() || undefined;
   const buildArgs: Record<string, unknown> = {
@@ -721,12 +725,10 @@ async function buildSnapshot(
     if (rootSelector && (value?.matched ?? 0) > 0) {
       // The selector did match, but every match was filtered out while building
       // (invisible / zero-size). That is an empty scope, not a miss.
-      tab.refs = {};
       return { snapshot: "", refs: {} };
     }
     const title = await cdp.evaluate<string>(targetId, "document.title", true);
     const pageUrl = await cdp.evaluate<string>(targetId, "location.href", true);
-    tab.refs = {};
     return { snapshot: title || pageUrl, refs: {} };
   }
 
@@ -735,8 +737,110 @@ async function buildSnapshot(
     compact: !!request.compact,
     maxDepth: request.maxDepth,
   });
-  tab.refs = snapshot.refs || {};
-  return snapshot;
+  return { snapshot: snapshot.snapshot, refs: snapshot.refs || {} };
+}
+
+async function buildSnapshot(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  request: Request,
+  pageUrl: string,
+): Promise<SnapshotData> {
+  const raw = await captureRawSnapshot(cdp, targetId, request);
+  tab.refs = raw.refs;
+
+  const { options, optionsKey } = normalizeSnapshotOptions(request);
+  const prev = tab.lastSnapshot;
+
+  if (!request.diff) {
+    const unchanged =
+      prev !== null &&
+      prev.url === pageUrl &&
+      prev.optionsKey === optionsKey &&
+      areSnapshotsEquivalent(prev.snapshot, raw.snapshot);
+    const revision = unchanged ? prev.revision : tab.nextSnapshotRevision();
+    tab.setSnapshotCache({
+      snapshot: raw.snapshot,
+      revision,
+      url: pageUrl,
+      options,
+      optionsKey,
+    });
+    return { snapshot: raw.snapshot, refs: tab.refs };
+  }
+
+  let fallbackReason: string | undefined;
+  if (!prev) {
+    fallbackReason = "No previous snapshot baseline for this tab";
+  } else if (prev.url !== pageUrl) {
+    tab.clearSnapshotCache();
+    fallbackReason = `Page URL changed since ${prev.revision}`;
+  } else if (prev.optionsKey !== optionsKey) {
+    fallbackReason = `Snapshot options changed since ${prev.revision}`;
+  }
+
+  if (fallbackReason || !prev) {
+    const revision = tab.nextSnapshotRevision();
+    tab.setSnapshotCache({
+      snapshot: raw.snapshot,
+      revision,
+      url: pageUrl,
+      options,
+      optionsKey,
+    });
+    return {
+      snapshot: raw.snapshot,
+      refs: tab.refs,
+      revision,
+      changed: true,
+      fallbackReason,
+    };
+  }
+
+  if (areSnapshotsEquivalent(prev.snapshot, raw.snapshot)) {
+    tab.setSnapshotCache({
+      snapshot: raw.snapshot,
+      revision: prev.revision,
+      url: pageUrl,
+      options,
+      optionsKey,
+    });
+    return {
+      snapshot: "",
+      refs: tab.refs,
+      revision: prev.revision,
+      baseRevision: prev.revision,
+      diff: "",
+      changed: false,
+      added: 0,
+      removed: 0,
+    };
+  }
+
+  const nextRevision = tab.nextSnapshotRevision();
+  const diffResult = computeSnapshotDiff(prev.snapshot, raw.snapshot, {
+    baseRevision: prev.revision,
+    revision: nextRevision,
+  });
+  tab.setSnapshotCache({
+    snapshot: raw.snapshot,
+    revision: nextRevision,
+    url: pageUrl,
+    options,
+    optionsKey,
+  });
+
+  return {
+    snapshot: "",
+    refs: tab.refs,
+    revision: nextRevision,
+    baseRevision: prev.revision,
+    diff: diffResult.diff,
+    changed: diffResult.changed,
+    added: diffResult.added,
+    removed: diffResult.removed,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1884,6 +1988,9 @@ export async function dispatchRequest(
       }
       await cdp.pageCommand(target.id, "Page.navigate", { url });
       tab.refs = {};
+      if (tab.lastSnapshot && tab.lastSnapshot.url !== url) {
+        tab.clearSnapshotCache();
+      }
       return ok(await withChallengeWarning(cdp, target.id, {
         url,
         title: target.title,
@@ -1906,6 +2013,9 @@ export async function dispatchRequest(
       // Wait briefly for navigation
       await new Promise(r => setTimeout(r, 500));
       tab.refs = {};
+      if (tab.lastSnapshot && tab.lastSnapshot.url !== url) {
+        tab.clearSnapshotCache();
+      }
       return ok(await withChallengeWarning(cdp, target.id, { tab: shortId, seq, url }));
     }
 
@@ -1931,6 +2041,7 @@ export async function dispatchRequest(
       const seq = tab.recordAction({ action: 'close' });
       await cdp.browserCommand("Target.closeTarget", { targetId: target.id });
       tab.refs = {};
+      tab.clearSnapshotCache();
       return ok({ tab: shortId, seq });
     }
 
@@ -1940,7 +2051,7 @@ export async function dispatchRequest(
     case "snap": {
       let snapshotData: SnapshotData;
       try {
-        snapshotData = await buildSnapshot(cdp, target.id, tab, request);
+        snapshotData = await buildSnapshot(cdp, target.id, tab, request, target.url);
       } catch (error) {
         // Includes "Selector matched no elements: <sel>" and an unparsable
         // selector, both of which must not fall back to the whole page.

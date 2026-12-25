@@ -59,6 +59,7 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       ["-c, --compact", "移除空结构节点"],
       ["-d, --depth <n>", "限制树深度"],
       ["-s, --selector <sel>", "限定 CSS 选择器范围"],
+      ["--diff", "仅输出相对该标签页上次快照的增量 diff（无兼容基准时回退完整快照）"],
       WAIT_FOR_OPTION,
       WAIT_NETWORK_IDLE_OPTION,
       WAIT_TIMEOUT_OPTION,

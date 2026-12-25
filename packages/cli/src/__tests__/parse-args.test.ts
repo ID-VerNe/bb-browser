@@ -92,6 +92,16 @@ describe("parseArgs (#158)", () => {
     );
   });
 
+  it("parses --diff as a boolean flag for snap", () => {
+    assert.equal(parse("snap", "--diff", "--tab", "t1").flags.diff, true);
+    assert.equal(parse("snap", "--diff=true", "--tab", "t1").flags.diff, true);
+    assert.equal(parse("snap", "--diff=false", "--tab", "t1").flags.diff, false);
+    assert.throws(
+      () => parse("snap", "--diff=maybe"),
+      /Invalid boolean value for --diff/,
+    );
+  });
+
   it("maps every known value flag to its existing field", () => {
     const parsed = parse(
       "snap",

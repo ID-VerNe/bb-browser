@@ -164,6 +164,7 @@ Frame / 对话框：
   -c, --compact        移除空结构节点（snap 命令）
   -d, --depth <n>      限制树深度（snap 命令）
   -s, --selector <sel> 限定 CSS 选择器范围（snap 命令）
+  --diff               仅输出相对上次快照的增量 diff（snap 命令）
   --tab <tabId>        指定操作的标签页 ID
   --since <seq>        增量查询（network/console/errors/trace events）
   --type <t>           过滤事件类型（trace events: action/request/response）
@@ -321,6 +322,7 @@ async function main(): Promise<void> {
           compact: parsed.flags.compact,
           maxDepth: parsed.flags.depth,
           selector: parsed.flags.selector,
+          diff: parsed.flags.diff,
           tabId: globalTabId,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
