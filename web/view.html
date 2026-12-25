@@ -644,7 +644,15 @@ const debugCopyBtn = document.getElementById("debug-copy");
 const debugClearBtn = document.getElementById("debug-clear");
 
 // --- Debug harness ---
-const debugEvents = [];
+const DEBUG_MAX_EVENTS = 500;
+const DEBUG_FLUSH_INTERVAL_MS = 100;
+const debugEventRing = new Array(DEBUG_MAX_EVENTS);
+const debugLineRing = new Array(DEBUG_MAX_EVENTS);
+let debugRingStart = 0;
+let debugRingCount = 0;
+let debugFlushTimer = null;
+let debugFlushRafId = null;
+let debugLastFlushAt = -Infinity;
 let debugEnabled = localStorage.getItem("bb-view-debug") === "1";
 
 function safeDetail(detail) {
@@ -658,11 +666,87 @@ function debugLine(entry) {
   return `${entry.time} +${rel}ms [${entry.tag}] ${entry.event}${detail ? " " + detail : ""}`;
 }
 
-function renderDebugLog() {
-  debugCountEl.textContent = debugEvents.length + " events";
+function pushDebugEntry(entry, line) {
+  const writeIdx = (debugRingStart + debugRingCount) % DEBUG_MAX_EVENTS;
+  debugEventRing[writeIdx] = entry;
+  debugLineRing[writeIdx] = line;
+  if (debugRingCount < DEBUG_MAX_EVENTS) {
+    debugRingCount++;
+  } else {
+    debugRingStart = (debugRingStart + 1) % DEBUG_MAX_EVENTS;
+  }
+}
+
+function getDebugEvents() {
+  const out = new Array(debugRingCount);
+  for (let i = 0; i < debugRingCount; i++) {
+    out[i] = debugEventRing[(debugRingStart + i) % DEBUG_MAX_EVENTS];
+  }
+  return out;
+}
+
+function getDebugLogText() {
+  if (debugRingCount === 0) return "";
+  const lines = new Array(debugRingCount);
+  for (let i = 0; i < debugRingCount; i++) {
+    lines[i] = debugLineRing[(debugRingStart + i) % DEBUG_MAX_EVENTS];
+  }
+  return lines.join("\n");
+}
+
+function clearDebugBuffer() {
+  debugEventRing.fill(undefined);
+  debugLineRing.fill(undefined);
+  debugRingStart = 0;
+  debugRingCount = 0;
+}
+
+function cancelScheduledDebugRender() {
+  if (debugFlushTimer !== null) {
+    clearTimeout(debugFlushTimer);
+    debugFlushTimer = null;
+  }
+  if (debugFlushRafId !== null) {
+    cancelAnimationFrame(debugFlushRafId);
+    debugFlushRafId = null;
+  }
+}
+
+function flushDebugLogNow() {
+  cancelScheduledDebugRender();
   if (!debugEnabled) return;
-  debugLogEl.textContent = debugEvents.map(debugLine).join("\n");
+  debugCountEl.textContent = debugRingCount + " events";
+  debugLogEl.textContent = getDebugLogText();
   debugLogEl.scrollTop = debugLogEl.scrollHeight;
+  debugLastFlushAt = performance.now();
+}
+
+function renderDebugLog(immediate = false) {
+  if (!debugEnabled) {
+    cancelScheduledDebugRender();
+    return;
+  }
+  if (immediate) {
+    flushDebugLogNow();
+    return;
+  }
+  if (debugFlushTimer !== null || debugFlushRafId !== null) return;
+  const elapsed = performance.now() - debugLastFlushAt;
+  const delay = Math.max(0, DEBUG_FLUSH_INTERVAL_MS - elapsed);
+  const scheduleRaf = () => {
+    debugFlushTimer = null;
+    if (!debugEnabled) return;
+    debugFlushRafId = requestAnimationFrame(() => {
+      debugFlushRafId = null;
+      if (!debugEnabled) return;
+      flushDebugLogNow();
+    });
+  };
+  if (delay === 0) {
+    scheduleRaf();
+  } else {
+    debugFlushTimer = setTimeout(scheduleRaf, delay);
+  }
 }
 
 function setDebugEnabled(enabled, trigger) {
@@ -670,9 +754,12 @@ function setDebugEnabled(enabled, trigger) {
   localStorage.setItem("bb-view-debug", enabled ? "1" : "0");
   debugPanel.hidden = !enabled;
   debugToggleBtn.classList.toggle("active", enabled);
-  debugToggleBtn.setAttribute("aria-expanded", String(Boolean(enabled)));
+debugToggleBtn.setAttribute("aria-expanded", String(Boolean(enabled)));
+  if (!enabled) {
+    cancelScheduledDebugRender();
+  }
   debugLog("debug", "toggle", { enabled, trigger });
-  renderDebugLog();
+  renderDebugLog(enabled);
 }
 
 function debugLog(tag, event, detail) {
@@ -683,8 +770,7 @@ function debugLog(tag, event, detail) {
     event,
     detail: detail || null,
   };
-  debugEvents.push(entry);
-  if (debugEvents.length > 500) debugEvents.shift();
+  pushDebugEntry(entry, debugLine(entry));
   if (debugEnabled) {
     console.debug("[bb-view]", entry);
     renderDebugLog();
@@ -703,14 +789,15 @@ setDebugEnabled(debugEnabled, "init");
 
 debugToggleBtn.onclick = () => setDebugEnabled(!debugEnabled, "button");
 debugClearBtn.onclick = () => {
-  debugEvents.length = 0;
+  clearDebugBuffer();
   debugLog("debug", "clear", { trigger: "button" });
+  renderDebugLog(true);
 };
 debugCopyBtn.onclick = async () => {
-  const text = debugEvents.map(debugLine).join("\n");
+  const text = getDebugLogText();
   try {
     await navigator.clipboard.writeText(text);
-    debugLog("debug", "copy", { events: debugEvents.length, ok: true });
+    debugLog("debug", "copy", { events: debugRingCount, ok: true });
   } catch (e) {
     debugLog("debug", "copy_failed", { message: e.message });
   }
@@ -955,7 +1042,21 @@ function setConnectionState(nextState, opts) {
 }
 
 // Video resolution display
+let cachedVideoRect = null;
+
+function invalidateVideoRect() {
+  cachedVideoRect = null;
+}
+
+if (typeof ResizeObserver !== "undefined") {
+  const videoResizeObserver = new ResizeObserver(invalidateVideoRect);
+  videoResizeObserver.observe(videoEl);
+}
+window.addEventListener("resize", invalidateVideoRect, { passive: true });
+window.addEventListener("scroll", invalidateVideoRect, { passive: true });
+
 videoEl.addEventListener("resize", () => {
+  invalidateVideoRect();
   statusRes.textContent = videoEl.videoWidth + "x" + videoEl.videoHeight;
   debugLog("video", "resize", { width: videoEl.videoWidth, height: videoEl.videoHeight });
 });
@@ -1427,14 +1528,27 @@ function keyToKeysym(e) {
 }
 
 // --- Mouse coordinate mapping ---
+function getVideoRect() {
+  if (!cachedVideoRect) {
+    cachedVideoRect = videoEl.getBoundingClientRect();
+  }
+  return cachedVideoRect;
+}
+
 function videoCoords(e) {
-  const rect = videoEl.getBoundingClientRect();
+  const rect = getVideoRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) {
+    return [0, 0];
+  }
   const vw = videoEl.videoWidth || 1;
   const vh = videoEl.videoHeight || 1;
   // Compute displayed area within the element (object-fit: contain)
   const scale = Math.min(rect.width / vw, rect.height / vh);
   const dw = vw * scale;
   const dh = vh * scale;
+  if (dw <= 0 || dh <= 0) {
+    return [0, 0];
+  }
   const ox = (rect.width - dw) / 2;
   const oy = (rect.height - dh) / 2;
   const lx = e.clientX - rect.left - ox;
@@ -1450,16 +1564,51 @@ function mapButton(e) {
   return e.button;
 }
 
+let pendingMouseMove = null;
+let mouseMoveRafId = null;
+
+function cancelPendingMouseMove() {
+  if (mouseMoveRafId !== null) {
+    cancelAnimationFrame(mouseMoveRafId);
+    mouseMoveRafId = null;
+  }
+  pendingMouseMove = null;
+}
+
+function flushPendingMouseMove() {
+  if (mouseMoveRafId !== null) {
+    cancelAnimationFrame(mouseMoveRafId);
+    mouseMoveRafId = null;
+  }
+  const pending = pendingMouseMove;
+  pendingMouseMove = null;
+  if (!pending || !isConnected()) return;
+  const [x, y] = videoCoords(pending);
+  traceMouseMove({ x, y, buttons: pending.buttons });
+  sendMouseMove(x, y);
+}
+
 // --- Event handlers ---
 function onMouseMove(e) {
   if (!isConnected()) return;
-  const [x, y] = videoCoords(e);
-  traceMouseMove({ x, y, buttons: e.buttons });
-  sendMouseMove(x, y);
+  if (!pendingMouseMove) {
+    pendingMouseMove = { clientX: e.clientX, clientY: e.clientY, buttons: e.buttons };
+  } else {
+    pendingMouseMove.clientX = e.clientX;
+    pendingMouseMove.clientY = e.clientY;
+    pendingMouseMove.buttons = e.buttons;
+  }
+  if (mouseMoveRafId === null) {
+    mouseMoveRafId = requestAnimationFrame(() => {
+      mouseMoveRafId = null;
+      flushPendingMouseMove();
+    });
+  }
 }
 
 function onMouseDown(e) {
   if (!isConnected()) return;
+  cancelPendingMouseMove();
   e.preventDefault();
   setKeyboardCaptured(true, { trigger: "overlay_mousedown" });
   const [x, y] = videoCoords(e);
@@ -1470,6 +1619,7 @@ function onMouseDown(e) {
 
 function onMouseUp(e) {
   if (!isConnected()) return;
+  flushPendingMouseMove();
   e.preventDefault();
   debugLog("input", "mouse_up", { button: e.button });
   sendButtonUp(mapButton(e));
@@ -1548,6 +1698,8 @@ function startConnectTimeout(attemptId) {
 
 function cleanupResources(reason) {
   debugLog("webrtc", "cleanup", { reason: reason || "internal" });
+  cancelPendingMouseMove();
+  invalidateVideoRect();
   clearConnectTimeout();
   if (abortIceGathering) {
     const fn = abortIceGathering;
@@ -1917,11 +2069,13 @@ window.addEventListener("beforeunload", () => {
 
 // Expose debug API on window
 window.__bbViewDebug = {
-  events: debugEvents,
+  get events() {
+    return getDebugEvents();
+  },
   state: () => connState,
   enable: () => setDebugEnabled(true, "console"),
   disable: () => setDebugEnabled(false, "console"),
-  dump: () => debugEvents.map(debugLine).join("\n"),
+  dump: () => getDebugLogText(),
 };
 
 // Initial UI state
