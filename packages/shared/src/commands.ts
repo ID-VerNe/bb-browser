@@ -372,6 +372,7 @@ export const COMMANDS: CommandDef[] = [
     params: {
       siteName: { type: "string", required: true, position: 0, description: "Adapter name (e.g. reddit/thread, twitter/user)" },
       tab: { type: "string", required: false, description: "Tab short ID (auto-detected from adapter domain if omitted)" },
+      rawEnvelope: { type: "boolean", required: false, description: "Return raw __pinix_site_result carrier metadata instead of unwrapping data" },
     },
   },
 

@@ -260,6 +260,12 @@ describe("parseArgs (#158)", () => {
     // --flag=value 同名布尔选项对 site 只是 adapter 参数，不按全局布尔校验。
     const passthrough = parse("site", "some/adapter", "--full=all", "--json=1");
     assert.deepEqual(passthrough.args, ["some/adapter", "--full=all", "--json=1"]);
+
+    const rawEnv = parse("site", "hackernews/top", "--raw-envelope", "--jq", ".data.posts[0].title");
+    assert.equal(rawEnv.flags.rawEnvelope, true);
+    assert.equal(rawEnv.flags.jq, ".data.posts[0].title");
+    assert.equal(rawEnv.flags.json, true);
+    assert.deepEqual(rawEnv.args, ["hackernews/top"]);
   });
 });
 

@@ -412,6 +412,65 @@ describe("executeSiteAdapter", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("unwraps __pinix_site_result carrier by default and preserves it when rawEnvelope is true", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/pinix","domain":"demo.example","args":{}}\n*/\nasync function() { return { __pinix_site_result: { version: "pinix.site-adapter-result.v1", metadata: { completeness: "complete" } }, data: { count: 1, posts: [{ title: "Hello HN" }] } }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("t1", "https://demo.example/", { href: "https://demo.example/", ready: "complete" });
+      const meta = demoMeta(filePath, { name: "demo/pinix" });
+
+      const unwrapped = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/pinix",
+        {},
+        undefined,
+        { sites: [meta], readyTimeoutMs: 500, pollMs: 5 },
+      );
+      assert.deepEqual(unwrapped.result, { count: 1, posts: [{ title: "Hello HN" }] });
+
+      const raw = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/pinix",
+        {},
+        undefined,
+        { sites: [meta], readyTimeoutMs: 500, pollMs: 5, rawEnvelope: true },
+      );
+      assert.deepEqual(raw.result, {
+        __pinix_site_result: { version: "pinix.site-adapter-result.v1", metadata: { completeness: "complete" } },
+        data: { count: 1, posts: [{ title: "Hello HN" }] },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts legacy keyword/q aliases for required query argument", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/search","domain":"demo.example","args":{"query":{"required":true}}}\n*/\nasync function(args) { return { received: args.query || args.keyword || args.q }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("t1", "https://demo.example/", { href: "https://demo.example/", ready: "complete" });
+      const meta = demoMeta(filePath, {
+        name: "demo/search",
+        args: { query: { required: true } },
+      });
+
+      const res = await executeSiteAdapter(
+        fake as unknown as CdpConnection,
+        "demo/search",
+        { keyword: "legacy-search" },
+        undefined,
+        { sites: [meta], readyTimeoutMs: 500, pollMs: 5 },
+      );
+      assert.deepEqual(res.result, { received: "legacy-search" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("waitForSiteReady", () => {
