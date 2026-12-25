@@ -10,9 +10,9 @@ import { readFile as readFileAsync } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { createWriteStream } from "node:fs";
 import { join, dirname, resolve, extname } from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { homedir, platform, arch } from "node:os";
 import { statSync, readdirSync as readdirSyncNative, unlinkSync } from "node:fs";
 import { create } from "@bufbuild/protobuf";
@@ -113,12 +113,138 @@ const CLIP_VERSION = readPackageVersion();
 // ---------------------------------------------------------------------------
 
 let streamerProcess: ChildProcess | null = null;
+let streamerCredCleanup: (() => void) | null = null;
 let activeHubUrl: string | null = null;
 
-interface TurnCredentials {
+export interface TurnCredentials {
   url: string;
   username: string;
   password: string;
+}
+
+export type TurnCredMode = "file" | "env:BB_VIEWER_TURN_CRED" | "env:TURN_CRED" | "argv";
+
+export interface StreamerSpawnConfig {
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  credFilePath?: string;
+  cleanup: () => void;
+}
+
+const REDACTED = "<redacted>";
+
+/**
+ * Redact TURN password values from streamer argv before logging to stderr.
+ * Handles both `--turn-cred <value>` / `-turn-cred <value>` and inline
+ * `--turn-cred=<value>` / `-turn-cred=<value>` forms.
+ */
+export function redactStreamerArgs(args: readonly string[]): string[] {
+  const redacted: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--turn-cred" || arg === "-turn-cred") {
+      redacted.push(arg);
+      if (i + 1 < args.length) {
+        redacted.push(REDACTED);
+        i++;
+      }
+      continue;
+    }
+    if (arg.startsWith("--turn-cred=")) {
+      redacted.push(`--turn-cred=${REDACTED}`);
+      continue;
+    }
+    if (arg.startsWith("-turn-cred=")) {
+      redacted.push(`-turn-cred=${REDACTED}`);
+      continue;
+    }
+    redacted.push(arg);
+  }
+  return redacted;
+}
+
+/**
+ * Inspect `bb-viewer --help` output to determine whether the binary supports
+ * receiving TURN credentials outside of argv.
+ */
+export function parseStreamerHelpForTurnCredMode(helpText: string): TurnCredMode {
+  if (/--?turn-cred-file\b/.test(helpText)) return "file";
+  if (/\bBB_VIEWER_TURN_CRED\b/.test(helpText)) return "env:BB_VIEWER_TURN_CRED";
+  if (/\bTURN_CRED\b/.test(helpText)) return "env:TURN_CRED";
+  return "argv";
+}
+
+function detectStreamerTurnCredMode(bin: string): TurnCredMode {
+  let helpText = "";
+  try {
+    helpText = execFileSync(bin, ["--help"], {
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  } catch (err) {
+    // Go's flag package prints usage to stderr and exits non-zero (code 2).
+    const e = err as { stdout?: string | Buffer; stderr?: string | Buffer };
+    helpText = `${e.stdout ?? ""}\n${e.stderr ?? ""}`;
+  }
+  return parseStreamerHelpForTurnCredMode(helpText);
+}
+
+/**
+ * Build streamer spawn arguments and environment, avoiding `--turn-cred` argv
+ * whenever the streamer binary supports a `0o600` credential file or env var.
+ */
+export function buildStreamerSpawnConfig(
+  bin: string,
+  turnCreds: TurnCredentials | null,
+  options: {
+    turnCredMode?: TurnCredMode;
+    credDir?: string;
+    baseEnv?: NodeJS.ProcessEnv;
+  } = {},
+): StreamerSpawnConfig {
+  // Streamer no longer needs --cdp-port; daemon provides CDP WebSocket URLs
+  // via the /command endpoint.
+  const args = ["--api-only", "--port", STREAMER_PORT];
+  const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) };
+  let credFilePath: string | undefined;
+  let cleaned = false;
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (credFilePath) {
+      try {
+        unlinkSync(credFilePath);
+      } catch {}
+    }
+  };
+
+  if (turnCreds) {
+    args.push("--turn-url", turnCreds.url, "--turn-user", turnCreds.username);
+    const mode = options.turnCredMode ?? detectStreamerTurnCredMode(bin);
+    if (mode === "file") {
+      const credDir = options.credDir ?? SHARED_DAEMON_DIR;
+      mkdirSync(credDir, { recursive: true });
+      credFilePath = join(credDir, `turn-cred-${process.pid}-${randomBytes(8).toString("hex")}`);
+      writeFileSync(credFilePath, turnCreds.password, { mode: 0o600, flag: "wx" });
+      if (process.platform !== "win32") {
+        try {
+          chmodSync(credFilePath, 0o600);
+        } catch {}
+      }
+      args.push("--turn-cred-file", credFilePath);
+    } else if (mode === "env:BB_VIEWER_TURN_CRED") {
+      env.BB_VIEWER_TURN_CRED = turnCreds.password;
+    } else if (mode === "env:TURN_CRED") {
+      env.TURN_CRED = turnCreds.password;
+    } else {
+      args.push("--turn-cred", turnCreds.password);
+    }
+  }
+
+  return { args, env, credFilePath, cleanup };
 }
 
 async function fetchTurnCredentials(): Promise<TurnCredentials | null> {
@@ -208,39 +334,58 @@ async function ensureStreamer(): Promise<void> {
     } catch {}
     try { streamerProcess.kill(); } catch {}
     streamerProcess = null;
+    streamerCredCleanup?.();
+    streamerCredCleanup = null;
   }
 
   const bin = await ensureStreamerBinary();
-
-  // Streamer no longer needs --cdp-port; daemon provides CDP WebSocket URLs
-  // via the /command endpoint.
-  const args = ["--api-only", "--port", STREAMER_PORT];
 
   // TURN relay for WebRTC NAT traversal.
   // Fetch temporary credentials from Hub API (secret stays server-side).
   // Fall back to env vars for standalone (no-hub) mode.
   const turnCreds = await fetchTurnCredentials();
-  if (turnCreds) {
-    args.push("--turn-url", turnCreds.url, "--turn-user", turnCreds.username, "--turn-cred", turnCreds.password);
-  }
+  const spawnConfig = buildStreamerSpawnConfig(bin, turnCreds);
+  const loggedArgs = redactStreamerArgs(spawnConfig.args);
 
-  console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${args.join(" ")}`);
-  const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${loggedArgs.join(" ")}`);
+  let child: ChildProcess;
+  try {
+    child = spawn(bin, spawnConfig.args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      env: spawnConfig.env,
+    });
+  } catch (err) {
+    spawnConfig.cleanup();
+    throw err;
+  }
   streamerProcess = child;
+  streamerCredCleanup = spawnConfig.cleanup;
+
+  const redactOutput = (line: string): string =>
+    turnCreds?.password ? line.split(turnCreds.password).join(REDACTED) : line;
 
   child.on("error", (err) => {
     console.error(`${LOG_PREFIX} [streamer] spawn error: ${err.message}`);
-    if (streamerProcess === child) streamerProcess = null;
+    spawnConfig.cleanup();
+    if (streamerProcess === child) {
+      streamerProcess = null;
+      streamerCredCleanup = null;
+    }
   });
   child.stdout?.on("data", (d: Buffer) => {
-    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${line}`);
+    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
   });
   child.stderr?.on("data", (d: Buffer) => {
-    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${line}`);
+    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
   });
   child.on("exit", (code) => {
     console.error(`${LOG_PREFIX} [streamer] exited with code ${code}`);
-    if (streamerProcess === child) streamerProcess = null;
+    spawnConfig.cleanup();
+    if (streamerProcess === child) {
+      streamerProcess = null;
+      streamerCredCleanup = null;
+    }
   });
 
   const deadline = Date.now() + 10000;
@@ -277,6 +422,8 @@ export function stopStreamer(): void {
     try { streamerProcess.kill(); } catch {}
     streamerProcess = null;
   }
+  streamerCredCleanup?.();
+  streamerCredCleanup = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,7 +1180,11 @@ export class HubBridge {
   }
 
   private getCallOptions(signal: AbortSignal): CallOptions {
-    const token = this.hubToken || process.env.PINIX_HUB_TOKEN?.trim() || process.env.PINIX_TOKEN?.trim();
+    const token =
+      this.hubToken ||
+      process.env.BB_BROWSER_HUB_TOKEN?.trim() ||
+      process.env.PINIX_HUB_TOKEN?.trim() ||
+      process.env.PINIX_TOKEN?.trim();
     const opts: CallOptions = { signal, timeoutMs: 0 };
     if (token) opts.headers = { Authorization: `Bearer ${token}` };
     return opts;
