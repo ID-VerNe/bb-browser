@@ -13,7 +13,7 @@ import {
   chmodSync,
   renameSync,
   rmSync,
-  createWriteStream,
+createWriteStream,
   unlinkSync,
 } from "node:fs";
 import {
@@ -59,6 +59,7 @@ import { DAEMON_DIR as SHARED_DAEMON_DIR } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import {
   BB_VIEWER_MANIFEST,
+  BB_VIEWER_VERSION,
   getExpectedStreamerSha256,
   type StreamerReleaseManifest,
   type ViewerPlatformKey,
@@ -322,6 +323,9 @@ async function fetchTurnCredentials(): Promise<TurnCredentials | null> {
   return null;
 }
 
+export { BB_VIEWER_VERSION };
+export const BB_VIEWER_SHA256 = BB_VIEWER_MANIFEST.sha256;
+
 export function viewerPlatformKey(): ViewerPlatformKey | null {
   const p = platform();
   const a = arch();
@@ -357,7 +361,7 @@ export async function downloadStreamerBinary(
   if (!resp.ok || !resp.body) throw new Error(`Failed to download bb-viewer: ${resp.status}`);
 
   mkdirSync(dirname(destPath), { recursive: true });
-  const tmpPath = `${destPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+const tmpPath = `${destPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
 
   try {
     const hash = createHash("sha256");
@@ -379,7 +383,7 @@ export async function downloadStreamerBinary(
     const expectedBuf = Buffer.from(expectedSha256, "hex");
     if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
       throw new Error(
-        `SHA-256 mismatch for bb-viewer-${key} (${manifest.version}): ` +
+        `SHA-256 mismatch (sha256 checksum failed for bb-viewer-${key} ${manifest.version}): ` +
           `expected ${expectedSha256}, got ${actualSha256}`,
       );
     }
@@ -388,7 +392,11 @@ export async function downloadStreamerBinary(
     chmodSync(destPath, 0o755);
     console.error(`${LOG_PREFIX} bb-viewer ${manifest.version} installed at ${destPath} (sha256: ${actualSha256})`);
   } catch (err) {
-    rmSync(tmpPath, { force: true });
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Best-effort cleanup; never mask the original download/integrity error.
+    }
     throw err;
   }
 }

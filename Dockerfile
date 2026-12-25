@@ -21,24 +21,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Pre-install bb-viewer (pre-compiled binary from COS)
+ARG BB_VIEWER_VERSION=2026.0526
+ARG BB_VIEWER_LINUX_AMD64_SHA256=c2934ea3cd4280008fc0381e9dfd528864128227728024d503777f8f21ef6f51
+ARG CHROME_VERSION=149.0.7827.22
+ARG CHROME_LINUX64_SHA256=69d3de016c1e6e0483fe0d78954b66f46fd4404cb5900978a28df22657071194
+
+# Pre-install bb-viewer (pre-compiled binary from COS, version-pinned and SHA-256 verified)
 RUN mkdir -p /data/bin && \
-    curl -fsSL -o /data/bin/bb-viewer \
-    "https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/bb-viewer/latest/bb-viewer-linux-amd64" && \
+    curl -fsSL -o /tmp/bb-viewer \
+      "https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/bb-viewer/${BB_VIEWER_VERSION}/bb-viewer-linux-amd64" && \
+    (echo "${BB_VIEWER_LINUX_AMD64_SHA256}  /tmp/bb-viewer" | sha256sum -c - || { rm -f /tmp/bb-viewer; exit 1; }) && \
+    mv /tmp/bb-viewer /data/bin/bb-viewer && \
     chmod 755 /data/bin/bb-viewer && \
     test -x /data/bin/bb-viewer && test -s /data/bin/bb-viewer
 
-# Pre-install Chrome for Testing (avoids runtime download).
+# Pre-install Chrome for Testing (avoids runtime download, version-pinned and SHA-256 verified).
 # Try COS mirror first, fall back to Google CDN.
 RUN mkdir -p /data/browser && \
     (curl -fsSL -o /tmp/chrome.zip \
-      "https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/chrome/chrome-linux64.zip" || \
+      "https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/chrome/${CHROME_VERSION}/chrome-linux64.zip" || \
      curl -fsSL -o /tmp/chrome.zip \
-      "https://storage.googleapis.com/chrome-for-testing-public/149.0.7827.22/linux64/chrome-linux64.zip") && \
+      "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip") && \
+    (echo "${CHROME_LINUX64_SHA256}  /tmp/chrome.zip" | sha256sum -c - || { rm -f /tmp/chrome.zip; exit 1; }) && \
     unzip -q /tmp/chrome.zip -d /data/browser && \
     chmod 755 /data/browser/chrome-linux64/chrome && \
     test -x /data/browser/chrome-linux64/chrome && test -s /data/browser/chrome-linux64/chrome && \
-    echo "149.0.7827.22" > /data/browser/version && \
+    echo "${CHROME_VERSION}" > /data/browser/version && \
     rm /tmp/chrome.zip
 
 # Copy built daemon and install runtime deps
