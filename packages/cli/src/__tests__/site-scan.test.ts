@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { scanSites } from "../commands/site.js";
+import { scanSites } from "@bb-browser/shared";
 
 describe("CLI scanSites", () => {
-  it("excludes _helper.js files while indexing runnable adapters", () => {
+  it("excludes _helper.js files while indexing runnable adapters", async () => {
     const root = mkdtempSync(join(tmpdir(), "bb-cli-scan-sites-"));
     try {
       const siteDir = join(root, "xueqiu");
@@ -22,7 +22,7 @@ describe("CLI scanSites", () => {
         "utf-8",
       );
 
-      const sites = scanSites(root, "community");
+      const sites = await scanSites(root, "community");
       assert.deepEqual(
         sites.map((s) => s.name),
         ["xueqiu/hot"],

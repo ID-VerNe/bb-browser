@@ -17,7 +17,15 @@
  *   ~/.bb-browser/bb-sites/    社区 adapter（bb-browser site update 拉取）
  */
 
-import { unwrapPinixSiteResult, type Request, type Response } from "@bb-browser/shared";
+import {
+  findSite,
+  getAllSites,
+  scanSites,
+  unwrapPinixSiteResult,
+  type Request,
+  type Response,
+  type SiteMeta,
+} from "@bb-browser/shared";
 import { handleJqResponse, sendCommand } from "../client.js";
 import {
   CliCommandError,
@@ -25,16 +33,16 @@ import {
   cliErrorFromResponseError,
   unwrapCommandResponse,
 } from "../cli-errors.js";
+import { tryDaemonCommand } from "../daemon-manager.js";
 import { getHistoryDomains } from "../history-sqlite.js";
 import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
-  readdirSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { resolveSiteErrorHint } from "../site-errors.js";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 
@@ -134,26 +142,6 @@ export function normalizeSiteJqExpr(parsed: unknown, jqExpr: string): string {
   return jqExpr;
 }
 
-/** Adapter 参数定义 */
-interface ArgDef {
-  required?: boolean;
-  description?: string;
-}
-
-/** Adapter 元数据 */
-interface SiteMeta {
-  name: string;
-  description: string;
-  domain: string;
-  startPath?: string;
-  args: Record<string, ArgDef>;
-  capabilities?: string[];
-  readOnly?: boolean;
-  example?: string;
-  filePath: string;
-  source: "local" | "community";
-}
-
 interface HistoryDomain {
   domain: string;
   visits: number;
@@ -169,110 +157,60 @@ interface SiteRecommendation {
     example: string;
   }>;
 }
-
-/**
- * 从 JS 文件的 /* @meta JSON * / 块解析元数据
- */
-function parseSiteMeta(filePath: string, source: "local" | "community"): SiteMeta | null {
-  let content: string;
-  try {
-    content = readFileSync(filePath, "utf-8");
-  } catch {
-    return null;
-  }
-
-  // 从文件路径推断默认 name
-  const sitesDir = source === "local" ? LOCAL_SITES_DIR : COMMUNITY_SITES_DIR;
-  const relPath = relative(sitesDir, filePath);
-  const defaultName = relPath.replace(/\.js$/, "").replace(/\\/g, "/");
-
-  // 解析 /* @meta { ... } */ 块
-  const metaMatch = content.match(/\/\*\s*@meta\s*\n([\s\S]*?)\*\//);
-  if (metaMatch) {
-    try {
-      const metaJson = JSON.parse(metaMatch[1]);
-      return {
-        name: metaJson.name || defaultName,
-        description: metaJson.description || "",
-        domain: metaJson.domain || "",
-        startPath: typeof metaJson.startPath === "string" ? metaJson.startPath : undefined,
-        args: metaJson.args || {},
-        capabilities: metaJson.capabilities,
-        readOnly: metaJson.readOnly,
-        example: metaJson.example,
-        filePath,
-        source,
-      };
-    } catch {
-      // JSON 解析失败，回退到 @tag 模式
-    }
-  }
-
-  // 回退：解析 // @tag 格式（兼容旧格式）
-  const meta: SiteMeta = {
-    name: defaultName,
-    description: "",
-    domain: "",
-    args: {},
-    filePath,
-    source,
-  };
-
-  const tagPattern = /\/\/\s*@(\w+)[ \t]+(.*)/g;
-  let match;
-  while ((match = tagPattern.exec(content)) !== null) {
-    const [, key, value] = match;
-    switch (key) {
-      case "name": meta.name = value.trim(); break;
-      case "description": meta.description = value.trim(); break;
-      case "domain": meta.domain = value.trim(); break;
-      case "args":
-        for (const arg of value.trim().split(/[,\s]+/).filter(Boolean)) {
-          meta.args[arg] = { required: true };
-        }
-        break;
-      case "example": meta.example = value.trim(); break;
-    }
-  }
-
-  return meta;
-}
-
-/**
- * 扫描目录下所有 .js 文件
- */
-export function scanSites(dir: string, source: "local" | "community"): SiteMeta[] {
-  if (!existsSync(dir)) return [];
-  const sites: SiteMeta[] = [];
-
-  function walk(currentDir: string): void {
-    let entries;
-    try { entries = readdirSync(currentDir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const fullPath = join(currentDir, entry.name);
-      if (entry.isDirectory() && !entry.name.startsWith(".")) {
-        walk(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith(".js") && entry.name !== "_helper.js") {
-        const meta = parseSiteMeta(fullPath, source);
-        if (meta) sites.push(meta);
-      }
-    }
-  }
-
-  walk(dir);
-  return sites;
+export interface SiteHintOptions {
+  /** Override daemon query transport (tests). */
+  queryDaemon?: (request: Request) => Promise<Response | null>;
+  /** Override local async catalog loader fallback (tests). */
+  loadLocalSites?: () => Promise<SiteMeta[]>;
 }
 
 /**
  * 根据 URL 检查是否有对应的 site adapter，返回提示文本
+ * 优先查询运行中的 daemon 内存缓存，daemon 不可用时回退到共享异步加载器。
  */
-export function getSiteHintForDomain(url: string): string | null {
+export async function getSiteHintForDomain(
+  url: string,
+  options: SiteHintOptions = {},
+): Promise<string | null> {
+  let hostname: string;
   try {
-    const hostname = new URL(url).hostname;
-    const sites = getAllSites();
-    const matched = sites.filter(s => s.domain && (hostname === s.domain || hostname.endsWith("." + s.domain)));
+    hostname = new URL(url).hostname;
+  } catch {
+    return null;
+  }
+  if (!hostname) return null;
+
+  const queryDaemon = options.queryDaemon ?? tryDaemonCommand;
+  try {
+    const listResp = await queryDaemon({ method: "site_list" } as Request);
+    const daemonSites = (listResp?.result as { sites?: Array<{ name: string; domain?: string }> } | undefined)?.sites;
+    if (Array.isArray(daemonSites)) {
+      const matched = daemonSites.filter(
+        (s) => s.domain && (hostname === s.domain || hostname.endsWith("." + s.domain)),
+      );
+      if (matched.length === 0) return null;
+      let example = `bb-browser site ${matched[0].name}`;
+      const infoResp = await queryDaemon({
+        method: "site_info",
+        siteName: matched[0].name,
+      } as Request);
+      const infoExample = (infoResp?.result as { example?: string } | undefined)?.example;
+      if (typeof infoExample === "string" && infoExample.length > 0) {
+        example = infoExample;
+      }
+      return `该网站有 ${matched.length} 个 site adapter 可直接获取数据，无需手动操作浏览器。试试: ${example}`;
+    }
+  } catch {
+    // Fall back to shared async catalog loader below.
+  }
+
+  try {
+    const sites = options.loadLocalSites ? await options.loadLocalSites() : await getAllSites();
+    const matched = sites.filter(
+      (s) => s.domain && (hostname === s.domain || hostname.endsWith("." + s.domain)),
+    );
     if (matched.length === 0) return null;
-    const names = matched.map(s => s.name);
+    const names = matched.map((s) => s.name);
     const example = matched[0].example || `bb-browser site ${names[0]}`;
     return `该网站有 ${names.length} 个 site adapter 可直接获取数据，无需手动操作浏览器。试试: ${example}`;
   } catch {
@@ -281,28 +219,16 @@ export function getSiteHintForDomain(url: string): string | null {
 }
 
 /**
- * 获取所有 adapter（私有优先）
- */
-function getAllSites(): SiteMeta[] {
-  const community = scanSites(COMMUNITY_SITES_DIR, "community");
-  const local = scanSites(LOCAL_SITES_DIR, "local");
-
-  const byName = new Map<string, SiteMeta>();
-  for (const s of community) byName.set(s.name, s);
-  for (const s of local) byName.set(s.name, s);
-
-  return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
-}
-
-/**
  * Find a site adapter JS file locally by name (for openclaw fallback).
+ * Uses direct file lookup before falling back to a full async scan.
  */
-function findLocalSiteFile(name: string): string | null {
-  const sites = getAllSites();
-  const site = sites.find(s => s.name === name);
+export async function findLocalSiteFile(
+  name: string,
+  dirs?: { localDir?: string; communityDir?: string },
+): Promise<string | null> {
+  const site = await findSite(name, dirs);
   return site?.filePath ?? null;
 }
-
 // ── 子命令 ──────────────────────────────────────────────────────
 
 async function siteList(options: SiteOptions): Promise<void> {
@@ -759,7 +685,7 @@ export function startSilentUpdate(
   return true;
 }
 
-function siteUpdate(options: SiteOptions = {}): void {
+async function siteUpdate(options: SiteOptions = {}): Promise<void> {
   const updateMode = existsSync(join(COMMUNITY_SITES_DIR, ".git")) ? "pull" : "clone";
   let communityRepo: string;
   try {
@@ -831,7 +757,7 @@ const manualAction = formatGitCommand(["clone", "--", communityRepo, COMMUNITY_S
     }
   }
 
-  const sites = scanSites(COMMUNITY_SITES_DIR, "community");
+  const sites = await scanSites(COMMUNITY_SITES_DIR, "community");
   if (options.json) {
     console.log(JSON.stringify({
       success: true,
@@ -897,7 +823,7 @@ async function siteInfo(name: string, options: SiteOptions): Promise<void> {
 async function siteRecommend(options: SiteOptions): Promise<void> {
   const days = options.days ?? 30;
   const historyDomains: HistoryDomain[] = getHistoryDomains(days);
-  const sites = getAllSites();
+  const sites = await getAllSites();
   const sitesByDomain = new Map<string, SiteMeta[]>();
 
   for (const site of sites) {
@@ -1000,12 +926,12 @@ async function siteRun(
 
     // Fetch JS content from daemon is not feasible, so read locally for openclaw
     // This is a CLI-only fallback path
-    const siteJsPath = findLocalSiteFile(name);
+    const siteJsPath = await findLocalSiteFile(name);
     if (!siteJsPath) {
       throw new CliCommandError(`Cannot find JS file for "${name}" locally (openclaw requires local files)`);
     }
 
-    const jsContent = readFileSync(siteJsPath, "utf-8");
+    const jsContent = await readFile(siteJsPath, "utf-8");
     const jsBody = jsContent.replace(/\/\*\s*@meta[\s\S]*?\*\//, "").trim();
     const argsJson = JSON.stringify(argMap);
 
@@ -1198,7 +1124,7 @@ export async function siteCommand(
     case "recommend":
       await siteRecommend(options);
       break;
-    case "update":  siteUpdate(options); break;
+    case "update":  await siteUpdate(options); break;
     case "run":
       if (!args[1]) {
         throw new CliUsageError(
