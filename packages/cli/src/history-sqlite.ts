@@ -68,6 +68,11 @@ export interface HistoryQueryDeps {
   baseTmpDir?: string;
 }
 
+export interface GetHistoryDomainsOptions extends HistoryQueryDeps {
+  /** Include per-domain page titles in the result (default: omit for a much smaller payload). */
+  includeTitles?: boolean;
+}
+
 export function runHistoryQuery<T>(
   sql: string,
   mapRow: (row: string[]) => T | null,
@@ -158,14 +163,19 @@ export function searchHistory(
   }, deps);
 }
 
-export function getHistoryDomains(days?: number, deps: HistoryQueryDeps = {}): HistoryDomainResult[] {
+export function getHistoryDomains(
+  days?: number,
+  options: GetHistoryDomainsOptions = {},
+): HistoryDomainResult[] {
+  const includeTitles = options.includeTitles ?? false;
   const timeWhere = buildTimeWhere(days);
   const whereClause = timeWhere ? `WHERE ${timeWhere}` : "";
+  const selectTitles = includeTitles ? ",\n      GROUP_CONCAT(title, char(31)) AS titles" : "";
+  const innerTitle = includeTitles ? ",\n        REPLACE(IFNULL(title, ''), char(31), ' ') AS title" : "";
   const sql = `
     SELECT
       domain,
-      SUM(visit_count) AS visits,
-      GROUP_CONCAT(title, char(31)) AS titles
+      SUM(visit_count) AS visits${selectTitles}
     FROM (
       SELECT
         CASE
@@ -179,8 +189,7 @@ export function getHistoryDomains(days?: number, deps: HistoryQueryDeps = {}): H
           WHEN instr(url, '/') > 0 THEN substr(url, 1, instr(url, '/') - 1)
           ELSE url
         END AS domain,
-        IFNULL(visit_count, 0) AS visit_count,
-        REPLACE(IFNULL(title, ''), char(31), ' ') AS title
+        IFNULL(visit_count, 0) AS visit_count${innerTitle}
       FROM urls
       ${whereClause}
     )
@@ -189,6 +198,20 @@ export function getHistoryDomains(days?: number, deps: HistoryQueryDeps = {}): H
     ORDER BY visits DESC
     LIMIT 50;
   `.trim();
+
+  if (!includeTitles) {
+    return runHistoryQuery(sql, (row) => {
+      if (row.length < 2) {
+        return null;
+      }
+
+      return {
+        domain: row[0] || "",
+        visits: Number(row[1]) || 0,
+        titles: [],
+      };
+    }, options);
+  }
 
   return runHistoryQuery(sql, (row) => {
     if (row.length < 3) {
@@ -204,5 +227,5 @@ export function getHistoryDomains(days?: number, deps: HistoryQueryDeps = {}): H
       visits: Number(row[1]) || 0,
       titles,
     };
-  }, deps);
+  }, options);
 }
