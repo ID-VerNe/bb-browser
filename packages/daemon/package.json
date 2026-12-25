@@ -12,6 +12,7 @@
     "build": "tsup",
     "dev": "tsup --watch",
     "test": "tsx --test src/__tests__/*.test.ts",
+    "test:unit": "node --input-type=module -e \"import { readdirSync } from 'node:fs'; import { spawnSync } from 'node:child_process'; const files = readdirSync('src/__tests__', { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.test.ts') && !e.name.endsWith('.browser.test.ts')).map((e) => 'src/__tests__/' + e.name).sort(); if (files.length === 0) process.exit(1); const res = spawnSync(process.platform === 'win32' ? 'tsx.cmd' : 'tsx', ['--test', ...files], { stdio: 'inherit' }); if (res.error) throw res.error; process.exit(res.status ?? 1);\"",
     "test:drift": "tsx --test src/__tests__/protocol-drift.test.ts",
     "lint": "eslint src tsup.config.ts --ignore-pattern 'src/**/*.d.ts'",
     "typecheck": "tsc --noEmit"

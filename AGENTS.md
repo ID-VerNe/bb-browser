@@ -258,7 +258,13 @@ daemon 启动 streamer 时自动请求，不需要用户配置。
 ## 代码规范
 
 - Commit：`<type>(<scope>): <summary>`，英文；类型 `fix` / `feat` / `refactor` / `chore` / `docs` / `test` / `perf` / `ci`
-- 本地测试入口（与 `.github/workflows/ci.yml` 一致）：
+- 本地提交前 `.husky/pre-commit` 会自动执行快速校验（不启动真实浏览器，跳过 `*.browser.test.ts`）：
+
+```bash
+pnpm build && pnpm typecheck && pnpm lint && pnpm test:unit
+```
+
+- 完整本地测试入口（与 `.github/workflows/ci.yml` 一致，包含 `*.browser.test.ts` 真实浏览器套件）：
 
 ```bash
 pnpm install --frozen-lockfile
