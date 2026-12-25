@@ -64,7 +64,7 @@ jobs:
       tarball_name: ${{ steps.pack.outputs.tarball_name }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # workflow_run runs on the default branch's tip; the commit we actually
           # want to publish is the one CI verified.
@@ -195,13 +195,13 @@ jobs:
 
       - name: Set up pnpm
         if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Set up Node.js
         if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: "22"
           cache: pnpm
 
       - name: Install dependencies
@@ -286,7 +286,7 @@ jobs:
         # Node 24 ships npm >= 11.5.1 required for OIDC trusted publishing.
         # Omit registry-url so setup-node does not write an empty _authToken
         # into .npmrc; package.json publishConfig supplies the registry URL.
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -329,7 +329,7 @@ jobs:
     steps:
       - name: Check out repository
         if: needs.prepare-and-build.outputs.mode == 'normal'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare-and-build.outputs.commit }}
           fetch-depth: 1
