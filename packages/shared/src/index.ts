@@ -58,8 +58,10 @@ export {
 
 export {
   type DaemonInfo,
+  type DaemonStartupPhase,
   DAEMON_DIR,
   DAEMON_JSON,
+  DAEMON_LOG,
   DaemonTimeoutError,
   readDaemonJson,
   isProcessAlive,

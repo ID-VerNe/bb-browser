@@ -2,19 +2,20 @@
  * Daemon manager - spawn, health-check, and communicate with the daemon process
  */
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { execSync } from "node:child_process";
 import { createServer } from "node:net";
 import { unlink } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
-import { existsSync } from "node:fs";
-import type { Request, Response } from "@bb-browser/shared";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync } from "node:fs";
+import type { DaemonStartupPhase, Request, Response } from "@bb-browser/shared";
 import {
   BUILD_VERSION,
   COMMAND_TIMEOUT,
   DAEMON_HOST,
   DAEMON_JSON,
+  DAEMON_LOG,
   DAEMON_PORT,
   PROTOCOL_VERSION,
   type DaemonInfo,
@@ -164,11 +165,270 @@ export interface ReusableDaemonStatus {
   protocolVersion?: number;
   /** Installed build version; absent on daemons predating #194. */
   version?: string;
+  /** Two-phase startup progress reported by the daemon. */
+  startupPhase?: DaemonStartupPhase;
+  /** Last startup or CDP error reported by the daemon. */
+  lastError?: string | null;
+  /** Path to the daemon log file. */
+  logFile?: string;
   cdpConnected?: boolean;
   /** Chrome briefly went away and the daemon is actively retrying (#180). */
   cdpReconnecting?: boolean;
   /** Informational: a daemon that never connected needs different advice. */
   cdpEverConnected?: boolean;
+  chrome?: {
+    managed?: boolean;
+    state?: string;
+    phase?: DaemonStartupPhase;
+    lastError?: string | null;
+    launchCommand?: string | null;
+  } | null;
+}
+
+const REDACTED = "<redacted>";
+
+export function redactDaemonLogSecrets(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/(\[Daemon\] Auth token:\s*)\S+/gi, `$1${REDACTED}`)
+    .replace(/("token"\s*:\s*)"[^"]*"/gi, `$1"${REDACTED}"`)
+    .replace(/(\btoken\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&"'}]+)/gi, `$1${REDACTED}`)
+    .replace(/(\bauthorization\s*[=:]\s*)(?:bearer\s+)?\S+/gi, `$1${REDACTED}`)
+    .replace(/(\bbearer\s+)[\w.~+/-]{8,}=*/gi, `$1${REDACTED}`);
+}
+
+/**
+ * Extract the most recent meaningful startup error from daemon.log (if any),
+ * scrubbing any bearer tokens before returning.
+ */
+export function readRecentDaemonLogError(logPath: string = DAEMON_LOG): string | null {
+  try {
+    const raw = readFileSync(logPath, "utf8");
+    const lines = raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("[Daemon] Auth token:"));
+    if (lines.length === 0) return null;
+
+    const recent = lines.slice(-20);
+    for (let i = recent.length - 1; i >= 0; i -= 1) {
+      if (/(?:failed|error|eacces|eperm|erofs|eaddrinuse|enoent|cannot connect|fatal)/i.test(recent[i])) {
+        return redactDaemonLogSecrets(recent[i]);
+      }
+    }
+    return redactDaemonLogSecrets(recent[recent.length - 1]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Open daemon.log for writing on daemon start, rotating a single previous log
+ * file (`daemon.log.1`) and truncating the active file so logs stay bounded.
+ */
+export function openBoundedDaemonLog(
+  logPath: string = DAEMON_LOG,
+): { fd: number } | { error: string } {
+  try {
+    mkdirSync(dirname(logPath), { recursive: true });
+    if (existsSync(logPath)) {
+      try {
+        const stats = statSync(logPath);
+        if (stats.size > 0) {
+          renameSync(logPath, `${logPath}.1`);
+        }
+      } catch {
+        // Best-effort single-file rotation; opening with "w" still truncates.
+      }
+    }
+    const fd = openSync(logPath, "w", 0o600);
+    return { fd };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function isInitializingDaemonStatus(status: ReusableDaemonStatus): boolean {
+  return Boolean(
+    status.running &&
+      !status.cdpConnected &&
+      (status.startupPhase === "downloading" ||
+        status.startupPhase === "launching" ||
+        status.startupPhase === "connecting"),
+  );
+}
+
+function isReadyDaemonStatus(status: ReusableDaemonStatus): boolean {
+  return Boolean(
+    status.running &&
+      (status.cdpConnected === true ||
+        status.startupPhase === "ready" ||
+        (!status.startupPhase && status.cdpConnected !== false)),
+  );
+}
+
+function readExplicitPortArg(): number | undefined {
+  const index = process.argv.indexOf("--port");
+  if (index < 0) return undefined;
+  const parsed = Number.parseInt(process.argv[index + 1] ?? "", 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function formatStartupFailure(options: {
+  reason: string;
+  logFile?: string;
+  launchCommand?: string | null;
+}): Error {
+  const logFile = options.logFile ?? DAEMON_LOG;
+  const lines = [
+    `bb-browser: Daemon failed to start: ${options.reason}`,
+    "",
+    `Daemon log: ${logFile}`,
+    "Recovery:",
+    "  1. Inspect status: bb-browser daemon status",
+    "  2. Run in foreground for live logs: bb-browser daemon --foreground",
+  ];
+  if (options.launchCommand) {
+    lines.push(`  3. Or launch Chrome manually: ${options.launchCommand}`);
+  }
+  return new Error(lines.join("\n"));
+}
+
+async function waitForDaemonReady(options: {
+  initialInfo?: DaemonInfo | null;
+  child?: ChildProcess;
+  logOpenError?: string | null;
+  getCapturedStderr?: () => string;
+}): Promise<DaemonInfo> {
+  const startedAt = Date.now();
+  const initialBudgetMs = 10_000;
+  const maxDownloadTotalMs = 300_000;
+  const maxLaunchPhaseMs = 45_000;
+  const maxConnectPhaseMs = 20_000;
+
+  let deadline = startedAt + initialBudgetMs;
+  let lastPhase: DaemonStartupPhase | null = null;
+  let launchPhaseEnteredAt: number | null = null;
+  let connectPhaseEnteredAt: number | null = null;
+  let lastStatus: ReusableDaemonStatus | null = null;
+  let printedProgress = false;
+
+  let childExited = false;
+  let childExitDetail = "";
+  let childError: string | null = null;
+
+  if (options.child) {
+    options.child.once("error", (err) => {
+      childError = err.message;
+      childExited = true;
+    });
+    options.child.once("exit", (code, signal) => {
+      childExited = true;
+      childExitDetail = `code=${code ?? "null"}, signal=${signal ?? "null"}`;
+    });
+  }
+
+  const emitProgress = (message: string) => {
+    if (suppressProtocolWarnings) return;
+    printedProgress = true;
+    console.error(message);
+  };
+
+  while (Date.now() < deadline) {
+    if (childExited) {
+      // Allow a brief flush of stderr / daemon.log before reading diagnostics.
+      await new Promise((r) => setTimeout(r, 100));
+      const stderrTail = redactDaemonLogSecrets((options.getCapturedStderr?.() ?? "").trim());
+      const logError = readRecentDaemonLogError(DAEMON_LOG);
+      const reason =
+        childError ||
+        stderrTail ||
+        logError ||
+        options.logOpenError ||
+        `daemon process exited prematurely (${childExitDetail || "unknown reason"})`;
+      throw formatStartupFailure({ reason, logFile: DAEMON_LOG });
+    }
+
+    await new Promise((r) => setTimeout(r, 200));
+
+    const info = (await readDaemonJson()) ?? options.initialInfo ?? null;
+    if (!info) continue;
+
+    try {
+      const status = await httpJson<ReusableDaemonStatus>("GET", "/status", info, undefined, 2000);
+      lastStatus = status;
+
+      if (isReadyDaemonStatus(status)) {
+        return info;
+      }
+
+      const phase = status.startupPhase;
+      const failed = phase === "failed" || status.chrome?.state === "failed";
+      if (failed) {
+        const reason =
+          status.lastError ||
+          status.chrome?.lastError ||
+          readRecentDaemonLogError(status.logFile ?? DAEMON_LOG) ||
+          "Chrome startup failed";
+        throw formatStartupFailure({
+          reason,
+          logFile: status.logFile ?? DAEMON_LOG,
+          launchCommand: status.chrome?.launchCommand,
+        });
+      }
+
+      if (phase && phase !== lastPhase) {
+        lastPhase = phase;
+        if (phase === "downloading") {
+          emitProgress("bb-browser: Downloading Chrome for Testing...");
+        } else if (phase === "launching") {
+          launchPhaseEnteredAt = Date.now();
+          emitProgress("bb-browser: Launching Chrome...");
+        } else if (phase === "connecting") {
+          connectPhaseEnteredAt = Date.now();
+          if (printedProgress) {
+            emitProgress("bb-browser: Connecting to Chrome...");
+          }
+        }
+      }
+
+      // Extend wait budget while the daemon is actively progressing through Phase 2.
+      const now = Date.now();
+      if (phase === "downloading") {
+        deadline = Math.min(startedAt + maxDownloadTotalMs, Math.max(deadline, now + 30_000));
+      } else if (phase === "launching") {
+        const anchor = launchPhaseEnteredAt ?? startedAt;
+        deadline = Math.min(anchor + maxLaunchPhaseMs, Math.max(deadline, now + 15_000));
+      } else if (phase === "connecting") {
+        const anchor = connectPhaseEnteredAt ?? startedAt;
+        deadline = Math.min(anchor + maxConnectPhaseMs, Math.max(deadline, now + 10_000));
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("bb-browser: Daemon failed to start:")) {
+        throw error;
+      }
+      // Daemon HTTP not ready yet
+    }
+  }
+
+  const stderrTail = redactDaemonLogSecrets((options.getCapturedStderr?.() ?? "").trim());
+  const logFile = lastStatus?.logFile ?? DAEMON_LOG;
+  const logError = readRecentDaemonLogError(logFile);
+  const reason =
+    lastStatus?.lastError ||
+    lastStatus?.chrome?.lastError ||
+    stderrTail ||
+    logError ||
+    options.logOpenError ||
+    (lastPhase
+      ? `timed out while ${lastPhase} (waited ${Math.round((Date.now() - startedAt) / 1000)}s)`
+      : `daemon did not become ready within ${Math.round((Date.now() - startedAt) / 1000)}s`);
+
+  throw formatStartupFailure({
+    reason,
+    logFile,
+    launchCommand: lastStatus?.chrome?.launchCommand,
+  });
 }
 
 /**
@@ -341,32 +601,35 @@ export async function ensureDaemon(): Promise<void> {
     }
   }
 
-  // Discover CDP port (auto-launches Chrome if needed)
-  const cdpInfo = await discoverCdpPort();
-  if (!cdpInfo) {
-    throw new Error(
-      "bb-browser: Cannot find a Chromium-based browser.\n\n" +
-      "Please do one of the following:\n" +
-      "  1. Install Google Chrome, Edge, or Brave\n" +
-      "  2. Start Chrome with: google-chrome --remote-debugging-port=9222\n" +
-      "  3. Set BB_BROWSER_CDP_URL=http://host:port",
-    );
-  }
+  // Probe only explicit remote endpoints and already-running local CDP endpoints.
+  // Never abort here when no system browser exists locally — the daemon owns
+  // local browser provisioning (including Chrome for Testing auto-download).
+  const cdpInfo = await discoverCdpPort({ launchBrowser: async () => null });
 
   // If existing daemon has wrong CDP endpoint, stop it and respawn.
-  const cdpEndpointMoved = hasCdpEndpointMoved(info, cdpInfo);
+  const cdpEndpointMoved = cdpInfo ? hasCdpEndpointMoved(info, cdpInfo) : false;
   if (cdpEndpointMoved) {
     await stopExistingDaemon(info?.pid);
     info = null;
     // Fall through to spawn new daemon
   }
 
-  // If existing daemon is alive and healthy, reuse it
+  // If existing daemon is alive and healthy (or actively initializing), reuse it
   if (info) {
     const activeInfo = info;
     try {
       const status = await httpJson<ReusableDaemonStatus>("GET", "/status", activeInfo, undefined, 2000);
-      if (isReusableDaemonStatus(status)) {
+      if (isInitializingDaemonStatus(status)) {
+        if (isDaemonVersionMatch(status)) {
+          const readyInfo = await waitForDaemonReady({ initialInfo: activeInfo });
+          cachedInfo = readyInfo;
+          daemonReady = true;
+          return;
+        }
+        warnIfDaemonVersionMismatch(status);
+        await stopExistingDaemon(activeInfo.pid);
+        info = null;
+      } else if (isReusableDaemonStatus(status)) {
         if (isDaemonVersionMatch(status)) {
           warnIfProtocolMismatch(status);
           cachedInfo = activeInfo;
@@ -415,9 +678,17 @@ export async function ensureDaemon(): Promise<void> {
   }
 
   const daemonPath = getDaemonPath();
-  const daemonArgs = [daemonPath, "--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port)];
-  if (cdpInfo.browserWebSocketUrl) {
-    daemonArgs.push("--cdp-ws-url", cdpInfo.browserWebSocketUrl);
+  const daemonArgs = [daemonPath];
+  if (cdpInfo) {
+    daemonArgs.push("--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port));
+    if (cdpInfo.browserWebSocketUrl) {
+      daemonArgs.push("--cdp-ws-url", cdpInfo.browserWebSocketUrl);
+    }
+  } else {
+    const explicitPort = readExplicitPortArg();
+    if (explicitPort) {
+      daemonArgs.push("--cdp-port", String(explicitPort));
+    }
   }
 
   // Forward --hub flags from environment variables
@@ -428,37 +699,45 @@ export async function ensureDaemon(): Promise<void> {
     if (hubToken) daemonArgs.push("--hub-token", hubToken);
   }
 
-  const child = spawn(process.execPath, daemonArgs, {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
+  const logTarget = openBoundedDaemonLog(DAEMON_LOG);
+  let logOpenError: string | null = null;
+  let capturedStderr = "";
+  let child: ChildProcess;
+
+  if ("fd" in logTarget) {
+    try {
+      child = spawn(process.execPath, daemonArgs, {
+        detached: true,
+        stdio: ["ignore", "ignore", logTarget.fd],
+        windowsHide: true,
+      });
+    } finally {
+      try {
+        closeSync(logTarget.fd);
+      } catch {}
+    }
+  } else {
+    logOpenError = logTarget.error;
+    child = spawn(process.execPath, daemonArgs, {
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      capturedStderr = (capturedStderr + chunk.toString("utf8")).slice(-4096);
+    });
+  }
+
+  const readyInfoPromise = waitForDaemonReady({
+    child,
+    logOpenError,
+    getCapturedStderr: () => capturedStderr,
   });
   child.unref();
 
-  // Wait for daemon to become healthy (up to 10 seconds — includes Chrome launch time)
-  const deadline = Date.now() + 10000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 200));
-    // Re-read daemon.json each iteration (daemon writes it on startup)
-    info = await readDaemonJson();
-    if (!info) continue;
-    try {
-      const status = await httpJson<{ running?: boolean }>("GET", "/status", info, undefined, 2000);
-      if (status.running) {
-        cachedInfo = info;
-        daemonReady = true;
-        return;
-      }
-    } catch {
-      // Not ready yet
-    }
-  }
-
-  throw new Error(
-    "bb-browser: Daemon did not start in time.\n\n" +
-    "Chrome CDP is reachable, but the daemon process failed to initialize.\n" +
-    "Try: bb-browser daemon status",
-  );
+  const readyInfo = await readyInfoPromise;
+  cachedInfo = readyInfo;
+  daemonReady = true;
 }
 
 /**

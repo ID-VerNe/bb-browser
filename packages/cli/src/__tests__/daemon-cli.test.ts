@@ -1,10 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { resolveDaemonCli } from "../commands/daemon.js";
+import { openBoundedDaemonLog, readRecentDaemonLogError } from "../daemon-manager.js";
 
 describe("resolveDaemonCli", () => {
   it("maps lifecycle subcommands", () => {
@@ -102,6 +103,94 @@ describe("daemon CLI integration", () => {
       }
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces recent daemon.log startup errors (with secrets redacted) when daemon is not running", (t) => {
+    const entry = path.resolve(import.meta.dirname, "../../dist/index.js");
+    if (!existsSync(entry)) {
+      t.skip("build the CLI to run this end-to-end daemon status check");
+      return;
+    }
+    const home = mkdtempSync(path.join(tmpdir(), "bb-daemon-status-log-"));
+    try {
+      const logPath = path.join(home, "daemon.log");
+      writeFileSync(
+        logPath,
+        [
+          "[Daemon] Auth token: super-secret-token-xyz",
+          "[Daemon] Failed to write daemon.json: EACCES: permission denied",
+        ].join("\n"),
+        "utf8",
+      );
+      const env = { ...process.env, BB_BROWSER_HOME: home, BB_BROWSER_NO_AUTO_UPDATE: "1" };
+
+      const jsonRun = spawnSync(process.execPath, [entry, "--no-auto-update", "--json", "daemon", "status"], {
+        encoding: "utf8",
+        timeout: 30000,
+        env,
+      });
+      assert.equal(jsonRun.status, 0, jsonRun.stderr);
+      const parsed = JSON.parse(jsonRun.stdout.trim()) as {
+        running: boolean;
+        logFile?: string;
+        lastError?: string;
+      };
+      assert.equal(parsed.running, false);
+      assert.equal(parsed.logFile, logPath);
+      assert.match(parsed.lastError ?? "", /EACCES: permission denied/);
+      assert.ok(!jsonRun.stdout.includes("super-secret-token-xyz"));
+
+      const textRun = spawnSync(process.execPath, [entry, "--no-auto-update", "daemon", "status"], {
+        encoding: "utf8",
+        timeout: 30000,
+        env,
+      });
+      assert.equal(textRun.status, 0, textRun.stderr);
+      assert.match(textRun.stdout, /Daemon not running/);
+      assert.match(textRun.stdout, /EACCES: permission denied/);
+      assert.match(textRun.stdout, /daemon\.log/);
+      assert.ok(!textRun.stdout.includes("super-secret-token-xyz"));
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("bounded daemon.log helpers", () => {
+  it("rotates previous non-empty daemon.log to daemon.log.1 and truncates active log", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bb-daemon-log-rotate-"));
+    try {
+      const logPath = path.join(dir, "daemon.log");
+      writeFileSync(logPath, "first-run-error\n", "utf8");
+
+      const opened = openBoundedDaemonLog(logPath);
+      assert.ok("fd" in opened, "should open bounded log file");
+      closeSync(opened.fd);
+
+      assert.equal(readFileSync(logPath, "utf8"), "", "active daemon.log must be truncated on restart");
+      assert.equal(readFileSync(`${logPath}.1`, "utf8"), "first-run-error\n", "previous log rotated to .1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts auth tokens when reading recent daemon.log errors", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bb-daemon-log-redact-"));
+    try {
+      const logPath = path.join(dir, "daemon.log");
+      writeFileSync(
+        logPath,
+        "[Daemon] Auth token: secret-abc-123\n[Daemon] Failed with Authorization: Bearer secret-def-456\n",
+        "utf8",
+      );
+      const err = readRecentDaemonLogError(logPath);
+      assert.ok(err);
+      assert.ok(!err.includes("secret-abc-123"));
+      assert.ok(!err.includes("secret-def-456"));
+      assert.match(err, /Authorization: <redacted>/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

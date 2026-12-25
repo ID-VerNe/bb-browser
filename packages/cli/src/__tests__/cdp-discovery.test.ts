@@ -306,3 +306,83 @@ describe("--cdp-host argv forms (#83)", () => {
     await assert.rejects(discoverCdpPort({ launchBrowser: async () => null }), /缺少 host 值/);
   });
 });
+
+describe("OpenClaw gating and BB_BROWSER_CDP_URL fail-fast", () => {
+  const savedArgv = process.argv.slice();
+  const savedEnvUrl = process.env.BB_BROWSER_CDP_URL;
+
+  afterEach(() => {
+    process.argv = savedArgv.slice();
+    if (savedEnvUrl === undefined) {
+      delete process.env.BB_BROWSER_CDP_URL;
+    } else {
+      process.env.BB_BROWSER_CDP_URL = savedEnvUrl;
+    }
+  });
+
+  it("does not probe OpenClaw on cold start when --openclaw is absent and openclaw is not on PATH", async () => {
+    delete process.env.BB_BROWSER_CDP_URL;
+    let openClawCalls = 0;
+    const endpoint = await discoverCdpPort({
+      port: await closedPort(),
+      launchBrowser: async () => null,
+      hasOpenClaw: () => false,
+      tryOpenClaw: async () => {
+        openClawCalls += 1;
+        return null;
+      },
+    });
+
+    assert.equal(endpoint, null);
+    assert.equal(openClawCalls, 0);
+  });
+
+  it("probes OpenClaw without npx when openclaw is installed on PATH", async () => {
+    delete process.env.BB_BROWSER_CDP_URL;
+    const calls: boolean[] = [];
+    await discoverCdpPort({
+      port: await closedPort(),
+      launchBrowser: async () => null,
+      hasOpenClaw: () => true,
+      tryOpenClaw: async (allowNpx) => {
+        calls.push(allowNpx);
+        return null;
+      },
+    });
+
+    assert.deepEqual(calls, [false]);
+  });
+
+  it("allows npx OpenClaw probe when --openclaw is explicitly passed", async () => {
+    delete process.env.BB_BROWSER_CDP_URL;
+    process.argv = [...savedArgv, "--openclaw"];
+    const calls: boolean[] = [];
+    await discoverCdpPort({
+      port: await closedPort(),
+      launchBrowser: async () => null,
+      hasOpenClaw: () => false,
+      tryOpenClaw: async (allowNpx) => {
+        calls.push(allowNpx);
+        return null;
+      },
+    });
+
+    assert.deepEqual(calls, [true]);
+  });
+
+  it("fails fast on unreachable remote BB_BROWSER_CDP_URL without falling back locally", async () => {
+    process.env.BB_BROWSER_CDP_URL = `http://192.0.2.1:${await closedPort()}`;
+    let launched = 0;
+
+    await assert.rejects(
+      discoverCdpPort({
+        launchBrowser: async () => {
+          launched += 1;
+          return { host: "127.0.0.1", port: 9222 };
+        },
+      }),
+      (error: unknown) => error instanceof CdpHostUnreachableError,
+    );
+    assert.equal(launched, 0);
+  });
+});

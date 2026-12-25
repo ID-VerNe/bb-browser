@@ -114,4 +114,56 @@ describe("Chrome recovery HTTP diagnostics", () => {
       await server.stop();
     }
   });
+
+  it("reports startupPhase, lastError, and logFile across downloading, failed, and ready states", async () => {
+    let connected = false;
+    let phase: "downloading" | "launching" | "connecting" | "ready" | "failed" = "downloading";
+    let lastError: string | null = null;
+
+    const cdp = {
+      get connected() {
+        return connected;
+      },
+      lastError: null,
+      reconnecting: false,
+      reconnectAttempts: 0,
+      everConnected: false,
+      currentTargetId: null,
+      tabManager: { allTabs: () => [], currentSeq: () => 0 },
+    } as unknown as CdpConnection;
+
+    const server = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      cdp,
+      portFallback: false,
+      startupState: () => ({ phase, lastError }),
+      logFile: "/tmp/test-daemon.log",
+    });
+    await server.start();
+    const port = server.boundPort;
+
+    try {
+      const downloading = await getJson(port, "/status");
+      assert.equal(downloading.status, 200);
+      assert.equal(downloading.body.startupPhase, "downloading");
+      assert.equal(downloading.body.lastError, null);
+      assert.equal(downloading.body.logFile, "/tmp/test-daemon.log");
+
+      phase = "failed";
+      lastError = "download failed: ETIMEDOUT";
+      const failed = await getJson(port, "/status");
+      assert.equal(failed.body.startupPhase, "failed");
+      assert.equal(failed.body.lastError, "download failed: ETIMEDOUT");
+
+      connected = true;
+      phase = "ready";
+      lastError = null;
+      const ready = await getJson(port, "/status");
+      assert.equal(ready.body.startupPhase, "ready");
+      assert.equal(ready.body.lastError, null);
+    } finally {
+      await server.stop();
+    }
+  });
 });

@@ -35,6 +35,10 @@ export interface DiscoverCdpOptions {
   launchBrowser?: () => Promise<CdpEndpoint | null>;
   /** Sink for one-line warnings; tests capture it instead of stderr. */
   warn?: (message: string) => void;
+  /** Test seam: whether `openclaw` is installed on PATH. */
+  hasOpenClaw?: () => boolean;
+  /** Test seam: override OpenClaw discovery probe. */
+  tryOpenClaw?: (allowNpx: boolean) => Promise<CdpEndpoint | null>;
 }
 
 /**
@@ -75,9 +79,17 @@ function getArgValue(flag: string): string | undefined {
   return process.argv[index + 1];
 }
 
-async function tryOpenClaw(): Promise<CdpEndpoint | null> {
+async function tryOpenClaw(allowNpx: boolean = false): Promise<CdpEndpoint | null> {
   try {
-    const raw = await execFileAsync("npx", ["openclaw", "browser", "status", "--json"], 30000);
+    const openclawBin = whichOnPath("openclaw");
+    let raw: string;
+    if (openclawBin) {
+      raw = await execFileAsync(openclawBin, ["browser", "status", "--json"], 10000);
+    } else if (allowNpx) {
+      raw = await execFileAsync("npx", ["openclaw", "browser", "status", "--json"], 30000);
+    } else {
+      return null;
+    }
     const parsed = parseOpenClawJson<{ cdpUrl?: string; cdpHost?: string; cdpPort?: number | string }>(raw);
 
     let result: CdpEndpoint | null = null;
@@ -268,14 +280,22 @@ export async function canUpgradeWebSocket(
 
 function whichOnPath(name: string): string | null {
   try {
-    const resolved = execSync(`which ${name}`, {
+    const cmd = process.platform === "win32" ? `where ${name}` : `which ${name}`;
+    const resolved = execSync(cmd, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
+    })
+      .trim()
+      .split(/\r?\n/)[0]
+      ?.trim();
     return resolved || null;
   } catch {
     return null;
   }
+}
+
+export function isOpenClawOnPath(): boolean {
+  return Boolean(whichOnPath("openclaw"));
 }
 
 export function findBrowserExecutable(): string | null {
@@ -396,6 +416,8 @@ function readExplicitHost(): string | undefined {
 export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise<CdpEndpoint | null> {
   const launchBrowser = options.launchBrowser ?? launchManagedBrowser;
   const warn = options.warn ?? ((message: string) => console.error(message));
+  const hasOpenClaw = options.hasOpenClaw ?? isOpenClawOnPath;
+  const probeOpenClaw = options.tryOpenClaw ?? tryOpenClaw;
 
   // 优先级0: 命令行 --cdp-host —— 显式 host 是最硬的边界，命中即终局：
   // 不再往下走任何本地回退（env / 托管端口文件 / 缓存 / OpenClaw / 拉起浏览器），
@@ -418,23 +440,28 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
     return resolveExplicitHost(explicitHost, explicitPort);
   }
 
-  // 优先级1: 环境变量 BB_BROWSER_CDP_URL（最快，零延迟）
-  const envUrl = process.env.BB_BROWSER_CDP_URL;
+  // 优先级1: 环境变量 BB_BROWSER_CDP_URL（最快，零延迟；显式配置不可达时快速失败，不回退本地）
+  const envUrl = process.env.BB_BROWSER_CDP_URL?.trim();
   if (envUrl) {
+    let url: URL;
     try {
-      const url = new URL(envUrl);
-      const port = Number(url.port);
-      if ((url.protocol === "ws:" || url.protocol === "wss:") && Number.isInteger(port) && port > 0) {
-        return { host: url.hostname, port, browserWebSocketUrl: envUrl };
-      }
-      if (Number.isInteger(port) && port > 0 && await canConnect(url.hostname, port)) {
-        return { host: url.hostname, port };
-      }
-      if (Number.isInteger(port) && port > 0) {
-        const viaActivePort = await tryDevToolsActivePort(url.hostname, port);
-        if (viaActivePort) return viaActivePort;
-      }
-    } catch {}
+      url = new URL(envUrl);
+    } catch {
+      throw new Error(`bb-browser: Invalid BB_BROWSER_CDP_URL: ${envUrl}`);
+    }
+    const port = Number(url.port || (url.protocol === "https:" || url.protocol === "wss:" ? 443 : 80));
+    if (!url.hostname || !Number.isInteger(port) || port <= 0) {
+      throw new Error(`bb-browser: Invalid BB_BROWSER_CDP_URL (missing host or port): ${envUrl}`);
+    }
+    if (url.protocol === "ws:" || url.protocol === "wss:") {
+      return { host: url.hostname, port, browserWebSocketUrl: envUrl };
+    }
+    if (await canConnect(url.hostname, port)) {
+      return { host: url.hostname, port };
+    }
+    const viaActivePort = await tryDevToolsActivePort(url.hostname, port);
+    if (viaActivePort) return viaActivePort;
+    throw new CdpHostUnreachableError(url.hostname, port);
   }
 
   // 优先级2: 命令行 --port（探不到就继续往下走 —— 与 --cdp-host 的硬失败不同）
@@ -468,9 +495,9 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
     }
   } catch {}
 
-  // 优先级4: OpenClaw
+  // 优先级4: OpenClaw（显式指定 --openclaw 时允许回退 npx）
   if (process.argv.includes("--openclaw")) {
-    const viaOpenClaw = await tryOpenClaw();
+    const viaOpenClaw = await probeOpenClaw(true);
     if (viaOpenClaw && await canConnect(viaOpenClaw.host, viaOpenClaw.port)) {
       return viaOpenClaw;
     }
@@ -482,9 +509,9 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
     return launched;
   }
 
-  // 优先级6: 自动检测 OpenClaw（不带 --openclaw 参数时）
-  if (!process.argv.includes("--openclaw")) {
-    const detectedOpenClaw = await tryOpenClaw();
+  // 优先级6: 自动检测 OpenClaw（仅当 openclaw 已安装在 PATH 中，避免冷启动静默卡 30s）
+  if (!process.argv.includes("--openclaw") && hasOpenClaw()) {
+    const detectedOpenClaw = await probeOpenClaw(false);
     if (detectedOpenClaw && await canConnect(detectedOpenClaw.host, detectedOpenClaw.port)) {
       return detectedOpenClaw;
     }

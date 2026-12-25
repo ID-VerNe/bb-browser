@@ -763,3 +763,131 @@ describe("hasCdpEndpointMoved (#83)", () => {
     assert.equal(manager.hasCdpEndpointMoved(null, { host: "127.0.0.1", port: 9222 }), false);
   });
 });
+
+describe("ensureDaemon live startup phase polling", () => {
+  it("polls an initializing daemon through downloading -> launching -> ready and prints concise progress", async () => {
+    manager.resetDaemonCacheForTests();
+    writeFileSync(DAEMON_JSON, JSON.stringify(baseInfo));
+    respawnSimulated = false;
+    shutdownCalls = 0;
+
+    let pollCount = 0;
+    const originalHandler = fakeDaemon!.listeners("request")[0] as (
+      req: http.IncomingMessage,
+      res: http.ServerResponse,
+    ) => void;
+    fakeDaemon!.removeAllListeners("request");
+    fakeDaemon!.on("request", (req: http.IncomingMessage, res: http.ServerResponse) => {
+      if (req.method === "GET" && req.url === "/status") {
+        pollCount += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (pollCount <= 2) {
+          res.end(JSON.stringify({
+            running: true,
+            protocolVersion,
+            version: buildVersion,
+            cdpConnected: false,
+            startupPhase: "downloading",
+            logFile: path.join(DAEMON_DIR, "daemon.log"),
+          }));
+        } else if (pollCount === 3) {
+          res.end(JSON.stringify({
+            running: true,
+            protocolVersion,
+            version: buildVersion,
+            cdpConnected: false,
+            startupPhase: "launching",
+            logFile: path.join(DAEMON_DIR, "daemon.log"),
+          }));
+        } else {
+          res.end(JSON.stringify({
+            running: true,
+            protocolVersion,
+            version: buildVersion,
+            cdpConnected: true,
+            startupPhase: "ready",
+            logFile: path.join(DAEMON_DIR, "daemon.log"),
+          }));
+        }
+        return;
+      }
+      originalHandler(req, res);
+    });
+
+    const written: string[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => { written.push(args.map(String).join(" ")); };
+    try {
+      await manager.ensureDaemon();
+    } finally {
+      console.error = origError;
+      fakeDaemon!.removeAllListeners("request");
+      fakeDaemon!.on("request", originalHandler);
+    }
+
+    assert.equal(shutdownCalls, 0, "must not kill an initializing daemon");
+    assert.ok(written.some((line) => line.includes("Downloading Chrome for Testing")));
+    assert.ok(written.some((line) => line.includes("Launching Chrome")));
+  });
+
+  it("fails fast with root cause, daemon log path, and recovery steps when startupPhase is failed", async () => {
+    manager.resetDaemonCacheForTests();
+    writeFileSync(DAEMON_JSON, JSON.stringify(baseInfo));
+    respawnSimulated = false;
+    shutdownCalls = 0;
+
+    let pollCount = 0;
+    const originalHandler = fakeDaemon!.listeners("request")[0] as (
+      req: http.IncomingMessage,
+      res: http.ServerResponse,
+    ) => void;
+    fakeDaemon!.removeAllListeners("request");
+    fakeDaemon!.on("request", (req: http.IncomingMessage, res: http.ServerResponse) => {
+      if (req.method === "GET" && req.url === "/status") {
+        pollCount += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (pollCount === 1) {
+          res.end(JSON.stringify({
+            running: true,
+            protocolVersion,
+            version: buildVersion,
+            cdpConnected: false,
+            startupPhase: "downloading",
+            logFile: path.join(DAEMON_DIR, "daemon.log"),
+          }));
+        } else {
+          res.end(JSON.stringify({
+            running: true,
+            protocolVersion,
+            version: buildVersion,
+            cdpConnected: false,
+            startupPhase: "failed",
+            lastError: "Chrome binary download failed: ENOSPC",
+            logFile: path.join(DAEMON_DIR, "daemon.log"),
+          }));
+        }
+        return;
+      }
+      originalHandler(req, res);
+    });
+
+    const origError = console.error;
+    console.error = () => {};
+    try {
+      await assert.rejects(
+        () => manager.ensureDaemon(),
+        (err: unknown) => {
+          const msg = (err as Error).message;
+          assert.match(msg, /Chrome binary download failed: ENOSPC/);
+          assert.match(msg, /daemon\.log/);
+          assert.match(msg, /bb-browser daemon status/);
+          return true;
+        },
+      );
+    } finally {
+      console.error = origError;
+      fakeDaemon!.removeAllListeners("request");
+      fakeDaemon!.on("request", originalHandler);
+    }
+  });
+});

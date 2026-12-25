@@ -11,6 +11,7 @@
  */
 
 import type { ChildProcess } from "node:child_process";
+import type { DaemonStartupPhase } from "@bb-browser/shared";
 import {
   defaultChromeUserDataDir,
   type ChromeManager,
@@ -20,6 +21,7 @@ import { isLocalHost } from "./chrome-management.js";
 export type ChromeSupervisorState =
   | "disabled"
   | "external"
+  | "downloading"
   | "starting"
   | "running"
   | "backoff"
@@ -45,6 +47,7 @@ export interface ManagedChromeStatus {
   managed: boolean;
   ownership: ChromeOwnership;
   state: ChromeSupervisorState;
+  phase?: DaemonStartupPhase;
   launchAttempts: number;
   restartAttempts: number;
   consecutiveCdpFailures: number;
@@ -71,9 +74,13 @@ export interface ChromeSupervisorDeps {
   cdpFailureThreshold?: number;
   /** A connection that stays healthy for this long resets crash-backoff history. */
   stableResetMs?: number;
+  /** Grace period after SIGTERM before escalating to SIGKILL in terminateChild. */
+  killGraceMs?: number;
   now?: () => number;
   setTimeout?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
   clearTimeout?: (timer: ReturnType<typeof setTimeout>) => void;
+  setKillTimeout?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+  clearKillTimeout?: (timer: ReturnType<typeof setTimeout>) => void;
   log?: (message: string) => void;
 }
 
@@ -156,7 +163,9 @@ export function describeChromeUnavailable(input: DescribeChromeUnavailableInput)
 
   let hint: string;
 
-  if (managed && (state === "backoff" || state === "starting" || state === "stopping")) {
+  if (managed && state === "downloading") {
+    hint = "The daemon is downloading Chrome for Testing. Retry in a moment or check 'bb-browser daemon status'.";
+  } else if (managed && (state === "backoff" || state === "starting" || state === "stopping")) {
     const action = everConnected
       ? `Managed Chrome exited or became unreachable; the daemon is automatically restarting it (restart ${Math.max(restartAttempts, 1)}).`
       : `The daemon is starting its dedicated Chrome profile (launch attempt ${Math.max(launchAttempts, 1)}).`;
@@ -216,17 +225,25 @@ export class ManagedChromeSupervisor {
   private readonly maxBackoffMs: number;
   private readonly cdpFailureThreshold: number;
   private readonly stableResetMs: number;
+  private readonly killGraceMs: number;
   private readonly now: () => number;
   private readonly setTimeoutImpl: (
     callback: () => void,
     delayMs: number,
   ) => ReturnType<typeof setTimeout>;
   private readonly clearTimeoutImpl: (timer: ReturnType<typeof setTimeout>) => void;
+  private readonly setKillTimeoutImpl: (
+    callback: () => void,
+    delayMs: number,
+  ) => ReturnType<typeof setTimeout>;
+  private readonly clearKillTimeoutImpl: (timer: ReturnType<typeof setTimeout>) => void;
   private readonly log: (message: string) => void;
+  private readonly terminatingChildren = new WeakSet<ChildProcess>();
 
   private managed: boolean;
   private ownership: ChromeOwnership;
   private state: ChromeSupervisorState;
+  private phase: DaemonStartupPhase;
   private child: ChildProcess | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopRequested = false;
@@ -250,9 +267,12 @@ export class ManagedChromeSupervisor {
     this.maxBackoffMs = deps.maxBackoffMs ?? 30_000;
     this.cdpFailureThreshold = deps.cdpFailureThreshold ?? 3;
     this.stableResetMs = deps.stableResetMs ?? 30_000;
+    this.killGraceMs = deps.killGraceMs ?? 5_000;
     this.now = deps.now ?? Date.now;
     this.setTimeoutImpl = deps.setTimeout ?? setTimeout;
     this.clearTimeoutImpl = deps.clearTimeout ?? clearTimeout;
+    this.setKillTimeoutImpl = deps.setKillTimeout ?? setTimeout;
+    this.clearKillTimeoutImpl = deps.clearKillTimeout ?? clearTimeout;
     this.log = deps.log ?? ((message) => console.error(message));
     this.managed = deps.managed ?? true;
     this.ownership =
@@ -270,6 +290,7 @@ export class ManagedChromeSupervisor {
       : this.ownership === "disabled"
         ? "disabled"
         : "external";
+    this.phase = this.managed && this.ownership !== "detached" ? "launching" : "connecting";
   }
 
   get status(): ManagedChromeStatus {
@@ -277,6 +298,7 @@ export class ManagedChromeSupervisor {
       managed: this.managed,
       ownership: this.ownership,
       state: this.state,
+      phase: this.phase,
       launchAttempts: this.launchAttempts,
       restartAttempts: this.restartAttempts,
       consecutiveCdpFailures: this.consecutiveCdpFailures,
@@ -290,14 +312,27 @@ export class ManagedChromeSupervisor {
   }
 
   async ensureBinary(): Promise<string> {
-    const binary = await this.manager.ensureBinary();
-    this.binaryPath = binary;
-    this.launchCommand = buildChromeLaunchCommand({
-      binaryPath: this.binaryPath,
-      port: this.port,
-      userDataDir: this.userDataDir,
-    });
-    return binary;
+    this.state = "downloading";
+    this.phase = "downloading";
+    this.lastError = null;
+    try {
+      const binary = await this.manager.ensureBinary();
+      this.binaryPath = binary;
+      this.launchCommand = buildChromeLaunchCommand({
+        binaryPath: this.binaryPath,
+        port: this.port,
+        userDataDir: this.userDataDir,
+      });
+      this.state = "starting";
+      this.phase = "launching";
+      return binary;
+    } catch (error) {
+      this.lastError = formatError(error);
+      this.state = "failed";
+      this.phase = "failed";
+      this.nextAttemptAt = null;
+      throw error;
+    }
   }
 
   /** Mark an already-running CDP Chrome as external so it is never killed. */
@@ -306,6 +341,7 @@ export class ManagedChromeSupervisor {
     this.managed = false;
     this.ownership = "external";
     this.state = "external";
+    this.phase = "connecting";
     this.nextAttemptAt = null;
   }
 
@@ -319,6 +355,7 @@ export class ManagedChromeSupervisor {
     this.managed = true;
     this.ownership = "detached";
     this.state = "running";
+    this.phase = "connecting";
     this.nextAttemptAt = null;
   }
 
@@ -349,6 +386,7 @@ export class ManagedChromeSupervisor {
         this.ownership = "detached";
       }
     }
+    this.phase = "ready";
     this.lastReadyAt = this.now();
   }
 
@@ -396,6 +434,7 @@ export class ManagedChromeSupervisor {
     if (!this.managed || this.stopRequested) return false;
 
     this.state = "starting";
+    this.phase = "launching";
     this.lastError = null;
     this.nextAttemptAt = null;
     this.launchAttempts += 1;
@@ -407,6 +446,7 @@ export class ManagedChromeSupervisor {
       this.lastError = formatError(error);
       if (isFatalLaunchError(error)) {
         this.state = "failed";
+        this.phase = "failed";
         this.nextAttemptAt = null;
         this.log(`[Chrome] Not retrying launch after fatal error: ${this.lastError}`);
         return false;
@@ -418,24 +458,81 @@ export class ManagedChromeSupervisor {
     this.child = child;
     // Once the daemon itself spawns the replacement, it owns that process.
     this.ownership = "child";
+
+    let rejectStartup: ((error: Error) => void) | null = null;
+    const startupAbort = new Promise<never>((_resolve, reject) => {
+      rejectStartup = reject;
+    });
+    // Prevent unhandled rejection if startupAbort rejects after waitForCdp settles.
+    startupAbort.catch(() => {});
+
+    const onChildError = (error: Error): void => {
+      if (this.child === child) {
+        this.child = null;
+      }
+      if (this.stopRequested) return;
+      this.lastError = formatError(error);
+      this.log(`[Chrome] Managed process error: ${this.lastError}`);
+      if (rejectStartup) {
+        const reject = rejectStartup;
+        rejectStartup = null;
+        reject(error);
+        return;
+      }
+      if (isFatalLaunchError(error)) {
+        this.state = "failed";
+        this.phase = "failed";
+        this.nextAttemptAt = null;
+        return;
+      }
+      this.scheduleRestart("spawn-error");
+    };
+
+    const onStartupExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (rejectStartup) {
+        const reject = rejectStartup;
+        rejectStartup = null;
+        reject(new Error(`Chrome exited before CDP became ready (code=${code}, signal=${signal})`));
+      }
+    };
+
+    child.on("error", onChildError);
+    child.once("exit", onStartupExit);
     child.once("exit", this.handleExit);
 
     try {
-      await this.manager.waitForCdp(this.host, this.port, this.startupTimeoutMs);
+      await Promise.race([
+        this.manager.waitForCdp(this.host, this.port, this.startupTimeoutMs),
+        startupAbort,
+      ]);
+      rejectStartup = null;
+      child.off("exit", onStartupExit);
       if (this.stopRequested || this.child !== child) {
         this.terminateChild(child);
         return false;
       }
       this.state = "running";
+      this.phase = "connecting";
       this.lastError = null;
       this.consecutiveCdpFailures = 0;
       return true;
     } catch (error) {
+      rejectStartup = null;
+      child.off("exit", onStartupExit);
       if (this.stopRequested) return false;
       this.lastError = formatError(error);
+
+      if (isFatalLaunchError(error)) {
+        this.state = "failed";
+        this.phase = "failed";
+        this.nextAttemptAt = null;
+        this.log(`[Chrome] Not retrying launch after fatal error: ${this.lastError}`);
+        return false;
+      }
+
       this.log(`[Chrome] Startup did not become ready: ${this.lastError}`);
 
-      if (this.child === child && !child.killed) {
+      if (this.child === child && child.exitCode == null && child.signalCode == null) {
         this.terminateChild(child);
       }
       this.scheduleRestart("startup-timeout");
@@ -493,11 +590,34 @@ export class ManagedChromeSupervisor {
   }
 
   private terminateChild(child: ChildProcess): void {
-    if (child.killed) return;
+    if (child.exitCode != null || child.signalCode != null) return;
+    if (this.terminatingChildren.has(child)) return;
+    this.terminatingChildren.add(child);
+
     try {
       child.kill("SIGTERM");
     } catch {
       // The process may already be gone; the exit event performs cleanup.
+      return;
     }
+
+    let escalated = false;
+    const killTimer = this.setKillTimeoutImpl(() => {
+      escalated = true;
+      if (child.exitCode != null || child.signalCode != null) return;
+      this.log(`[Chrome] Managed process did not exit after SIGTERM (${this.killGraceMs}ms); escalating to SIGKILL`);
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }, this.killGraceMs);
+    killTimer.unref?.();
+
+    child.once("exit", () => {
+      if (!escalated) {
+        this.clearKillTimeoutImpl(killTimer);
+      }
+    });
   }
 }

@@ -12,8 +12,8 @@
  */
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import type { Request, Response } from "@bb-browser/shared";
-import { BUILD_VERSION, DAEMON_PORT, PROTOCOL_VERSION, formatEvalTimeoutMessage } from "@bb-browser/shared";
+import type { DaemonStartupPhase, Request, Response } from "@bb-browser/shared";
+import { BUILD_VERSION, DAEMON_LOG, DAEMON_PORT, PROTOCOL_VERSION, formatEvalTimeoutMessage } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import type { ManagedChromeStatus } from "./chrome-supervisor.js";
 import { dispatchRequest, resolveRequestTimeoutMs } from "./command-dispatch.js";
@@ -92,6 +92,8 @@ export interface HttpServerOptions {
   cdpHost?: string;
   cdpPort?: number;
   chromeStatus?: () => ManagedChromeStatus | null;
+  startupState?: () => { phase: DaemonStartupPhase; lastError: string | null };
+  logFile?: string;
   onShutdown?: () => void;
   /**
    * Move to a free port when the requested one is taken. Off only when the
@@ -110,6 +112,8 @@ export class HttpServer {
   private readonly cdpHost: string | null;
   private readonly cdpPort: number | null;
   private readonly chromeStatus?: () => ManagedChromeStatus | null;
+  private readonly startupState?: () => { phase: DaemonStartupPhase; lastError: string | null };
+  private readonly logFile: string;
   private readonly onShutdown?: () => void;
   private readonly portFallback: boolean;
   private startTime = 0;
@@ -122,6 +126,8 @@ export class HttpServer {
     this.cdpHost = options.cdpHost ?? null;
     this.cdpPort = options.cdpPort ?? null;
     this.chromeStatus = options.chromeStatus;
+    this.startupState = options.startupState;
+    this.logFile = options.logFile ?? DAEMON_LOG;
     this.onShutdown = options.onShutdown;
     this.portFallback = options.portFallback ?? true;
   }
@@ -388,6 +394,28 @@ export class HttpServer {
       lastActionSeq: tab.lastActionSeq,
     }));
 
+    const chrome = this.chromeStatus?.() ?? null;
+    const startup = this.startupState?.() ?? null;
+    let startupPhase: DaemonStartupPhase;
+    if (this.cdp.connected) {
+      startupPhase = "ready";
+    } else if (startup?.phase) {
+      startupPhase = startup.phase;
+    } else if (chrome?.phase) {
+      startupPhase = chrome.phase;
+    } else if (chrome?.state === "downloading") {
+      startupPhase = "downloading";
+    } else if (chrome?.state === "failed") {
+      startupPhase = "failed";
+    } else if (chrome?.state === "starting" || chrome?.state === "backoff") {
+      startupPhase = "launching";
+    } else if (this.cdp.lastError && !this.cdp.reconnecting) {
+      startupPhase = "failed";
+    } else {
+      startupPhase = "connecting";
+    }
+    const lastError = startup?.lastError ?? this.cdp.lastError ?? chrome?.lastError ?? null;
+
     const payload = {
       running: true,
       // CLI compares this against PROTOCOL_VERSION from the same build. An
@@ -396,6 +424,9 @@ export class HttpServer {
       // auto-update can replace a daemon still running old code (#194).
       protocolVersion: PROTOCOL_VERSION,
       version: BUILD_VERSION,
+      startupPhase,
+      lastError,
+      logFile: this.logFile,
       cdpConnected: this.cdp.connected,
       // A lost connection is not the same as a broken one: the daemon keeps
       // retrying, and the attempt counter is the only visible sign of it (#180).
@@ -408,7 +439,7 @@ export class HttpServer {
       cdpEverConnected: this.cdp.everConnected,
       cdpHost: this.cdpHost,
       cdpPort: this.cdpPort,
-      chrome: this.chromeStatus?.() ?? null,
+      chrome,
       uptime: this.uptime,
       currentSeq: this.cdp.tabManager.currentSeq(),
       currentTargetId: this.cdp.currentTargetId,

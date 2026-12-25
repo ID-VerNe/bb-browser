@@ -900,6 +900,16 @@ export class CdpConnection {
   }
 
   /**
+   * Abort boot-time command waiters immediately when Phase 2 Chrome setup fails
+   * fatally before `connect()` is even attempted.
+   */
+  failStartup(message: string): void {
+    if (this._connected || this.hasEverConnected) return;
+    this.lastError = message;
+    this.rejectWaiters(message);
+  }
+
+  /**
    * Wait until a command may run, without holding the request hostage to a
    * reconnect loop.
    *
@@ -924,6 +934,9 @@ export class CdpConnection {
       // Nothing is coming: the boot attempt already failed. Fail now instead of
       // parking the request for the budget.
       throw new Error(this.lastError);
+    }
+    if (!this.hasEverConnected && this.chromeStatus?.()?.state === "failed") {
+      throw new Error(this.chromeStatus()?.lastError ?? "Chrome failed to start");
     }
 
     const waiter = this.enqueueWaiter();

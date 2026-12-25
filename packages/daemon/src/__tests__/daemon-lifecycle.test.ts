@@ -15,8 +15,9 @@ import {
   type ChildProcess,
 } from "node:child_process";
 import { readFile, unlink } from "node:fs/promises";
-import { existsSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import net from "node:net";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -290,5 +291,78 @@ describe("daemon lifecycle (no Chrome needed)", () => {
     assert.notEqual(info2.pid, pid1, "new daemon should have different PID");
     assert.notEqual(info2.token, token1, "new daemon should have different token");
     assert.equal(info2.port, ports2.daemonPort);
+  });
+
+  it("aborts cleanly without leaving an orphan listener when BB_BROWSER_HOME is unwritable", {
+    skip: process.platform === "win32" || process.getuid?.() === 0
+      ? "chmod 555 read-only directory test requires non-root POSIX"
+      : false,
+  }, async () => {
+    const { daemonPort, cdpPort } = nextPorts();
+    fakeCdp = await startFakeCdp(cdpPort);
+    const readOnlyHome = mkdtempSync(path.join(os.tmpdir(), "bb-readonly-home-"));
+    chmodSync(readOnlyHome, 0o555);
+
+    try {
+      const sourceEntry = path.resolve(__dirname, "../index.ts");
+      const tsxCli = path.resolve(__dirname, "../../../../node_modules/tsx/dist/cli.mjs");
+      const child = spawn(
+        process.execPath,
+        [tsxCli, sourceEntry, "--port", String(daemonPort), "--cdp-port", String(cdpPort), "--no-chrome"],
+        { stdio: "pipe", env: { ...process.env, BB_BROWSER_HOME: readOnlyHome } },
+      );
+
+      let stderr = "";
+      child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error(`daemon did not exit on unwritable home\n${stderr}`));
+        }, 15_000);
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+
+      assert.notEqual(exitCode, 0, `daemon must exit non-zero when daemon.json cannot be written:\n${stderr}`);
+      assert.match(stderr, /Failed to write .*daemon\.json.*(?:EACCES|EPERM|permission denied)/i);
+      assert.equal(existsSync(path.join(readOnlyHome, "daemon.json")), false);
+
+      // Verify the HTTP port was cleanly closed (no orphan listener).
+      const portFree = await new Promise<boolean>((resolve) => {
+        const probe = net.createServer();
+        probe.once("error", () => resolve(false));
+        probe.listen(daemonPort, "127.0.0.1", () => probe.close(() => resolve(true)));
+      });
+      assert.equal(portFree, true, `port ${daemonPort} must be free after writeDaemonJson failure`);
+    } finally {
+      chmodSync(readOnlyHome, 0o755);
+      rmSync(readOnlyHome, { recursive: true, force: true });
+    }
+  });
+
+  it("GET /status includes startupPhase and logFile immediately after Phase 1 bind", async () => {
+    const { daemonPort, cdpPort } = nextPorts();
+    await cleanupDaemonJson();
+    fakeCdp = await startFakeCdp(cdpPort);
+    daemon = spawnDaemon(daemonPort, cdpPort);
+
+    const info = await waitForDaemonJson();
+    const status = await waitForStatus(
+      info.host as string,
+      info.port as number,
+      info.token as string,
+    );
+
+    assert.equal(status.running, true);
+    assert.ok(
+      ["downloading", "launching", "connecting", "ready", "failed"].includes(
+        String(status.startupPhase),
+      ),
+      `unexpected startupPhase: ${String(status.startupPhase)}`,
+    );
+    assert.equal(status.logFile, path.join(TEST_HOME, "daemon.log"));
   });
 });

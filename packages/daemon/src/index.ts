@@ -15,7 +15,7 @@ import { mkdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { DAEMON_PORT, DAEMON_HOST } from "@bb-browser/shared";
+import { DAEMON_PORT, DAEMON_HOST, type DaemonStartupPhase } from "@bb-browser/shared";
 import { HttpServer } from "./http-server.js";
 import { CdpConnection } from "./cdp-connection.js";
 import { TabStateManager } from "./tab-state.js";
@@ -37,6 +37,7 @@ import { cleanupStaleDaemon } from "./stale-daemon.js";
 
 const DAEMON_DIR = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
 const DAEMON_JSON = path.join(DAEMON_DIR, "daemon.json");
+const DAEMON_LOG = path.join(DAEMON_DIR, "daemon.log");
 const DEFAULT_CDP_PORT = 9222;
 
 interface CdpEndpoint {
@@ -202,10 +203,8 @@ interface DaemonInfo {
 }
 
 function writeDaemonJson(info: DaemonInfo): void {
-  try {
-    mkdirSync(DAEMON_DIR, { recursive: true });
-    writeFileSync(DAEMON_JSON, JSON.stringify(info), { mode: 0o600 });
-  } catch {}
+  mkdirSync(DAEMON_DIR, { recursive: true });
+  writeFileSync(DAEMON_JSON, JSON.stringify(info), { mode: 0o600 });
 }
 
 function cleanupDaemonJson(): void {
@@ -390,79 +389,43 @@ async function main(): Promise<void> {
     binaryPath: manageChrome ? null : findSystemChrome(),
   });
 
-  if (manageChrome) {
-    // Ensure headless-shell binary is available (download if needed)
+  // In browserless / external-CDP mode (--no-chrome, remote --cdp-host, or
+  // explicit --cdp-ws-url), probe the target endpoint first so unreachable
+  // external targets still fail fast without writing daemon.json.
+  let cdpEndpoint: CdpEndpoint = {
+    host: options.cdpHost,
+    port: options.cdpPort,
+    browserWebSocketUrl: options.cdpWsUrl,
+  };
+  if (!manageChrome) {
     try {
-      await chromeSupervisor.ensureBinary();
+      cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl);
     } catch (error) {
-      console.error(`[Daemon] Failed to get headless-shell: ${error instanceof Error ? error.message : String(error)}`);
-      console.error("[Daemon] Falling back to external Chrome. Use --no-chrome to suppress this.");
-    }
-
-    // Check if Chrome is already running on the target port. Such a browser is
-    // not owned by the daemon: never kill it or claim its process exit.
-    let chromeAlreadyRunning = false;
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2000);
-      try {
-        const resp = await fetch(`http://${options.cdpHost}:${options.cdpPort}/json/version`, { signal: controller.signal });
-        chromeAlreadyRunning = resp.ok;
-      } finally {
-        clearTimeout(timer);
-      }
-    } catch {}
-
-    if (chromeAlreadyRunning) {
-      console.error(`[Daemon] Chrome already running on port ${options.cdpPort}`);
-      if (managedUserDataDir) {
-        chromeSupervisor.markDetached();
-      } else {
-        chromeSupervisor.markExternal();
-      }
-    } else {
-      // The supervisor keeps retrying in the background if the first launch or
-      // CDP readiness wait fails. HTTP starts below so status/503 stay available.
-      await chromeSupervisor.start();
-    }
-  }
-
-  // Create tab state manager and CDP connection
-  const tabManager = new TabStateManager();
-  let cdpEndpoint: CdpEndpoint;
-
-  try {
-    cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl);
-  } catch (error) {
-    if (!manageChrome) {
       console.error(
         `[Daemon] ${error instanceof Error ? error.message : String(error)}`,
       );
       process.exit(1);
     }
-
-    // Managed mode keeps the daemon/HTTP surface alive while the supervisor
-    // and CDP reconnect loop recover the dedicated browser.
-    console.error(
-      `[Daemon] Initial CDP discovery failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    console.error("[Daemon] Starting HTTP status/command surface while Chrome recovery continues.");
-    cdpEndpoint = {
-      host: options.cdpHost,
-      port: options.cdpPort,
-      browserWebSocketUrl: options.cdpWsUrl,
-    };
   }
 
+  let startupPhase: DaemonStartupPhase = manageChrome ? "launching" : "connecting";
+  let startupError: string | null = null;
+
+  // Create tab state manager and CDP connection
+  const tabManager = new TabStateManager();
   const cdp = new CdpConnection(cdpEndpoint.host, cdpEndpoint.port, tabManager, cdpEndpoint.browserWebSocketUrl, {
     chromeStatus: () => chromeSupervisor.status,
-    onConnectionSuccess: () => chromeSupervisor.noteCdpReady(),
+    onConnectionSuccess: () => {
+      startupPhase = "ready";
+      startupError = null;
+      chromeSupervisor.noteCdpReady();
+    },
     onConnectionFailure: (error, everConnected) => {
       chromeSupervisor.noteCdpFailure(error, everConnected);
     },
   });
 
-  // Hub bridge (created after CDP, started after CDP connects)
+  // Hub bridge (created after CDP, started after Phase 2)
   let hubBridge: HubBridge | null = null;
 
   // Graceful shutdown handler (guarded against double-call)
@@ -484,7 +447,7 @@ async function main(): Promise<void> {
     process.exit(0);
   };
 
-  // Phase 1: Start HTTP server immediately
+  // Phase 1: Start HTTP server and write daemon.json immediately after stale cleanup
   const httpServer = new HttpServer({
     host: options.host,
     port: options.port,
@@ -494,6 +457,8 @@ async function main(): Promise<void> {
     cdpHost: cdpEndpoint.host,
     cdpPort: cdpEndpoint.port,
     chromeStatus: () => chromeSupervisor.status,
+    startupState: () => ({ phase: startupPhase, lastError: startupError }),
+    logFile: DAEMON_LOG,
     onShutdown: shutdown,
   });
 
@@ -504,61 +469,133 @@ async function main(): Promise<void> {
   // The bound port, not the requested one: after a fallback these differ, and
   // the CLI discovers the daemon through this file.
   const boundPort = httpServer.boundPort;
-  writeDaemonJson({
-    pid: process.pid,
-    host: options.host,
-    port: boundPort,
-    token: options.token,
-    cdpHost: cdpEndpoint.host,
-    cdpPort: cdpEndpoint.port,
-    cdpWsUrl: cdpEndpoint.browserWebSocketUrl,
-  });
+  try {
+    writeDaemonJson({
+      pid: process.pid,
+      host: options.host,
+      port: boundPort,
+      token: options.token,
+      cdpHost: cdpEndpoint.host,
+      cdpPort: cdpEndpoint.port,
+      cdpWsUrl: cdpEndpoint.browserWebSocketUrl,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[Daemon] Failed to write ${DAEMON_JSON}: ${message}`);
+    await httpServer.stop();
+    process.exit(1);
+  }
 
   console.error(
     `[Daemon] HTTP server listening on http://${options.host}:${boundPort}`,
   );
   console.error(`[Daemon] Auth token: ${options.token}`);
 
-  // Phase 2: Connect to CDP asynchronously
-  console.error(
-    `[Daemon] Connecting to Chrome CDP at ${cdpEndpoint.host}:${cdpEndpoint.port}...`,
-  );
+  // Phase 2: Provision Chrome (if managed) and connect to CDP asynchronously
+  const runPhaseTwo = async (): Promise<void> => {
+    if (shuttingDown) return;
 
-  try {
-    await cdp.connect();
-    const tabCount = tabManager.tabCount;
-    console.error(
-      `[Daemon] CDP connected, monitoring ${tabCount} tab(s)`,
-    );
-  } catch (error) {
-    console.error(
-      `[Daemon] Failed to connect to CDP: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    console.error("[Daemon] HTTP server is running, but commands will fail until CDP connects.");
-  }
+    if (manageChrome) {
+      // Check if Chrome is already running on the target port. Such a browser is
+      // not owned by the daemon: never kill it or claim its process exit.
+      let chromeAlreadyRunning = false;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2000);
+        try {
+          const resp = await fetch(`http://${options.cdpHost}:${options.cdpPort}/json/version`, { signal: controller.signal });
+          chromeAlreadyRunning = resp.ok;
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch {}
 
-  // Phase 3: Start Hub bridge if --hub is set
-  if (options.hubUrl) {
-    hubBridge = new HubBridge({
-      hubUrl: options.hubUrl,
-      hubToken: options.hubToken,
-      cdp,
-      cdpPort: cdpEndpoint.port,
-    });
-    console.error(`[Daemon] Starting Hub bridge to ${options.hubUrl}`);
-    // The Hub does not authenticate callers (Pinix protocol §3.2), so without a
-    // clip token anyone who can reach the Hub drives this browser. Say so once,
-    // loudly, instead of leaving it to the docs.
-    if (expectedClipToken() === null) {
-      console.error(
-        "[Daemon] WARNING: no BB_CLIP_TOKEN configured — any caller that can reach the Hub " +
-          "can drive this browser. Set BB_CLIP_TOKEN (and pass the same value from the client) " +
-          "unless the Hub is private. Remote commands are still limited to the allowlist in " +
-          "packages/daemon/src/security.ts.",
-      );
+      if (chromeAlreadyRunning) {
+        console.error(`[Daemon] Chrome already running on port ${options.cdpPort}`);
+        if (managedUserDataDir) {
+          chromeSupervisor.markDetached();
+        } else {
+          chromeSupervisor.markExternal();
+        }
+      } else {
+        startupPhase = "downloading";
+        startupError = null;
+        try {
+          await chromeSupervisor.ensureBinary();
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          startupError = message;
+          startupPhase = "failed";
+          console.error(`[Daemon] Failed to prepare Chrome binary: ${message}`);
+          cdp.failStartup(message);
+          return;
+        }
+
+        if (shuttingDown) return;
+        startupPhase = "launching";
+        const launched = await chromeSupervisor.start();
+        if (!launched && chromeSupervisor.status.state === "failed") {
+          const message = chromeSupervisor.status.lastError ?? "Failed to launch Chrome";
+          startupError = message;
+          startupPhase = "failed";
+          console.error(`[Daemon] Chrome launch failed: ${message}`);
+          cdp.failStartup(message);
+          return;
+        }
+      }
     }
-    hubBridge.start();
-  }
+
+    if (shuttingDown) return;
+    startupPhase = "connecting";
+    console.error(
+      `[Daemon] Connecting to Chrome CDP at ${cdpEndpoint.host}:${cdpEndpoint.port}...`,
+    );
+
+    try {
+      await cdp.connect();
+      startupPhase = "ready";
+      startupError = null;
+      const tabCount = tabManager.tabCount;
+      console.error(
+        `[Daemon] CDP connected, monitoring ${tabCount} tab(s)`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      startupError = message;
+      if (!manageChrome || chromeSupervisor.status.state === "failed") {
+        startupPhase = "failed";
+      }
+      console.error(
+        `[Daemon] Failed to connect to CDP: ${message}`,
+      );
+      console.error("[Daemon] HTTP server is running, but commands will fail until CDP connects.");
+    }
+
+    // Phase 3: Start Hub bridge if --hub is set
+    if (!shuttingDown && options.hubUrl) {
+      hubBridge = new HubBridge({
+        hubUrl: options.hubUrl,
+        hubToken: options.hubToken,
+        cdp,
+        cdpPort: cdpEndpoint.port,
+      });
+      console.error(`[Daemon] Starting Hub bridge to ${options.hubUrl}`);
+      // The Hub does not authenticate callers (Pinix protocol §3.2), so without a
+      // clip token anyone who can reach the Hub drives this browser. Say so once,
+      // loudly, instead of leaving it to the docs.
+      if (expectedClipToken() === null) {
+        console.error(
+          "[Daemon] WARNING: no BB_CLIP_TOKEN configured — any caller that can reach the Hub " +
+            "can drive this browser. Set BB_CLIP_TOKEN (and pass the same value from the client) " +
+            "unless the Hub is private. Remote commands are still limited to the allowlist in " +
+            "packages/daemon/src/security.ts.",
+        );
+      }
+      hubBridge.start();
+    }
+  };
+
+  void runPhaseTwo();
 }
 
 main().catch((error) => {

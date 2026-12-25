@@ -16,10 +16,18 @@ import { join } from "node:path";
 
 export const DAEMON_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
 export const DAEMON_JSON = join(DAEMON_DIR, "daemon.json");
+export const DAEMON_LOG = join(DAEMON_DIR, "daemon.log");
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+export type DaemonStartupPhase =
+  | "downloading"
+  | "launching"
+  | "connecting"
+  | "ready"
+  | "failed";
 
 export interface DaemonInfo {
   pid: number;

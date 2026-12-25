@@ -1,7 +1,8 @@
-import { readDaemonJson } from "@bb-browser/shared";
+import { DAEMON_LOG, readDaemonJson } from "@bb-browser/shared";
 import {
   ensureDaemon,
   getDaemonStatus,
+  readRecentDaemonLogError,
   stopDaemonDetailed,
   type StopDaemonOptions,
 } from "../daemon-manager.js";
@@ -68,10 +69,21 @@ export async function statusCommand(
   const status = await getDaemonStatus();
 
   if (!status) {
+    const lastError = readRecentDaemonLogError(DAEMON_LOG);
     if (options.json) {
-      console.log(JSON.stringify({ running: false }));
+      console.log(
+        JSON.stringify({
+          running: false,
+          logFile: DAEMON_LOG,
+          ...(lastError ? { lastError } : {}),
+        }),
+      );
     } else {
       console.log("Daemon not running");
+      if (lastError) {
+        console.log(`Last error:     ${lastError}`);
+        console.log(`Log file:       ${DAEMON_LOG}`);
+      }
       console.log("\n\u{1F4A1} 启动: bb-browser daemon start（或前台运行: bb-browser daemon --foreground）");
     }
     return;
@@ -90,10 +102,16 @@ export async function statusCommand(
   // Human-readable output
   console.log(`Daemon running: ${status.running ? "yes" : "no"}`);
   console.log(`Address:        ${address ?? "unknown"}`);
+  if (typeof status.startupPhase === "string") {
+    console.log(`Startup phase:  ${status.startupPhase}`);
+  }
   console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
   if (!status.cdpConnected && status.cdpReconnecting) {
     console.log(`CDP reconnecting: attempt ${status.cdpReconnectAttempts ?? 0}`);
     if (status.lastCdpError) console.log(`CDP last error:   ${status.lastCdpError}`);
+  }
+  if (typeof status.logFile === "string" && (status.cdpConnected === false || status.startupPhase !== "ready")) {
+    console.log(`Log file:       ${status.logFile}`);
   }
   console.log(`Uptime:         ${formatUptime(status.uptime as number)}`);
   console.log(`Global seq:     ${status.currentSeq ?? "N/A"}`);
@@ -132,6 +150,9 @@ export async function statusCommand(
           lastError?: string | null;
         }
       | undefined;
+    const startupPhase = typeof status.startupPhase === "string" ? status.startupPhase : null;
+    const statusLastError = typeof status.lastError === "string" ? status.lastError : null;
+    const logFile = typeof status.logFile === "string" ? status.logFile : DAEMON_LOG;
     const launchCommand = typeof chrome?.launchCommand === "string" ? chrome.launchCommand : null;
     const managedRecovering =
       chrome?.managed === true &&
@@ -139,7 +160,24 @@ export async function statusCommand(
 
     // Never advise killing the daemon while it is healing itself: it retries on
     // its own, and a restart just throws away the retry loop.
-    if (managedRecovering) {
+    if (startupPhase === "downloading" || chrome?.state === "downloading") {
+      console.log(
+        "\n⚠️ daemon 正在下载 Chrome for Testing，请稍等片刻再试，无需重启 daemon",
+      );
+    } else if (startupPhase === "launching" && !everConnected) {
+      const attempt = Math.max(chrome?.launchAttempts ?? 1, 1);
+      console.log(
+        `\n⚠️ Chrome 尚未连上，daemon 正在启动专用 Chrome（第 ${attempt} 次），稍等几秒再试`,
+      );
+    } else if (startupPhase === "connecting" && !everConnected) {
+      console.log(
+        "\n⚠️ daemon 正在连接 Chrome CDP，稍等几秒再试，无需重启 daemon",
+      );
+    } else if (startupPhase === "failed" || chrome?.state === "failed") {
+      console.log(
+        `\n⚠️ Chrome 未连接，启动失败：${statusLastError ?? chrome?.lastError ?? "未知错误"}\n日志路径：${logFile}`,
+      );
+    } else if (managedRecovering) {
       const attempt = everConnected
         ? Math.max(chrome?.restartAttempts ?? 1, 1)
         : Math.max(chrome?.launchAttempts ?? 1, 1);
@@ -147,10 +185,6 @@ export async function statusCommand(
         everConnected
           ? `\n⚠️ Chrome 连接中断，托管 Chrome 正在自动重启（第 ${attempt} 次），稍等几秒再试，无需重启 daemon`
           : `\n⚠️ Chrome 尚未连上，daemon 正在启动专用 Chrome（第 ${attempt} 次），稍等几秒再试`,
-      );
-    } else if (chrome?.state === "failed") {
-      console.log(
-        `\n⚠️ Chrome 未连接，专用 Chrome 自动恢复失败：${chrome.lastError ?? "未知错误"}`,
       );
     } else if (reconnecting) {
       console.log("\n⚠️ Chrome 未连接。daemon 正在自动重连，稍等几秒再试，无需重启 daemon");

@@ -380,4 +380,142 @@ describe("ManagedChromeSupervisor", () => {
     assert.match(mac, /^'\/Applications\/Google Chrome\.app\/Contents\/MacOS\/Google Chrome'/);
     assert.match(mac, /--user-data-dir='\/Users\/Test User\/\.bb-browser\/browser\/user-data'/);
   });
+
+  it("tracks downloading, launching, connecting, ready, and failed startup phases", async () => {
+    let resolveBinary!: (value: string) => void;
+    const { supervisor } = createSupervisor({
+      manager: {
+        ensureBinary: () => new Promise<string>((resolve) => { resolveBinary = resolve; }),
+        launch: () => new MockChromeChild() as unknown as ReturnType<ChromeManager["launch"]>,
+        waitForCdp: async () => undefined,
+      },
+    });
+
+    const binaryPromise = supervisor.ensureBinary();
+    assert.equal(supervisor.status.state, "downloading");
+    assert.equal(supervisor.status.phase, "downloading");
+
+    resolveBinary("/usr/bin/chrome");
+    await binaryPromise;
+    assert.equal(supervisor.status.state, "starting");
+    assert.equal(supervisor.status.phase, "launching");
+
+    await supervisor.start();
+    assert.equal(supervisor.status.state, "running");
+    assert.equal(supervisor.status.phase, "connecting");
+
+    supervisor.noteCdpReady();
+    assert.equal(supervisor.status.phase, "ready");
+  });
+
+  it("marks ensureBinary failures as failed with lastError", async () => {
+    const { supervisor } = createSupervisor({
+      manager: {
+        ensureBinary: async () => {
+          throw new Error("download failed: ETIMEDOUT");
+        },
+        launch: () => new MockChromeChild() as unknown as ReturnType<ChromeManager["launch"]>,
+        waitForCdp: async () => undefined,
+      },
+    });
+
+    await assert.rejects(() => supervisor.ensureBinary(), /ETIMEDOUT/);
+    assert.equal(supervisor.status.state, "failed");
+    assert.equal(supervisor.status.phase, "failed");
+    assert.match(supervisor.status.lastError ?? "", /ETIMEDOUT/);
+  });
+
+  it("handles async child spawn error without crashing and marks fatal ENOENT as failed", async () => {
+    const child = new MockChromeChild();
+    const { supervisor, scheduler } = createSupervisor({
+      manager: {
+        ensureBinary: async () => "/missing/chrome",
+        launch: () => child as unknown as ReturnType<ChromeManager["launch"]>,
+        waitForCdp: () => new Promise<void>(() => {}),
+      },
+    });
+
+    const startPromise = supervisor.start();
+    const err = Object.assign(new Error("spawn /missing/chrome ENOENT"), { code: "ENOENT" });
+    child.emit("error", err);
+
+    const started = await startPromise;
+    assert.equal(started, false);
+    assert.equal(supervisor.status.state, "failed");
+    assert.equal(supervisor.status.phase, "failed");
+    assert.match(supervisor.status.lastError ?? "", /ENOENT/);
+    assert.equal(scheduler.timers.size, 0, "fatal spawn error must not schedule a restart loop");
+  });
+
+  it("escalates SIGTERM to SIGKILL after killGraceMs when a hung Chrome child ignores SIGTERM", async () => {
+    const signals: Array<NodeJS.Signals | undefined> = [];
+    class HungChromeChild extends EventEmitter {
+      killed = false;
+      exitCode: number | null = null;
+      signalCode: NodeJS.Signals | null = null;
+      kill(signal?: NodeJS.Signals): boolean {
+        this.killed = true;
+        signals.push(signal);
+        return true;
+      }
+    }
+
+    const hungChild = new HungChromeChild();
+    const killScheduler = createScheduler();
+    const { supervisor } = createSupervisor({
+      killGraceMs: 25,
+      setKillTimeout: killScheduler.setTimeoutImpl,
+      clearKillTimeout: killScheduler.clearTimeoutImpl,
+      manager: {
+        ensureBinary: async () => "/usr/bin/chrome",
+        launch: () => hungChild as unknown as ReturnType<ChromeManager["launch"]>,
+        waitForCdp: async () => undefined,
+      },
+    });
+
+    await supervisor.start();
+    supervisor.stop();
+    assert.deepEqual(signals, ["SIGTERM"]);
+    assert.equal(killScheduler.pendingDelay(), 25);
+
+    await killScheduler.runNext();
+    assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+  });
+
+  it("cancels SIGKILL escalation when Chrome exits cleanly after SIGTERM", async () => {
+    const signals: Array<NodeJS.Signals | undefined> = [];
+    class PoliteChromeChild extends EventEmitter {
+      killed = false;
+      exitCode: number | null = null;
+      signalCode: NodeJS.Signals | null = null;
+      kill(signal?: NodeJS.Signals): boolean {
+        this.killed = true;
+        signals.push(signal);
+        return true;
+      }
+    }
+
+    const child = new PoliteChromeChild();
+    const killScheduler = createScheduler();
+    const { supervisor } = createSupervisor({
+      killGraceMs: 25,
+      setKillTimeout: killScheduler.setTimeoutImpl,
+      clearKillTimeout: killScheduler.clearTimeoutImpl,
+      manager: {
+        ensureBinary: async () => "/usr/bin/chrome",
+        launch: () => child as unknown as ReturnType<ChromeManager["launch"]>,
+        waitForCdp: async () => undefined,
+      },
+    });
+
+    await supervisor.start();
+    supervisor.stop();
+    assert.deepEqual(signals, ["SIGTERM"]);
+    assert.equal(killScheduler.timers.size, 1);
+
+    child.exitCode = 0;
+    child.emit("exit", 0, "SIGTERM");
+    assert.equal(killScheduler.timers.size, 0, "exit must cancel the pending SIGKILL timer");
+    assert.deepEqual(signals, ["SIGTERM"]);
+  });
 });
