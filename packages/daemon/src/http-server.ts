@@ -3,6 +3,7 @@
  *
  * Endpoints:
  *   POST /command   — receive Request, dispatch via CDP, return Response
+ *   POST /batch     — receive BatchRequest, execute steps sequentially, return BatchResponse
  *   GET  /status    — daemon health + per-tab stats
  *   POST /shutdown  — graceful shutdown
  *
@@ -12,8 +13,14 @@
  */
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import type { Request, Response } from "@bb-browser/shared";
-import { BUILD_VERSION, DAEMON_PORT, PROTOCOL_VERSION, formatEvalTimeoutMessage } from "@bb-browser/shared";
+import type { BatchResponse, BatchStepResult, Request, Response, ResponseError } from "@bb-browser/shared";
+import {
+  BUILD_VERSION,
+  DAEMON_PORT,
+  MAX_TIMEOUT_MS,
+  PROTOCOL_VERSION,
+  formatEvalTimeoutMessage,
+} from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import type { ManagedChromeStatus } from "./chrome-supervisor.js";
 import { dispatchRequest, resolveRequestTimeoutMs } from "./command-dispatch.js";
@@ -46,6 +53,18 @@ function routePath(url: string): string {
  * configurable) if a command legitimately needs to send larger payloads.
  */
 export const MAX_COMMAND_BODY_BYTES = 1 * 1024 * 1024;
+
+/** Maximum number of steps allowed in a single `POST /batch` request. */
+export const MAX_BATCH_STEPS = 100;
+
+/** Default upper bound (ms) for a batch when `timeoutMs` is omitted. */
+export const DEFAULT_BATCH_MAX_TIMEOUT_MS = 300_000;
+
+/** Commands forbidden inside a batch payload. */
+const DISALLOWED_BATCH_METHODS = new Set(["batch", "daemon", "shutdown"]);
+
+/** Commands that must not inherit a propagated `tabId` from an earlier `open`. */
+const NO_TAB_PROPAGATION_METHODS = new Set(["open", "tab_new", "tab_list"]);
 
 /**
  * How much past the limit an over-sized request may be drained (without
@@ -252,6 +271,8 @@ export class HttpServer {
 
     if (method === "POST" && path === "/command") {
       this.handleCommand(req, res);
+    } else if (method === "POST" && path === "/batch") {
+      this.handleBatch(req, res);
     } else if ((method === "GET" || method === "HEAD") && path === "/status") {
       this.handleStatus(req, res);
     } else if (method === "POST" && path === "/shutdown") {
@@ -370,6 +391,256 @@ export class HttpServer {
       } finally {
         if (commandTimer) clearTimeout(commandTimer);
       }
+    } catch (error) {
+      this.sendJson(res, 400, {
+        error: {
+          message: error instanceof Error ? error.message : "Invalid request",
+        },
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // POST /batch
+  // ---------------------------------------------------------------------------
+
+  private async handleBatch(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (this.declaredContentLength(req) > MAX_COMMAND_BODY_BYTES) {
+      await this.drainOversizeAndReject(req, res);
+      return;
+    }
+
+    let body: string;
+    try {
+      body = await this.readBody(req);
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        this.sendBodyTooLarge(res);
+        return;
+      }
+      this.sendJson(res, 400, {
+        error: {
+          message: error instanceof Error ? error.message : "Invalid request",
+        },
+      });
+      return;
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(body);
+    } catch {
+      this.sendJson(res, 400, { error: { message: "Invalid JSON" } });
+      return;
+    }
+    if (!isJsonObject(payload)) {
+      this.sendJson(res, 400, { error: { message: "Request body must be a JSON object" } });
+      return;
+    }
+
+    const rawCommands = payload.commands;
+    if (!Array.isArray(rawCommands) || rawCommands.length === 0) {
+      this.sendJson(res, 400, {
+        error: { message: "Batch 'commands' must be a non-empty array" },
+      });
+      return;
+    }
+    if (rawCommands.length > MAX_BATCH_STEPS) {
+      this.sendJson(res, 400, {
+        error: { message: `Batch exceeds maximum of ${MAX_BATCH_STEPS} steps` },
+      });
+      return;
+    }
+
+    if (payload.continueOnError !== undefined && typeof payload.continueOnError !== "boolean") {
+      this.sendJson(res, 400, {
+        error: { message: "Batch 'continueOnError' must be a boolean" },
+      });
+      return;
+    }
+    const continueOnError = payload.continueOnError === true;
+
+    if (payload.timeoutMs !== undefined) {
+      const t = payload.timeoutMs;
+      if (typeof t !== "number" || !Number.isSafeInteger(t) || t < 0 || t > MAX_TIMEOUT_MS) {
+        this.sendJson(res, 400, {
+          error: {
+            message: `Batch 'timeoutMs' must be a safe integer between 0 and ${MAX_TIMEOUT_MS}ms`,
+          },
+        });
+        return;
+      }
+    }
+
+    const commands: Request[] = [];
+    const stepTimeouts: number[] = [];
+    for (let i = 0; i < rawCommands.length; i++) {
+      const step = rawCommands[i];
+      if (!isJsonObject(step)) {
+        this.sendJson(res, 400, {
+          error: { message: `Batch step ${i} must be a JSON object` },
+        });
+        return;
+      }
+      if (typeof step.method !== "string" || step.method.trim().length === 0) {
+        this.sendJson(res, 400, {
+          error: { message: `Batch step ${i} is missing a valid 'method'` },
+        });
+        return;
+      }
+      if (DISALLOWED_BATCH_METHODS.has(step.method)) {
+        this.sendJson(res, 400, {
+          error: { message: `Command "${step.method}" is not allowed inside a batch (step ${i})` },
+        });
+        return;
+      }
+      let stepTimeoutMs: number;
+      try {
+        stepTimeoutMs = resolveRequestTimeoutMs(step as unknown as Request);
+      } catch (error) {
+        this.sendJson(res, 400, {
+          error: {
+            message: `Batch step ${i}: ${error instanceof Error ? error.message : "Invalid timeoutMs"}`,
+          },
+        });
+        return;
+      }
+      commands.push(step as unknown as Request);
+      stepTimeouts.push(stepTimeoutMs);
+    }
+
+    const totalStepBudget = stepTimeouts.reduce((sum, ms) => sum + ms, 0);
+    const batchTimeoutMs: number =
+      typeof payload.timeoutMs === "number"
+        ? payload.timeoutMs
+        : Math.min(totalStepBudget, DEFAULT_BATCH_MAX_TIMEOUT_MS);
+
+    try {
+      // Single CDP readiness check for the entire batch.
+      if (!this.cdp.connected) {
+        try {
+          await this.cdp.waitForCommandWindow();
+        } catch {
+          const unavailable = this.cdp.describeUnavailable();
+          const message = unavailable.hint
+            ? `Chrome not connected (CDP at ${unavailable.context})\n${unavailable.hint}`
+            : `Chrome not connected (CDP at ${unavailable.context})`;
+          this.sendJson(res, 503, {
+            error: {
+              message,
+              hint: unavailable.hint,
+              connectionState: unavailable.connectionState,
+              chromeState: unavailable.chromeState,
+              launchCommand: unavailable.launchCommand,
+            },
+          });
+          return;
+        }
+      }
+
+      const batchDeadline = Date.now() + batchTimeoutMs;
+      const results: BatchStepResult[] = [];
+      let succeeded = 0;
+      let failed = 0;
+      let stoppedEarly = false;
+      let batchError: ResponseError | undefined;
+      let propagatedTabId: string | undefined;
+
+      for (let i = 0; i < commands.length; i++) {
+        const remainingMs = batchDeadline - Date.now();
+        if (remainingMs <= 0) {
+          stoppedEarly = true;
+          batchError = { message: `Batch timed out after ${batchTimeoutMs}ms` };
+          break;
+        }
+
+        const stepRequest: Request = { ...commands[i] };
+        if (
+          propagatedTabId !== undefined &&
+          stepRequest.tabId === undefined &&
+          !NO_TAB_PROPAGATION_METHODS.has(stepRequest.method) &&
+          !(stepRequest.method === "eval" && stepRequest.domain !== undefined)
+        ) {
+          stepRequest.tabId = propagatedTabId;
+        }
+
+        const stepBudgetMs = stepTimeouts[i];
+        const hitBatchCeiling = remainingMs < stepBudgetMs;
+        const effectiveTimeoutMs = Math.min(stepBudgetMs, remainingMs);
+        const stepStart = Date.now();
+
+        let stepTimer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        let response: Response;
+        try {
+          const timeoutPromise = new Promise<Response>((resolve) => {
+            stepTimer = setTimeout(() => {
+              timedOut = true;
+              resolve({
+                error: {
+                  message: hitBatchCeiling
+                    ? `Batch timed out after ${batchTimeoutMs}ms`
+                    : stepRequest.method === "eval"
+                      ? formatEvalTimeoutMessage(stepBudgetMs)
+                      : "Command timeout",
+                },
+              });
+            }, effectiveTimeoutMs);
+          });
+          response = await Promise.race([
+            dispatchRequest(this.cdp, stepRequest, { source: "cli" }).catch((err: unknown): Response => ({
+              error: { message: err instanceof Error ? err.message : String(err) },
+            })),
+            timeoutPromise,
+          ]);
+        } finally {
+          if (stepTimer) clearTimeout(stepTimer);
+        }
+
+        const stepOk = !response.error && response.result !== undefined;
+        results.push({
+          index: i,
+          method: stepRequest.method,
+          ok: stepOk,
+          ...(response.result !== undefined ? { result: response.result } : {}),
+          ...(response.error !== undefined ? { error: response.error } : {}),
+          durationMs: Date.now() - stepStart,
+        });
+
+        if (stepOk) {
+          succeeded++;
+          if (stepRequest.method === "open") {
+            const nextTab =
+              response.result?.tab ??
+              (response.result?.tabId !== undefined ? String(response.result.tabId) : undefined);
+            if (nextTab) {
+              propagatedTabId = nextTab;
+            }
+          }
+        } else {
+          failed++;
+          if (timedOut && hitBatchCeiling) {
+            stoppedEarly = true;
+            batchError = { message: `Batch timed out after ${batchTimeoutMs}ms` };
+            break;
+          }
+          if (!continueOnError) {
+            stoppedEarly = i < commands.length - 1;
+            break;
+          }
+        }
+      }
+
+      const batchResponse: BatchResponse = {
+        ok: failed === 0 && !batchError,
+        results,
+        total: commands.length,
+        succeeded,
+        failed,
+        ...(stoppedEarly ? { stoppedEarly: true } : {}),
+        ...(batchError ? { error: batchError } : {}),
+      };
+      this.sendJson(res, 200, batchResponse);
     } catch (error) {
       this.sendJson(res, 400, {
         error: {

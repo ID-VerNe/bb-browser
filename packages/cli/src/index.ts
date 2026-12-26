@@ -4,6 +4,7 @@
 
 import { BUILD_VERSION } from "@bb-browser/shared";
 import { openCommand } from "./commands/open.js";
+import { batchCommand } from "./commands/batch.js";
 import { gotoCommand } from "./commands/goto.js";
 import { snapshotCommand } from "./commands/snapshot.js";
 import { clickCommand } from "./commands/click.js";
@@ -98,7 +99,8 @@ bb-browser - AI Agent 浏览器自动化工具
   star                         ⭐ Star bb-browser on GitHub
 
 浏览器操作：
-  open <url> [--tab]           打开 URL（新 tab 或指定 tab；支持等待选项）
+  open [url] [--tab]           打开 URL（省略 url 创建 about:blank；新 tab 或指定 tab；支持等待选项）
+  batch "<cmd1>" "<cmd2>" ...  单次请求顺序执行多条命令（支持 --stdin / --continue-on-error）
   goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文）
   snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot；支持等待选项)
   click <ref>                  点击元素 (--tab required；支持导航后等待选项)
@@ -289,13 +291,13 @@ async function main(): Promise<void> {
     switch (parsed.command) {
       case "open": {
         const url = parsed.args[0];
-        if (!url) {
+        const tab = parsed.flags.tab;
+        if (!url && tab !== undefined) {
           throw new CliUsageError(
             "错误：缺少 URL 参数",
-            "用法：bb-browser open <url> [--tab current|<tabId>]",
+            "用法：bb-browser open [url] [--tab current|<tabId>]",
           );
         }
-        const tab = parsed.flags.tab;
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
           : parseTimeoutMs(parsed.flags.timeoutRaw);
@@ -304,6 +306,20 @@ async function main(): Promise<void> {
           tab,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
+        });
+        break;
+      }
+
+      case "batch": {
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await batchCommand(parsed.args, {
+          json: parsed.flags.json,
+          stdin: parsed.flags.stdin,
+          continueOnError: parsed.flags.continueOnError,
+          tabId: globalTabId,
           timeoutMs,
         });
         break;

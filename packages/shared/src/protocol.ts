@@ -48,7 +48,7 @@ export type ActionType =
 export interface Request {
   /** 操作类型 */
   method: ActionType;
-  /** 目标 URL（open 操作时必填） */
+  /** 目标 URL（open 无 --tab 时可省略，创建 about:blank） */
   url?: string;
   /** 元素引用（click, fill, get 操作时使用） */
   ref?: string;
@@ -610,4 +610,47 @@ export interface Response {
   error?: ResponseError;
 }
 
+/** 批量命令请求（POST /batch） */
+export interface BatchRequest {
+  /** 按顺序执行的命令列表 */
+  commands: Request[];
+  /** 某一步失败后是否继续执行后续步骤（默认 false，遇错即停） */
+  continueOnError?: boolean;
+  /** 整个 batch 的总超时时间（毫秒）；缺省按步骤超时之和与默认上限自动推导 */
+  timeoutMs?: number;
+}
+
+/** 批量命令中单步的执行结果 */
+export interface BatchStepResult {
+  /** 步骤索引（0-based） */
+  index: number;
+  /** 本步执行的命令方法名 */
+  method: ActionType;
+  /** 是否成功（无 error 且有 result） */
+  ok: boolean;
+  /** 成功时返回的数据 */
+  result?: ResponseData;
+  /** 失败时的错误信息 */
+  error?: ResponseError;
+  /** 本步耗时（毫秒） */
+  durationMs: number;
+}
+
+/** 批量命令响应（POST /batch） */
+export interface BatchResponse {
+  /** 是否全部步骤均成功且未触发 batch 级超时 */
+  ok: boolean;
+  /** 按执行顺序返回的步骤结果（遇错即停时仅包含已执行步骤） */
+  results: BatchStepResult[];
+  /** 请求中的总步骤数 */
+  total: number;
+  /** 成功步骤数 */
+  succeeded: number;
+  /** 失败步骤数 */
+  failed: number;
+  /** 是否因遇错或总超时而提前终止 */
+  stoppedEarly?: boolean;
+  /** 若因 batch 级别超时中断，附带顶层错误说明 */
+  error?: ResponseError;
+}
 

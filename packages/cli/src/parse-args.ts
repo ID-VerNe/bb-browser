@@ -83,6 +83,10 @@ export interface ParsedArgs {
     snapshots?: boolean;
     /** --cursor draw a synthetic cursor overlay during video recording (record start). */
     cursor?: boolean;
+    /** batch: read commands from stdin (JSONL or one command per line). */
+    stdin?: boolean;
+    /** batch: continue executing remaining steps after a step fails. */
+    continueOnError?: boolean;
   };
 }
 
@@ -164,6 +168,8 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--screenshots": { field: "screenshots" },
   "--snapshots": { field: "snapshots" },
   "--cursor": { field: "cursor" },
+  "--stdin": { field: "stdin" },
+  "--continue-on-error": { field: "continueOnError" },
 };
 
 /**
