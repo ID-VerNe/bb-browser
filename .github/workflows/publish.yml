@@ -307,13 +307,13 @@ jobs:
 
       - name: Attest build provenance
         if: ${{ !inputs.dry_run && (steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true') }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: ${{ steps.pack.outputs.asset }}
 
       - name: Upload tarball artifact
         if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-tarball
           path: |
@@ -342,7 +342,7 @@ jobs:
           node-version: 24
 
       - name: Download release tarball
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-tarball
           path: ${{ runner.temp }}/release
@@ -479,7 +479,7 @@ jobs:
           fetch-depth: 1
 
       - name: Download release tarball
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-tarball
           path: ${{ runner.temp }}/release

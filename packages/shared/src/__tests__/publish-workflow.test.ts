@@ -221,7 +221,7 @@ describe("publish.yml per-job concurrency, timeouts, and preserved guardrails", 
     const promoteLatest = extractJobBlock(PUBLISH_YML, "promote-latest");
     const githubRelease = extractJobBlock(PUBLISH_YML, "github-release");
 
-    assert.match(prepare, /actions\/attest-build-provenance@v2/);
+    assert.match(prepare, /actions\/attest-build-provenance@v4/);
     assert.match(prepare, /id-token: write/);
     assert.match(prepare, /attestations: write/);
     assert.match(prepare, /INPUT_REPAIR_TAG/);
