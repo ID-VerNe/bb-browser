@@ -21,6 +21,8 @@ export interface NetworkOptions {
   json?: boolean;
   abort?: boolean;
   body?: string;
+  headers?: string[];
+  resourceType?: string;
   withBody?: boolean;
   tabId?: string | number;
   since?: string;
@@ -29,6 +31,36 @@ export interface NetworkOptions {
   excludeStatic?: boolean;
   /** Test seam — production uses the daemon client. */
   send?: (request: Request) => Promise<Response>;
+}
+
+/**
+ * Parse repeatable `--header "Name: Value"` CLI values into a header map.
+ * Rejects malformed strings (missing colon, empty header name, or CR/LF)
+ * before sending anything to the daemon.
+ */
+export function parseHeaderFlags(rawHeaders?: string[]): Record<string, string> | undefined {
+  if (!rawHeaders || rawHeaders.length === 0) return undefined;
+  const result: Record<string, string> = {};
+  for (const raw of rawHeaders) {
+    if (typeof raw !== "string") {
+      throw new CliCommandError(`Invalid --header value: expected "Name: Value"`);
+    }
+    const colon = raw.indexOf(":");
+    if (colon <= 0) {
+      throw new CliCommandError(
+        `Invalid --header ${JSON.stringify(raw)}: expected "Name: Value" with a non-empty header name`,
+      );
+    }
+    const name = raw.slice(0, colon).trim();
+    const value = raw.slice(colon + 1).trim();
+    if (!name || /[\r\n]/.test(name) || /[\r\n]/.test(value)) {
+      throw new CliCommandError(
+        `Invalid --header ${JSON.stringify(raw)}: header name/value must not be empty or contain newlines`,
+      );
+    }
+    result[name] = value;
+  }
+  return result;
 }
 
 export async function networkCommand(
@@ -49,16 +81,41 @@ export async function networkCommand(
     ? parseInt(options.status, 10)
     : NaN;
 
+  const parsedHeaders = subCommand === "route"
+    ? parseHeaderFlags(options.headers)
+    : undefined;
+
+  let offline: boolean | undefined;
+  if (subCommand === "offline") {
+    const normalized = urlOrFilter?.trim().toLowerCase();
+    if (normalized === "on") {
+      offline = true;
+    } else if (normalized === "off") {
+      offline = false;
+    } else {
+      throw new CliCommandError(
+        `Invalid offline state ${JSON.stringify(urlOrFilter ?? "")}: expected "on" or "off"`,
+      );
+    }
+  }
+
   const request: Request = {
     method: "network",
-    action: subCommand as "requests" | "route" | "unroute" | "clear",
+    action: subCommand as "requests" | "route" | "unroute" | "routes" | "offline" | "clear",
     url: subCommand === "route" || subCommand === "unroute" ? urlOrFilter : undefined,
     filter: subCommand === "requests" ? urlOrFilter : undefined,
-    routeOptions: subCommand === "route" ? {
-      abort: options.abort,
-      body: options.body,
-      ...(Number.isFinite(routeStatus) ? { status: routeStatus } : {}),
-    } : undefined,
+    routeOptions: subCommand === "route"
+      ? {
+          abort: options.abort,
+          body: options.body,
+          ...(parsedHeaders ? { headers: parsedHeaders } : {}),
+          ...(options.resourceType ? { resourceType: options.resourceType } : {}),
+          ...(Number.isFinite(routeStatus) ? { status: routeStatus } : {}),
+        }
+      : subCommand === "unroute" && options.resourceType
+        ? { resourceType: options.resourceType }
+        : undefined,
+    offline,
     withBody: subCommand === "requests" ? options.withBody : undefined,
     excludeStatic: subCommand === "requests" ? options.excludeStatic : undefined,
     since,
@@ -121,12 +178,18 @@ export async function networkCommand(
     case "route": {
       const routeCount = Number(data?.routeCount ?? 0);
       console.log(`已添加拦截规则: ${urlOrFilter}`);
+      if (options.resourceType) {
+        console.log(`  资源类型: ${options.resourceType}`);
+      }
       if (options.abort) {
         console.log("  行为: 阻止请求");
-      } else if (options.body) {
+      } else if (options.body !== undefined) {
         console.log("  行为: 返回 mock 数据");
       } else {
         console.log("  行为: 继续请求（不拦截，仅登记）");
+      }
+      if (parsedHeaders && Object.keys(parsedHeaders).length > 0) {
+        console.log(`  响应头: ${Object.keys(parsedHeaders).join(", ")}`);
       }
       console.log(`当前规则数: ${routeCount}`);
       break;
@@ -140,6 +203,28 @@ export async function networkCommand(
         console.log("已移除所有拦截规则");
       }
       console.log(`剩余规则数: ${routeCount}`);
+      break;
+    }
+
+    case "routes": {
+      const routes = data?.networkRoutes ?? [];
+      if (routes.length === 0) {
+        console.log("当前没有活跃的拦截规则");
+      } else {
+        console.log(`活跃拦截规则 (${routes.length} 条):`);
+        for (const r of routes) {
+          const typeTag = r.resourceType ? ` [${r.resourceType}]` : "";
+          const statusTag = r.action === "fulfill" ? ` status=${r.status}` : "";
+          const headerCount = Object.keys(r.headers ?? {}).length;
+          const headerTag = headerCount > 0 ? ` headers=${headerCount}` : "";
+          console.log(`  ${r.pattern}${typeTag} -> ${r.action}${statusTag}${headerTag}`);
+        }
+      }
+      break;
+    }
+
+    case "offline": {
+      console.log(data?.offline ? "已开启离线模式 (offline)" : "已关闭离线模式 (online)");
       break;
     }
 

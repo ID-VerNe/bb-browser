@@ -345,6 +345,10 @@ export class HttpServer {
       // instead of `Daemon HTTP 400: {...}`. The timer is cleared in finally
       // so a long --timeout cannot leave a live handle behind.
       let commandTimer: ReturnType<typeof setTimeout> | undefined;
+      const httpRaceTimeoutMs =
+        request.method === "download"
+          ? Math.min(commandTimeoutMs + 5_000, 2_147_483_647)
+          : commandTimeoutMs;
       try {
         const timeout = new Promise<Response>((resolve) => {
           commandTimer = setTimeout(() => {
@@ -356,7 +360,7 @@ export class HttpServer {
                     : "Command timeout",
               },
             });
-          }, commandTimeoutMs);
+          }, httpRaceTimeoutMs);
         });
         const response = await Promise.race([
           dispatchRequest(this.cdp, request as unknown as Request, { source: "cli" }),

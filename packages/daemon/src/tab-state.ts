@@ -11,6 +11,9 @@
  * use the `since` mechanism for incremental queries.
  */
 
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type {
   NetworkRequestInfo,
   ConsoleMessageInfo,
@@ -18,6 +21,7 @@ import type {
   RefInfo,
   TraceEntry,
   TraceAction,
+  DownloadEntry,
 } from "@bb-browser/shared";
 import { RingBuffer } from "./ring-buffer.js";
 import type { NetworkRoute } from "./network-routes.js";
@@ -51,6 +55,31 @@ export interface TraceSession {
   timeline: TraceEntry[];
   /** Seq at the start of recording */
   startSeq: number;
+  /** Whether per-action viewport PNGs are captured to disk */
+  screenshots: boolean;
+  /** Whether per-action accessibility snapshots are captured to disk */
+  snapshots: boolean;
+  /** Temporary directory on disk where binary assets (screenshots/snapshots) are spilled */
+  tempDir?: string;
+  /** Monotonic asset counter for naming spilled files */
+  assetCounter: number;
+  /** Cumulative bytes written to tempDir so disk usage stays bounded */
+  spilledBytes: number;
+}
+
+export interface TraceStartOptions {
+  screenshots?: boolean;
+  snapshots?: boolean;
+}
+
+/** Maximum number of browser download records kept in memory. */
+export const MAX_DOWNLOAD_RECORDS = 200;
+
+interface DownloadWaiter {
+  sinceSeq: number;
+  resolve: (entry: DownloadEntry) => void;
+  reject: (error: Error) => void;
+  cleanup: () => void;
 }
 
 /** Detail passed to recordAction when trace is active */
@@ -147,6 +176,12 @@ export class TabState {
 
   /** Whether the Fetch domain is currently enabled for this tab. */
   fetchEnabled = false;
+
+  /** Whether offline network emulation is enabled for this tab. */
+  offline = false;
+
+  /** Last observed main-frame URL for emitting TraceNavigation `from`. */
+  lastUrl?: string;
 
   /** Monotonic navigation epoch used to invalidate per-tab challenge cache. */
   navigationEpoch = 0;
@@ -495,6 +530,11 @@ export class TabStateManager {
   /** Active trace session (at most one at a time) */
   traceSession: TraceSession | null = null;
 
+  /** Bounded browser-level download registry keyed by guid, ordered by seq */
+  private downloadsByGuid = new Map<string, DownloadEntry>();
+  private downloadOrder: string[] = [];
+  private downloadWaiters = new Set<DownloadWaiter>();
+
   /** Generate a globally unique short ID for a target. */
   private generateShortId(targetId: string): string {
     for (let len = 4; len <= targetId.length; len++) {
@@ -565,22 +605,190 @@ export class TabStateManager {
     return this.tabs.size;
   }
 
+  // --------------- Browser download tracking ---------------
+
+  recordDownloadWillBegin(info: {
+    guid: string;
+    url: string;
+    suggestedFilename: string;
+    tab?: string;
+    stagingPath?: string;
+  }): DownloadEntry {
+    const existing = this.downloadsByGuid.get(info.guid);
+    if (existing) {
+      existing.url = info.url || existing.url;
+      existing.suggestedFilename = info.suggestedFilename || existing.suggestedFilename;
+      if (info.tab) existing.tab = info.tab;
+      if (info.stagingPath) existing.stagingPath = info.stagingPath;
+      return existing;
+    }
+
+    const entry: DownloadEntry = {
+      guid: info.guid,
+      url: info.url,
+      suggestedFilename: info.suggestedFilename,
+      state: "inProgress",
+      receivedBytes: 0,
+      totalBytes: 0,
+      seq: this.nextSeq(),
+      ...(info.tab ? { tab: info.tab } : {}),
+      ...(info.stagingPath ? { stagingPath: info.stagingPath } : {}),
+      startedAt: Date.now(),
+    };
+    this.downloadsByGuid.set(info.guid, entry);
+    this.downloadOrder.push(info.guid);
+    while (this.downloadOrder.length > MAX_DOWNLOAD_RECORDS) {
+      const oldestGuid = this.downloadOrder.shift();
+      if (oldestGuid) this.downloadsByGuid.delete(oldestGuid);
+    }
+    return entry;
+  }
+
+  updateDownloadProgress(info: {
+    guid: string;
+    state: "inProgress" | "completed" | "canceled";
+    receivedBytes?: number;
+    totalBytes?: number;
+  }): DownloadEntry | undefined {
+    const entry = this.downloadsByGuid.get(info.guid);
+    if (!entry) return undefined;
+    entry.state = info.state;
+    if (typeof info.receivedBytes === "number" && Number.isFinite(info.receivedBytes)) {
+      entry.receivedBytes = info.receivedBytes;
+    }
+    if (typeof info.totalBytes === "number" && Number.isFinite(info.totalBytes)) {
+      entry.totalBytes = info.totalBytes;
+    }
+    if (info.state === "completed" || info.state === "canceled") {
+      entry.completedAt = Date.now();
+      this.notifyDownloadWaiters(entry);
+    }
+    return entry;
+  }
+
+  private notifyDownloadWaiters(entry: DownloadEntry): void {
+    for (const waiter of Array.from(this.downloadWaiters)) {
+      if (entry.seq <= waiter.sinceSeq) continue;
+      waiter.cleanup();
+      if (entry.state === "completed") {
+        waiter.resolve(entry);
+      } else {
+        waiter.reject(
+          new Error(
+            `Download canceled: ${entry.suggestedFilename || entry.guid} (${entry.url || "unknown URL"})`,
+          ),
+        );
+      }
+    }
+  }
+
+  /** Reject all active download waiters (e.g. Chrome disconnected mid-download). */
+  failAllDownloadWaiters(reason: string): void {
+    const error = new Error(reason);
+    for (const waiter of Array.from(this.downloadWaiters)) {
+      waiter.cleanup();
+      waiter.reject(error);
+    }
+  }
+
+  getDownloads(options?: { since?: number }): { items: DownloadEntry[]; cursor: number } {
+    const threshold = options?.since ?? 0;
+    const items: DownloadEntry[] = [];
+    for (const guid of this.downloadOrder) {
+      const entry = this.downloadsByGuid.get(guid);
+      if (!entry) continue;
+      if (entry.seq > threshold) {
+        items.push({ ...entry });
+      }
+    }
+    const cursor = items.length > 0 ? items[items.length - 1].seq : threshold;
+    return { items, cursor };
+  }
+
+  /**
+   * Wait for the next download with `entry.seq > sinceSeq` to reach `completed`.
+   * If a matching download already finished after `sinceSeq`, resolves/rejects immediately.
+   */
+  waitForDownload(options: { sinceSeq: number; timeoutMs: number }): Promise<DownloadEntry> {
+    const { sinceSeq, timeoutMs } = options;
+
+    // Check already-settled downloads since sinceSeq first.
+    for (const guid of this.downloadOrder) {
+      const entry = this.downloadsByGuid.get(guid);
+      if (!entry || entry.seq <= sinceSeq) continue;
+      if (entry.state === "completed") {
+        return Promise.resolve(entry);
+      }
+      if (entry.state === "canceled") {
+        return Promise.reject(
+          new Error(
+            `Download canceled: ${entry.suggestedFilename || entry.guid} (${entry.url || "unknown URL"})`,
+          ),
+        );
+      }
+    }
+
+    return new Promise<DownloadEntry>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waiter: DownloadWaiter = {
+        sinceSeq,
+        resolve,
+        reject,
+        cleanup: () => {
+          if (timer) clearTimeout(timer);
+          timer = undefined;
+          this.downloadWaiters.delete(waiter);
+        },
+      };
+      this.downloadWaiters.add(waiter);
+      timer = setTimeout(() => {
+        waiter.cleanup();
+        reject(new Error(`Download timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
   // --------------- Trace session helpers ---------------
+
+  /** Clean up temporary directory from the current trace session, if any. */
+  cleanupTraceTempDir(): void {
+    const dir = this.traceSession?.tempDir;
+    if (!dir) return;
+    this.traceSession!.tempDir = undefined;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort cleanup
+    }
+  }
 
   /** Start a new trace session. If a targetId is given, only trace that tab
    *  (plus any tabs it opens). If omitted, trace all current and future tabs. */
-  traceStart(targetId?: string): TraceSession {
+  traceStart(targetId?: string, options: TraceStartOptions = {}): TraceSession {
+    this.cleanupTraceTempDir();
     const tracedTabs = new Set<string>();
     if (targetId) {
       tracedTabs.add(targetId);
     } else {
       for (const tid of this.tabs.keys()) tracedTabs.add(tid);
     }
+    const screenshots = Boolean(options.screenshots);
+    const snapshots = Boolean(options.snapshots);
+    let tempDir: string | undefined;
+    if (screenshots || snapshots) {
+      tempDir = mkdtempSync(path.join(os.tmpdir(), "bb-browser-trace-"));
+    }
     this.traceSession = {
       active: true,
       tracedTabs,
       timeline: [],
       startSeq: this.seq,
+      screenshots,
+      snapshots,
+      tempDir,
+      assetCounter: 0,
+      spilledBytes: 0,
     };
     return this.traceSession;
   }
