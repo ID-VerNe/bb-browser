@@ -33,10 +33,11 @@ semver-by-intent; there is no separate "minor version" line.
 Consequences, by design:
 
 - A remote (Hub) caller only gets an **allowlist** of commands: navigation,
-  observation that does not run attacker-supplied code, interaction, tab/frame/
+  observation that does not run attacker-supplied code, interaction, tab/session/frame/
   dialog, site adapters and the stream commands. Everything else is refused,
   including `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors`,
-  `upload` and `download`, because they read or write local state and files.
+  `upload`, `download`, `clipboard`, `auth` and `record`, because they read or
+  write local state, credentials, clipboard, or files.
   The list lives in `packages/daemon/src/security.ts`; a test fails if a new
   command is not classified, so nothing becomes remotely reachable by accident.
   `BB_ALLOW_SENSITIVE_REMOTE=1` restores the full command surface.
@@ -117,6 +118,52 @@ Consequences, by design:
   SHA-256 manifest in `packages/daemon/src/streamer-manifest.ts` whenever
   shipping a new `bb-viewer` binary.
 
+- **Domain allowlist (`--allowed-domains` / `BB_ALLOWED_DOMAINS`).** When
+  configured on the daemon (comma-separated exact hostnames/IPs or dot-separated
+  subdomain wildcards such as `example.com,*.example.com`; bare `*`, substring
+  wildcards, schemes, paths, and ports are rejected at startup), the daemon
+  enforces the allowlist on both page navigations and sub-resource fetches for
+  **both** local CLI and remote Hub callers (`parseAllowedDomains`,
+  `assertDomainAllowed`, `isSubresourceUrlAllowed` in
+  `packages/daemon/src/security.ts`). `about:blank` stays permitted for blank-tab
+  staging, and inline sub-resource schemes (`data:`, `blob:`, `about:`) remain
+  allowed.
+
+- **Untrusted content boundaries (`--content-boundaries` / `BB_CONTENT_BOUNDARIES=1`).**
+  When enabled on the daemon, untrusted page output returned by `snap`, `get`,
+  and `eval` is wrapped in per-process 128-bit CSPRNG hex nonce markers
+  (`<<<BB_BROWSER_UNTRUSTED_CONTENT nonce="..." ...>>>` …
+  `<<<END_BB_BROWSER_UNTRUSTED_CONTENT nonce="...">>>`,
+  `generateContentBoundaryNonce` / `wrapWithContentBoundary` in
+  `packages/daemon/src/security.ts`) so downstream LLM consumers can distinguish
+  untrusted web content from trusted instructions.
+
+- **AES-256-GCM encrypted auth vault (`auth` command).** Saved login profiles
+  are stored in `$BB_BROWSER_HOME/vault.enc` (or `~/.bb-browser/vault.enc`)
+  encrypted with AES-256-GCM using scrypt key derivation and a per-save random
+  16-byte salt and 12-byte IV (`packages/shared/src/auth-vault.ts`). Master
+  secret resolution priority is: `BB_AUTH_VAULT_KEY` / `BB_BROWSER_VAULT_KEY`
+  → OS keychain (macOS Keychain / Linux `secret-tool`, opt-out via
+  `BB_AUTH_NO_KEYCHAIN=1`) → local `0600` key file (`$BB_BROWSER_HOME/.vault.key`).
+  On POSIX systems, reading or overwriting `vault.enc` or `.vault.key` fails
+  closed if group/other permission bits are set (`mode & 0o077 !== 0`). Passwords
+  are never returned by `auth list`/`save`/`login`, `auth login` verifies the
+  active tab's origin matches the saved profile before filling the form, and
+  `auth` is classified in `REMOTE_SENSITIVE_COMMANDS` (refused for Hub callers
+  by default).
+
+- **Isolated named sessions (`--session` / `BB_BROWSER_SESSION` / `tab new --isolated-context`).**
+  Named sessions (`[a-zA-Z0-9_-]+`, max 64 chars) create separate CDP
+  `BrowserContext` instances so cookies, storage, and tabs are partitioned
+  between parallel agents (`session list`, `session close`, `session close-all`).
+
+- **Artifact output path containment (`trace export`, `record`, `download`).**
+  `resolveSafeArtifactPath` (`packages/daemon/src/trace-export.ts`) always
+  refuses writes inside `$BB_BROWSER_HOME` (protecting `daemon.json`,
+  `vault.enc`, `.vault.key`, and the Chrome profile) and, for remote Hub callers,
+  rejects absolute paths and confines writes within
+  `$PINIX_HOME/data/browser/<subdir>` via `resolveWithinRootAsync`.
+
 - **Bot-challenge detection is advisory only.** `open`, `goto`, `eval`, `snap` and
   `get` attach a `result.warning` when the page looks like a Cloudflare/Turnstile
   interstitial (`packages/daemon/src/challenge-detection.ts`, read-only CDP probe; it
@@ -157,3 +204,9 @@ Consequences, by design:
    or cookie access over the Hub.
 5. Leave `BB_ALLOW_PRIVATE_NETWORK_REMOTE` unset unless the Hub is meant to reach
    your LAN or a local dev server.
+6. Set `--allowed-domains` (or `BB_ALLOWED_DOMAINS`) when an agent should only
+   interact with a fixed set of origins, and enable `--content-boundaries` (or
+   `BB_CONTENT_BOUNDARIES=1`) to wrap untrusted page output for LLM consumers.
+7. When using the `auth` vault in headless or CI environments without an OS
+   keychain, provide `BB_AUTH_VAULT_KEY` from a secret manager rather than
+   relying on the local `.vault.key` file.
