@@ -5,20 +5,17 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
+import { parseRef } from "../ref-utils.js";
 
 export interface CheckOptions {
   json?: boolean;
   tabId?: string | number;
 }
 
-function parseRef(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
-}
-
 export async function checkCommand(ref: string, options: CheckOptions = {}): Promise<void> {
   if (!ref) throw new Error("缺少 ref 参数");
-  await ensureDaemonRunning();
+  await ensureDaemon();
 
   const request: Request = { method: "check", ref: parseRef(ref), tabId: options.tabId };
   const response: Response = await sendCommand(request);
@@ -33,7 +30,7 @@ export async function checkCommand(ref: string, options: CheckOptions = {}): Pro
 
 export async function uncheckCommand(ref: string, options: CheckOptions = {}): Promise<void> {
   if (!ref) throw new Error("缺少 ref 参数");
-  await ensureDaemonRunning();
+  await ensureDaemon();
 
   const request: Request = { method: "uncheck", ref: parseRef(ref), tabId: options.tabId };
   const response: Response = await sendCommand(request);

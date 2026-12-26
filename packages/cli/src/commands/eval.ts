@@ -16,7 +16,7 @@ import {
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 
 /** Extra HTTP wait beyond the eval budget so the daemon's timeout error wins. */
@@ -62,7 +62,7 @@ export async function evalCommand(
     }
   }
 
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = {

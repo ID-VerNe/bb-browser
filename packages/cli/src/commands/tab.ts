@@ -10,7 +10,7 @@
 import type { Request, Response, TabInfo } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 
 export interface TabOptions {
@@ -72,7 +72,7 @@ export async function tabCommand(
   args: string[],
   options: TabOptions = {}
 ): Promise<void> {
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const parsed = parseTabSubcommand(args, options.globalTabId);

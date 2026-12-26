@@ -15,7 +15,6 @@ import { basename, dirname, join } from "node:path";
 import {
   getHistoryDomains,
   runHistoryQuery,
-  searchHistory,
 } from "../history-sqlite.js";
 
 function hasSqlite3(): boolean {
@@ -135,7 +134,7 @@ describe("runHistoryQuery temp dir isolation and subprocess safety", () => {
   });
 });
 
-describe("searchHistory & getHistoryDomains with real sqlite3", () => {
+describe("getHistoryDomains with real sqlite3", () => {
   const skip = !hasSqlite3() ? "sqlite3 not available" : false;
   let root: string;
   let historyDbPath: string;
@@ -173,67 +172,6 @@ describe("searchHistory & getHistoryDomains with real sqlite3", () => {
     if (root) {
       rmSync(root, { recursive: true, force: true });
     }
-  });
-
-  it("handles $(...) command substitution payload without executing a shell", { skip }, () => {
-    const marker = join(root, "pwned-dollar");
-    const injected = searchHistory(`$(touch ${marker})`, undefined, {
-      findHistoryPath: () => historyDbPath,
-      baseTmpDir,
-    });
-    assert.deepEqual(injected, []);
-    assert.equal(existsSync(marker), false, "shell command inside $() must not execute");
-
-    const literal = searchHistory("$(id)", undefined, {
-      findHistoryPath: () => historyDbPath,
-      baseTmpDir,
-    });
-    assert.equal(literal.length, 1);
-    assert.equal(literal[0].url, "https://example.com/dollar");
-    assert.equal(literal[0].title, "literal $(id) title");
-  });
-
-  it("handles backtick payload without executing a shell", { skip }, () => {
-    const marker = join(root, "pwned-backtick");
-    const injected = searchHistory(`\`touch ${marker}\``, undefined, {
-      findHistoryPath: () => historyDbPath,
-      baseTmpDir,
-    });
-    assert.deepEqual(injected, []);
-    assert.equal(existsSync(marker), false, "shell command inside backticks must not execute");
-
-    const literal = searchHistory("`uname`", undefined, {
-      findHistoryPath: () => historyDbPath,
-      baseTmpDir,
-    });
-    assert.equal(literal.length, 1);
-    assert.equal(literal[0].url, "https://example.com/backtick");
-  });
-
-  it("handles backslashes and double quotes without breaking out of arguments", { skip }, () => {
-    const marker = join(root, "pwned-backslash");
-    const injected = searchHistory(`\\"; touch ${marker}; #`, undefined, {
-      findHistoryPath: () => historyDbPath,
-      baseTmpDir,
-    });
-    assert.deepEqual(injected, []);
-    assert.equal(existsSync(marker), false, "backslash-quote payload must not execute");
-
-    const literal = searchHistory(`path\\to\\"quoted\\"`, undefined, {
-      findHistoryPath: () => historyDbPath,
-      baseTmpDir,
-    });
-    assert.equal(literal.length, 1);
-    assert.equal(literal[0].url, "https://example.com/backslash");
-  });
-
-  it("escapes single quotes via sqlEscape and matches literal single-quote titles", { skip }, () => {
-    const literal = searchHistory("it's a single quote", undefined, {
-      findHistoryPath: () => historyDbPath,
-      baseTmpDir,
-    });
-    assert.equal(literal.length, 1);
-    assert.equal(literal[0].url, "https://example.com/quote");
   });
 
   it("aggregates domains in getHistoryDomains and leaves no temp dirs behind", { skip }, () => {

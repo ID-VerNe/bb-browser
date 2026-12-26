@@ -8,7 +8,8 @@ import { existsSync, statSync } from "node:fs";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
+import { isRef, parseRef } from "../ref-utils.js";
 
 export interface UploadOptions {
   json?: boolean;
@@ -16,14 +17,6 @@ export interface UploadOptions {
   selector?: string;
   /** 0-based index among selector matches (#182). */
   nth?: number;
-}
-
-function isRef(target: string): boolean {
-  return target.startsWith("@") || /^\d+$/.test(target);
-}
-
-function cleanRef(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
 }
 
 export async function uploadCommand(
@@ -61,7 +54,7 @@ export async function uploadCommand(
     }
   }
 
-  await ensureDaemonRunning();
+  await ensureDaemon();
 
   const request: Request = {
     method: "upload",
@@ -73,10 +66,10 @@ export async function uploadCommand(
   if (options.selector) {
     request.selector = options.selector;
     if (target && isRef(target)) {
-      request.ref = cleanRef(target);
+      request.ref = parseRef(target);
     }
   } else if (isRef(target)) {
-    request.ref = cleanRef(target);
+    request.ref = parseRef(target);
   } else {
     request.selector = target;
   }

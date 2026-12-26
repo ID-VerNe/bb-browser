@@ -32,6 +32,14 @@ class MockElement {
   videoHeight = 500;
   srcObject: any = null;
   scrollTop = 0;
+  clientHeight = 0;
+  title = "";
+  tabIndex = 0;
+  parentElement: MockElement | null = null;
+  children: MockElement[] = [];
+  capturedPointerIds = new Set<number>();
+  scrollIntoViewCalls: any[] = [];
+  focused = false;
   private _textContent = "";
   textContentWrites = 0;
   scrollHeightReads = 0;
@@ -99,18 +107,71 @@ class MockElement {
     }
   }
 
-  focus() {}
-  blur() {}
-  querySelector() {
+  focus() {
+    this.focused = true;
+  }
+  blur() {
+    this.focused = false;
+  }
+  setPointerCapture(pointerId: number) {
+    this.capturedPointerIds.add(pointerId);
+  }
+  releasePointerCapture(pointerId: number) {
+    this.capturedPointerIds.delete(pointerId);
+  }
+  hasPointerCapture(pointerId: number) {
+    return this.capturedPointerIds.has(pointerId);
+  }
+  scrollIntoView(opts?: any) {
+    this.scrollIntoViewCalls.push(opts);
+  }
+  private matchesSelector(sel: string): boolean {
+    if (sel.startsWith(".")) {
+      const cls = sel.slice(1);
+      return this.classes.has(cls) || this.className.split(/\s+/).includes(cls);
+    }
+    return this.tagName.toLowerCase() === sel.toLowerCase();
+  }
+  querySelector(sel: string): MockElement | null {
+    const parts = sel.trim().split(/\s+/);
+    const find = (node: MockElement, idx: number): MockElement | null => {
+      for (const child of node.children) {
+        if (child.matchesSelector(parts[idx])) {
+          if (idx === parts.length - 1) return child;
+          const nested = find(child, idx + 1);
+          if (nested) return nested;
+        }
+        const deep = find(child, idx);
+        if (deep) return deep;
+      }
+      return null;
+    };
+    return find(this, 0);
+  }
+  querySelectorAll(sel: string): MockElement[] {
+    const out: MockElement[] = [];
+    const walk = (node: MockElement) => {
+      for (const child of node.children) {
+        if (child.matchesSelector(sel)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  closest(sel: string): MockElement | null {
+    if (this.matchesSelector(sel)) return this;
+    for (let cur = this.parentElement; cur; cur = cur.parentElement) {
+      if (cur.matchesSelector(sel)) return cur;
+    }
     return null;
   }
-  querySelectorAll() {
-    return [];
-  }
-  closest() {
-    return null;
-  }
-  contains() {
+  contains(node: any): boolean {
+    if (!node) return false;
+    if (node === this) return true;
+    for (const child of this.children) {
+      if (child.contains(node)) return true;
+    }
     return false;
   }
   private attributes = new Map<string, string>();
@@ -123,18 +184,41 @@ class MockElement {
   removeAttribute(name: string) {
     this.attributes.delete(name);
   }
-  appendChild() {}
-  insertBefore() {}
-  remove() {}
+  appendChild(child: MockElement) {
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+  insertBefore(child: MockElement, ref: MockElement | null) {
+    const existingIdx = this.children.indexOf(child);
+    if (existingIdx !== -1) this.children.splice(existingIdx, 1);
+    child.parentElement = this;
+    if (!ref) {
+      this.children.push(child);
+    } else {
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+    }
+    return child;
+  }
+  remove() {
+    if (this.parentElement) {
+      const idx = this.parentElement.children.indexOf(this);
+      if (idx !== -1) this.parentElement.children.splice(idx, 1);
+      this.parentElement = null;
+    }
+  }
 }
 
 interface HarnessOptions {
   withResizeObserver?: boolean;
   initialDebugEnabled?: boolean;
+  onFetch?: (url: string, body: any) => Promise<{ ok: boolean; status?: number; json?: () => Promise<any>; text?: () => Promise<string> }> | null;
 }
 
 function createViewHarness(options: HarnessOptions = {}) {
-  const { withResizeObserver = true, initialDebugEnabled = false } = options;
+  const { withResizeObserver = true, initialDebugEnabled = false, onFetch } = options;
 
   const elements = new Map<string, MockElement>();
   const getEl = (id: string) => {
@@ -158,6 +242,9 @@ function createViewHarness(options: HarnessOptions = {}) {
   }
 
   let copiedText: string | null = null;
+  let clipboardFailError: Error | null = null;
+  let currentSelection: any = null;
+  const apiCalls: Array<{ url: string; body: any }> = [];
 
   const windowListeners = new Map<string, ListenerRecord[]>();
   const documentListeners = new Map<string, ListenerRecord[]>();
@@ -227,6 +314,8 @@ function createViewHarness(options: HarnessOptions = {}) {
   };
 
   const windowObj: Record<string, any> = {
+    innerWidth: 1280,
+    getSelection: () => currentSelection,
     addEventListener: (type: string, fn: (event?: any) => void, opts?: any) => {
       const list = windowListeners.get(type) ?? [];
       list.push({ fn, options: opts });
@@ -244,6 +333,7 @@ function createViewHarness(options: HarnessOptions = {}) {
     navigator: {
       clipboard: {
         writeText: async (text: string) => {
+          if (clipboardFailError) throw clipboardFailError;
           copiedText = text;
         },
       },
@@ -259,7 +349,12 @@ function createViewHarness(options: HarnessOptions = {}) {
     DataView,
     Uint8Array,
     TextEncoder,
+    TextDecoder,
     String,
+    Number,
+    Boolean,
+    Set,
+    Map,
     Error,
     Promise,
     console: {
@@ -271,21 +366,29 @@ function createViewHarness(options: HarnessOptions = {}) {
     RTCPeerConnection: MockRTCPeerConnection,
     RTCIceCandidate: MockRTCIceCandidate,
     MediaStream: class {},
-    fetch: async (url: string) => {
+    fetch: async (url: string, init?: any) => {
+      let body: any = {};
+      try { body = init?.body ? JSON.parse(init.body) : {}; } catch {}
+      apiCalls.push({ url, body });
+      if (onFetch) {
+        const custom = await onFetch(url, body);
+        if (custom) return custom;
+      }
       if (url === "/api/stream.start") {
         return {
           ok: true,
+          status: 200,
           json: async () => ({ offer_sdp: "v=0\r\n", candidates: [] }),
         };
       }
       if (url === "/api/stream.answer") {
         answerSentResolve?.();
-        return { ok: true, json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({}) };
       }
       if (url === "/api/stream.close") {
-        return { ok: true, json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({}) };
       }
-      return { ok: true, json: async () => ({ tabs: [] }) };
+      return { ok: true, status: 200, json: async () => ({ tabs: [] }) };
     },
     setTimeout: (fn: () => void, ms = 0) => {
       const id = nextTimerId++;
@@ -373,23 +476,35 @@ function createViewHarness(options: HarnessOptions = {}) {
     }
   }
 
+  function dispatchDocument(type: string, event: any = {}) {
+    for (const rec of documentListeners.get(type) ?? []) {
+      rec.fn(event);
+    }
+  }
+
   function triggerResizeObserver() {
     for (const cb of resizeObserverCallbacks) cb();
   }
 
   return {
     getEl,
+    documentObj,
     windowObj,
     windowListeners,
     resizeObserverTargets,
     sentPackets,
+    apiCalls,
     rafs,
     timers,
+    getPc: () => createdPc,
     getCopiedText: () => copiedText,
+    setClipboardFailError: (err: Error | null) => { clipboardFailError = err; },
+    setSelection: (sel: any) => { currentSelection = sel; },
     connectSession,
     flushRafs,
     advanceTime,
     dispatchWindow,
+    dispatchDocument,
     triggerResizeObserver,
   };
 }
@@ -414,36 +529,36 @@ describe("web/view.html pointer throttling and debug log ring buffer", () => {
     assert.equal(resizeListener?.options?.passive, true);
     assert.equal(scrollListener?.options?.passive, true);
 
-    // Multiple frames of mousemove should only read getBoundingClientRect once while cached
-    overlay.dispatch("mousemove", { clientX: 100, clientY: 50, buttons: 0 });
+    // Multiple frames of pointermove should only read getBoundingClientRect once while cached
+    overlay.dispatch("pointermove", { clientX: 100, clientY: 50, buttons: 0 });
     h.flushRafs();
-    overlay.dispatch("mousemove", { clientX: 200, clientY: 100, buttons: 0 });
+    overlay.dispatch("pointermove", { clientX: 200, clientY: 100, buttons: 0 });
     h.flushRafs();
     assert.equal(videoEl.getBoundingClientRectCalls, 1);
 
     // ResizeObserver invalidates cache
     videoEl.rect = { left: 100, top: 0, width: 1000, height: 500 };
     h.triggerResizeObserver();
-    overlay.dispatch("mousemove", { clientX: 200, clientY: 100, buttons: 0 });
+    overlay.dispatch("pointermove", { clientX: 200, clientY: 100, buttons: 0 });
     h.flushRafs();
     assert.equal(videoEl.getBoundingClientRectCalls, 2);
     assert.deepEqual(readMovePackets(h.sentPackets).at(-1), [100, 100]);
 
     // window resize invalidates cache
     h.dispatchWindow("resize");
-    overlay.dispatch("mousemove", { clientX: 300, clientY: 100, buttons: 0 });
+    overlay.dispatch("pointermove", { clientX: 300, clientY: 100, buttons: 0 });
     h.flushRafs();
     assert.equal(videoEl.getBoundingClientRectCalls, 3);
 
     // window scroll invalidates cache
     h.dispatchWindow("scroll");
-    overlay.dispatch("mousemove", { clientX: 350, clientY: 100, buttons: 0 });
+    overlay.dispatch("pointermove", { clientX: 350, clientY: 100, buttons: 0 });
     h.flushRafs();
     assert.equal(videoEl.getBoundingClientRectCalls, 4);
 
     // videoEl resize event invalidates cache
     videoEl.dispatch("resize");
-    overlay.dispatch("mousemove", { clientX: 400, clientY: 100, buttons: 0 });
+    overlay.dispatch("pointermove", { clientX: 400, clientY: 100, buttons: 0 });
     h.flushRafs();
     assert.equal(videoEl.getBoundingClientRectCalls, 5);
   });
@@ -456,25 +571,25 @@ describe("web/view.html pointer throttling and debug log ring buffer", () => {
     const overlay = h.getEl("input-overlay");
 
     videoEl.rect = { left: 0, top: 0, width: 0, height: 0 };
-    overlay.dispatch("mousemove", { clientX: 250, clientY: 125, buttons: 0 });
+    overlay.dispatch("pointermove", { clientX: 250, clientY: 125, buttons: 0 });
     h.flushRafs();
     assert.deepEqual(readMovePackets(h.sentPackets), [[0, 0]]);
 
     // Window resize still invalidates cached rect when ResizeObserver is absent
     videoEl.rect = { left: 0, top: 0, width: 1000, height: 500 };
     h.dispatchWindow("resize");
-    overlay.dispatch("mousemove", { clientX: 250, clientY: 125, buttons: 0 });
+    overlay.dispatch("pointermove", { clientX: 250, clientY: 125, buttons: 0 });
     h.flushRafs();
     assert.deepEqual(readMovePackets(h.sentPackets), [[0, 0], [250, 125]]);
   });
 
-  it("coalesces multiple mousemove events within one frame into a single DataChannel packet with latest coords", async () => {
+  it("coalesces multiple pointermove events within one frame into a single DataChannel packet with latest coords", async () => {
     const h = createViewHarness();
     await h.connectSession();
 
     const overlay = h.getEl("input-overlay");
     for (let i = 1; i <= 10; i++) {
-      overlay.dispatch("mousemove", { clientX: i * 10, clientY: i * 5, buttons: 1 });
+      overlay.dispatch("pointermove", { clientX: i * 10, clientY: i * 5, buttons: 1 });
     }
     assert.equal(h.rafs.size, 1, "only one requestAnimationFrame should be scheduled");
     assert.equal(readMovePackets(h.sentPackets).length, 0, "no packet sent before animation frame");
@@ -483,17 +598,18 @@ describe("web/view.html pointer throttling and debug log ring buffer", () => {
     assert.deepEqual(readMovePackets(h.sentPackets), [[100, 50]]);
   });
 
-  it("cancels pending mousemove on mousedown, flushes before mouseup, and cancels on disconnect cleanup", async () => {
+  it("cancels pending pointermove on pointerdown, flushes before pointerup, and cancels on disconnect cleanup", async () => {
     const h = createViewHarness();
     await h.connectSession();
 
     const overlay = h.getEl("input-overlay");
 
-    // Queue a mousemove, then mousedown at new coordinates
-    overlay.dispatch("mousemove", { clientX: 10, clientY: 10, buttons: 0 });
+    // Queue a pointermove, then pointerdown at new coordinates
+    overlay.dispatch("pointermove", { clientX: 10, clientY: 10, buttons: 0 });
     assert.equal(h.rafs.size, 1);
-    overlay.dispatch("mousedown", { clientX: 300, clientY: 200, button: 0, preventDefault() {} });
-    assert.equal(h.rafs.size, 0, "mousedown must cancel pending mousemove rAF");
+    overlay.dispatch("pointerdown", { clientX: 300, clientY: 200, button: 0, pointerId: 1, preventDefault() {} });
+    assert.equal(h.rafs.size, 0, "pointerdown must cancel pending pointermove rAF");
+    assert.equal(overlay.capturedPointerIds.has(1), true, "pointerdown must capture pointerId");
     h.flushRafs();
     assert.deepEqual(
       h.sentPackets.filter((p) => p.opcode === 0x01 || p.opcode === 0x05).map((p) => p.opcode),
@@ -501,24 +617,25 @@ describe("web/view.html pointer throttling and debug log ring buffer", () => {
     );
     assert.deepEqual(readMovePackets(h.sentPackets), [[300, 200]]);
 
-    // Queue a drag mousemove, then mouseup before rAF fires -> must flush move before button up
+    // Queue a drag pointermove, then pointerup before rAF fires -> must flush move before button up
     h.sentPackets.length = 0;
-    overlay.dispatch("mousemove", { clientX: 600, clientY: 250, buttons: 1 });
+    overlay.dispatch("pointermove", { clientX: 600, clientY: 250, buttons: 1 });
     assert.equal(h.rafs.size, 1);
-    overlay.dispatch("mouseup", { button: 0, preventDefault() {} });
-    assert.equal(h.rafs.size, 0, "mouseup must cancel/flush pending mousemove rAF");
+    overlay.dispatch("pointerup", { button: 0, buttons: 0, pointerId: 1, preventDefault() {} });
+    assert.equal(h.rafs.size, 0, "pointerup must cancel/flush pending pointermove rAF");
+    assert.equal(overlay.capturedPointerIds.has(1), false, "pointerup must release pointer capture");
     assert.deepEqual(
       h.sentPackets.map((p) => p.opcode),
       [0x01, 0x06],
     );
     assert.deepEqual(readMovePackets(h.sentPackets), [[600, 250]]);
 
-    // Queue a mousemove, then disconnect -> cleanup cancels pending rAF
+    // Queue a pointermove, then disconnect -> cleanup cancels pending rAF
     h.sentPackets.length = 0;
-    overlay.dispatch("mousemove", { clientX: 700, clientY: 300, buttons: 0 });
+    overlay.dispatch("pointermove", { clientX: 700, clientY: 300, buttons: 0 });
     assert.equal(h.rafs.size, 1);
     h.getEl("btn-connect").dispatch("click");
-    assert.equal(h.rafs.size, 0, "cleanup must cancel pending mousemove rAF");
+    assert.equal(h.rafs.size, 0, "cleanup must cancel pending pointermove rAF");
     h.flushRafs();
     assert.equal(readMovePackets(h.sentPackets).length, 0);
   });
@@ -591,5 +708,345 @@ describe("web/view.html pointer throttling and debug log ring buffer", () => {
     // Enabling debug flushes immediately without waiting 100 ms
     h.windowObj.__bbViewDebug.enable();
     assert.equal(debugLogEl.textContentWrites, writesBeforeDisable + 1);
+  });
+
+  it("gates keyboard on isComposing, passes Dead/Process keys, and forwards non-ASCII & AltGr via opcode 0x07", async () => {
+    const h = createViewHarness();
+    await h.connectSession();
+    h.getEl("btn-keyboard-capture").dispatch("click");
+    h.sentPackets.length = 0;
+
+    const imeInput = h.getEl("ime-input");
+    const readInsertTexts = () =>
+      h.sentPackets
+        .filter((p) => p.opcode === 0x07)
+        .map((p) => new TextDecoder().decode(new Uint8Array(p.view.buffer, 3, p.view.getUint16(1))));
+
+    // While composing, keydown/keyup must be ignored
+    imeInput.dispatch("compositionstart");
+    let prevented = false;
+    h.dispatchDocument("keydown", { key: "a", code: "KeyA", preventDefault: () => { prevented = true; } });
+    h.dispatchDocument("keyup", { key: "a", code: "KeyA", preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, false);
+    assert.equal(h.sentPackets.length, 0);
+
+    // compositioncancel resets isComposing and clears imeInput.value
+    imeInput.value = "partial";
+    imeInput.dispatch("compositioncancel");
+    assert.equal(imeInput.value, "");
+
+    // Dead and Process keys pass through without preventDefault
+    let deadPrevented = false;
+    let processPrevented = false;
+    h.dispatchDocument("keydown", { key: "Dead", code: "Quote", preventDefault: () => { deadPrevented = true; } });
+    h.dispatchDocument("keydown", { key: "Process", code: "KeyA", preventDefault: () => { processPrevented = true; } });
+    assert.equal(deadPrevented, false);
+    assert.equal(processPrevented, false);
+    assert.equal(h.sentPackets.length, 0);
+
+    // Direct non-ASCII character (é) and AltGr character (€) send 0x07 insertText and clear imeInput.value
+    imeInput.value = "stale";
+    let nonAsciiPrevented = false;
+    h.dispatchDocument("keydown", { key: "é", code: "Digit2", preventDefault: () => { nonAsciiPrevented = true; } });
+    assert.equal(nonAsciiPrevented, true);
+    assert.equal(imeInput.value, "");
+
+    let altGrPrevented = false;
+    h.dispatchDocument("keydown", {
+      key: "€",
+      code: "KeyE",
+      ctrlKey: true,
+      altKey: true,
+      getModifierState: (m: string) => m === "AltGraph",
+      preventDefault: () => { altGrPrevented = true; },
+    });
+    assert.equal(altGrPrevented, true);
+    assert.deepEqual(readInsertTexts(), ["é", "€"]);
+
+    // Meta+non-ASCII shortcut should NOT send insertText
+    h.sentPackets.length = 0;
+    h.dispatchDocument("keydown", { key: "é", code: "Digit2", metaKey: true, preventDefault() {} });
+    assert.deepEqual(readInsertTexts(), []);
+  });
+
+  it("releases all pressed pointer buttons on pointercancel, lostpointercapture, blur, visibilitychange, and cleanup", async () => {
+    const h = createViewHarness();
+    await h.connectSession();
+    const overlay = h.getEl("input-overlay");
+
+    const readButtonUps = () => h.sentPackets.filter((p) => p.opcode === 0x06).map((p) => p.view.getUint8(3));
+
+    // pointercancel releases held button
+    h.sentPackets.length = 0;
+    overlay.dispatch("pointerdown", { clientX: 50, clientY: 50, button: 0, pointerId: 10, preventDefault() {} });
+    overlay.dispatch("pointercancel", { pointerId: 10 });
+    assert.deepEqual(readButtonUps(), [0]);
+
+    // lostpointercapture releases held button
+    h.sentPackets.length = 0;
+    overlay.dispatch("pointerdown", { clientX: 50, clientY: 50, button: 2, pointerId: 11, preventDefault() {} });
+    overlay.dispatch("lostpointercapture", { pointerId: 11 });
+    assert.deepEqual(readButtonUps(), [2]);
+
+    // window blur releases held button
+    h.sentPackets.length = 0;
+    overlay.dispatch("pointerdown", { clientX: 50, clientY: 50, button: 1, pointerId: 12, preventDefault() {} });
+    h.dispatchWindow("blur");
+    assert.deepEqual(readButtonUps(), [1]);
+
+    // visibilitychange (hidden) releases held button
+    h.sentPackets.length = 0;
+    overlay.dispatch("pointerdown", { clientX: 50, clientY: 50, button: 0, pointerId: 13, preventDefault() {} });
+    h.documentObj.hidden = true;
+    h.dispatchDocument("visibilitychange");
+    h.documentObj.hidden = false;
+    assert.deepEqual(readButtonUps(), [0]);
+
+    // cleanupResources on disconnect releases held button before dc closes
+    h.sentPackets.length = 0;
+    overlay.dispatch("pointerdown", { clientX: 50, clientY: 50, button: 0, pointerId: 14, preventDefault() {} });
+    h.getEl("btn-connect").dispatch("click");
+    assert.deepEqual(readButtonUps(), [0]);
+  });
+
+  it("flushes pending pointermove before wheel, normalizes deltaMode, accumulates sub-pixels, skips (0,0), and clamps Int16", async () => {
+    const h = createViewHarness();
+    await h.connectSession();
+    const overlay = h.getEl("input-overlay");
+
+    const readScrolls = () =>
+      h.sentPackets
+        .filter((p) => p.opcode === 0x02)
+        .map((p) => [p.view.getInt16(3), p.view.getInt16(5)]);
+
+    // Pending move flushes before wheel scroll
+    h.sentPackets.length = 0;
+    overlay.dispatch("pointermove", { clientX: 400, clientY: 200, buttons: 0 });
+    overlay.dispatch("wheel", { deltaX: 0, deltaY: 12, deltaMode: 0, preventDefault() {} });
+    assert.deepEqual(h.sentPackets.map((p) => p.opcode), [0x01, 0x02]);
+    assert.deepEqual(readMovePackets(h.sentPackets), [[400, 200]]);
+    assert.deepEqual(readScrolls(), [[0, 12]]);
+
+    // Sub-pixel deltas accumulate without sending (0,0) frames
+    h.sentPackets.length = 0;
+    overlay.dispatch("wheel", { deltaX: 0.4, deltaY: 0.4, deltaMode: 0, preventDefault() {} });
+    overlay.dispatch("wheel", { deltaX: 0.4, deltaY: 0.4, deltaMode: 0, preventDefault() {} });
+    assert.equal(readScrolls().length, 0, "sub-pixel sums < 1 must not send (0,0)");
+    overlay.dispatch("wheel", { deltaX: 0.4, deltaY: 0.4, deltaMode: 0, preventDefault() {} });
+    assert.deepEqual(readScrolls(), [[1, 1]]);
+
+    // DOM_DELTA_LINE (1) scales by 40px and DOM_DELTA_PAGE (2) scales by video rect (1000x500)
+    h.sentPackets.length = 0;
+    overlay.dispatch("wheel", { deltaX: 0, deltaY: 3, deltaMode: 1, preventDefault() {} });
+    overlay.dispatch("wheel", { deltaX: 1, deltaY: 1, deltaMode: 2, preventDefault() {} });
+    assert.deepEqual(readScrolls(), [[0, 120], [1000, 500]]);
+
+    // Large deltas clamp to Int16 [-32768, 32767] without wraparound
+    h.sentPackets.length = 0;
+    overlay.dispatch("wheel", { deltaX: -99999, deltaY: 99999, deltaMode: 0, preventDefault() {} });
+    assert.deepEqual(readScrolls(), [[-32768, 32767]]);
+  });
+
+  it("adds 5s ICE disconnect grace period, calls stream.close on failConnection, and clears statusRes", async () => {
+    const h = createViewHarness();
+    const dc = await h.connectSession();
+    const pc = h.getPc();
+    const statusText = h.getEl("status-text");
+    const statusRes = h.getEl("status-resolution");
+
+    // Populate resolution
+    h.getEl("video").dispatch("resize");
+    assert.equal(statusRes.textContent, "1000x500");
+
+    // Transient ICE disconnected -> Reconnecting... -> recovers within 5s
+    h.apiCalls.length = 0;
+    pc.iceConnectionState = "disconnected";
+    pc.oniceconnectionstatechange?.();
+    assert.equal(statusText.textContent, "Reconnecting...");
+    assert.equal(h.windowObj.__bbViewDebug.state(), "connected");
+
+    h.advanceTime(3000);
+    assert.equal(h.windowObj.__bbViewDebug.state(), "connected");
+    assert.equal(h.apiCalls.some((c) => c.url === "/api/stream.close"), false);
+
+    pc.iceConnectionState = "connected";
+    pc.oniceconnectionstatechange?.();
+    assert.equal(statusText.textContent, "Connected");
+
+    // Advancing past 5s after recovery must NOT tear down session
+    h.advanceTime(5000);
+    assert.equal(h.windowObj.__bbViewDebug.state(), "connected");
+
+    // Prolonged ICE disconnected (> 5s) calls stream.close, clears statusRes, and enters error
+    h.apiCalls.length = 0;
+    pc.iceConnectionState = "disconnected";
+    pc.oniceconnectionstatechange?.();
+    h.advanceTime(5000);
+    assert.equal(h.windowObj.__bbViewDebug.state(), "error");
+    assert.equal(h.apiCalls.some((c) => c.url === "/api/stream.close"), true);
+    assert.equal(statusRes.textContent, "");
+
+    // Verify dc.onclose also calls stream.close on a fresh session
+    const h2 = createViewHarness();
+    const dc2 = await h2.connectSession();
+    h2.apiCalls.length = 0;
+    dc2.onclose?.();
+    assert.equal(h2.windowObj.__bbViewDebug.state(), "error");
+    assert.equal(h2.apiCalls.some((c) => c.url === "/api/stream.close"), true);
+    void dc;
+  });
+
+  it("formats Chrome CDP disconnects before 500, avoids raw fetchTabs status overwrite, rolls back failed selectTab, disconnects on last tab close, and refreshes after history nav", async () => {
+    let tabsResponse: any = {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tabs: [
+          { tab: "t1", title: "One", url: "https://one.example", active: true },
+          { tab: "t2", title: "Two", url: "https://two.example", active: false },
+        ],
+      }),
+    };
+    let failSwitch = false;
+    let failStartWithCdp = false;
+
+    const h = createViewHarness({
+      onFetch: async (url) => {
+        if (url === "/api/stream.start" && failStartWithCdp) {
+          return {
+            ok: false,
+            status: 500,
+            text: async () => "Chrome not connected (CDP at 127.0.0.1:9222)",
+          };
+        }
+        if (url === "/api/tab_list") return tabsResponse;
+        if (url === "/api/stream.switch" && failSwitch) {
+          return { ok: false, status: 500, text: async () => "switch failed" };
+        }
+        if (url === "/api/close") {
+          tabsResponse = { ok: true, status: 200, json: async () => ({ tabs: [] }) };
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return null;
+      },
+    });
+
+    // Chrome CDP 500 error maps to Chrome-disconnected guidance rather than generic 500
+    failStartWithCdp = true;
+    h.getEl("btn-connect").dispatch("click");
+    await new Promise((r) => setImmediate(r));
+    assert.match(h.getEl("status-text").textContent, /Chrome is not connected/i);
+
+    // Connect cleanly
+    failStartWithCdp = false;
+    await h.connectSession();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.getEl("url-input").value, "https://one.example");
+
+    // Failed selectTab rolls back activeTabId and urlInput.value
+    failSwitch = true;
+    const secondTabBtn = h.getEl("tab-list").querySelectorAll(".tab-btn")[1];
+    assert.ok(secondTabBtn, "expected second tab button");
+    secondTabBtn.dispatch("click");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.getEl("url-input").value, "https://one.example");
+    const firstTab = h.getEl("tab-list").querySelectorAll(".tab")[0];
+    assert.equal(firstTab.classList.contains("active"), true);
+
+    // Failed fetchTabs shows friendly message (never raw "Tab list failed:")
+    tabsResponse = { ok: false, status: 500, text: async () => "boom" };
+    h.advanceTime(5000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(
+      h.getEl("status-text").textContent,
+      "Could not refresh tabs. Showing the last known list.",
+    );
+
+    // Back, forward, and reload trigger delayed fetchTabs() after 1000ms
+    tabsResponse = {
+      ok: true,
+      status: 200,
+      json: async () => ({ tabs: [{ tab: "t1", title: "One", url: "https://one.example", active: true }] }),
+    };
+    for (const btnId of ["btn-back", "btn-forward", "btn-reload"]) {
+      h.apiCalls.length = 0;
+      await h.getEl(btnId).onclick?.();
+      assert.equal(h.apiCalls.some((c) => c.url === "/api/tab_list"), false);
+      h.advanceTime(1000);
+      assert.equal(h.apiCalls.some((c) => c.url === "/api/tab_list"), true, `${btnId} must trigger delayed fetchTabs`);
+    }
+
+    // Closing the last active tab clears urlInput.value and disconnects
+    const onlyCloseBtn = h.getEl("tab-list").querySelectorAll(".tab-close")[0];
+    assert.ok(onlyCloseBtn);
+    onlyCloseBtn.dispatch("click", { stopPropagation() {} });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.getEl("url-input").value, "");
+    assert.equal(h.windowObj.__bbViewDebug.state(), "disconnected");
+  });
+
+  it("supports sticky-bottom & selection-aware debug log pausing, Jump to latest, and Copy feedback", async () => {
+    const h = createViewHarness({ initialDebugEnabled: true });
+    await h.connectSession();
+
+    const overlay = h.getEl("input-overlay");
+    const debugLogEl = h.getEl("debug-log");
+    const debugCountEl = h.getEl("debug-count");
+    const debugJumpBtn = h.getEl("debug-jump");
+    const debugCopyBtn = h.getEl("debug-copy");
+    const debugCopyStatus = h.getEl("debug-copy-status");
+
+    // Flush initial connection events so scrollHeight exceeds clientHeight + 16px
+    h.advanceTime(150);
+    h.flushRafs();
+
+    // Scroll up (> 16px from bottom) pauses DOM textContent writes
+    debugLogEl.clientHeight = 100;
+    debugLogEl.scrollTop = 0;
+    debugLogEl.dispatch("scroll");
+    assert.equal(debugJumpBtn.hidden, false);
+    assert.match(debugCountEl.textContent, /\(paused\)/);
+
+    const writesWhilePaused = debugLogEl.textContentWrites;
+    overlay.dispatch("wheel", { deltaX: 0, deltaY: 50, preventDefault() {} });
+    h.advanceTime(200);
+    h.flushRafs();
+    assert.equal(debugLogEl.textContentWrites, writesWhilePaused, "paused debug log must not overwrite textContent");
+    assert.equal(debugLogEl.scrollTop, 0, "paused debug log must not reset scrollTop");
+
+    // Jump to latest resumes and flushes immediately
+    debugJumpBtn.onclick?.();
+    assert.equal(debugJumpBtn.hidden, true);
+    assert.equal(debugLogEl.textContentWrites, writesWhilePaused + 1);
+
+    // Active selection inside #debug-log pauses flushes
+    h.setSelection({ isCollapsed: false, rangeCount: 1, anchorNode: debugLogEl, focusNode: debugLogEl });
+    const writesDuringSelection = debugLogEl.textContentWrites;
+    overlay.dispatch("wheel", { deltaX: 0, deltaY: 60, preventDefault() {} });
+    h.advanceTime(200);
+    h.flushRafs();
+    assert.equal(debugLogEl.textContentWrites, writesDuringSelection);
+    assert.equal(debugJumpBtn.hidden, false);
+
+    // Clearing selection resumes live flushing
+    h.setSelection(null);
+    h.dispatchDocument("selectionchange");
+    assert.equal(debugJumpBtn.hidden, true);
+    assert.equal(debugLogEl.textContentWrites, writesDuringSelection + 1);
+
+    // Copy button shows "Copied" for 2s and updates aria-live status
+    await debugCopyBtn.onclick?.();
+    assert.equal(debugCopyBtn.textContent, "Copied");
+    assert.match(debugCopyStatus.textContent, /copied/i);
+    h.advanceTime(2000);
+    assert.equal(debugCopyBtn.textContent, "Copy");
+
+    // Copy failure shows "Copy failed" for 2s
+    h.setClipboardFailError(new Error("denied"));
+    await debugCopyBtn.onclick?.();
+    assert.equal(debugCopyBtn.textContent, "Copy failed");
+    assert.match(debugCopyStatus.textContent, /failed/i);
+    h.advanceTime(2000);
+    assert.equal(debugCopyBtn.textContent, "Copy");
   });
 });
