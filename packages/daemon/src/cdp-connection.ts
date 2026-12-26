@@ -7,12 +7,16 @@
  * cli/cdp-monitor.ts (persistent connection + event listening).
  */
 
+import { mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import WebSocket from "ws";
 import { COMMAND_TIMEOUT } from "@bb-browser/shared";
 import { TabStateManager, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
 import { serializeRemoteObject, type RawRemoteObject } from "./eval-serialize.js";
+import { ScreencastRecorder } from "./screencast-recorder.js";
 import {
   describeChromeUnavailable,
   type ManagedChromeStatus,
@@ -251,6 +255,12 @@ export class CdpConnection {
 
   /** Current (most recently selected) target ID. */
   currentTargetId: string | undefined;
+
+  /** Daemon-managed staging directory for browser-triggered downloads (outside BB_BROWSER_HOME). */
+  private downloadStagingDir: string | null = null;
+
+  /** Screencast video recorder instance bound to this CDP connection. */
+  readonly recorder = new ScreencastRecorder();
 
   private connectionPromise: Promise<void> | null = null;
   private _connected = false;
@@ -492,9 +502,33 @@ export class CdpConnection {
     this.frameExecutionContexts.clear();
     this.currentTargetId = undefined;
 
+    // Fail any in-flight download waiters immediately instead of hanging.
+    this.tabManager.failAllDownloadWaiters("Chrome disconnected during download");
+    void this.recorder.shutdown();
+
     try {
       socket?.close();
     } catch {}
+  }
+
+  /** Lazily create and return the staging directory for CDP browser downloads. */
+  ensureDownloadStagingDir(): string {
+    if (!this.downloadStagingDir) {
+      this.downloadStagingDir = mkdtempSync(path.join(os.tmpdir(), "bb-browser-downloads-"));
+    }
+    return this.downloadStagingDir;
+  }
+
+  /** Remove the staging directory and any leftover temporary downloads. */
+  cleanupDownloadStagingDir(): void {
+    const dir = this.downloadStagingDir;
+    this.downloadStagingDir = null;
+    if (!dir) return;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort cleanup
+    }
   }
 
   /**
@@ -662,6 +696,17 @@ export class CdpConnection {
     this._connected = true;
     this.setupListeners(ws);
     try {
+      // Configure browser-level download capture into a daemon-managed staging dir
+      // outside BB_BROWSER_HOME on connect and every reconnect. Swallowed if an
+      // older or mock CDP endpoint does not implement Browser.setDownloadBehavior.
+      const stagingDir = this.ensureDownloadStagingDir();
+      await this.browserCommand("Browser.setDownloadBehavior", {
+        behavior: "allowAndName",
+        downloadPath: stagingDir,
+        eventsEnabled: true,
+      }).catch(() => {});
+      this.assertAttemptActive(attemptId);
+
       // Discover + auto-attach existing page targets
       await this.browserCommand("Target.setDiscoverTargets", { discover: true });
       this.assertAttemptActive(attemptId);
@@ -818,6 +863,8 @@ export class CdpConnection {
     // belong to that socket. Reusing teardownSocket() also keeps #25's close
     // identity guard intact — the close it causes is ignored there.
     this.teardownSocket();
+    this.cleanupDownloadStagingDir();
+    this.tabManager.cleanupTraceTempDir();
 
     // Reject any waiters
     for (const waiter of this.readyWaiters) {
@@ -876,8 +923,9 @@ export class CdpConnection {
             this.sessionCommand(targetId, "Network.enable").catch(() => {});
             this.sessionCommand(targetId, "DOM.enable").catch(() => {});
 
-            // Fetch rules do not survive the session, so re-install them
+            // Fetch rules and offline emulation do not survive the session, so re-install them
             this.reapplyNetworkRoutes(targetId);
+            this.reapplyNetworkConditions(targetId);
 
             // Re-inject human capture if this tab is being traced
             if (this.tabManager.isTraced(targetId)) {
@@ -952,8 +1000,65 @@ export class CdpConnection {
             this.rejectSessionCommandsForSession(sessionId, `Target closed: ${targetId}`);
           }
           this.tabManager.removeTab(targetId);
+          void this.recorder.abortForTab(targetId);
           if (this.currentTargetId === targetId) {
             this.currentTargetId = undefined;
+          }
+        }
+        return;
+      }
+
+      // Browser-level download events (Browser.setDownloadBehavior eventsEnabled: true)
+      if (message.method === "Browser.downloadWillBegin") {
+        const params = (message.params ?? {}) as JsonObject;
+        const guid = typeof params.guid === "string" ? params.guid : "";
+        if (guid) {
+          const url = typeof params.url === "string" ? params.url : "";
+          const suggestedFilename =
+            typeof params.suggestedFilename === "string" ? params.suggestedFilename : "";
+          const stagingPath = this.downloadStagingDir
+            ? path.join(this.downloadStagingDir, guid)
+            : undefined;
+          const tabShortId = this.currentTargetId
+            ? this.tabManager.getTabShortId(this.currentTargetId)
+            : undefined;
+          this.tabManager.recordDownloadWillBegin({
+            guid,
+            url,
+            suggestedFilename,
+            tab: tabShortId,
+            stagingPath,
+          });
+        }
+        return;
+      }
+
+      if (message.method === "Browser.downloadProgress") {
+        const params = (message.params ?? {}) as JsonObject;
+        const guid = typeof params.guid === "string" ? params.guid : "";
+        const rawState = typeof params.state === "string" ? params.state : "";
+        if (
+          guid &&
+          (rawState === "inProgress" || rawState === "completed" || rawState === "canceled")
+        ) {
+          const entry = this.tabManager.updateDownloadProgress({
+            guid,
+            state: rawState,
+            receivedBytes:
+              typeof params.receivedBytes === "number" ? params.receivedBytes : undefined,
+            totalBytes: typeof params.totalBytes === "number" ? params.totalBytes : undefined,
+          });
+          if (rawState === "canceled") {
+            const staged =
+              entry?.stagingPath ??
+              (this.downloadStagingDir ? path.join(this.downloadStagingDir, guid) : undefined);
+            if (staged) {
+              try {
+                unlinkSync(staged);
+              } catch {
+                // file may never have been created
+              }
+            }
           }
         }
         return;
@@ -1059,6 +1164,7 @@ export class CdpConnection {
     requestId: string,
     url: string,
     method?: string,
+    resourceType?: string,
   ): Promise<void> {
     const tab = this.tabManager.getTab(targetId);
     await respondToPausedRequest(
@@ -1067,7 +1173,26 @@ export class CdpConnection {
       requestId,
       url,
       method,
+      resourceType,
     );
+  }
+
+  /**
+   * Re-apply offline network emulation on a freshly created session when
+   * `tab.offline` is enabled.
+   */
+  private reapplyNetworkConditions(targetId: string, sessionId?: string): void {
+    const tab = this.tabManager.getTab(targetId);
+    if (!tab || !tab.offline) return;
+    const send = sessionId
+      ? (method: string, params: JsonObject) => this.sendSessionCommand(sessionId, method, params)
+      : (method: string, params: JsonObject) => this.sessionCommand(targetId, method, params);
+    void send("Network.emulateNetworkConditions", {
+      offline: true,
+      latency: 0,
+      downloadThroughput: -1,
+      uploadThroughput: -1,
+    }).catch(() => {});
   }
 
   /**
@@ -1155,20 +1280,44 @@ export class CdpConnection {
       const request = params.request as JsonObject | undefined;
       const url = typeof request?.url === "string" ? request.url : "";
       const requestMethod = typeof request?.method === "string" ? request.method : undefined;
-      await this.handleFetchPaused(targetId, requestId, url, requestMethod);
+      const resourceType =
+        typeof params.resourceType === "string" ? params.resourceType : undefined;
+      await this.handleFetchPaused(targetId, requestId, url, requestMethod, resourceType);
+      return;
+    }
+
+    // Screencast frames for `record` command
+    if (method === "Page.screencastFrame") {
+      this.recorder.handleFrame(this, targetId, {
+        data: typeof params.data === "string" ? params.data : undefined,
+        sessionId: typeof params.sessionId === "number" ? params.sessionId : undefined,
+      });
       return;
     }
 
     const tab = this.tabManager.getTab(targetId);
     if (!tab) return;
 
-    // Navigation events invalidate per-tab challenge cache and reset active frame state
+    // Navigation events invalidate per-tab challenge cache, reset active frame state, and emit TraceNavigation
     if (method === "Page.frameNavigated") {
       const frame = params.frame as JsonObject | undefined;
       if (!frame?.parentId) {
         tab.activeFrameId = null;
         tab.refs = {};
         tab.invalidateChallengeCache();
+        const nextUrl = typeof frame?.url === "string" ? frame.url : undefined;
+        const prevUrl = tab.lastUrl;
+        if (nextUrl) tab.lastUrl = nextUrl;
+        if (nextUrl && this.tabManager.isTraced(targetId)) {
+          this.tabManager.tracePush({
+            seq: this.tabManager.nextSeq(),
+            ts: Date.now(),
+            tab: tab.shortId,
+            type: "navigation",
+            url: nextUrl,
+            ...(prevUrl ? { from: prevUrl } : {}),
+          });
+        }
       }
       return;
     }
@@ -1189,7 +1338,25 @@ export class CdpConnection {
       return;
     }
 
-    if (method === "Page.navigatedWithinDocument" || method === "Page.loadEventFired") {
+    if (method === "Page.navigatedWithinDocument") {
+      tab.invalidateChallengeCache();
+      const nextUrl = typeof params.url === "string" ? params.url : undefined;
+      const prevUrl = tab.lastUrl;
+      if (nextUrl) tab.lastUrl = nextUrl;
+      if (nextUrl && this.tabManager.isTraced(targetId)) {
+        this.tabManager.tracePush({
+          seq: this.tabManager.nextSeq(),
+          ts: Date.now(),
+          tab: tab.shortId,
+          type: "navigation",
+          url: nextUrl,
+          ...(prevUrl ? { from: prevUrl } : {}),
+        });
+      }
+      return;
+    }
+
+    if (method === "Page.loadEventFired") {
       tab.invalidateChallengeCache();
       return;
     }
@@ -1332,19 +1499,34 @@ export class CdpConnection {
       // Chrome CDP sends "warning" for console.warn(); normalize it
       const consoleTypeMap: Record<string, string> = { warning: "warn" };
       const normalizedType = consoleTypeMap[type] || type;
+      const level = ["log", "info", "warn", "error", "debug"].includes(normalizedType)
+        ? (normalizedType as "log" | "info" | "warn" | "error" | "debug")
+        : "log";
+      const consoleUrl =
+        typeof firstCallFrame?.url === "string" ? firstCallFrame.url : undefined;
+      const consoleLine =
+        typeof firstCallFrame?.lineNumber === "number"
+          ? firstCallFrame.lineNumber
+          : undefined;
       tab.addConsoleMessage({
-        type: ["log", "info", "warn", "error", "debug"].includes(normalizedType)
-          ? (normalizedType as "log" | "info" | "warn" | "error" | "debug")
-          : "log",
+        type: level,
         text,
         timestamp: Math.round(Number(params.timestamp ?? Date.now())),
-        url:
-          typeof firstCallFrame?.url === "string" ? firstCallFrame.url : undefined,
-        lineNumber:
-          typeof firstCallFrame?.lineNumber === "number"
-            ? firstCallFrame.lineNumber
-            : undefined,
+        url: consoleUrl,
+        lineNumber: consoleLine,
       });
+      if (this.tabManager.isTraced(targetId)) {
+        this.tabManager.tracePush({
+          seq: this.tabManager.nextSeq(),
+          ts: Date.now(),
+          tab: tab.shortId,
+          type: "console",
+          level,
+          text,
+          ...(consoleUrl ? { url: consoleUrl } : {}),
+          ...(consoleLine !== undefined ? { lineNumber: consoleLine } : {}),
+        });
+      }
       return;
     }
 
@@ -1357,32 +1539,50 @@ export class CdpConnection {
       const callFrames = Array.isArray(stackTrace?.callFrames)
         ? (stackTrace.callFrames as JsonObject[])
         : [];
+      const errMessage =
+        typeof exception?.description === "string"
+          ? exception.description
+          : String(details.text ?? "JavaScript exception");
+      const errUrl =
+        typeof details.url === "string"
+          ? details.url
+          : typeof callFrames[0]?.url === "string"
+            ? String(callFrames[0].url)
+            : undefined;
+      const errLine =
+        typeof details.lineNumber === "number" ? details.lineNumber : undefined;
+      const errCol =
+        typeof details.columnNumber === "number" ? details.columnNumber : undefined;
+      const errStack =
+        callFrames.length > 0
+          ? callFrames
+              .map(
+                (frame) =>
+                  `${String(frame.functionName ?? "<anonymous>")} (${String(frame.url ?? "")}:${String(frame.lineNumber ?? 0)}:${String(frame.columnNumber ?? 0)})`,
+              )
+              .join("\n")
+          : undefined;
       tab.addJSError({
-        message:
-          typeof exception?.description === "string"
-            ? exception.description
-            : String(details.text ?? "JavaScript exception"),
-        url:
-          typeof details.url === "string"
-            ? details.url
-            : typeof callFrames[0]?.url === "string"
-              ? String(callFrames[0].url)
-              : undefined,
-        lineNumber:
-          typeof details.lineNumber === "number" ? details.lineNumber : undefined,
-        columnNumber:
-          typeof details.columnNumber === "number" ? details.columnNumber : undefined,
-        stackTrace:
-          callFrames.length > 0
-            ? callFrames
-                .map(
-                  (frame) =>
-                    `${String(frame.functionName ?? "<anonymous>")} (${String(frame.url ?? "")}:${String(frame.lineNumber ?? 0)}:${String(frame.columnNumber ?? 0)})`,
-                )
-                .join("\n")
-            : undefined,
+        message: errMessage,
+        url: errUrl,
+        lineNumber: errLine,
+        columnNumber: errCol,
+        stackTrace: errStack,
         timestamp: Date.now(),
       });
+      if (this.tabManager.isTraced(targetId)) {
+        this.tabManager.tracePush({
+          seq: this.tabManager.nextSeq(),
+          ts: Date.now(),
+          tab: tab.shortId,
+          type: "error",
+          message: errMessage,
+          ...(errUrl ? { url: errUrl } : {}),
+          ...(errLine !== undefined ? { lineNumber: errLine } : {}),
+          ...(errCol !== undefined ? { columnNumber: errCol } : {}),
+          ...(errStack ? { stackTrace: errStack } : {}),
+        });
+      }
     }
 
     // Human action capture via Runtime.bindingCalled
@@ -1520,8 +1720,9 @@ export class CdpConnection {
     }
     this.sessions.set(targetId, sessionId);
 
-    // Re-attaching creates a new session — restore any `network route` rules
+    // Re-attaching creates a new session — restore any `network route` rules and offline state
     this.reapplyNetworkRoutes(targetId, sessionId);
+    this.reapplyNetworkConditions(targetId, sessionId);
 
     return sessionId;
   }

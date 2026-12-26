@@ -6,7 +6,7 @@ const CLI_COMMANDS = [
   "open", "batch", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "clipboard", "eval", "daemon", "tab", "status", "frame",
-  "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
+  "dialog", "network", "console", "errors", "cookies", "source", "trace", "record", "site",
   "config", "guide", "star",
 ];
 

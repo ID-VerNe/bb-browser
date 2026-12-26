@@ -2,6 +2,7 @@
  * trace 命令 - 录制操作 + 网络请求的统一时间线
  */
 
+import path from "node:path";
 import type { Request, Response, TraceEntry } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
@@ -16,12 +17,15 @@ export interface TraceOptions {
   limit?: number;
   requestId?: string;
   excludeStatic?: boolean;
+  path?: string;
+  screenshots?: boolean;
+  snapshots?: boolean;
   /** Test seam — production uses the real daemon client. */
   send?: (request: Request) => Promise<Response>;
 }
 
 export async function traceCommand(
-  subCommand: 'start' | 'stop' | 'status' | 'events' | 'body',
+  subCommand: 'start' | 'stop' | 'status' | 'events' | 'body' | 'export',
   options: TraceOptions = {}
 ): Promise<void> {
   const request: Record<string, unknown> = {
@@ -29,6 +33,15 @@ export async function traceCommand(
     action: subCommand,
     tabId: options.tabId,
   };
+
+  if (subCommand === "start") {
+    if (options.screenshots) request.screenshots = true;
+    if (options.snapshots) request.snapshots = true;
+  }
+
+  if ((subCommand === "stop" || subCommand === "export") && options.path) {
+    request.path = path.resolve(process.cwd(), options.path);
+  }
 
   // events-specific params
   if (subCommand === 'events') {
@@ -60,6 +73,13 @@ export async function traceCommand(
       if (status?.tracedTabs?.length) {
         console.log(`Tracing tabs: ${status.tracedTabs.join(', ')}`);
       }
+      if (status?.screenshots || status?.snapshots) {
+        const extras = [
+          status.screenshots ? "screenshots" : null,
+          status.snapshots ? "snapshots" : null,
+        ].filter(Boolean);
+        console.log(`Capture options: ${extras.join(", ")}`);
+      }
       console.log("\nOperate the browser, then run 'bb-browser trace events' to see the timeline.");
       break;
     }
@@ -67,7 +87,17 @@ export async function traceCommand(
     case "stop": {
       const status = data?.traceStatus;
       console.log(`Trace stopped (${status?.eventCount ?? 0} events recorded)`);
+      const exported = data?.traceExportPath ?? status?.exportPath;
+      if (exported) {
+        console.log(`Exported trace bundle to: ${exported}`);
+      }
       console.log("Data preserved — use 'trace events' to query, 'trace start' to begin a new session.");
+      break;
+    }
+
+    case "export": {
+      const exported = data?.traceExportPath ?? data?.traceStatus?.exportPath;
+      console.log(`Exported trace bundle to: ${exported ?? "(unknown)"}`);
       break;
     }
 
@@ -106,7 +136,9 @@ export async function traceCommand(
             const key = e.key ? ` ${e.key}` : '';
             const info = e.text ? ` "${e.text}"` : '';
             const role = e.role ? ` [${e.role}]` : '';
-            console.log(`  ${e.seq}  ${tabStr}  action${src}    ${e.action}${ref}${role}${info}${val}${key}`);
+            const shot = e.screenshot ? ` screenshot=${e.screenshot}` : '';
+            const snap = e.snapshot ? ` snapshot=${e.snapshot}` : '';
+            console.log(`  ${e.seq}  ${tabStr}  action${src}    ${e.action}${ref}${role}${info}${val}${key}${shot}${snap}`);
             break;
           }
           case 'request': {
@@ -124,6 +156,14 @@ export async function traceCommand(
           case 'navigation': {
             const from = e.from ? ` (from: ${e.from})` : '';
             console.log(`  ${e.seq}  ${tabStr}  navigation   ${e.url}${from}`);
+            break;
+          }
+          case 'console': {
+            console.log(`  ${e.seq}  ${tabStr}  console      [${e.level}] ${e.text}`);
+            break;
+          }
+          case 'error': {
+            console.log(`  ${e.seq}  ${tabStr}  error        ${e.message}`);
             break;
           }
         }

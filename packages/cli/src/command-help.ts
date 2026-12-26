@@ -151,13 +151,21 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
   },
   download: {
-    usage: ["bb-browser download <url|ref> <path> --tab <tabId>"],
-    summary: "下载页面图片到本地（支持图片 URL 或快照 ref）。",
+    usage: [
+      "bb-browser download <url|ref> <path> [--timeout <ms>] --tab <tabId>",
+      "bb-browser download wait <path> [--timeout <ms>] [--since <seq>] --tab <tabId>",
+      "bb-browser download list [--since <seq>] --tab <tabId>",
+    ],
+    summary: "下载页面图片或浏览器触发的下载文件到本地（支持图片 URL、<img> ref、触发下载的元素 ref，以及 wait/list 子命令）。",
     args: [
-      ["url|ref", "图片 URL 或快照中的元素 ref"],
+      ["url|ref", "图片 URL、<img> ref，或触发浏览器下载的链接/按钮 ref"],
       ["path", "输出文件路径"],
     ],
-    options: [TAB_OPTION],
+    options: [
+      ["--timeout <ms>", "等待浏览器下载完成的超时（毫秒，默认 30000）"],
+      ["--since <seq>", "wait/list：仅匹配指定 seq 之后的下载事件"],
+      TAB_OPTION,
+    ],
   },
   eval: {
     usage: ['bb-browser eval "<js>" [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]'],
@@ -297,11 +305,13 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
   network: {
     usage: [
       "bb-browser network requests [filter] [options] --tab <tabId>",
-      "bb-browser network route <pattern> [--abort | --body <json> [--status <n>]] --tab <tabId>",
-      "bb-browser network unroute [pattern] --tab <tabId>",
+      "bb-browser network route <pattern> [--abort | --body <json> [--status <n>]] [--header <Name: Value>]... [--resource-type <type>] --tab <tabId>",
+      "bb-browser network unroute [pattern] [--resource-type <type>] --tab <tabId>",
+      "bb-browser network routes --tab <tabId>",
+      "bb-browser network offline <on|off> --tab <tabId>",
       "bb-browser network clear --tab <tabId>",
     ],
-    summary: "查看、拦截或清空当前标签页的网络请求。",
+    summary: "查看、拦截、切换离线模式或清空当前标签页的网络请求。",
     options: [
       ["--with-body", "requests：附带请求/响应 body（文本模式只预览前 200 字符，完整内容用 --json）"],
       ["--exclude-static", "requests：排除静态资源"],
@@ -309,6 +319,8 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       ["--status <code|4xx|5xx>", "requests 按状态码过滤；route 设置 mock 状态码"],
       ["--abort", "route：直接阻断匹配的请求"],
       ["--body <json>", "route：用指定 JSON 作为响应 body"],
+      ["--header <Name: Value>", "route：设置 mock 响应头（可重复）"],
+      ["--resource-type <type>", "route/unroute：按 CDP 资源类型过滤（如 Fetch、XHR、Script、Image）"],
       ["--since <seq>", "requests：从指定 seq 起增量查询"],
       ["--filter <str>", "requests：按 URL/文字过滤"],
       ["--limit <n>", "requests：限制返回条数"],
@@ -352,20 +364,39 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
   },
   trace: {
     usage: [
-      "bb-browser trace start [--tab <tabId>]",
+      "bb-browser trace start [--screenshots] [--snapshots] [--tab <tabId>]",
       "bb-browser trace events [--since <seq>] [--type <t>] [--filter <str>] [--limit <n>] [--exclude-static] [--tab <tabId>]",
       "bb-browser trace body <requestId> [--tab <tabId>]",
-      "bb-browser trace stop",
+      "bb-browser trace stop [path]",
+      "bb-browser trace export [path]",
       "bb-browser trace status",
     ],
-    summary: "录制并查询操作 + 网络的统一时间线（--tab 可选）。",
+    summary: "录制、导出并查询操作 + 网络 + 导航 + 控制台/错误的统一时间线（--tab 可选）。",
     options: [
+      ["--screenshots", "start：为每个操作自动采集视口截图（落盘到临时目录）"],
+      ["--snapshots", "start：为每个操作自动采集可访问性快照（落盘到临时目录）"],
       ["--since <seq>", "events：从指定 seq 起查询"],
-      ["--type <t>", "events：过滤事件类型（action/request/response/navigation）"],
+      ["--type <t>", "events：过滤事件类型（action/request/response/navigation/console/error）"],
       ["--filter <str>", "events：URL 或文字过滤"],
       ["--limit <n>", "events：限制返回条数"],
       ["--exclude-static", "events：排除静态资源"],
       ["--request-id <id>", "body：请求 ID"],
+    ],
+  },
+  record: {
+    usage: [
+      "bb-browser record start [path] [--cursor] [--tab <tabId>]",
+      "bb-browser record stop [--tab <tabId>]",
+      "bb-browser record status [--tab <tabId>]",
+    ],
+    summary: "通过 CDP Page.startScreencast + 宿主机 ffmpeg 录制标签页屏幕视频（.webm / .mp4）。",
+    args: [
+      ["action", "start | stop | status"],
+      ["path", "输出视频路径（默认写入 PINIX_HOME/data/browser/recordings/*.webm）"],
+    ],
+    options: [
+      ["--cursor", "start：在录制期间绘制可视化光标指示器"],
+      TAB_OPTION,
     ],
   },
   site: {
