@@ -7,7 +7,7 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
@@ -36,7 +36,7 @@ export async function snapshotCommand(
   options: SnapshotOptions = {}
 ): Promise<void> {
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
 
   // 确保 Daemon 运行
   await ensure();

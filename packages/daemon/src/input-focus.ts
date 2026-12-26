@@ -30,6 +30,7 @@
 
 import type { RootChainStep } from "@bb-browser/shared";
 import type { CdpConnection } from "./cdp-connection.js";
+import { buildProbeScopePrelude } from "./root-chain.js";
 
 /** Event used as the arrival probe. */
 export type ProbeEvent = "mousedown";
@@ -94,42 +95,7 @@ export async function ensureSoftFocus(cdp: CdpConnection, targetId: string): Pro
  * degrades to "inconclusive" instead of arming in the wrong window.
  */
 function probeScopePrelude(scope: InputProbeScope): string {
-  return `const steps = ${JSON.stringify(scope)};
-  const descend = (container, segment) => {
-    const open = segment.indexOf('[');
-    const tag = (open < 0 ? segment : segment.slice(0, open)).toLowerCase();
-    const close = open < 0 ? -1 : segment.indexOf(']', open);
-    const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
-    const matches = [];
-    const children = container.children;
-    for (let i = 0; i < children.length; i += 1) {
-      if (children[i].nodeName.toLowerCase() === tag) matches.push(children[i]);
-    }
-    return matches[index > 0 ? index - 1 : 0] || null;
-  };
-  const findTarget = () => {
-    let root = document;
-    let element = null;
-    for (let i = 0; i < steps.length; i += 1) {
-      const path = steps[i].path.split('/').filter(Boolean);
-      for (let j = 0; j < path.length; j += 1) {
-        element = descend(root, path[j]);
-        if (!element) return null;
-        root = element;
-      }
-      if (steps[i].kind === 'shadow') root = element.shadowRoot;
-      else if (steps[i].kind === 'frame') root = element.contentDocument;
-      else root = null;
-      if (i < steps.length - 1 && !root) return null;
-    }
-    return element;
-  };
-  const scopeWindow = steps.length === 0
-    ? window
-    : (() => {
-        const target = findTarget();
-        return target && target.ownerDocument ? target.ownerDocument.defaultView : null;
-      })();`;
+  return buildProbeScopePrelude(scope);
 }
 
 /**

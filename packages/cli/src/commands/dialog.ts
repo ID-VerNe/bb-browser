@@ -5,7 +5,7 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 
 export interface DialogOptions {
@@ -27,7 +27,7 @@ export async function dialogCommand(
     throw new Error("请使用 'dialog accept [text]'、'dialog dismiss'、'dialog status' 或 'dialog disarm'");
   }
 
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = {

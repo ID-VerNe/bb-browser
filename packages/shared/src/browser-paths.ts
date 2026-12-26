@@ -18,8 +18,6 @@
  * probe sits next to the absolute path it stands in for.
  */
 
-export type BrowserPlatform = "darwin" | "linux" | "win32";
-
 /** An absolute install path, or a bare executable name to resolve on PATH. */
 export type BrowserProbe = { readonly path: string } | { readonly onPath: string };
 
