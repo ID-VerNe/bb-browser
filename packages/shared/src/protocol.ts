@@ -42,6 +42,10 @@ export type ActionType =
   | "upload"
   | "download"
   | "clipboard"
+  | "session_list"
+  | "session_close"
+  | "session_close_all"
+  | "auth"
   | "record";
 
 /** 请求类型 */
@@ -162,6 +166,24 @@ export interface Request {
   files?: string[] | string;
   /** 选择器命中多个元素时选择第几个（0 起始，upload 操作使用；#182） */
   nth?: number;
+  /** Named isolated session (maps to a dedicated CDP BrowserContext) */
+  session?: string;
+  /** Isolated context name for `tab_new --isolated-context <name>` */
+  isolatedContext?: string;
+  /** Auth vault profile name (used by `auth` command) */
+  profile?: string;
+  /** Auth username (used by `auth save`) */
+  username?: string;
+  /** Auth password (used by `auth save` — never logged or echoed) */
+  password?: string;
+  /** Optional CSS selector for username field (used by `auth save`) */
+  usernameSelector?: string;
+  /** Optional CSS selector for password field (used by `auth save`) */
+  passwordSelector?: string;
+  /** Optional CSS selector for submit button (used by `auth save`) */
+  submitSelector?: string;
+  /** Skip auto-submitting the login form during `auth login` */
+  noSubmit?: boolean;
   // sourceCommand and sourcePattern are declared above with other deprecated aliases
 }
 
@@ -431,6 +453,28 @@ export interface RecordStatus {
   cursor?: boolean;
 }
 
+/** Active named session summary (returned by session_list) */
+export interface SessionInfo {
+  name: string;
+  browserContextId: string;
+  tabCount: number;
+  currentTargetId?: string;
+}
+
+/** Masked auth vault profile summary (never includes password) */
+export interface AuthProfileSummary {
+  name: string;
+  url: string;
+  origin: string;
+  username: string;
+  hasPassword: true;
+  usernameSelector?: string;
+  passwordSelector?: string;
+  submitSelector?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** 响应数据 */
 export interface ResponseData {
   /** 页面标题 */
@@ -585,6 +629,20 @@ export interface ResponseData {
     x: number;
     /** 被滚动容器的纵向偏移（页面级滚动时即 window.scrollY） */
     y: number;
+  };
+  /** Active named sessions (session_list command) */
+  sessions?: SessionInfo[];
+  /** Closed session names (session_close / session_close_all commands) */
+  closedSessions?: string[];
+  /** Masked auth vault profiles (auth list command) */
+  authProfiles?: AuthProfileSummary[];
+  /** Masked auth action result (auth save / login / delete) */
+  authResult?: {
+    profile: string;
+    origin?: string;
+    username?: string;
+    submitted?: boolean;
+    deleted?: boolean;
   };
 }
 

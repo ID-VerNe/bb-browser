@@ -7,7 +7,7 @@
  * traffic is trusted; anything arriving through the Hub provider stream is not.
  */
 
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { createReadStream, realpathSync } from "node:fs";
 import { realpath as realpathAsync } from "node:fs/promises";
@@ -66,6 +66,9 @@ export const REMOTE_ALLOWED_COMMANDS = [
   // visible tabs on the host) and less than `open` (which navigates anywhere),
   // so it stays reachable for the Clip UI.
   "tab_select",
+  "session_list",
+  "session_close",
+  "session_close_all",
   "frame",
   "frame_main",
   "dialog",
@@ -107,6 +110,7 @@ export const REMOTE_SENSITIVE_COMMANDS = [
   "upload",
   "download",
   "clipboard",
+  "auth",
   "record",
 ] as const;
 
@@ -671,5 +675,169 @@ export async function verifyFileSha256(filePath: string, expectedHex: string): P
         `expected ${normalizedExpected}, got ${actualDigest.toString("hex")}`,
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// Domain allowlist (--allowed-domains / BB_ALLOWED_DOMAINS)
+// ---------------------------------------------------------------------------
+
+const ALLOWED_DOMAIN_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
+
+/**
+ * Parse a comma-separated list (or array) of domain allowlist patterns.
+ *
+ * Each entry must be either:
+ *   - an exact hostname / IP literal (e.g. `example.com`, `127.0.0.1`, `localhost`), or
+ *   - a dot-separated wildcard subdomain pattern (e.g. `*.example.com`).
+ *
+ * Bare `*`, substring wildcards (`*example.com`), schemes, paths, and ports are
+ * rejected so misconfigurations fail loudly at startup.
+ */
+export function parseAllowedDomains(raw?: string | readonly string[]): string[] {
+  if (!raw) return [];
+  const tokens = typeof raw === "string"
+    ? raw.split(",")
+    : raw.flatMap((entry) => entry.split(","));
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  for (const token of tokens) {
+    const normalized = token.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    if (!normalized) continue;
+
+    if (normalized.startsWith("*.")) {
+      const base = normalized.slice(2);
+      if (!base || base.includes("*") || !ALLOWED_DOMAIN_HOST_PATTERN.test(base)) {
+        throw new Error(
+          `Invalid --allowed-domains pattern "${token.trim()}": wildcard patterns must be dot-separated subdomains like "*.example.com"`,
+        );
+      }
+    } else if (normalized.includes("*")) {
+      throw new Error(
+        `Invalid --allowed-domains pattern "${token.trim()}": wildcard must be a dot-separated subdomain prefix like "*.example.com"`,
+      );
+    } else if (
+      !ALLOWED_DOMAIN_HOST_PATTERN.test(normalized) &&
+      !isIpLiteral(normalized)
+    ) {
+      throw new Error(
+        `Invalid --allowed-domains entry "${token.trim()}": expected a bare hostname or "*.domain"`,
+      );
+    }
+
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+/**
+ * Check whether `hostname` matches at least one entry in `allowedDomains`.
+ *
+ * - Exact entries match only `host === entry`.
+ * - Wildcard entries (`*.example.com`) match only strict dot-separated
+ *   subdomains (`sub.example.com`, `a.b.example.com`) — never `example.com`
+ *   itself (unless also listed) and never substring suffixes (`evil-example.com`).
+ */
+export function isHostAllowed(
+  hostname: string,
+  allowedDomains: readonly string[],
+): boolean {
+  if (allowedDomains.length === 0) return true;
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host) return false;
+
+  for (const pattern of allowedDomains) {
+    if (pattern.startsWith("*.")) {
+      const suffix = pattern.slice(1); // e.g. ".example.com"
+      if (host.length > suffix.length && host.endsWith(suffix)) {
+        return true;
+      }
+    } else if (host === pattern) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Enforce `--allowed-domains` on a navigation or network URL.
+ *
+ * `about:blank` is always allowed (required for blank tab creation prior to
+ * `Page.navigate`). Any other URL with a network host must match the allowlist.
+ * Enforced identically for both `cli` and `hub` callers.
+ */
+export function assertDomainAllowed(
+  rawUrl: string,
+  allowedDomains?: readonly string[],
+): void {
+  if (!allowedDomains || allowedDomains.length === 0) return;
+
+  const trimmed = stripUrlIgnoredChars(rawUrl).trim();
+  if (!trimmed) return;
+
+  const scheme = parseUrlScheme(trimmed);
+  if (scheme === "about:" && /^about:blank([?#].*)?$/i.test(trimmed)) {
+    return;
+  }
+
+  const probe = scheme && KNOWN_SCHEMES.has(scheme) ? trimmed : `https://${trimmed}`;
+  const hostname = parseHostname(probe);
+  if (!hostname || !isHostAllowed(hostname, allowedDomains)) {
+    throw new Error(
+      `Domain "${hostname ?? trimmed}" is blocked by --allowed-domains (${allowedDomains.join(", ")})`,
+    );
+  }
+}
+
+/**
+ * Check whether a sub-resource request URL is permitted by `--allowed-domains`.
+ * Inline browser schemes (`data:`, `blob:`, `about:`) are permitted; network
+ * schemes (`http:`, `https:`, `ws:`, `wss:`, etc.) must match the allowlist.
+ */
+export function isSubresourceUrlAllowed(
+  url: string,
+  allowedDomains?: readonly string[],
+): boolean {
+  if (!allowedDomains || allowedDomains.length === 0) return true;
+  const trimmed = stripUrlIgnoredChars(url).trim();
+  if (!trimmed) return true;
+  const scheme = parseUrlScheme(trimmed);
+  if (scheme === "data:" || scheme === "blob:" || scheme === "about:") {
+    return true;
+  }
+  const hostname = parseHostname(trimmed);
+  if (!hostname) return false;
+  return isHostAllowed(hostname, allowedDomains);
+}
+
+// ---------------------------------------------------------------------------
+// Content boundaries (--content-boundaries / BB_CONTENT_BOUNDARIES)
+// ---------------------------------------------------------------------------
+
+/** Generate a per-process 128-bit CSPRNG hex nonce for untrusted content boundaries. */
+export function generateContentBoundaryNonce(): string {
+  return randomBytes(16).toString("hex");
+}
+
+/**
+ * Wrap untrusted page content in per-process CSPRNG nonce markers so downstream
+ * LLM consumers can distinguish page data from trusted instructions.
+ */
+export function wrapWithContentBoundary(
+  content: string,
+  nonce: string,
+  meta?: { type?: string; origin?: string },
+): string {
+  const attrs: string[] = [`nonce="${nonce}"`];
+  if (meta?.type) attrs.push(`type="${meta.type}"`);
+  if (meta?.origin) attrs.push(`origin="${meta.origin}"`);
+  return (
+    `<<<BB_BROWSER_UNTRUSTED_CONTENT ${attrs.join(" ")}>>>\n` +
+    `${content}\n` +
+    `<<<END_BB_BROWSER_UNTRUSTED_CONTENT nonce="${nonce}">>>`
+  );
 }
 

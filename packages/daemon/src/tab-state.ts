@@ -518,14 +518,28 @@ export class TabState {
 }
 
 // ---------------------------------------------------------------------------
-// TabStateManager — manages all tabs + global seq
+// TabStateManager — manages all tabs + named sessions + global seq
 // ---------------------------------------------------------------------------
+
+export interface NamedSession {
+  name: string;
+  browserContextId: string;
+  currentTargetId?: string;
+  targetIds: Set<string>;
+}
 
 export class TabStateManager {
   private seq = 0;
   private tabs = new Map<string, TabState>(); // targetId -> TabState
   private shortToTarget = new Map<string, string>(); // shortId -> targetId
   private targetToShort = new Map<string, string>(); // targetId -> shortId
+
+  /** Named isolated sessions (session name -> NamedSession). */
+  private namedSessions = new Map<string, NamedSession>();
+  /** CDP browserContextId -> session name. */
+  private contextToSession = new Map<string, string>();
+  /** targetId -> owning named session name. */
+  private targetToSession = new Map<string, string>();
 
   /** Active trace session (at most one at a time) */
   traceSession: TraceSession | null = null;
@@ -573,11 +587,98 @@ export class TabStateManager {
 
   /** Remove a tab (on targetDestroyed / detach). */
   removeTab(targetId: string): void {
+    const owner = this.targetToSession.get(targetId);
+    if (owner) {
+      const session = this.namedSessions.get(owner);
+      if (session) {
+        session.targetIds.delete(targetId);
+        if (session.currentTargetId === targetId) {
+          session.currentTargetId = undefined;
+        }
+      }
+      this.targetToSession.delete(targetId);
+    }
     const tab = this.tabs.get(targetId);
     if (!tab) return;
     this.shortToTarget.delete(tab.shortId);
     this.targetToShort.delete(targetId);
     this.tabs.delete(targetId);
+  }
+
+  // --------------- Named session registry ---------------
+
+  /** Register a named isolated session backed by a CDP BrowserContext. */
+  registerSession(name: string, browserContextId: string): NamedSession {
+    const existing = this.namedSessions.get(name);
+    if (existing) {
+      return existing;
+    }
+    const session: NamedSession = {
+      name,
+      browserContextId,
+      targetIds: new Set<string>(),
+    };
+    this.namedSessions.set(name, session);
+    this.contextToSession.set(browserContextId, name);
+    return session;
+  }
+
+  /** Look up a named session by name. */
+  getSession(name: string): NamedSession | undefined {
+    return this.namedSessions.get(name);
+  }
+
+  /** Look up a named session by its CDP browserContextId. */
+  getSessionByContextId(browserContextId: string): NamedSession | undefined {
+    const name = this.contextToSession.get(browserContextId);
+    return name ? this.namedSessions.get(name) : undefined;
+  }
+
+  /** Return the owning session name for a targetId, or undefined for the default session. */
+  getSessionForTarget(targetId: string): string | undefined {
+    return this.targetToSession.get(targetId);
+  }
+
+  /** Associate a targetId with a registered named session. */
+  assignTargetToSession(targetId: string, sessionName: string): void {
+    const session = this.namedSessions.get(sessionName);
+    if (!session) return;
+    const prevOwner = this.targetToSession.get(targetId);
+    if (prevOwner && prevOwner !== sessionName) {
+      const prev = this.namedSessions.get(prevOwner);
+      prev?.targetIds.delete(targetId);
+      if (prev?.currentTargetId === targetId) {
+        prev.currentTargetId = undefined;
+      }
+    }
+    session.targetIds.add(targetId);
+    this.targetToSession.set(targetId, sessionName);
+  }
+
+  /** Update the active targetId for a named session. */
+  setSessionCurrentTarget(sessionName: string, targetId: string | undefined): void {
+    const session = this.namedSessions.get(sessionName);
+    if (!session) return;
+    session.currentTargetId = targetId;
+  }
+
+  /** Remove a named session and unlink all targets owned by it. */
+  removeSession(name: string): NamedSession | undefined {
+    const session = this.namedSessions.get(name);
+    if (!session) return undefined;
+    this.namedSessions.delete(name);
+    this.contextToSession.delete(session.browserContextId);
+    for (const tid of session.targetIds) {
+      this.targetToSession.delete(tid);
+    }
+    return session;
+  }
+
+  /** Return all active named sessions sorted by name. */
+  allSessions(): NamedSession[] {
+    return Array.from(this.namedSessions.values()).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
   }
 
   /** Get tab by targetId. */

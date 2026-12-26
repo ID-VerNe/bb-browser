@@ -2,7 +2,7 @@
  * bb-browser CLI 入口
  */
 
-import { BUILD_VERSION } from "@bb-browser/shared";
+import { BUILD_VERSION, resolveSessionName } from "@bb-browser/shared";
 import { openCommand } from "./commands/open.js";
 import { batchCommand } from "./commands/batch.js";
 import { gotoCommand } from "./commands/goto.js";
@@ -24,6 +24,8 @@ import { downloadCommand } from "./commands/download.js";
 import { clipboardCommand } from "./commands/clipboard.js";
 import { evalCommand } from "./commands/eval.js";
 import { tabCommand } from "./commands/tab.js";
+import { sessionCommand } from "./commands/session.js";
+import { authCommand } from "./commands/auth.js";
 import { frameCommand, frameMainCommand } from "./commands/frame.js";
 import { dialogCommand } from "./commands/dialog.js";
 import { networkCommand } from "./commands/network.js";
@@ -38,7 +40,7 @@ import { configCommand } from "./commands/config.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
-import { setJqExpression } from "./client.js";
+import { setDefaultSession, setJqExpression } from "./client.js";
 import {
   checkForUpdate,
   runUpdateCheckWorker,
@@ -122,9 +124,11 @@ bb-browser - AI Agent 浏览器自动化工具
   download <url|ref> <path>    下载页面图片到本地 (--tab required)
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
 
-标签页：
-  tab [list|new|select]        管理标签页
+标签页与会话：
+  tab [list|new|select]        管理标签页（tab new --isolated-context <name> [url]）
   tab select <ref>             切换到指定标签页（短 ID / targetId / 索引）
+  session [list|close|close-all]  管理隔离浏览器上下文会话
+  auth <save|login|list|delete>   AES-256-GCM 加密凭证库与登录表单填充
   close                        关闭标签页 (--tab required)
   status                       查看受管浏览器状态
 
@@ -174,6 +178,7 @@ Frame / 对话框：
   -d, --depth <n>      限制树深度（snap 命令）
   -s, --selector <sel> 限定 CSS 选择器范围（snap 命令）
   --tab <tabId>        指定操作的标签页 ID
+  --session <name>     使用隔离的命名会话（也可设 BB_BROWSER_SESSION）
   --since <seq>        增量查询（network/console/errors/trace events）
   --type <t>           过滤事件类型（trace events: action/request/response）
   --filter <str>       URL 或文字过滤（trace events/network requests/cookies）
@@ -272,6 +277,17 @@ async function main(): Promise<void> {
   });
 
   try {
+    // Resolve and validate --session / BB_BROWSER_SESSION before contacting daemon.
+    let resolvedSession: string | undefined;
+    try {
+      resolvedSession = resolveSessionName(parsed.flags.session);
+    } catch (error) {
+      throw new CliUsageError(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    setDefaultSession(resolvedSession);
+
     // `--jq` 目前只作用于 site adapter 结果；其它命令带 `--jq` 明确报错，
     // 不再静默忽略（#160 §3）。
     if (parsed.flags.jq && !isJqSupportedCommand(parsed.command)) {
@@ -712,7 +728,31 @@ async function main(): Promise<void> {
       }
 
       case "tab": {
-        await tabCommand(parsed.args, { json: parsed.flags.json, globalTabId });
+        await tabCommand(parsed.args, {
+          json: parsed.flags.json,
+          globalTabId,
+          isolatedContext: parsed.flags.isolatedContext,
+        });
+        break;
+      }
+
+      case "session": {
+        await sessionCommand(parsed.args, { json: parsed.flags.json });
+        break;
+      }
+
+      case "auth": {
+        await authCommand(parsed.args, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          url: parsed.flags.url,
+          username: parsed.flags.username,
+          password: parsed.flags.password,
+          usernameSelector: parsed.flags.usernameSelector,
+          passwordSelector: parsed.flags.passwordSelector,
+          submitSelector: parsed.flags.submitSelector,
+          noSubmit: parsed.flags.noSubmit,
+        });
         break;
       }
 

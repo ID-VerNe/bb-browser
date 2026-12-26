@@ -119,6 +119,10 @@ export interface HttpServerOptions {
    * where a silent switch would break the mapping instead of helping.
    */
   portFallback?: boolean;
+  /** Optional domain allowlist enforced on navigation and sub-resource fetches. */
+  allowedDomains?: readonly string[];
+  /** Per-process CSPRNG nonce when `--content-boundaries` is enabled. */
+  contentBoundaryNonce?: string;
 }
 
 export class HttpServer {
@@ -132,6 +136,8 @@ export class HttpServer {
   private readonly chromeStatus?: () => ManagedChromeStatus | null;
   private readonly onShutdown?: () => void;
   private readonly portFallback: boolean;
+  private readonly allowedDomains?: readonly string[];
+  private readonly contentBoundaryNonce?: string;
   private startTime = 0;
 
   constructor(options: HttpServerOptions) {
@@ -144,6 +150,8 @@ export class HttpServer {
     this.chromeStatus = options.chromeStatus;
     this.onShutdown = options.onShutdown;
     this.portFallback = options.portFallback ?? true;
+    this.allowedDomains = options.allowedDomains;
+    this.contentBoundaryNonce = options.contentBoundaryNonce;
   }
 
   // ---------------------------------------------------------------------------
@@ -384,7 +392,11 @@ export class HttpServer {
           }, httpRaceTimeoutMs);
         });
         const response = await Promise.race([
-          dispatchRequest(this.cdp, request as unknown as Request, { source: "cli" }),
+          dispatchRequest(this.cdp, request as unknown as Request, {
+            source: "cli",
+            allowedDomains: this.allowedDomains,
+            contentBoundaryNonce: this.contentBoundaryNonce,
+          }),
           timeout,
         ]);
         this.sendJson(res, 200, response);
@@ -588,7 +600,11 @@ export class HttpServer {
             }, effectiveTimeoutMs);
           });
           response = await Promise.race([
-            dispatchRequest(this.cdp, stepRequest, { source: "cli" }).catch((err: unknown): Response => ({
+            dispatchRequest(this.cdp, stepRequest, {
+              source: "cli",
+              allowedDomains: this.allowedDomains,
+              contentBoundaryNonce: this.contentBoundaryNonce,
+            }).catch((err: unknown): Response => ({
               error: { message: err instanceof Error ? err.message : String(err) },
             })),
             timeoutPromise,

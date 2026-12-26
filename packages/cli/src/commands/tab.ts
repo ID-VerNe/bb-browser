@@ -7,7 +7,7 @@
  *   bb-browser tab select <ref>       切换到指定标签页（短 ID / targetId / 索引）
  */
 
-import type { Request, Response, TabInfo } from "@bb-browser/shared";
+import { validateSessionName, type Request, type Response, type TabInfo } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
@@ -16,6 +16,8 @@ import { emitJsonResponse } from "../json-output.js";
 export interface TabOptions {
   json?: boolean;
   globalTabId?: string;
+  /** Isolated browser context / session name for `tab new --isolated-context <name>`. */
+  isolatedContext?: string;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
@@ -72,15 +74,24 @@ export async function tabCommand(
   args: string[],
   options: TabOptions = {}
 ): Promise<void> {
+  const parsed = parseTabSubcommand(args, options.globalTabId);
+
+  let isolatedContext: string | undefined;
+  if (options.isolatedContext !== undefined) {
+    if (parsed.action !== "tab_new") {
+      throw new Error("--isolated-context 仅支持 `tab new` 子命令");
+    }
+    isolatedContext = validateSessionName(options.isolatedContext);
+  }
+
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const parsed = parseTabSubcommand(args, options.globalTabId);
 
   const request: Request = {
     method: parsed.action,
     url: parsed.url,
     tabId: parsed.tab,
+    ...(isolatedContext ? { isolatedContext, session: isolatedContext } : {}),
   };
 
   const send = options.send ?? sendCommand;
@@ -100,7 +111,15 @@ export async function tabCommand(
       case "tab_new": {
         const tab = result.tab ?? result.tabId;
         const url = result.url ?? "about:blank";
-        console.log(tab ? `已创建新标签页 [${tab}]: ${url}` : `已创建新标签页: ${url}`);
+        if (isolatedContext) {
+          console.log(
+            tab
+              ? `已在隔离上下文 "${isolatedContext}" 中创建新标签页 [${tab}]: ${url}`
+              : `已在隔离上下文 "${isolatedContext}" 中创建新标签页: ${url}`
+          );
+        } else {
+          console.log(tab ? `已创建新标签页 [${tab}]: ${url}` : `已创建新标签页: ${url}`);
+        }
         break;
       }
       case "tab_select": {

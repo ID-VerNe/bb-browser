@@ -5,6 +5,7 @@
 
 export {
   type ActionType,
+  type AuthProfileSummary,
   type BatchRequest,
   type BatchResponse,
   type BatchStepResult,
@@ -21,6 +22,7 @@ export {
   type ResponseData,
   type ResponseError,
   type RootChainStep,
+  type SessionInfo,
   type SnapshotData,
   type TabInfo,
   type TraceEntry,
@@ -134,3 +136,29 @@ export {
   buildSiteAdapterScript,
   buildOpenClawAdapterFn,
 } from "./site-wrapper.js";
+
+export {
+  SESSION_NAME_PATTERN,
+  MAX_SESSION_NAME_LENGTH,
+  validateSessionName,
+  resolveSessionName,
+} from "./session.js";
+
+export {
+  VAULT_FILE_NAME,
+  type VaultProfile,
+  type VaultProfileSummary,
+  type SaveVaultProfileInput,
+  type VaultOptions,
+  validateProfileName,
+  normalizeProfileUrl,
+  resolveVaultDir,
+  resolveVaultPath,
+  assertStrictPosixFileMode,
+  encryptVaultPayload,
+  decryptVaultPayload,
+  saveVaultProfile,
+  getVaultProfile,
+  listVaultProfiles,
+  deleteVaultProfile,
+} from "./auth-vault.js";
