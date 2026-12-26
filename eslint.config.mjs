@@ -21,6 +21,16 @@ export default tseslint.config(
     },
   },
   {
+    files: ["packages/shared/buildDomTree.js"],
+    languageOptions: {
+      sourceType: "script",
+      globals: {
+        ...globals.browser,
+        getEventListeners: "readonly",
+      },
+    },
+  },
+  {
     files: ["**/*.ts"],
     rules: {
       "no-empty": ["error", { allowEmptyCatch: true }],

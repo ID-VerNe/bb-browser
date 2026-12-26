@@ -22,7 +22,7 @@
     "test": "turbo run test",
     "test:unit": "turbo run test:unit",
     "test:browser": "turbo run test:browser",
-    "lint": "turbo run lint",
+    "lint": "turbo run lint && eslint tsup.config.ts eslint.config.mjs",
     "typecheck": "turbo run typecheck",
     "clean": "turbo run clean && rm -rf node_modules dist",
     "prepare": "husky",
