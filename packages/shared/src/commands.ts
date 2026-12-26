@@ -310,10 +310,11 @@ export const COMMANDS: CommandDef[] = [
   },
   {
     method: "tab_new", group: "tab",
-    description: "Open a new browser tab, optionally navigating to a URL",
+    description: "Open a new browser tab, optionally navigating to a URL or isolating it in a named browser context",
     requiresTab: false,
     params: {
       url: { type: "string", required: false, position: 0, description: "URL to open in the new tab (defaults to about:blank)" },
+      isolatedContext: { type: "string", required: false, description: "Create the tab inside a named isolated CDP browser context" },
     },
   },
   {
@@ -324,6 +325,26 @@ export const COMMANDS: CommandDef[] = [
     params: {
       tab: { type: "string", required: true, position: 0, description: "Tab short ID, full target ID, or numeric index" },
     },
+  },
+  {
+    method: "session_list", group: "tab",
+    description: "List active named isolated browser sessions and their tab counts",
+    requiresTab: false,
+    params: {},
+  },
+  {
+    method: "session_close", group: "tab",
+    description: "Close all tabs in a named session and dispose its CDP browser context",
+    requiresTab: false,
+    params: {
+      session: { type: "string", required: true, position: 0, description: "Named session to close" },
+    },
+  },
+  {
+    method: "session_close_all", group: "tab",
+    description: "Close all active named sessions and dispose their CDP browser contexts",
+    requiresTab: false,
+    params: {},
   },
 
   // ---------------------------------------------------------------------------
@@ -493,6 +514,17 @@ export const COMMANDS: CommandDef[] = [
       action: { type: "string", required: true, position: 0, description: "Sub-command: grep" },
       pattern: { type: "string", required: true, position: 1, description: "Search pattern (string or regex)" },
       tab: { type: "string", required: false, description: "Tab ID" },
+    },
+  },
+  {
+    method: "auth", group: "interact",
+    description: "Manage AES-256-GCM encrypted login profiles and fill credentials without exposing passwords",
+    requiresTab: false,
+    params: {
+      action: { type: "string", required: true, position: 0, description: "Sub-command: save, login, list, delete" },
+      profile: { type: "string", required: false, position: 1, description: "Auth vault profile name" },
+      tab: { type: "string", required: false, description: "Tab short ID (required for auth login)" },
+      noSubmit: { type: "boolean", required: false, description: "Fill credentials without submitting the login form" },
     },
   },
 ];

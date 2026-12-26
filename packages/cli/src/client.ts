@@ -7,9 +7,18 @@ import { applyJq } from "./jq.js";
 import { daemonBatch, daemonCommand, ensureDaemon } from "./daemon-manager.js";
 
 let jqExpression: string | undefined;
+let defaultSession: string | undefined;
 
 export function setJqExpression(expression?: string): void {
   jqExpression = expression;
+}
+
+export function setDefaultSession(session?: string): void {
+  defaultSession = session;
+}
+
+export function getDefaultSession(): string | undefined {
+  return defaultSession;
 }
 
 function printJqResults(response: Response): never {
@@ -37,7 +46,11 @@ export async function sendCommand(
   options: SendCommandOptions = {},
 ): Promise<Response> {
   await ensureDaemon();
-  return daemonCommand(request, options.timeoutMs);
+  const payload =
+    request.session === undefined && defaultSession !== undefined
+      ? { ...request, session: defaultSession }
+      : request;
+  return daemonCommand(payload, options.timeoutMs);
 }
 
 export async function sendBatch(
@@ -45,5 +58,14 @@ export async function sendBatch(
   options: SendCommandOptions = {},
 ): Promise<BatchResponse> {
   await ensureDaemon();
-  return daemonBatch(request, options.timeoutMs);
+  const payload: BatchRequest =
+    defaultSession !== undefined
+      ? {
+          ...request,
+          commands: request.commands.map((cmd) =>
+            cmd.session === undefined ? { ...cmd, session: defaultSession } : cmd,
+          ),
+        }
+      : request;
+  return daemonBatch(payload, options.timeoutMs);
 }

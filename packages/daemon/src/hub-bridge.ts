@@ -1018,6 +1018,10 @@ export interface HubBridgeOptions {
   cdp: CdpConnection;
   /** Disable automatic download of the `bb-viewer` streamer binary. */
   noStreamerDownload?: boolean;
+  /** Optional domain allowlist enforced on navigation and sub-resource fetches. */
+  allowedDomains?: readonly string[];
+  /** Per-process CSPRNG nonce when `--content-boundaries` is enabled. */
+  contentBoundaryNonce?: string;
 }
 
 export class HubBridge {
@@ -1028,12 +1032,16 @@ export class HubBridge {
   private readonly hubToken: string | undefined;
   private readonly cdp: CdpConnection;
   private readonly noStreamerDownload: boolean;
+  private readonly allowedDomains?: readonly string[];
+  private readonly contentBoundaryNonce?: string;
 
   constructor(options: HubBridgeOptions) {
     this.hubUrl = options.hubUrl;
     this.hubToken = options.hubToken;
     this.cdp = options.cdp;
     this.noStreamerDownload = options.noStreamerDownload ?? false;
+    this.allowedDomains = options.allowedDomains;
+    this.contentBoundaryNonce = options.contentBoundaryNonce;
     activeHubUrl = options.hubUrl;
   }
 
@@ -1316,7 +1324,11 @@ await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
       method: cmd.method as Request["method"],
     } as Request;
 
-    const response = await dispatchRequest(this.cdp, request, { source: "hub" });
+    const response = await dispatchRequest(this.cdp, request, {
+      source: "hub",
+      allowedDomains: this.allowedDomains,
+      contentBoundaryNonce: this.contentBoundaryNonce,
+    });
     if (response.error) throw new Error(response.error.message || "Command failed");
     return response.result ?? {};
   }

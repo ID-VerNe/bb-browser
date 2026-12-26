@@ -73,6 +73,21 @@ export interface ParsedArgs {
     abort?: boolean;
     withBody?: boolean;
     clear?: boolean;
+    /** Global named session (`--session <name>`). */
+    session?: string;
+    /** Isolated browser context name for `tab new --isolated-context <name>`. */
+    isolatedContext?: string;
+    /** Daemon containment flags (also accepted on CLI for passthrough/help). */
+    allowedDomains?: string;
+    contentBoundaries?: boolean;
+    /** Auth vault flags (`auth save` / `auth login`). */
+    url?: string;
+    username?: string;
+    password?: string;
+    usernameSelector?: string;
+    passwordSelector?: string;
+    submitSelector?: string;
+    noSubmit?: boolean;
     /** Repeatable --header "Name: Value" values (network route). */
     headers?: string[];
     /** --resource-type <type> filter (network route / unroute). */
@@ -139,6 +154,15 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--limit": { field: "limit", parse: toInt },
   "--request-id": { field: "request-id" },
   "--body": { field: "body" },
+  "--session": { field: "session" },
+  "--isolated-context": { field: "isolatedContext" },
+  "--allowed-domains": { field: "allowedDomains" },
+  "--url": { field: "url" },
+  "--username": { field: "username" },
+  "--password": { field: "password" },
+  "--username-selector": { field: "usernameSelector" },
+  "--password-selector": { field: "passwordSelector" },
+  "--submit-selector": { field: "submitSelector" },
   "--header": { field: "headers", repeatable: true },
   "--resource-type": { field: "resourceType" },
 };
@@ -165,6 +189,8 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--abort": { field: "abort" },
   "--with-body": { field: "withBody" },
   "--clear": { field: "clear" },
+  "--content-boundaries": { field: "contentBoundaries" },
+  "--no-submit": { field: "noSubmit" },
   "--screenshots": { field: "screenshots" },
   "--snapshots": { field: "snapshots" },
   "--cursor": { field: "cursor" },

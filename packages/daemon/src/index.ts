@@ -27,7 +27,11 @@ import { HttpServer } from "./http-server.js";
 import { CdpConnection } from "./cdp-connection.js";
 import { TabStateManager } from "./tab-state.js";
 import { HubBridge } from "./hub-bridge.js";
-import { expectedClipToken } from "./security.js";
+import {
+  expectedClipToken,
+  generateContentBoundaryNonce,
+  parseAllowedDomains,
+} from "./security.js";
 import {
   createChromeManager,
   defaultChromeUserDataDir,
@@ -64,6 +68,8 @@ export interface DaemonOptions {
   noChrome: boolean;
   noStreamerDownload: boolean;
   noAutoDialog: boolean;
+  allowedDomains: string[];
+  contentBoundaries: boolean;
 }
 
 export function parseOptions(
@@ -121,6 +127,14 @@ export function parseOptions(
         type: "boolean",
         default: false,
       },
+      "allowed-domains": {
+        type: "string",
+        default: "",
+      },
+      "content-boundaries": {
+        type: "boolean",
+        default: false,
+      },
       help: {
         type: "boolean",
         short: "h",
@@ -154,6 +168,11 @@ Options:
                              (also honours BB_NO_STREAMER_DOWNLOAD=1)
       --no-auto-dialog       Disable auto-accepting unarmed alert/beforeunload dialogs
                              (also honours BB_BROWSER_NO_AUTO_DIALOG=1)
+      --allowed-domains <d>  Comma-separated domain allowlist (e.g. "example.com,*.example.com")
+                             enforced on navigation & sub-resource fetches for CLI and Hub
+                             (also honours BB_ALLOWED_DOMAINS)
+      --content-boundaries   Wrap untrusted page output (snap/get/eval) in per-process
+                             CSPRNG nonce markers (also honours BB_CONTENT_BOUNDARIES=1)
   -h, --help                 Show this help message
 
 Endpoints:
@@ -213,6 +232,13 @@ Hub mode:
       values["no-streamer-download"] === true || env.BB_NO_STREAMER_DOWNLOAD === "1",
     noAutoDialog:
       values["no-auto-dialog"] === true || env.BB_BROWSER_NO_AUTO_DIALOG === "1",
+    allowedDomains: parseAllowedDomains(
+      values["allowed-domains"]?.trim() || env.BB_ALLOWED_DOMAINS?.trim() || "",
+    ),
+    contentBoundaries:
+      values["content-boundaries"] === true ||
+      env.BB_CONTENT_BOUNDARIES === "1" ||
+      env.BB_CONTENT_BOUNDARIES === "true",
   };
 }
 
@@ -416,8 +442,19 @@ async function main(): Promise<void> {
     };
   }
 
+  const contentBoundaryNonce = options.contentBoundaries
+    ? generateContentBoundaryNonce()
+    : undefined;
+  if (options.allowedDomains.length > 0) {
+    console.error(`[Daemon] Domain allowlist active: ${options.allowedDomains.join(", ")}`);
+  }
+  if (contentBoundaryNonce) {
+    console.error("[Daemon] Content boundaries enabled (per-process CSPRNG nonce active)");
+  }
+
   const cdp = new CdpConnection(cdpEndpoint.host, cdpEndpoint.port, tabManager, cdpEndpoint.browserWebSocketUrl, {
     autoDialog: !options.noAutoDialog,
+    allowedDomains: options.allowedDomains,
     chromeStatus: () => chromeSupervisor.status,
     onConnectionSuccess: () => chromeSupervisor.noteCdpReady(),
     onConnectionFailure: (error, everConnected) => {
@@ -459,6 +496,8 @@ async function main(): Promise<void> {
     cdpPort: cdpEndpoint.port,
     chromeStatus: () => chromeSupervisor.status,
     onShutdown: shutdown,
+    allowedDomains: options.allowedDomains,
+    contentBoundaryNonce,
   });
 
   process.on("SIGINT", shutdown);
@@ -508,6 +547,8 @@ async function main(): Promise<void> {
       hubToken: options.hubToken,
       cdp,
       noStreamerDownload: options.noStreamerDownload,
+      allowedDomains: options.allowedDomains,
+      contentBoundaryNonce,
     });
     console.error(`[Daemon] Starting Hub bridge to ${options.hubUrl}`);
     // The Hub does not authenticate callers (Pinix protocol §3.2), so without a
