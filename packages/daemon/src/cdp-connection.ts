@@ -871,7 +871,6 @@ export class CdpConnection {
             this.sessionCommand(targetId, "Runtime.enable").catch(() => {});
             this.sessionCommand(targetId, "Network.enable").catch(() => {});
             this.sessionCommand(targetId, "DOM.enable").catch(() => {});
-            this.sessionCommand(targetId, "Accessibility.enable").catch(() => {});
 
             // Fetch rules do not survive the session, so re-install them
             this.reapplyNetworkRoutes(targetId);
@@ -1472,7 +1471,6 @@ export class CdpConnection {
       this.enableSessionDomain(sessionId, "Runtime.enable"),
       this.enableSessionDomain(sessionId, "Network.enable"),
       this.enableSessionDomain(sessionId, "DOM.enable"),
-      this.enableSessionDomain(sessionId, "Accessibility.enable"),
     ]);
     if (!isCurrent()) {
       throw new Error(`Session detached while attaching: ${sessionId}`);

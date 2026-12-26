@@ -24,6 +24,8 @@ class FakeCdp {
   currentTargetId: string | undefined = this.target.id;
   targets: CdpTargetInfo[] = [this.target];
   ensureCalls: Array<string | number | undefined> = [];
+  attachCalls: string[] = [];
+  getTargetsCalls = 0;
   pageCommands: Array<{ targetId: string; method: string; params: Record<string, unknown> }> = [];
   browserCommands: Array<{ method: string; params: Record<string, unknown> }> = [];
   /** Ordered cross-method log, so tests can assert create → attach → navigate. */
@@ -32,6 +34,19 @@ class FakeCdp {
 
   constructor() {
     this.tabManager.addTab(this.target.id);
+  }
+
+  async getTargets(): Promise<CdpTargetInfo[]> {
+    this.getTargetsCalls += 1;
+    this.timeline.push("getTargets");
+    return [...this.targets];
+  }
+
+  async attachAndEnable(targetId: string): Promise<string> {
+    this.attachCalls.push(targetId);
+    this.timeline.push(`attach:${targetId}`);
+    this.tabManager.addTab(targetId);
+    return `session-${targetId}`;
   }
 
   async ensurePageTarget(tabRef?: string | number): Promise<CdpTargetInfo> {
@@ -156,9 +171,12 @@ describe("dispatchRequest open tab targeting", () => {
         params: { url: "about:blank", background: true },
       },
     ]);
-    // #150: the requested URL must be navigated only after ensurePageTarget
-    // has attached and enabled the domains, never inside Target.createTarget.
-    assert.deepEqual(fake.ensureCalls, [undefined, fake.createdTargetId]);
+    // #150 + target-free routing: open without tabId must bypass ensurePageTarget,
+    // call attachAndEnable on the newly created target before Page.navigate, and
+    // update currentTargetId to the created target.
+    assert.deepEqual(fake.ensureCalls, []);
+    assert.deepEqual(fake.attachCalls, [fake.createdTargetId]);
+    assert.equal(fake.currentTargetId, fake.createdTargetId);
     assert.deepEqual(fake.pageCommands, [
       {
         targetId: fake.createdTargetId,
@@ -167,13 +185,13 @@ describe("dispatchRequest open tab targeting", () => {
       },
     ]);
     const createAt = fake.timeline.indexOf("browser:Target.createTarget");
-    const ensureAt = fake.timeline.indexOf(`ensure:${fake.createdTargetId}`);
+    const attachAt = fake.timeline.indexOf(`attach:${fake.createdTargetId}`);
     const navigateAt = fake.timeline.indexOf(`page:Page.navigate:${fake.createdTargetId}`);
     assert.ok(createAt >= 0, "createTarget must be sent");
-    assert.ok(ensureAt > createAt, "the created tab must be ensured after createTarget");
+    assert.ok(attachAt > createAt, "the created tab must be attached after createTarget");
     assert.ok(
-      navigateAt > ensureAt,
-      "Page.navigate must be sent only after ensurePageTarget attached the created tab",
+      navigateAt > attachAt,
+      "Page.navigate must be sent only after attachAndEnable attached the created tab",
     );
 
     const byShortId = await dispatchRequest(cdp, {
@@ -199,5 +217,73 @@ describe("dispatchRequest open tab targeting", () => {
         .map((call) => call.targetId),
       [fake.createdTargetId, fake.createdTargetId],
     );
+  });
+
+  it("routes tab_list before ensurePageTarget and handles zero open page targets", async () => {
+    const cdp = fakeConnection();
+    const fake = cdp as unknown as FakeCdp;
+
+    const listRes = await dispatchRequest(cdp, { method: "tab_list" } satisfies Request);
+    assert.equal(listRes.error, undefined);
+    assert.deepEqual(fake.ensureCalls, []);
+    assert.equal(fake.getTargetsCalls, 1);
+    assert.equal(listRes.result?.tabs?.length, 1);
+    assert.equal(listRes.result?.activeIndex, 0);
+
+    fake.targets = [];
+    fake.currentTargetId = undefined;
+    const emptyRes = await dispatchRequest(cdp, { method: "tab_list" } satisfies Request);
+    assert.equal(emptyRes.error, undefined);
+    assert.deepEqual(fake.ensureCalls, []);
+    assert.equal(fake.getTargetsCalls, 2);
+    assert.deepEqual(emptyRes.result?.tabs, []);
+    assert.equal(emptyRes.result?.activeIndex, -1);
+  });
+
+  it("routes open without tabId before ensurePageTarget even with zero existing tabs", async () => {
+    const cdp = fakeConnection();
+    const fake = cdp as unknown as FakeCdp;
+    fake.targets = [];
+    fake.currentTargetId = undefined;
+
+    const res = await dispatchRequest(cdp, {
+      method: "open",
+      url: "https://new.example",
+    } satisfies Request);
+
+    assert.equal(res.error, undefined);
+    assert.deepEqual(fake.ensureCalls, []);
+    assert.deepEqual(fake.attachCalls, [fake.createdTargetId]);
+    assert.equal(fake.currentTargetId, fake.createdTargetId);
+    assert.equal(res.result?.tabId, fake.createdTargetId);
+  });
+
+  it("routes site_list, site_info, site_search, and site_run before ensurePageTarget", async () => {
+    const cdp = fakeConnection();
+    const fake = cdp as unknown as FakeCdp;
+
+    const listRes = await dispatchRequest(cdp, { method: "site_list" } satisfies Request);
+    assert.equal(listRes.error, undefined);
+
+    const searchRes = await dispatchRequest(cdp, {
+      method: "site_search",
+      query: "nonexistent-adapter-query",
+    } satisfies Request);
+    assert.equal(searchRes.error, undefined);
+
+    const infoRes = await dispatchRequest(cdp, {
+      method: "site_info",
+      siteName: "nonexistent-adapter-name",
+    } satisfies Request);
+    assert.match(infoRes.error?.message ?? "", /not found/);
+
+    const runRes = await dispatchRequest(cdp, {
+      method: "site_run",
+      siteName: "nonexistent-adapter-name",
+    } satisfies Request);
+    assert.ok(runRes.error);
+
+    assert.deepEqual(fake.ensureCalls, []);
+    assert.equal(fake.getTargetsCalls, 0);
   });
 });

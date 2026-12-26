@@ -28,7 +28,9 @@ import {
   REMOTE_ALLOWED_COMMANDS,
   REMOTE_SENSITIVE_COMMANDS,
   resolveWithExistingAncestor,
+  resolveWithExistingAncestorAsync,
   resolveWithinRoot,
+  resolveWithinRootAsync,
   sanitizeClipName,
   timingSafeStringEqual,
   verifyClipToken,
@@ -172,6 +174,64 @@ describe("isPathInside & resolveWithExistingAncestor", () => {
         join(linkParent, "future-home", "nested", "canary.png"),
       );
 
+      assert.equal(isPathInside(canonicalHome, canonicalViaLink), true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveWithinRootAsync & resolveWithExistingAncestorAsync", () => {
+  it("resolves nested paths and rejects traversal escapes asynchronously", async () => {
+    const root = join(tmpdir(), "bb-sec-root-async");
+    const nested = await resolveWithinRootAsync(root, "screenshots", "1.png");
+    assert.ok(nested.startsWith(root));
+    assert.equal(await resolveWithinRootAsync(root), root);
+
+    await assert.rejects(() => resolveWithinRootAsync(root, "../outside"), /escapes/);
+    await assert.rejects(() => resolveWithinRootAsync(root, "a", "../../outside"), /escapes/);
+    await assert.rejects(() => resolveWithinRootAsync(root, "/etc/passwd"), /escapes/);
+  });
+
+  it("rejects symlink escapes asynchronously", async (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-sec-symlink-async-"));
+    const root = join(base, "data");
+    const outside = join(base, "outside");
+    mkdirSync(root, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "secret.txt"), "secret");
+    try {
+      try {
+        symlinkSync(outside, join(root, "link"), "dir");
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+      await assert.rejects(() => resolveWithinRootAsync(root, "link", "secret.txt"), /escapes/);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("walks upward through symlinks for non-existent ancestors asynchronously", async (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-sec-ancestor-async-"));
+    const realParent = join(base, "real-parent");
+    const linkParent = join(base, "link-parent");
+    mkdirSync(realParent, { recursive: true });
+    try {
+      try {
+        symlinkSync(realParent, linkParent, "dir");
+      } catch {
+        t.skip("symlink creation not permitted on this platform");
+        return;
+      }
+
+      const canonicalHome = await resolveWithExistingAncestorAsync(join(realParent, "future-home"));
+      const canonicalViaLink = await resolveWithExistingAncestorAsync(
+        join(linkParent, "future-home", "a", "b", "canary.png"),
+      );
+
+      assert.equal(canonicalViaLink, join(canonicalHome, "a", "b", "canary.png"));
       assert.equal(isPathInside(canonicalHome, canonicalViaLink), true);
     } finally {
       rmSync(base, { recursive: true, force: true });

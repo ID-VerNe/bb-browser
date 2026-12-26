@@ -10,6 +10,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { createReadStream, realpathSync } from "node:fs";
+import { realpath as realpathAsync } from "node:fs/promises";
 import { basename, dirname, join as joinPath, resolve as resolvePath, sep } from "node:path";
 import {
   ALLOWED_SCHEMES_ANY_SOURCE,
@@ -259,6 +260,30 @@ export function resolveWithExistingAncestor(targetPath: string): string {
 }
 
 /**
+ * Async variant of `resolveWithExistingAncestor` using `node:fs/promises`
+ * `realpath` so daemon handlers avoid blocking the event loop.
+ */
+export async function resolveWithExistingAncestorAsync(targetPath: string): Promise<string> {
+  const resolved = resolvePath(targetPath);
+  let current = resolved;
+  const trailing: string[] = [];
+
+  for (;;) {
+    try {
+      const realAncestor = await realpathAsync(current);
+      return trailing.length === 0 ? realAncestor : joinPath(realAncestor, ...trailing);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      trailing.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
  * Join `segments` onto `root` and guarantee the result stays inside it.
  *
  * Two checks: lexical (`resolve` + prefix compare) and filesystem-level
@@ -284,6 +309,44 @@ export function resolveWithinRoot(root: string, ...segments: string[]): string {
       let realRoot: string | null = null;
       try {
         realRoot = realpathSync(rootResolved);
+      } catch {
+        realRoot = null;
+      }
+      if (realRoot && !isPathInside(realRoot, realTarget)) {
+        throw new Error(`Path escapes root via symlink: "${segments.join("/")}"`);
+      }
+      break;
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Path escapes")) throw err;
+      const parent = resolvePath(existing, "..");
+      if (parent === existing) break;
+      existing = parent;
+    }
+  }
+
+  return target;
+}
+
+/**
+ * Async variant of `resolveWithinRoot` using `node:fs/promises` `realpath`
+ * so daemon handlers avoid blocking the event loop.
+ */
+export async function resolveWithinRootAsync(root: string, ...segments: string[]): Promise<string> {
+  const rootResolved = resolvePath(root);
+  const target = resolvePath(rootResolved, ...segments);
+
+  if (!isPathInside(rootResolved, target)) {
+    throw new Error(`Path escapes root: "${segments.join("/")}"`);
+  }
+
+  // Symlink check — walk up to the nearest existing ancestor.
+  let existing = target;
+  for (;;) {
+    try {
+      const realTarget = await realpathAsync(existing);
+      let realRoot: string | null = null;
+      try {
+        realRoot = await realpathAsync(rootResolved);
       } catch {
         realRoot = null;
       }

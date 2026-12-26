@@ -468,7 +468,7 @@ describe("CdpConnection session-command dispatcher", () => {
         "sessionCommand must not dispatch before domain enables finish",
       );
 
-      // Release Network.enable so DOM.enable and Accessibility.enable can finish.
+      // Release Network.enable so DOM.enable can finish.
       const heldNetwork = fake.held.find((entry) => entry.method === "Network.enable");
       assert.ok(heldNetwork, "Network.enable must be held");
       fake.holdMethods.delete("Network.enable");
@@ -485,7 +485,6 @@ describe("CdpConnection session-command dispatcher", () => {
         "Runtime.enable",
         "Network.enable",
         "DOM.enable",
-        "Accessibility.enable",
       ]) {
         const enableIndex = fake.received.findIndex((entry) => entry.method === domain);
         assert.ok(enableIndex >= 0, `${domain} must have been sent`);
@@ -494,7 +493,49 @@ describe("CdpConnection session-command dispatcher", () => {
           `${domain} (index ${enableIndex}) must precede Runtime.evaluate (index ${firstEvalIndex})`,
         );
       }
+      assert.equal(
+        fake.received.some((entry) => entry.method === "Accessibility.enable"),
+        false,
+        "Accessibility.enable must never be sent on attach",
+      );
       assert.equal(fake.attachCount, 1, "concurrent commands must share a single attach");
+
+      // Simulate a cross-origin Target.attachedToTarget re-attach on the existing tab
+      // and confirm the 4 domains are re-enabled without Accessibility.enable.
+      const beforeReattachCount = fake.received.length;
+      fake.emit({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: `session-${TARGET_ID}-reattach`,
+          targetInfo: {
+            targetId: TARGET_ID,
+            type: "page",
+            title: "Cross-Origin",
+            url: "https://other.example",
+          },
+          waitingForDebugger: false,
+        },
+      });
+      await until(
+        () =>
+          fake.received
+            .slice(beforeReattachCount)
+            .filter((entry) => entry.sessionId === `session-${TARGET_ID}-reattach`)
+            .length >= 4,
+        "re-attach domain enables",
+      );
+      const reattachMethods = fake.received
+        .slice(beforeReattachCount)
+        .filter((entry) => entry.sessionId === `session-${TARGET_ID}-reattach`)
+        .map((entry) => entry.method);
+      for (const domain of ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"]) {
+        assert.ok(reattachMethods.includes(domain), `${domain} must be sent on re-attach`);
+      }
+      assert.equal(
+        reattachMethods.includes("Accessibility.enable"),
+        false,
+        "Accessibility.enable must never be sent on Target.attachedToTarget re-attach",
+      );
     } finally {
       cdp.disconnect();
       await fake.close();
