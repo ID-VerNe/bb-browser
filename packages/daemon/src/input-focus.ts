@@ -527,6 +527,7 @@ export async function scrollByOffset(
   deltaX: number,
   deltaY: number,
   selector?: string,
+  contextId?: number,
 ): Promise<{ scrolled: boolean; x: number; y: number }> {
   const selectorLiteral = selector !== undefined ? JSON.stringify(selector) : "null";
   const script = `(() => {
@@ -593,6 +594,8 @@ export async function scrollByOffset(
   const result = await cdp.evaluate<{ notFound?: boolean; scrolled: boolean; x: number; y: number }>(
     targetId,
     script,
+    true,
+    contextId,
   );
   if (result && result.notFound) {
     throw new Error(`Element not found for selector: ${selector}`);

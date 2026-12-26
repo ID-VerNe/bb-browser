@@ -37,11 +37,12 @@ export async function selectCommand(
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
-  unwrapCommandResponse(response, "select failed");
+  const result = unwrapCommandResponse(response, "select failed");
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else {
-    console.log(`已选择: "${value}"`);
+    const selectedValue = result.value ?? value;
+    console.log(`已选择: "${selectedValue}"`);
   }
 }

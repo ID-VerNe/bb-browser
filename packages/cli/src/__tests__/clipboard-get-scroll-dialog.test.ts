@@ -5,6 +5,7 @@ import { clipboardCommand } from "../commands/clipboard.js";
 import { dialogCommand } from "../commands/dialog.js";
 import { getCommand } from "../commands/get.js";
 import { scrollCommand } from "../commands/scroll.js";
+import { selectCommand } from "../commands/select.js";
 
 function captureConsoleLog(): { lines: string[]; restore: () => void } {
   const lines: string[] = [];
@@ -217,5 +218,54 @@ describe("CLI clipboard, dialog status/disarm, get attr/count/box, scroll target
       selector: ".pane",
       tabId: "t1",
     });
+  });
+
+  it("get text, value, and html require ref locally before contacting the daemon", async () => {
+    let ensured = false;
+    let sent = false;
+    for (const attr of ["text", "value", "html"] as const) {
+      await assert.rejects(
+        getCommand(attr, undefined, {
+          tabId: "t1",
+          ensure: async () => {
+            ensured = true;
+          },
+          send: async () => {
+            sent = true;
+            return { result: {} };
+          },
+        }),
+        new RegExp(`get ${attr} 需要 ref 参数`),
+      );
+    }
+    assert.equal(ensured, false, "local ref validation must fail before ensuring daemon");
+    assert.equal(sent, false, "local ref validation must fail before sending command");
+  });
+
+  it("selectCommand displays the daemon-confirmed value and rejects daemon errors", async () => {
+    const cap = captureConsoleLog();
+    try {
+      await selectCommand("@4", "us", {
+        tabId: "t1",
+        ensure: async () => {},
+        send: async (): Promise<Response> => ({
+          result: { value: "US-confirmed", tab: "t1" },
+        }),
+      });
+    } finally {
+      cap.restore();
+    }
+    assert.equal(cap.lines[0], '已选择: "US-confirmed"');
+
+    await assert.rejects(
+      selectCommand("@4", "missing", {
+        tabId: "t1",
+        ensure: async () => {},
+        send: async (): Promise<Response> => ({
+          error: { message: 'Option value "missing" not found in <select> ref @4.' },
+        }),
+      }),
+      /Option value "missing" not found/,
+    );
   });
 });
