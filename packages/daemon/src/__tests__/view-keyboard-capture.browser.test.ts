@@ -245,6 +245,13 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
   let targetId = "";
   let launchUnavailableReason: string | null = null;
   const openCalls: string[] = [];
+  let failStreamStart = false;
+  let mockTabs: Array<{ tab: string; title: string; url: string; active: boolean }> = [];
+
+  function resetMockServerState(): void {
+    failStreamStart = false;
+    mockTabs = [{ tab: "t1", title: "Example", url: "https://example.com", active: true }];
+  }
 
   async function evalPage<T = unknown>(expression: string): Promise<T> {
     assert.ok(cdp, "cdp connected");
@@ -286,8 +293,11 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
     });
   }
 
-  async function loadFreshView(): Promise<void> {
+  async function loadFreshView(options?: { preserveMockState?: boolean }): Promise<void> {
     assert.ok(cdp, "cdp connected");
+    if (!options?.preserveMockState) {
+      resetMockServerState();
+    }
     await cdp.sessionCommand(targetId, "Page.navigate", { url: `http://127.0.0.1:${port}/view.html` });
     await waitUntil(
       () => evalPage<boolean>(`document.readyState === "complete" && Boolean(document.getElementById("btn-keyboard-capture"))`),
@@ -313,10 +323,25 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
           try { body = JSON.parse(bodyStr || "{}"); } catch {}
           if (url === "/api/tab_list") {
             res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ tabs: [{ tab: "t1", title: "Example", url: "https://example.com", active: true }] }));
+            res.end(JSON.stringify({ tabs: mockTabs }));
+            return;
+          }
+          if (url === "/api/close") {
+            const tabId = typeof body.tab === "string" ? body.tab : "";
+            mockTabs = mockTabs.filter((t) => t.tab !== tabId);
+            if (mockTabs.length > 0 && !mockTabs.some((t) => t.active)) {
+              mockTabs[0] = { ...mockTabs[0], active: true };
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
             return;
           }
           if (url === "/api/stream.start") {
+            if (failStreamStart) {
+              res.writeHead(500, { "Content-Type": "text/plain" });
+              res.end("streamer unavailable");
+              return;
+            }
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ offer_sdp: "v=0\r\n", candidates: [], ice_servers: [] }));
             return;
@@ -610,5 +635,401 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
     assert.equal(afterManualDisconnect.pressed, "false");
     assert.equal(afterManualDisconnect.disabled, true);
     assert.equal(afterManualDisconnect.hasRing, false);
+  });
+
+  it("docks #debug-panel in flow without obscuring focused overlay buttons and supports close button & Escape dismissal (WCAG 2.4.11)", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    assert.ok(cdp, "cdp connected");
+    await cdp.sessionCommand(targetId, "Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 720,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    try {
+      resetMockServerState();
+      failStreamStart = true;
+      await loadFreshView({ preserveMockState: true });
+      await evalPage(`localStorage.removeItem("bb-view-debug")`);
+
+      // Trigger error overlay state
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("video-overlay").classList.contains("error") && !document.getElementById("overlay-debug-btn").hidden`),
+        "error overlay visible",
+      );
+
+      // Open debug panel via overlay button
+      await evalPage(`document.getElementById("overlay-debug-btn").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`!document.getElementById("debug-panel").hidden`),
+        "debug panel open",
+      );
+
+      // Verify #debug-panel is docked in flow inside #app between #video-container and #status-bar
+      const layoutInfo = await evalPage<{
+        inApp: boolean;
+        position: string;
+        betweenMainAndFooter: boolean;
+      }>(`(() => {
+        const app = document.getElementById("app");
+        const panel = document.getElementById("debug-panel");
+        const main = document.getElementById("video-container");
+        const footer = document.getElementById("status-bar");
+        const children = Array.from(app.children);
+        return {
+          inApp: panel.parentElement === app,
+          position: getComputedStyle(panel).position,
+          betweenMainAndFooter: children.indexOf(main) < children.indexOf(panel) && children.indexOf(panel) < children.indexOf(footer),
+        };
+      })()`);
+      assert.equal(layoutInfo.inApp, true, "#debug-panel must be inside #app");
+      assert.notEqual(layoutInfo.position, "absolute", "#debug-panel must not be absolutely positioned");
+      assert.equal(layoutInfo.betweenMainAndFooter, true, "#debug-panel must sit between #video-container and #status-bar");
+
+      // Check 5 sample points on both focused overlay buttons via document.elementFromPoint()
+      for (const btnId of ["overlay-primary-btn", "overlay-debug-btn"]) {
+        const hits = await evalPage<Array<string | null>>(`(() => {
+          const btn = document.getElementById(${JSON.stringify(btnId)});
+          btn.focus();
+          const r = btn.getBoundingClientRect();
+          const pts = [
+            [r.left + r.width / 2, r.top + r.height / 2],
+            [r.left + 2, r.top + 2],
+            [r.right - 2, r.top + 2],
+            [r.left + 2, r.bottom - 2],
+            [r.right - 2, r.bottom - 2],
+          ];
+          return pts.map(([x, y]) => {
+            const hit = document.elementFromPoint(x, y);
+            return hit ? (hit.closest("button")?.id || hit.id || hit.tagName) : null;
+          });
+        })()`);
+        assert.deepEqual(
+          hits,
+          [btnId, btnId, btnId, btnId, btnId],
+          `focused #${btnId} must not be obscured at any sample point, got ${JSON.stringify(hits)}`,
+        );
+      }
+
+      // Unmodified Escape while uncaptured closes #debug-panel without moving focus off #overlay-primary-btn
+      await evalPage(`document.getElementById("overlay-primary-btn").focus()`);
+      await dispatchKey({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      const afterEscOutside = await evalPage<{ hidden: boolean; activeId: string }>(`({
+        hidden: document.getElementById("debug-panel").hidden,
+        activeId: document.activeElement?.id || "",
+      })`);
+      assert.equal(afterEscOutside.hidden, true, "unmodified Escape must close #debug-panel when uncaptured");
+      assert.equal(afterEscOutside.activeId, "overlay-primary-btn", "focus outside #debug-panel must remain on #overlay-primary-btn");
+
+      // Close via #debug-close button returns focus to #debug-toggle
+      await evalPage(`document.getElementById("debug-toggle").click()`);
+      await evalPage(`document.getElementById("debug-close").focus()`);
+      await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      const afterCloseBtn = await evalPage<{ hidden: boolean; activeId: string }>(`({
+        hidden: document.getElementById("debug-panel").hidden,
+        activeId: document.activeElement?.id || "",
+      })`);
+      assert.equal(afterCloseBtn.hidden, true, "#debug-close must close #debug-panel");
+      assert.equal(afterCloseBtn.activeId, "debug-toggle", "closing from #debug-close must return focus to #debug-toggle");
+
+      // Unmodified Escape while focus is inside #debug-panel closes it and returns focus to #debug-toggle
+      await evalPage(`document.getElementById("debug-toggle").click()`);
+      await evalPage(`document.getElementById("debug-copy").focus()`);
+      await dispatchKey({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      const afterEscInside = await evalPage<{ hidden: boolean; activeId: string }>(`({
+        hidden: document.getElementById("debug-panel").hidden,
+        activeId: document.activeElement?.id || "",
+      })`);
+      assert.equal(afterEscInside.hidden, true, "Escape inside #debug-panel must close it");
+      assert.equal(afterEscInside.activeId, "debug-toggle", "Escape inside #debug-panel must return focus to #debug-toggle");
+
+      // While keyboard is captured and #debug-panel is open, unmodified Escape still forwards 0xFF1B and keeps panel open
+      failStreamStart = false;
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Disconnect"`),
+        "connected",
+      );
+      await evalPage(`document.getElementById("btn-keyboard-capture").click()`);
+      await dispatchKey({ key: "D", code: "KeyD", windowsVirtualKeyCode: 68, modifiers: 2 | 8 });
+      assert.equal(await evalPage<boolean>(`!document.getElementById("debug-panel").hidden`), true);
+      await evalPage(`window.__sentPackets.length = 0`);
+      await dispatchKey({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      const whileCaptured = await evalPage<{ hidden: boolean; packets: Array<{ opcode: number; keysym?: number }> }>(`({
+        hidden: document.getElementById("debug-panel").hidden,
+        packets: window.__sentPackets.slice(),
+      })`);
+      assert.equal(whileCaptured.hidden, false, "Escape while captured must not close #debug-panel");
+      assert.ok(whileCaptured.packets.some((p) => p.opcode === 0x03 && p.keysym === 0xFF1B), "Escape while captured must forward 0xFF1B");
+      await evalPage(`localStorage.removeItem("bb-view-debug")`);
+    } finally {
+      await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
+    }
+  });
+
+  it("renders #btn-keyboard-capture with >= 3:1 border contrast and preserves captured tokens (WCAG 1.4.11)", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    await loadFreshView();
+
+    await evalPage(`document.getElementById("btn-connect").click()`);
+    await waitUntil(
+      () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Disconnect"`),
+      "connected",
+    );
+
+    const contrastResult = await evalPage<{
+      borderColor: string;
+      bgColor: string;
+      toolbarBg: string;
+      borderContrast: number;
+    }>(`(() => {
+      const parseRgb = (str) => {
+        const m = str.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+        return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+      };
+      const lum = ([r, g, b]) => {
+        const toLinear = (c) => {
+          const s = c / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+      };
+      const ratio = (c1, c2) => {
+        const l1 = lum(c1);
+        const l2 = lum(c2);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const btn = document.getElementById("btn-keyboard-capture");
+      const toolbar = document.getElementById("toolbar");
+      const btnStyle = getComputedStyle(btn);
+      const toolbarStyle = getComputedStyle(toolbar);
+      return {
+        borderColor: btnStyle.borderTopColor,
+        bgColor: btnStyle.backgroundColor,
+        toolbarBg: toolbarStyle.backgroundColor,
+        borderContrast: ratio(parseRgb(btnStyle.borderTopColor), parseRgb(toolbarStyle.backgroundColor)),
+      };
+    })()`);
+
+    assert.ok(
+      contrastResult.borderContrast >= 3.0,
+      `#btn-keyboard-capture border contrast against #toolbar must be >= 3.0, got ${contrastResult.borderContrast.toFixed(2)} (${contrastResult.borderColor} on ${contrastResult.toolbarBg})`,
+    );
+
+    // Verify captured state uses --focus-accent (#4a9eff) and --bg-debug-active (#123152)
+    await evalPage(`document.getElementById("btn-keyboard-capture").click()`);
+    const capturedColors = await evalPage<{ borderColor: string; bgColor: string }>(`(() => {
+      const s = getComputedStyle(document.getElementById("btn-keyboard-capture"));
+      return { borderColor: s.borderTopColor, bgColor: s.backgroundColor };
+    })()`);
+    assert.equal(capturedColors.borderColor, "rgb(74, 158, 255)");
+    assert.equal(capturedColors.bgColor, "rgb(18, 49, 82)");
+  });
+
+  it("renders #tab-list as a semantic list with aria-current='page' and preserves arrow/Delete navigation (WCAG 1.3.1 & 4.1.2)", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    resetMockServerState();
+    mockTabs = [
+      { tab: "t1", title: "Alpha Tab", url: "https://alpha.example", active: true },
+      { tab: "t2", title: "Beta Tab", url: "https://beta.example", active: false },
+    ];
+    await loadFreshView({ preserveMockState: true });
+
+    await waitUntil(
+      () => evalPage<boolean>(`document.querySelectorAll("#tab-list .tab").length === 2`),
+      "two tabs rendered",
+    );
+
+    const semantics = await evalPage<{
+      listTag: string;
+      listRole: string | null;
+      itemTags: string[];
+      itemRoles: Array<string | null>;
+      btnRoles: Array<string | null>;
+      btnAriaSelected: Array<string | null>;
+      btnAriaCurrent: Array<string | null>;
+      btnTabIndexes: number[];
+      closeSiblingCount: number;
+    }>(`(() => {
+      const list = document.getElementById("tab-list");
+      const items = Array.from(list.querySelectorAll(".tab"));
+      const btns = items.map((li) => li.querySelector(".tab-btn"));
+      const closes = items.map((li) => li.querySelector(".tab-close"));
+      return {
+        listTag: list.tagName,
+        listRole: list.getAttribute("role"),
+        itemTags: items.map((el) => el.tagName),
+        itemRoles: items.map((el) => el.getAttribute("role")),
+        btnRoles: btns.map((el) => el.getAttribute("role")),
+        btnAriaSelected: btns.map((el) => el.getAttribute("aria-selected")),
+        btnAriaCurrent: btns.map((el) => el.getAttribute("aria-current")),
+        btnTabIndexes: btns.map((el) => el.tabIndex),
+        closeSiblingCount: closes.filter((c, i) => c && c.parentElement === items[i] && c.tagName === "BUTTON").length,
+      };
+    })()`);
+
+    assert.equal(semantics.listTag, "UL");
+    assert.equal(semantics.listRole, "list");
+    assert.deepEqual(semantics.itemTags, ["LI", "LI"]);
+    assert.deepEqual(semantics.itemRoles, [null, null]);
+    assert.deepEqual(semantics.btnRoles, [null, null]);
+    assert.deepEqual(semantics.btnAriaSelected, [null, null]);
+    assert.deepEqual(semantics.btnAriaCurrent, ["page", null]);
+    assert.deepEqual(semantics.btnTabIndexes, [0, -1]);
+    assert.equal(semantics.closeSiblingCount, 2);
+
+    // ArrowRight moves focus and aria-current="page" to second tab
+    await evalPage(`document.querySelectorAll("#tab-list .tab-btn")[0].focus()`);
+    await dispatchKey({ key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 });
+    const afterRight = await evalPage<{ focusedTitle: string; ariaCurrents: Array<string | null> }>(`({
+      focusedTitle: document.activeElement?.textContent || "",
+      ariaCurrents: Array.from(document.querySelectorAll("#tab-list .tab-btn")).map((b) => b.getAttribute("aria-current")),
+    })`);
+    assert.equal(afterRight.focusedTitle, "Beta Tab");
+    assert.deepEqual(afterRight.ariaCurrents, [null, "page"]);
+
+    // Delete closes active tab and focuses remaining tab; Delete again focuses #new-tab-btn
+    await dispatchKey({ key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
+    await waitUntil(
+      () => evalPage<boolean>(`document.querySelectorAll("#tab-list .tab").length === 1`),
+      "one tab remaining",
+    );
+    const afterFirstDelete = await evalPage<string>(`document.activeElement?.textContent || ""`);
+    assert.equal(afterFirstDelete, "Alpha Tab");
+
+    await dispatchKey({ key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
+    await waitUntil(
+      () => evalPage<boolean>(`document.querySelectorAll("#tab-list .tab").length === 0`),
+      "all tabs closed",
+    );
+    const afterAllClosed = await evalPage<string>(`document.activeElement?.id || ""`);
+    assert.equal(afterAllClosed, "new-tab-btn", "closing all tabs must focus #new-tab-btn");
+  });
+
+  it("reflows cleanly at 320px width with zero horizontal overflow while preserving 1280px single-row desktop layout (WCAG 1.4.10)", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    assert.ok(cdp, "cdp connected");
+    resetMockServerState();
+    mockTabs = [
+      { tab: "t1", title: "Long Example Tab One Title", url: "https://example.com/one", active: true },
+      { tab: "t2", title: "Long Example Tab Two Title", url: "https://example.com/two", active: false },
+    ];
+
+    try {
+      await cdp.sessionCommand(targetId, "Emulation.setDeviceMetricsOverride", {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await loadFreshView({ preserveMockState: true });
+      await waitUntil(
+        () => evalPage<boolean>(`document.querySelectorAll("#tab-list .tab").length === 2`),
+        "two tabs rendered",
+      );
+
+      // Desktop 1280x800: #toolbar and #status-bar stay single-row
+      const desktopRows = await evalPage<{ toolbarHeight: number; statusHeight: number }>(`({
+        toolbarHeight: document.getElementById("toolbar").getBoundingClientRect().height,
+        statusHeight: document.getElementById("status-bar").getBoundingClientRect().height,
+      })`);
+      assert.ok(desktopRows.toolbarHeight <= 44, `desktop #toolbar should be single-row, got ${desktopRows.toolbarHeight}px`);
+      assert.ok(desktopRows.statusHeight <= 40, `desktop #status-bar should be single-row, got ${desktopRows.statusHeight}px`);
+
+      // Narrow 320x568 viewport checks in disconnected, connected, and debug-open states
+      await cdp.sessionCommand(targetId, "Emulation.setDeviceMetricsOverride", {
+        width: 320,
+        height: 568,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+
+      const assertReflowClean = async (label: string) => {
+        const metrics = await evalPage<{
+          docScrollWidth: number;
+          docClientWidth: number;
+          toolbarScrollWidth: number;
+          toolbarClientWidth: number;
+          connectRight: number;
+          statusTextScrollWidth: number;
+          statusTextClientWidth: number;
+          statusTextOverflow: string;
+          hintScrollWidth: number;
+          hintClientWidth: number;
+          hintTextOverflow: string;
+          activeCloseRight: number;
+          newTabRight: number;
+          videoMinHeight: number;
+        }>(`(() => {
+          const doc = document.documentElement;
+          const toolbar = document.getElementById("toolbar");
+          const connectBtn = document.getElementById("btn-connect");
+          const statusText = document.getElementById("status-text");
+          const hint = document.getElementById("capture-hint");
+          const activeClose = document.querySelector(".tab.active .tab-close");
+          const newTab = document.getElementById("new-tab-btn");
+          const video = document.getElementById("video-container");
+          return {
+            docScrollWidth: doc.scrollWidth,
+            docClientWidth: doc.clientWidth,
+            toolbarScrollWidth: toolbar.scrollWidth,
+            toolbarClientWidth: toolbar.clientWidth,
+            connectRight: connectBtn.getBoundingClientRect().right,
+            statusTextScrollWidth: statusText.scrollWidth,
+            statusTextClientWidth: statusText.clientWidth,
+            statusTextOverflow: getComputedStyle(statusText).textOverflow,
+            hintScrollWidth: hint.scrollWidth,
+            hintClientWidth: hint.clientWidth,
+            hintTextOverflow: getComputedStyle(hint).textOverflow,
+            activeCloseRight: activeClose ? activeClose.getBoundingClientRect().right : 0,
+            newTabRight: newTab.getBoundingClientRect().right,
+            videoMinHeight: video.getBoundingClientRect().height,
+          };
+        })()`);
+
+        assert.ok(
+          metrics.docScrollWidth <= metrics.docClientWidth,
+          `[${label}] document must not overflow horizontally at 320px (${metrics.docScrollWidth} > ${metrics.docClientWidth})`,
+        );
+        assert.ok(
+          metrics.toolbarScrollWidth <= metrics.toolbarClientWidth,
+          `[${label}] #toolbar must not overflow horizontally (${metrics.toolbarScrollWidth} > ${metrics.toolbarClientWidth})`,
+        );
+        assert.ok(metrics.connectRight <= 320.5, `[${label}] #btn-connect must fit within 320px, right=${metrics.connectRight}`);
+        assert.ok(
+          metrics.statusTextScrollWidth <= metrics.statusTextClientWidth + 1,
+          `[${label}] #status-text must not truncate horizontally (${metrics.statusTextScrollWidth} > ${metrics.statusTextClientWidth})`,
+        );
+        assert.notEqual(metrics.statusTextOverflow, "ellipsis", `[${label}] #status-text must not use ellipsis`);
+        assert.ok(
+          metrics.hintScrollWidth <= metrics.hintClientWidth + 1,
+          `[${label}] #capture-hint must not truncate horizontally (${metrics.hintScrollWidth} > ${metrics.hintClientWidth})`,
+        );
+        assert.notEqual(metrics.hintTextOverflow, "ellipsis", `[${label}] #capture-hint must not use ellipsis`);
+        assert.ok(metrics.activeCloseRight <= 320.5, `[${label}] active .tab-close must fit within 320px, right=${metrics.activeCloseRight}`);
+        assert.ok(metrics.newTabRight <= 320.5, `[${label}] #new-tab-btn must fit within 320px, right=${metrics.newTabRight}`);
+        assert.ok(metrics.videoMinHeight >= 180, `[${label}] #video-container must retain >= 180px height, got ${metrics.videoMinHeight}`);
+      };
+
+      await assertReflowClean("disconnected");
+
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Disconnect"`),
+        "connected",
+      );
+      await assertReflowClean("connected");
+
+      await evalPage(`document.getElementById("debug-toggle").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`!document.getElementById("debug-panel").hidden`),
+        "debug open",
+      );
+      await assertReflowClean("debug-open");
+      await evalPage(`localStorage.removeItem("bb-view-debug")`);
+    } finally {
+      await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
+    }
   });
 });

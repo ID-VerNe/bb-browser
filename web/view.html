@@ -72,7 +72,7 @@
 }
 html, body { height: 100%; overflow: hidden; background: var(--bg-page); color: var(--text-primary); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; }
 #app { display: flex; flex-direction: column; height: 100%; }
-#toolbar { display: flex; align-items: center; gap: 8px; padding: 4px 12px; min-height: 32px; background: var(--bg-chrome); flex-shrink: 0; }
+#toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 12px; min-height: 32px; background: var(--bg-chrome); flex-shrink: 0; }
 #toolbar h1 { font-size: 13px; font-weight: normal; color: var(--text-secondary); margin-right: auto; }
 #stream-offline-pill {
   display: inline-flex;
@@ -94,9 +94,9 @@ html, body { height: 100%; overflow: hidden; background: var(--bg-page); color: 
 #toolbar button.connected:hover { background: var(--btn-disconnect-bg-hover); }
 #toolbar button.connecting { border-color: var(--btn-connecting-border); background: var(--btn-connecting-bg); color: var(--btn-connecting-text); }
 #toolbar button:disabled { opacity: 0.6; cursor: not-allowed; }
-#toolbar #btn-keyboard-capture { border-color: #4a5568; background: #252a33; color: var(--text-primary); }
-#toolbar #btn-keyboard-capture:hover:not(:disabled) { background: #303744; }
-#toolbar #btn-keyboard-capture.captured { border-color: #4a9eff; background: #123152; color: #ffffff; }
+#toolbar #btn-keyboard-capture { border-color: var(--border-control); background: var(--bg-surface); color: var(--text-primary); }
+#toolbar #btn-keyboard-capture:hover:not(:disabled):not(.captured) { background: var(--bg-surface-hover); }
+#toolbar #btn-keyboard-capture.captured { border-color: var(--focus-accent); background: var(--bg-debug-active); color: #ffffff; }
 
 button:focus-visible,
 input:focus-visible,
@@ -140,6 +140,7 @@ a:focus-visible,
   align-items: center;
   gap: 2px;
   min-width: 0;
+  list-style: none;
 }
 
 .tab {
@@ -246,8 +247,8 @@ a:focus-visible,
   align-items: center;
   background: var(--bg-chrome);
   border-bottom: 1px solid var(--border-subtle);
-  height: 40px;
-  padding: 0 8px;
+  min-height: 40px;
+  padding: 4px 8px;
   gap: 4px;
   flex-shrink: 0;
 }
@@ -272,13 +273,13 @@ a:focus-visible,
 #url-input {
   flex: 1;
   min-width: 0;
-  height: 30px;
+  min-height: 30px;
   background: var(--bg-surface);
   border: 1px solid var(--border-control);
   border-radius: 6px;
   color: var(--text-primary);
   font-size: 13px;
-  padding: 0 10px;
+  padding: 4px 10px;
 }
 
 #url-input::placeholder { color: var(--text-secondary); opacity: 1; }
@@ -286,7 +287,7 @@ a:focus-visible,
 #url-input:focus { border-color: var(--focus-accent); box-shadow: 0 0 0 1px var(--focus-accent); }
 
 /* Video container */
-#video-container { flex: 1; display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; background: var(--bg-video); }
+#video-container { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; background: var(--bg-video); }
 #video-container.keyboard-captured::after {
   content: "";
   position: absolute;
@@ -311,6 +312,7 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   z-index: 5;
   pointer-events: none;
   padding: 24px;
+  overflow-y: auto;
 }
 #video-overlay.interactive { pointer-events: auto; }
 #video-overlay.hidden { display: none; }
@@ -397,6 +399,7 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   background: var(--bg-chrome);
   border-top: 1px solid var(--border-subtle);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   padding: 4px 12px;
   font-size: 11px;
@@ -420,16 +423,13 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
 #status-text {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: break-word;
 }
 
 #capture-hint {
   color: #b8c4d0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 #capture-hint.captured {
@@ -463,25 +463,21 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
 
 /* Debug panel */
 #debug-panel {
-  position: absolute;
-  right: 12px;
-  bottom: 36px;
-  width: min(760px, calc(100vw - 24px));
-  max-height: min(420px, calc(100vh - 120px));
+  flex: 0 0 auto;
+  width: 100%;
+  max-height: min(240px, 35vh);
   display: flex;
   flex-direction: column;
   background: var(--debug-panel-bg);
-  border: 1px solid var(--debug-border);
-  border-radius: 8px;
-  box-shadow: 0 16px 50px rgba(0, 0, 0, 0.45);
+  border-top: 1px solid var(--debug-border);
   overflow: hidden;
-  z-index: 20;
 }
 
 #debug-panel[hidden] { display: none; }
 
 #debug-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 8px 10px;
@@ -506,12 +502,59 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
 }
 
 #debug-log {
+  flex: 1 1 auto;
+  min-height: 0;
   margin: 0;
   padding: 10px;
   overflow: auto;
   color: var(--debug-log-text);
   font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   white-space: pre-wrap;
+}
+
+@media (max-width: 640px) {
+  html, body {
+    height: auto;
+    min-height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+  #app {
+    height: auto;
+    min-height: 100vh;
+  }
+  #toolbar {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+  #tab-bar {
+    padding: 4px 6px;
+  }
+  .tab {
+    max-width: 140px;
+    flex-shrink: 1;
+    min-width: 64px;
+  }
+  #url-bar {
+    height: auto;
+    min-height: 40px;
+    padding: 4px 6px;
+    flex-wrap: wrap;
+  }
+  #url-input {
+    min-width: 120px;
+  }
+  #video-container {
+    min-height: 180px;
+  }
+  #status-bar {
+    padding: 6px 8px;
+    gap: 6px 10px;
+  }
+  #status-text,
+  #capture-hint {
+    flex: 1 1 100%;
+  }
 }
 </style>
 </head>
@@ -524,7 +567,7 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
     <button id="btn-connect" type="button">Connect</button>
   </header>
   <nav id="tab-bar" aria-label="Browser tabs">
-    <div id="tab-list" role="tablist" aria-label="Browser tabs"></div>
+    <ul id="tab-list" role="list"></ul>
     <button id="new-tab-btn" type="button" title="New tab" aria-label="New tab"><span aria-hidden="true">+</span></button>
   </nav>
   <nav id="url-bar" aria-label="Address bar">
@@ -550,6 +593,16 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
     <label class="sr-only" for="ime-input">Remote browser keyboard input</label>
     <textarea id="ime-input" tabindex="-1" aria-label="Remote browser keyboard input" aria-describedby="capture-hint" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
   </main>
+  <aside id="debug-panel" role="region" aria-labelledby="debug-panel-title" hidden>
+    <div id="debug-header">
+      <strong id="debug-panel-title">Debug Events</strong>
+      <span id="debug-count">0 events</span>
+      <button class="debug-action" id="debug-copy" type="button">Copy</button>
+      <button class="debug-action" id="debug-clear" type="button">Clear</button>
+      <button class="debug-action" id="debug-close" type="button" aria-label="Close debug panel">Close</button>
+    </div>
+    <pre id="debug-log"></pre>
+  </aside>
   <footer id="status-bar">
     <span class="status-dot" id="status-dot" aria-hidden="true"></span>
     <span id="status-text" role="status" aria-live="polite" aria-atomic="true">Disconnected</span>
@@ -559,16 +612,6 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
     <button id="debug-toggle" type="button" aria-controls="debug-panel" aria-expanded="false" title="Toggle debug panel (Ctrl+Shift+D)">Debug</button>
   </footer>
 </div>
-
-<aside id="debug-panel" role="region" aria-labelledby="debug-panel-title" hidden>
-  <div id="debug-header">
-    <strong id="debug-panel-title">Debug Events</strong>
-    <span id="debug-count">0 events</span>
-    <button class="debug-action" id="debug-copy" type="button">Copy</button>
-    <button class="debug-action" id="debug-clear" type="button">Clear</button>
-  </div>
-  <pre id="debug-log"></pre>
-</aside>
 
 <script type="module">
 // invoke() calls the Hub's clip API endpoint. Works in subdomain mode:
@@ -642,6 +685,7 @@ const debugLogEl = document.getElementById("debug-log");
 const debugCountEl = document.getElementById("debug-count");
 const debugCopyBtn = document.getElementById("debug-copy");
 const debugClearBtn = document.getElementById("debug-clear");
+const debugCloseBtn = document.getElementById("debug-close");
 
 // --- Debug harness ---
 const DEBUG_MAX_EVENTS = 500;
@@ -802,6 +846,13 @@ debugCopyBtn.onclick = async () => {
     debugLog("debug", "copy_failed", { message: e.message });
   }
 };
+debugCloseBtn.onclick = () => {
+  const hadFocusInside = debugPanel.contains(document.activeElement);
+  setDebugEnabled(false, "close_button");
+  if (hadFocusInside) {
+    debugToggleBtn.focus();
+  }
+};
 
 const MODIFIER_KEYSYMS = [0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC];
 
@@ -847,7 +898,8 @@ function setKeyboardCaptured(captured, options = {}) {
   }
 }
 
-// Capture-phase local shortcuts: Ctrl+Shift+D (debug) and Shift+Escape (release keyboard capture)
+// Capture-phase local shortcuts: Ctrl+Shift+D (debug), Shift+Escape (release keyboard capture),
+// and unmodified Escape (close debug panel when uncaptured)
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey && e.shiftKey && e.code === "KeyD") {
     e.preventDefault();
@@ -863,6 +915,16 @@ document.addEventListener("keydown", (e) => {
       focusToggle: true,
       trigger: "shortcut_shift_escape",
     });
+    return;
+  }
+  if (!keyboardCaptured && debugEnabled && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "Escape" || e.code === "Escape")) {
+    e.preventDefault();
+    e.stopPropagation();
+    const hadFocusInside = debugPanel.contains(document.activeElement);
+    setDebugEnabled(false, "shortcut_escape");
+    if (hadFocusInside) {
+      debugToggleBtn.focus();
+    }
   }
 }, true);
 
@@ -1080,16 +1142,13 @@ async function closeTab(tabId) {
 }
 
 function createTabElement(tabId) {
-  const el = document.createElement("div");
+  const el = document.createElement("li");
   el.className = "tab";
   el.dataset.id = String(tabId);
-  el.setAttribute("role", "presentation");
 
   const tabBtn = document.createElement("button");
   tabBtn.type = "button";
   tabBtn.className = "tab-btn";
-  tabBtn.setAttribute("role", "tab");
-  tabBtn.setAttribute("aria-selected", "false");
   tabBtn.tabIndex = -1;
 
   const title = document.createElement("span");
@@ -1153,9 +1212,12 @@ function renderTabs(tabs) {
     el.classList.toggle("active", isActive);
 
     const tabBtn = el.querySelector(".tab-btn");
-    const desiredSelected = isActive ? "true" : "false";
-    if (tabBtn.getAttribute("aria-selected") !== desiredSelected) {
-      tabBtn.setAttribute("aria-selected", desiredSelected);
+    if (isActive) {
+      if (tabBtn.getAttribute("aria-current") !== "page") {
+        tabBtn.setAttribute("aria-current", "page");
+      }
+    } else if (tabBtn.getAttribute("aria-current") !== null) {
+      tabBtn.removeAttribute("aria-current");
     }
     const desiredTabIndex = isTabbable ? 0 : -1;
     if (tabBtn.tabIndex !== desiredTabIndex) {
@@ -1182,7 +1244,7 @@ function renderTabs(tabs) {
   });
 
   if (removedFocusIndex !== -1) {
-    const remainingTabs = tabList.querySelectorAll('[role="tab"]');
+    const remainingTabs = tabList.querySelectorAll(".tab-btn");
     if (remainingTabs.length > 0) {
       const targetIdx = Math.min(removedFocusIndex, remainingTabs.length - 1);
       remainingTabs[targetIdx].focus();
@@ -1194,10 +1256,10 @@ function renderTabs(tabs) {
 
 tabList.addEventListener("keydown", (e) => {
   if (e.altKey || e.ctrlKey || e.metaKey) return;
-  const tabBtn = e.target.closest('[role="tab"]');
+  const tabBtn = e.target.closest(".tab-btn");
   if (!tabBtn) return;
 
-  const tabButtons = Array.from(tabList.querySelectorAll('[role="tab"]'));
+  const tabButtons = Array.from(tabList.querySelectorAll(".tab-btn"));
   const currentIdx = tabButtons.indexOf(tabBtn);
   if (currentIdx === -1) return;
 
