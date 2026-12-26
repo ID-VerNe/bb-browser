@@ -45,7 +45,8 @@ export type ActionType =
   | "session_list"
   | "session_close"
   | "session_close_all"
-  | "auth";
+  | "auth"
+  | "record";
 
 /** 请求类型 */
 export interface Request {
@@ -105,7 +106,22 @@ export interface Request {
     body?: string;
     status?: number;
     headers?: Record<string, string>;
+    resourceType?: string;
   };
+  /** network offline 模式开关 */
+  offline?: boolean;
+  /** trace start 是否捕获每步截图 */
+  screenshots?: boolean;
+  /** trace start 是否捕获每步快照 */
+  snapshots?: boolean;
+  /** record start 是否叠加光标/点击高亮 */
+  cursor?: boolean;
+  /** record start 帧率上限（默认 25） */
+  fps?: number;
+  /** record start 最大宽度（默认 1280） */
+  maxWidth?: number;
+  /** record start 最大高度（默认 720） */
+  maxHeight?: number;
   /** 过滤字符串（network requests, console 使用） */
   filter?: string;
   /** network requests 是否包含 body/headers */
@@ -309,6 +325,10 @@ export interface TraceAction extends TraceEntryBase {
   direction?: string;
   /** URL (for open/navigation actions) */
   url?: string;
+  /** Relative path to step screenshot inside trace bundle */
+  screenshot?: string;
+  /** Relative path to step accessibility snapshot inside trace bundle */
+  snapshot?: string;
 }
 
 /** Network request sent */
@@ -344,8 +364,33 @@ export interface TraceNavigation extends TraceEntryBase {
   from?: string;
 }
 
+/** Console message captured during trace */
+export interface TraceConsole extends TraceEntryBase {
+  type: 'console';
+  level: 'log' | 'info' | 'warn' | 'error' | 'debug';
+  text: string;
+  url?: string;
+  lineNumber?: number;
+}
+
+/** JavaScript error captured during trace */
+export interface TraceError extends TraceEntryBase {
+  type: 'error';
+  message: string;
+  url?: string;
+  lineNumber?: number;
+  columnNumber?: number;
+  stackTrace?: string;
+}
+
 /** Union of all trace entry types */
-export type TraceEntry = TraceAction | TraceRequest | TraceResponse | TraceNavigation;
+export type TraceEntry =
+  | TraceAction
+  | TraceRequest
+  | TraceResponse
+  | TraceNavigation
+  | TraceConsole
+  | TraceError;
 
 /** Trace session status */
 export interface TraceStatus {
@@ -355,6 +400,57 @@ export interface TraceStatus {
   eventCount: number;
   /** Tabs being traced */
   tracedTabs?: string[];
+  /** Whether per-action screenshots are enabled */
+  screenshots?: boolean;
+  /** Whether per-action snapshots are enabled */
+  snapshots?: boolean;
+  /** Exported bundle path when trace stop/export wrote to disk */
+  exportPath?: string;
+}
+
+/** Active network route rule summary */
+export interface NetworkRouteInfo {
+  pattern: string;
+  action: "abort" | "fulfill" | "continue";
+  status: number;
+  headers: Record<string, string>;
+  resourceType?: string;
+  body?: string;
+}
+
+/** Browser-managed download entry */
+export interface DownloadEntry {
+  guid: string;
+  url: string;
+  suggestedFilename: string;
+  state: "inProgress" | "completed" | "canceled";
+  receivedBytes: number;
+  totalBytes: number;
+  seq: number;
+  tab?: string;
+  stagingPath?: string;
+  startedAt: number;
+  completedAt?: number;
+}
+
+/** Completed browser-managed download metadata */
+export interface DownloadedFileInfo {
+  path: string;
+  bytes: number;
+  suggestedFilename: string;
+  url: string;
+  guid: string;
+}
+
+/** Screencast video recording status */
+export interface RecordStatus {
+  recording: boolean;
+  path?: string;
+  format?: "webm" | "mp4";
+  tab?: string;
+  frames?: number;
+  durationMs?: number;
+  cursor?: boolean;
 }
 
 /** Active named session summary (returned by session_list) */
@@ -489,8 +585,12 @@ export interface ResponseData {
   networkRequests?: NetworkRequestInfo[];
   /** 尚未完成的网络请求数（network requests 返回，供 --wait-network-idle 使用） */
   pendingRequests?: number;
-  /** 网络路由规则数量（network route/unroute 命令返回） */
+  /** 网络路由规则数量（network route/unroute/routes 命令返回） */
   routeCount?: number;
+  /** 当前激活的网络拦截规则列表（network routes 命令返回） */
+  networkRoutes?: NetworkRouteInfo[];
+  /** 当前离线模拟状态（network offline 命令返回） */
+  offline?: boolean;
   /** 控制台消息列表（console 命令返回） */
   consoleMessages?: ConsoleMessageInfo[];
   /** JS 错误列表（errors 命令返回） */
@@ -501,6 +601,10 @@ export interface ResponseData {
   traceStatus?: TraceStatus;
   /** Trace response body (trace body command) */
   traceBody?: { requestId: string; body: string; base64Encoded: boolean; requestBody?: string };
+  /** Exported trace bundle path (trace stop / trace export) */
+  traceExportPath?: string;
+  /** Screencast video recording status (record start/stop/status) */
+  recordStatus?: RecordStatus;
   /** Cookies for the current page (cookies command) */
   cookies?: Array<{ name: string; value: string; domain: string; path: string; expires: number; httpOnly: boolean; secure: boolean }>;
   /** Source grep results (source command) */
@@ -513,6 +617,10 @@ export interface ResponseData {
   selectorIndex?: number;
   /** 下载的图片信息（download 命令返回） */
   downloadedImage?: { path: string; bytes: number; mimeType: string };
+  /** 浏览器触发下载的文件信息（download <ref> / download wait 返回） */
+  downloadedFile?: DownloadedFileInfo;
+  /** 追踪到的浏览器下载列表（download list 返回） */
+  downloads?: DownloadEntry[];
   /** 滚动结果（scroll 命令返回）：是否真的发生位移 + 当前滚动偏移 */
   scrollOffset?: {
     /** 本次滚动是否产生了位移（没有可滚容器时为 false） */

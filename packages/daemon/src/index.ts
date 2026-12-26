@@ -475,6 +475,7 @@ async function main(): Promise<void> {
       hubBridge.stop();
       hubBridge = null;
     }
+    await cdp.recorder.shutdown(cdp).catch(() => {});
     cdp.disconnect();
     await httpServer.stop();
     // Stop the supervisor first so the exit event below cannot schedule a

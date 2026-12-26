@@ -20,7 +20,7 @@ import {
   parseAllowedDomains,
   wrapWithContentBoundary,
 } from "../security.js";
-import { planPausedRequest, toFetchPatterns } from "../network-routes.js";
+import { createRoute, planPausedRequest, toFetchPatterns } from "../network-routes.js";
 import { dispatchRequest } from "../command-dispatch.js";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
@@ -200,13 +200,29 @@ describe("--allowed-domains policy & sub-resource blocking", () => {
 
     // Disallowed sub-resource is aborted even when no user route matches
     assert.deepEqual(
-      planPausedRequest([], "https://evil.com/track.js", allowed),
+      planPausedRequest([], "https://evil.com/track.js", "Script", allowed),
       { action: "abort", blockedByAllowlist: true },
     );
     // Allowlisted sub-resource continues when no user route matches
     assert.deepEqual(
-      planPausedRequest([], "https://static.cdn.example.com/app.js", allowed),
+      planPausedRequest([], "https://static.cdn.example.com/app.js", "Script", allowed),
       { action: "continue" },
+    );
+
+    // Allowlist takes priority over matching (pattern, resourceType) fulfill routes on disallowed hosts,
+    // while allowed hosts still match user (pattern, resourceType) rules
+    const routes = [createRoute("*/api/*", { body: '{"ok":true}', resourceType: "fetch" })];
+    assert.deepEqual(
+      planPausedRequest(routes, "https://evil.com/api/leak", "Fetch", allowed),
+      { action: "abort", blockedByAllowlist: true },
+    );
+    assert.equal(
+      planPausedRequest(routes, "https://example.com/api/data", "Fetch", allowed).action,
+      "fulfill",
+    );
+    assert.equal(
+      planPausedRequest(routes, "https://example.com/api/data", "Image", allowed).action,
+      "continue",
     );
   });
 

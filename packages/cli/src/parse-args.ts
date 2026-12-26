@@ -88,6 +88,16 @@ export interface ParsedArgs {
     passwordSelector?: string;
     submitSelector?: string;
     noSubmit?: boolean;
+    /** Repeatable --header "Name: Value" values (network route). */
+    headers?: string[];
+    /** --resource-type <type> filter (network route / unroute). */
+    resourceType?: string;
+    /** --screenshots capture per-action viewport screenshots (trace start). */
+    screenshots?: boolean;
+    /** --snapshots capture per-action accessibility snapshots (trace start). */
+    snapshots?: boolean;
+    /** --cursor draw a synthetic cursor overlay during video recording (record start). */
+    cursor?: boolean;
     /** batch: read commands from stdin (JSONL or one command per line). */
     stdin?: boolean;
     /** batch: continue executing remaining steps after a step fails. */
@@ -100,6 +110,8 @@ interface ValueFlagSpec {
   parse?: (raw: string) => number;
   /** --jq implies --json output. */
   alsoJson?: boolean;
+  /** Collect all occurrences into an array instead of overwriting. */
+  repeatable?: boolean;
 }
 
 interface BooleanFlagSpec {
@@ -151,6 +163,8 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--username-selector": { field: "usernameSelector" },
   "--password-selector": { field: "passwordSelector" },
   "--submit-selector": { field: "submitSelector" },
+  "--header": { field: "headers", repeatable: true },
+  "--resource-type": { field: "resourceType" },
 };
 
 /** 布尔 flag 表：token → 字段映射。 */
@@ -177,6 +191,9 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--clear": { field: "clear" },
   "--content-boundaries": { field: "contentBoundaries" },
   "--no-submit": { field: "noSubmit" },
+  "--screenshots": { field: "screenshots" },
+  "--snapshots": { field: "snapshots" },
+  "--cursor": { field: "cursor" },
   "--stdin": { field: "stdin" },
   "--continue-on-error": { field: "continueOnError" },
 };
@@ -259,7 +276,17 @@ export function parseArgs(argv: string[]): ParsedArgs {
           raw = args[++i];
         }
         if (raw !== undefined) {
-          flags[spec.field] = spec.parse ? spec.parse(raw) : raw;
+          const parsedVal = spec.parse ? spec.parse(raw) : raw;
+          if (spec.repeatable) {
+            const existing = flags[spec.field];
+            if (Array.isArray(existing)) {
+              existing.push(parsedVal);
+            } else {
+              flags[spec.field] = [parsedVal];
+            }
+          } else {
+            flags[spec.field] = parsedVal;
+          }
           if (spec.alsoJson) flags.json = true;
         }
         // Missing value (flag at end of argv): leave the field unset, matching

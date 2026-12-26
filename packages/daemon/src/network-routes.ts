@@ -18,6 +18,80 @@ import { isSubresourceUrlAllowed } from "./security.js";
 
 export type RouteAction = "abort" | "fulfill" | "continue";
 
+/**
+ * Valid CDP `Network.ResourceType` values (canonical casing).
+ */
+export const VALID_CDP_RESOURCE_TYPES = [
+  "Document",
+  "Stylesheet",
+  "Image",
+  "Media",
+  "Font",
+  "Script",
+  "TextTrack",
+  "XHR",
+  "Fetch",
+  "Prefetch",
+  "EventSource",
+  "WebSocket",
+  "Manifest",
+  "SignedExchange",
+  "Ping",
+  "CSPViolationReport",
+  "Preflight",
+  "FedCM",
+  "Other",
+] as const;
+
+const RESOURCE_TYPE_BY_LOWER = new Map<string, string>(
+  VALID_CDP_RESOURCE_TYPES.map((t) => [t.toLowerCase(), t]),
+);
+
+/**
+ * Normalize a CLI/API resource type name (e.g. "fetch" -> "Fetch", "xhr" -> "XHR")
+ * against CDP `Network.ResourceType`. Throws on unknown values.
+ */
+export function normalizeResourceType(raw: unknown): string {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new Error(`Invalid resourceType: expected a non-empty string`);
+  }
+  const normalized = RESOURCE_TYPE_BY_LOWER.get(raw.trim().toLowerCase());
+  if (!normalized) {
+    throw new Error(
+      `Invalid resourceType: ${JSON.stringify(raw)}. Valid values: ${VALID_CDP_RESOURCE_TYPES.join(", ")}`,
+    );
+  }
+  return normalized;
+}
+
+const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * Validate route response headers object. Rejects non-objects, non-string values,
+ * empty/invalid header names, or CR/LF injection in values.
+ */
+export function validateRouteHeaders(raw: unknown): Record<string, string> {
+  if (raw === undefined) return {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Invalid routeOptions.headers: expected a plain object of string values");
+  }
+  const out: Record<string, string> = {};
+  for (const [rawName, rawValue] of Object.entries(raw as Record<string, unknown>)) {
+    const name = rawName.trim();
+    if (!name || !HEADER_NAME_PATTERN.test(name)) {
+      throw new Error(`Invalid header name: ${JSON.stringify(rawName)}`);
+    }
+    if (typeof rawValue !== "string") {
+      throw new Error(`Invalid header value for "${name}": expected a string`);
+    }
+    if (/[\r\n]/.test(rawValue)) {
+      throw new Error(`Invalid header value for "${name}": CR/LF characters are not allowed`);
+    }
+    out[name] = rawValue;
+  }
+  return out;
+}
+
 export interface NetworkRoute {
   /** User supplied URL pattern. */
   pattern: string;
@@ -28,6 +102,8 @@ export interface NetworkRoute {
   status: number;
   /** Extra mock response headers (fulfill only). */
   headers: Record<string, string>;
+  /** Optional CDP Network.ResourceType filter (e.g. "Fetch", "XHR", "Script"). */
+  resourceType?: string;
 }
 
 export interface RouteOptionsInput {
@@ -35,11 +111,13 @@ export interface RouteOptionsInput {
   body?: string;
   status?: number;
   headers?: Record<string, string>;
+  resourceType?: string;
 }
 
 /** CDP `RequestPattern` subset we use. */
 export interface FetchPattern {
   urlPattern: string;
+  resourceType?: string;
   requestStage: "Request";
 }
 
@@ -47,6 +125,10 @@ export interface FetchPattern {
 export function createRoute(pattern: string, options: RouteOptionsInput = {}): NetworkRoute {
   const trimmed = pattern?.trim() ?? "";
   if (!trimmed) throw new Error("route requires a URL pattern");
+
+  const headers = validateRouteHeaders(options.headers);
+  const resourceType =
+    options.resourceType !== undefined ? normalizeResourceType(options.resourceType) : undefined;
 
   const action: RouteAction = options.abort
     ? "abort"
@@ -58,22 +140,46 @@ export function createRoute(pattern: string, options: RouteOptionsInput = {}): N
     pattern: trimmed,
     action,
     status: typeof options.status === "number" && options.status > 0 ? options.status : 200,
-    headers: options.headers ?? {},
+    headers,
+    ...(resourceType ? { resourceType } : {}),
   };
   if (action === "fulfill") route.body = options.body ?? "";
   return route;
 }
 
-/** Upsert by pattern — same as the extension, so a re-add replaces the rule. */
+/**
+ * Upsert by `(pattern, resourceType)` so multiple rules can coexist on the same
+ * URL pattern when their `resourceType` differs, while re-adding the exact same
+ * `(pattern, resourceType)` replaces the previous rule.
+ */
 export function upsertRoute(routes: NetworkRoute[], route: NetworkRoute): NetworkRoute[] {
-  return [...routes.filter((r) => r.pattern !== route.pattern), route];
+  const key = route.resourceType ?? "";
+  return [
+    ...routes.filter((r) => !(r.pattern === route.pattern && (r.resourceType ?? "") === key)),
+    route,
+  ];
 }
 
-/** Remove one pattern, or every rule when `pattern` is omitted/empty. */
-export function removeRoute(routes: NetworkRoute[], pattern?: string): NetworkRoute[] {
+/**
+ * Remove one pattern (optionally narrowed by `resourceType`), or every rule
+ * when `pattern` is omitted/empty.
+ */
+export function removeRoute(
+  routes: NetworkRoute[],
+  pattern?: string,
+  resourceType?: string,
+): NetworkRoute[] {
   const trimmed = pattern?.trim() ?? "";
   if (!trimmed) return [];
-  return routes.filter((r) => r.pattern !== trimmed);
+  const normalizedType =
+    resourceType !== undefined ? normalizeResourceType(resourceType) : undefined;
+  return routes.filter((r) => {
+    if (r.pattern !== trimmed) return true;
+    if (normalizedType !== undefined) {
+      return r.resourceType !== normalizedType;
+    }
+    return false;
+  });
 }
 
 /** Drop a `?query` / `#hash` suffix so `.../api/user?id=1` still matches `.../api/user`. */
@@ -133,9 +239,17 @@ export function compilePattern(pattern: string): (url: string) => boolean {
  * registered with Chrome, and would otherwise shadow a later enforcing rule for
  * the same URL.
  */
-export function matchRoute(routes: NetworkRoute[], url: string): NetworkRoute | undefined {
+export function matchRoute(
+  routes: NetworkRoute[],
+  url: string,
+  resourceType?: string,
+): NetworkRoute | undefined {
+  const incomingType = resourceType?.toLowerCase();
   for (const route of routes) {
     if (route.action === "continue") continue;
+    if (route.resourceType) {
+      if (!incomingType || route.resourceType.toLowerCase() !== incomingType) continue;
+    }
     if (compilePattern(route.pattern)(url)) return route;
   }
   return undefined;
@@ -166,6 +280,7 @@ export function toFetchPatterns(
     .map((route) => ({
       // `?` and `\` must be escaped for the CDP glob, `*` stays a wildcard.
       urlPattern: `*${route.pattern.replace(/[\\?]/g, (m) => `\\${m}`)}*`,
+      ...(route.resourceType ? { resourceType: route.resourceType } : {}),
       requestStage: "Request" as const,
     }));
 }
@@ -173,6 +288,7 @@ export function toFetchPatterns(
 export interface PausedRequest {
   requestId: string;
   url: string;
+  resourceType?: string;
 }
 
 /**
@@ -184,12 +300,13 @@ export interface PausedRequest {
 export function planPausedRequest(
   routes: NetworkRoute[],
   url: string,
+  resourceType?: string,
   allowedDomains?: readonly string[],
 ): { action: RouteAction; route?: NetworkRoute; blockedByAllowlist?: boolean } {
   if (allowedDomains && allowedDomains.length > 0 && !isSubresourceUrlAllowed(url, allowedDomains)) {
     return { action: "abort", blockedByAllowlist: true };
   }
-  const route = matchRoute(routes, url);
+  const route = matchRoute(routes, url, resourceType);
   if (!route) return { action: "continue" };
   return { action: route.action, route };
 }
@@ -306,11 +423,12 @@ export async function respondToPausedRequest(
   requestId: string,
   url: string,
   method?: string,
+  resourceType?: string,
   allowedDomains?: readonly string[],
 ): Promise<RouteAction> {
   let action: RouteAction = "continue";
   try {
-    const plan = planPausedRequest(routes, url, allowedDomains);
+    const plan = planPausedRequest(routes, url, resourceType, allowedDomains);
     action = plan.action;
     if (plan.action === "abort") {
       await send("Fetch.failRequest", buildAbortParams(requestId));
