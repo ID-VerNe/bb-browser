@@ -30,9 +30,11 @@ const WAIT_TIMEOUT_OPTION: HelpLine = ["--timeout <ms>", "等待总超时，默�
 
 export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
   open: {
-    usage: ["bb-browser open <url> [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
-    summary: "打开 URL。省略 --tab 时新建标签页；输出 tab 短 ID 供后续命令使用。",
-    args: [["url", "要打开的 URL（http/https/about:blank 等）"]],
+    usage: [
+      "bb-browser open [url] [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]",
+    ],
+    summary: "打开 URL。省略 --tab 且省略 url 时创建 about:blank 空白标签页；输出 tab 短 ID 供后续命令使用。",
+    args: [["url", "要打开的 URL（http/https/about:blank 等；省略 --tab 时可省略以创建空白页）"]],
     options: [
       ["--tab <tabId>", "在已有标签页中打开（不新建）"],
       WAIT_FOR_OPTION,
@@ -43,6 +45,20 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       "等待超时只表示页面条件未在时限内满足：新标签页已创建并保留，不会自动关闭。",
       "错误输出会带上该标签页 ID：--json 的 error.tab（及不同的完整 target id 时的 error.tabId），文本模式的 tab: <id>。",
       "可带该 ID 继续等待/检查，或用 bb-browser close --tab <id> 关闭。",
+    ],
+  },
+  batch: {
+    usage: [
+      'bb-browser batch "<cmd1>" "<cmd2>" ... [--continue-on-error] [--timeout <ms>] [--tab <tabId>]',
+      "bb-browser batch --stdin [--continue-on-error] [--timeout <ms>] [--tab <tabId>]",
+    ],
+    summary: "在单次 CLI 调用与单次 daemon POST /batch 请求中顺序执行多条命令；自动将 open 返回的 tab ID 传递给后续省略 --tab 的步骤。",
+    args: [["commands...", "按顺序执行的命令字符串列表（使用 --stdin 时省略）"]],
+    options: [
+      ["--stdin", "从标准输入读取命令（支持 JSONL 请求对象/参数数组或每行一条命令）"],
+      ["--continue-on-error", "某步失败后继续执行后续步骤（默认遇错即停）"],
+      ["--timeout <ms>", "整个批处理的总超时时间（毫秒）"],
+      ["--tab <tabId>", "为未显式指定 --tab 的步骤提供默认标签页短 ID"],
     ],
   },
   goto: {

@@ -45,11 +45,12 @@ export function normalizeOpenUrl(url: string): string {
 }
 
 export async function openCommand(
-  url: string,
+  url?: string,
   options: OpenOptions = {}
 ): Promise<void> {
-  // 验证 URL
-  if (!url) {
+  const hasUrl = typeof url === "string" && url.trim().length > 0;
+  // 指定 --tab 时必须提供 URL；省略 --tab 且省略 URL 时创建 about:blank 标签页
+  if (!hasUrl && options.tab !== undefined) {
     throw new Error("缺少 URL 参数");
   }
 
@@ -59,13 +60,13 @@ export async function openCommand(
   // 确保 Daemon 运行
   await ensure();
 
-  // 补全 URL 协议
-  const normalizedUrl = normalizeOpenUrl(url);
+  // 补全 URL 协议（未提供 URL 时省略 request.url，由 daemon 创建 about:blank）
+  const normalizedUrl = hasUrl ? normalizeOpenUrl(url!) : undefined;
 
   // 构造请求
   const request: Request = {
     method: "open",
-    url: normalizedUrl,
+    ...(normalizedUrl !== undefined ? { url: normalizedUrl } : {}),
   };
 
   // 处理 --tab 参数
@@ -130,7 +131,7 @@ export async function openCommand(
     if (tab) {
       console.log(`tab: ${tab}`);
     }
-    console.log(`url: ${result.url ?? normalizedUrl}`);
+    console.log(`url: ${result.url ?? normalizedUrl ?? "about:blank"}`);
     if (result.title) {
       console.log(`title: ${result.title}`);
     }
@@ -139,9 +140,11 @@ export async function openCommand(
       console.log(`targetId: ${result.tabId}`);
     }
     // 提示：如果该域名有 site adapter，引导使用
-    const siteHint = await getSiteHintForDomain(normalizedUrl);
-    if (siteHint) {
-      console.log(`\nhint: ${siteHint}`);
+    if (normalizedUrl) {
+      const siteHint = await getSiteHintForDomain(normalizedUrl);
+      if (siteHint) {
+        console.log(`\nhint: ${siteHint}`);
+      }
     }
   }
 }

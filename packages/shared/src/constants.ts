@@ -23,7 +23,7 @@ export const DAEMON_HOST = "127.0.0.1";
  * 与 npm 包的时间戳版本无关：只有请求/响应形状变化时才递增。daemon 在
  * GET /status 里回传它，CLI 复用旧 daemon 时发现不一致只提示、不重启。
  */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 /** SSE 心跳间隔（毫秒） - 15秒确保 MV3 Service Worker 不休眠 */
 export const SSE_HEARTBEAT_INTERVAL = 15000; // 15 秒

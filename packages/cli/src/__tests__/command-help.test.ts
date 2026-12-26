@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 
 const CLI_COMMANDS = [
-  "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
+  "open", "batch", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "clipboard", "eval", "daemon", "tab", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
@@ -115,5 +115,16 @@ describe("per-command help", () => {
     assert.equal(getCommandHelp("snapshot"), getCommandHelp("snap"));
     assert.equal(getCommandHelp("nope"), null);
     assert.equal(getCommandHelp(null), null);
+  });
+
+  it("documents batch flags and URL-less open", () => {
+    const batchHelp = getCommandHelp("batch")!;
+    assert.ok(batchHelp.includes("--stdin"));
+    assert.ok(batchHelp.includes("--continue-on-error"));
+    assert.ok(batchHelp.includes("--timeout <ms>"));
+
+    const openHelp = getCommandHelp("open")!;
+    assert.match(openHelp, /bb-browser open \[url\]/);
+    assert.ok(openHelp.includes("about:blank"));
   });
 });
