@@ -70,7 +70,7 @@
   white-space: nowrap;
   border: 0;
 }
-html, body { height: 100%; overflow: hidden; background: var(--bg-page); color: var(--text-primary); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; }
+html, body { height: 100%; overflow: hidden; background: var(--bg-page); color: var(--text-primary); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
 #app { display: flex; flex-direction: column; height: 100%; }
 #toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 12px; min-height: 32px; background: var(--bg-chrome); flex-shrink: 0; }
 #toolbar h1 { font-size: 13px; font-weight: normal; color: var(--text-secondary); margin-right: auto; }
@@ -130,8 +130,8 @@ a:focus-visible,
   border-bottom: 1px solid var(--border-subtle);
   min-height: 36px;
   padding: 4px 8px;
-  gap: 2px;
-  overflow-x: auto;
+  gap: 4px;
+  overflow: hidden;
   flex-shrink: 0;
 }
 
@@ -139,7 +139,10 @@ a:focus-visible,
   display: flex;
   align-items: center;
   gap: 2px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
   list-style: none;
 }
 
@@ -379,12 +382,13 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
 #overlay-debug-btn:hover { background: var(--bg-surface-active); color: var(--text-primary); }
 #overlay-debug-btn[hidden] { display: none; }
 
-/* Input overlay (captures mouse events over video) */
+/* Input overlay (captures pointer events over video) */
 #input-overlay {
   position: absolute;
   inset: 0;
   z-index: 4;
   cursor: default;
+  touch-action: none;
 }
 #input-overlay.active { cursor: crosshair; }
 
@@ -512,6 +516,24 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   white-space: pre-wrap;
 }
 
+@media (max-width: 720px) {
+  #toolbar {
+    padding: 4px 8px;
+    gap: 6px;
+  }
+  #toolbar h1 {
+    font-size: 12px;
+  }
+  #toolbar button {
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+  #status-bar {
+    padding: 4px 8px;
+    gap: 6px 10px;
+  }
+}
+
 @media (max-width: 640px) {
   html, body {
     height: auto;
@@ -532,7 +554,7 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   }
   .tab {
     max-width: 140px;
-    flex-shrink: 1;
+    flex-shrink: 0;
     min-width: 64px;
   }
   #url-bar {
@@ -554,6 +576,25 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   #status-text,
   #capture-hint {
     flex: 1 1 100%;
+  }
+}
+
+@media (max-width: 520px) {
+  #toolbar {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  #toolbar button {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .nav-btn {
+    width: 28px;
+    height: 28px;
+  }
+  #status-bar {
+    padding: 4px 6px;
+    gap: 4px 8px;
   }
 }
 </style>
@@ -597,7 +638,9 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
     <div id="debug-header">
       <strong id="debug-panel-title">Debug Events</strong>
       <span id="debug-count">0 events</span>
+      <button class="debug-action" id="debug-jump" type="button" hidden>Jump to latest</button>
       <button class="debug-action" id="debug-copy" type="button">Copy</button>
+      <span id="debug-copy-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
       <button class="debug-action" id="debug-clear" type="button">Clear</button>
       <button class="debug-action" id="debug-close" type="button" aria-label="Close debug panel">Close</button>
     </div>
@@ -631,6 +674,7 @@ async function invoke(command, input) {
 
 // --- State ---
 const CONNECT_TIMEOUT_MS = 15000;
+const ICE_DISCONNECT_GRACE_MS = 5000;
 let pc = null;
 let dc = null;
 // Lifecycle state: "idle" | "connecting" | "connected" | "error" | "disconnected"
@@ -638,6 +682,7 @@ let connState = "idle";
 let keyboardCaptured = false;
 let connectAttemptId = 0;
 let connectTimeoutTimer = null;
+let iceDisconnectTimer = null;
 let abortIceGathering = null;
 let activeTabId = null;
 let lastTabs = [];
@@ -683,13 +728,16 @@ const debugToggleBtn = document.getElementById("debug-toggle");
 const debugPanel = document.getElementById("debug-panel");
 const debugLogEl = document.getElementById("debug-log");
 const debugCountEl = document.getElementById("debug-count");
+const debugJumpBtn = document.getElementById("debug-jump");
 const debugCopyBtn = document.getElementById("debug-copy");
+const debugCopyStatusEl = document.getElementById("debug-copy-status");
 const debugClearBtn = document.getElementById("debug-clear");
 const debugCloseBtn = document.getElementById("debug-close");
 
 // --- Debug harness ---
 const DEBUG_MAX_EVENTS = 500;
 const DEBUG_FLUSH_INTERVAL_MS = 100;
+const DEBUG_STICKY_THRESHOLD_PX = 16;
 const debugEventRing = new Array(DEBUG_MAX_EVENTS);
 const debugLineRing = new Array(DEBUG_MAX_EVENTS);
 let debugRingStart = 0;
@@ -698,6 +746,10 @@ let debugFlushTimer = null;
 let debugFlushRafId = null;
 let debugLastFlushAt = -Infinity;
 let debugEnabled = localStorage.getItem("bb-view-debug") === "1";
+let debugAutoScroll = true;
+let debugPaused = false;
+let debugHasPendingRender = false;
+let debugCopyFeedbackTimer = null;
 
 function safeDetail(detail) {
   if (!detail) return "";
@@ -756,10 +808,39 @@ function cancelScheduledDebugRender() {
   }
 }
 
-function flushDebugLogNow() {
+function hasSelectionInDebugLog() {
+  if (typeof window.getSelection !== "function") return false;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+  const anchor = sel.anchorNode;
+  const focus = sel.focusNode;
+  return Boolean(
+    (anchor && (anchor === debugLogEl || debugLogEl.contains(anchor))) ||
+    (focus && (focus === debugLogEl || debugLogEl.contains(focus)))
+  );
+}
+
+function updateDebugHeaderUI() {
+  debugCountEl.textContent = debugPaused
+    ? debugRingCount + " events (paused)"
+    : debugRingCount + " events";
+  debugJumpBtn.hidden = !debugPaused;
+}
+
+function flushDebugLogNow(force = false) {
   cancelScheduledDebugRender();
   if (!debugEnabled) return;
-  debugCountEl.textContent = debugRingCount + " events";
+  if (!force && (!debugAutoScroll || hasSelectionInDebugLog())) {
+    debugPaused = true;
+    debugHasPendingRender = true;
+    updateDebugHeaderUI();
+    debugLastFlushAt = performance.now();
+    return;
+  }
+  debugPaused = false;
+  debugAutoScroll = true;
+  debugHasPendingRender = false;
+  updateDebugHeaderUI();
   debugLogEl.textContent = getDebugLogText();
   debugLogEl.scrollTop = debugLogEl.scrollHeight;
   debugLastFlushAt = performance.now();
@@ -771,7 +852,7 @@ function renderDebugLog(immediate = false) {
     return;
   }
   if (immediate) {
-    flushDebugLogNow();
+    flushDebugLogNow(true);
     return;
   }
   if (debugFlushTimer !== null || debugFlushRafId !== null) return;
@@ -783,7 +864,7 @@ function renderDebugLog(immediate = false) {
     debugFlushRafId = requestAnimationFrame(() => {
       debugFlushRafId = null;
       if (!debugEnabled) return;
-      flushDebugLogNow();
+      flushDebugLogNow(false);
     });
   };
   if (delay === 0) {
@@ -831,8 +912,62 @@ function traceMouseMove(detail) {
 // Init debug state
 setDebugEnabled(debugEnabled, "init");
 
+function showDebugCopyFeedback(label, announcement) {
+  if (debugCopyFeedbackTimer !== null) {
+    clearTimeout(debugCopyFeedbackTimer);
+    debugCopyFeedbackTimer = null;
+  }
+  debugCopyBtn.textContent = label;
+  debugCopyStatusEl.textContent = "";
+  debugCopyStatusEl.textContent = announcement;
+  debugCopyFeedbackTimer = setTimeout(() => {
+    debugCopyFeedbackTimer = null;
+    debugCopyBtn.textContent = "Copy";
+  }, 2000);
+}
+
+debugLogEl.addEventListener("scroll", () => {
+  const clientH = typeof debugLogEl.clientHeight === "number" ? debugLogEl.clientHeight : 0;
+  const distanceFromBottom = debugLogEl.scrollHeight - debugLogEl.scrollTop - clientH;
+  const atBottom = distanceFromBottom <= DEBUG_STICKY_THRESHOLD_PX;
+  debugAutoScroll = atBottom;
+  if (atBottom && debugPaused && !hasSelectionInDebugLog()) {
+    debugPaused = false;
+    updateDebugHeaderUI();
+    if (debugHasPendingRender) {
+      flushDebugLogNow(true);
+    }
+  } else if (!atBottom && !debugPaused) {
+    debugPaused = true;
+    updateDebugHeaderUI();
+  }
+}, { passive: true });
+
+document.addEventListener("selectionchange", () => {
+  if (!debugEnabled) return;
+  if (hasSelectionInDebugLog()) {
+    if (!debugPaused) {
+      debugPaused = true;
+      updateDebugHeaderUI();
+    }
+  } else if (debugPaused && debugAutoScroll) {
+    debugPaused = false;
+    updateDebugHeaderUI();
+    if (debugHasPendingRender) {
+      flushDebugLogNow(true);
+    }
+  }
+});
+
 debugToggleBtn.onclick = () => setDebugEnabled(!debugEnabled, "button");
+debugJumpBtn.onclick = () => {
+  debugAutoScroll = true;
+  debugPaused = false;
+  flushDebugLogNow(true);
+};
 debugClearBtn.onclick = () => {
+  debugAutoScroll = true;
+  debugPaused = false;
   clearDebugBuffer();
   debugLog("debug", "clear", { trigger: "button" });
   renderDebugLog(true);
@@ -842,16 +977,15 @@ debugCopyBtn.onclick = async () => {
   try {
     await navigator.clipboard.writeText(text);
     debugLog("debug", "copy", { events: debugRingCount, ok: true });
+    showDebugCopyFeedback("Copied", "Debug log copied to clipboard");
   } catch (e) {
     debugLog("debug", "copy_failed", { message: e.message });
+    showDebugCopyFeedback("Copy failed", "Failed to copy debug log");
   }
 };
 debugCloseBtn.onclick = () => {
-  const hadFocusInside = debugPanel.contains(document.activeElement);
   setDebugEnabled(false, "close_button");
-  if (hadFocusInside) {
-    debugToggleBtn.focus();
-  }
+  debugToggleBtn.focus();
 };
 
 const MODIFIER_KEYSYMS = [0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC];
@@ -867,13 +1001,23 @@ function updateCaptureUI() {
   btnKeyboardCapture.textContent = keyboardCaptured ? "Release Keyboard" : "Capture Keyboard";
   videoContainer.classList.toggle("keyboard-captured", keyboardCaptured);
   captureHintEl.classList.toggle("captured", keyboardCaptured);
+  const isNarrow = typeof window.innerWidth === "number" && window.innerWidth <= 720;
+  let fullHint;
+  let visibleHint;
   if (!isConnected()) {
-    captureHintEl.textContent = "Keyboard: local (Shift+Escape releases capture)";
+    fullHint = "Keyboard: local (Shift+Escape releases capture)";
+    visibleHint = isNarrow ? "Keyboard: local (Shift+Escape)" : fullHint;
   } else if (keyboardCaptured) {
-    captureHintEl.textContent = "Keyboard captured: press Shift+Escape to release";
+    fullHint = "Keyboard captured: press Shift+Escape to release";
+    visibleHint = isNarrow ? "Captured (Shift+Escape)" : fullHint;
   } else {
-    captureHintEl.textContent = "Keyboard: local \u2014 activate Capture Keyboard or click viewport (Shift+Escape to release)";
+    fullHint = "Keyboard: local \u2014 activate Capture Keyboard or click viewport (Shift+Escape to release)";
+    visibleHint = isNarrow ? "Keyboard: local (Shift+Escape to release)" : fullHint;
   }
+  if (captureHintEl.textContent !== visibleHint) {
+    captureHintEl.textContent = visibleHint;
+  }
+  captureHintEl.title = fullHint;
 }
 
 function setKeyboardCaptured(captured, options = {}) {
@@ -886,6 +1030,8 @@ function setKeyboardCaptured(captured, options = {}) {
     if (releaseModifiers) releaseAllModifiers();
     imeInput.focus({ preventScroll: true });
   } else {
+    isComposing = false;
+    imeInput.value = "";
     if (releaseModifiers) releaseAllModifiers();
     if (focusToggle && !btnKeyboardCapture.disabled) {
       btnKeyboardCapture.focus();
@@ -990,6 +1136,9 @@ function formatUserError(err, context) {
   }
   if (lower.includes("failed to fetch") || lower.includes("networkerror") || lower.includes("network error") || lower.includes("load failed") || lower.includes("econnrefused")) {
     return "Could not reach the browser service. Check your connection and try again.";
+  }
+  if (lower.includes("chrome not connected") || lower.includes("cdp at")) {
+    return "Chrome is not connected. Launch or reconnect Chrome and try again.";
   }
   if (lower.includes("500") || lower.includes("502") || lower.includes("503") || lower.includes("504") || lower.includes("streamer") || lower.includes("healthy")) {
     return "The browser streaming service is temporarily unavailable. Please try again.";
@@ -1114,7 +1263,10 @@ if (typeof ResizeObserver !== "undefined") {
   const videoResizeObserver = new ResizeObserver(invalidateVideoRect);
   videoResizeObserver.observe(videoEl);
 }
-window.addEventListener("resize", invalidateVideoRect, { passive: true });
+window.addEventListener("resize", () => {
+  invalidateVideoRect();
+  updateCaptureUI();
+}, { passive: true });
 window.addEventListener("scroll", invalidateVideoRect, { passive: true });
 
 videoEl.addEventListener("resize", () => {
@@ -1131,9 +1283,14 @@ async function closeTab(tabId) {
     await invoke("close", { tab: tabId });
     debugLog("tab", "close_done", { tab: tabId });
     await fetchTabs();
-    if (wasActive && isConnected() && activeTabId) {
-      debugLog("tab", "close_switch_stream", { tab: activeTabId });
-      await invoke("stream.switch", { tab: activeTabId });
+    if (wasActive && isConnected()) {
+      if (activeTabId) {
+        debugLog("tab", "close_switch_stream", { tab: activeTabId });
+        await invoke("stream.switch", { tab: activeTabId });
+      } else if (lastTabs.length === 0) {
+        debugLog("tab", "close_last_tab_disconnect", { tab: tabId });
+        disconnect("user");
+      }
     }
   } catch (err) {
     debugLog("tab", "close_failed", { tab: tabId, message: err.message });
@@ -1223,6 +1380,12 @@ function renderTabs(tabs) {
     if (tabBtn.tabIndex !== desiredTabIndex) {
       tabBtn.tabIndex = desiredTabIndex;
     }
+    const tooltip = tab.title && tab.url && tab.title !== tab.url
+      ? `${tab.title}\n${tab.url}`
+      : label;
+    if (tabBtn.title !== tooltip) {
+      tabBtn.title = tooltip;
+    }
 
     const titleEl = el.querySelector(".tab-title");
     if (titleEl.textContent !== label) {
@@ -1284,6 +1447,9 @@ tabList.addEventListener("keydown", (e) => {
     const targetTabId = targetWrapper ? targetWrapper.dataset.id : null;
     const targetTab = lastTabs.find(t => String(t.tab) === targetTabId);
     targetBtn.focus();
+    if (typeof targetBtn.scrollIntoView === "function") {
+      targetBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
     if (targetTab) {
       selectTab(targetTab.tab);
     }
@@ -1318,7 +1484,11 @@ async function fetchTabs() {
     renderTabs(tabs);
     // Update URL bar with active tab's URL (skip if user is editing)
     const activeTab = tabs.find(t => t.tab === activeTabId);
-    if (activeTab && activeTab.url && document.activeElement !== urlInput) {
+    if (tabs.length === 0) {
+      if (document.activeElement !== urlInput) {
+        urlInput.value = "";
+      }
+    } else if (activeTab && activeTab.url && document.activeElement !== urlInput) {
       urlInput.value = activeTab.url;
     }
     debugLog("api", "fetch_tabs_done", { count: tabs.length, activeTabId });
@@ -1326,7 +1496,6 @@ async function fetchTabs() {
     return tabs;
   } catch (err) {
     debugLog("api", "fetch_tabs_failed", { message: err.message });
-    setStatus("error", "Tab list failed: " + (err.message || err));
     // Don't clear existing tabs on error
     renderTabs(lastTabs);
     showActionError(formatUserError(err, "tabs"));
@@ -1336,7 +1505,9 @@ async function fetchTabs() {
 
 async function selectTab(tabId) {
   if (tabId === activeTabId) return;
-  debugLog("tab", "select_click", { tab: tabId, previous: activeTabId });
+  const prevTabId = activeTabId;
+  const prevUrl = urlInput.value;
+  debugLog("tab", "select_click", { tab: tabId, previous: prevTabId });
   activeTabId = tabId;
   renderTabs(lastTabs);
   const selected = lastTabs.find(t => t.tab === tabId);
@@ -1350,8 +1521,20 @@ async function selectTab(tabId) {
     debugLog("tab", "select_done", { tab: tabId });
     await fetchTabs();
   } catch (err) {
+    activeTabId = prevTabId;
+    if (document.activeElement !== urlInput) {
+      urlInput.value = prevUrl;
+    }
+    renderTabs(lastTabs);
     debugLog("tab", "select_failed", { tab: tabId, message: err.message });
     showActionError(formatUserError(err, "tab_select"));
+  }
+}
+
+function scrollActiveTabIntoView() {
+  const activeBtn = tabList.querySelector(".tab.active .tab-btn");
+  if (activeBtn && typeof activeBtn.scrollIntoView === "function") {
+    activeBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 }
 
@@ -1366,6 +1549,7 @@ newTabBtn.onclick = async () => {
       try { await invoke("stream.switch", { tab: activeTabId }); } catch {}
     }
     await fetchTabs();
+    scrollActiveTabIntoView();
   } catch (err) {
     debugLog("tab", "new_failed", { message: err.message });
     showActionError(formatUserError(err, "tab_new"));
@@ -1425,6 +1609,7 @@ backBtn.onclick = async () => {
   try {
     await invoke("back", params);
     clearActionErrorIfConnected();
+    setTimeout(() => fetchTabs(), 1000);
   } catch (err) {
     debugLog("nav", "back_failed", { message: err.message });
     showActionError(formatUserError(err, "back"));
@@ -1436,6 +1621,7 @@ forwardBtn.onclick = async () => {
   try {
     await invoke("forward", params);
     clearActionErrorIfConnected();
+    setTimeout(() => fetchTabs(), 1000);
   } catch (err) {
     debugLog("nav", "forward_failed", { message: err.message });
     showActionError(formatUserError(err, "forward"));
@@ -1447,6 +1633,7 @@ reloadBtn.onclick = async () => {
   try {
     await invoke("reload", params);
     clearActionErrorIfConnected();
+    setTimeout(() => fetchTabs(), 1000);
   } catch (err) {
     debugLog("nav", "reload_failed", { message: err.message });
     showActionError(formatUserError(err, "reload"));
@@ -1489,11 +1676,19 @@ function sendMouseMove(x, y) {
   dc.send(buf);
 }
 
+const INT16_MIN = -32768;
+const INT16_MAX = 32767;
+const WHEEL_LINE_PX = 40;
+
+function clampInt16(value) {
+  return Math.max(INT16_MIN, Math.min(INT16_MAX, value));
+}
+
 function sendScroll(dx, dy) {
   if (!dc || dc.readyState !== "open") return;
   const { buf, view } = packHeader(0x02, 4);
-  view.setInt16(3, dx);
-  view.setInt16(5, dy);
+  view.setInt16(3, clampInt16(dx));
+  view.setInt16(5, clampInt16(dy));
   dc.send(buf);
 }
 
@@ -1623,7 +1818,40 @@ function videoCoords(e) {
 function mapButton(e) {
   // Web API: 0=left, 1=middle, 2=right
   // bb-viewer expects same 0-indexed: 0=left, 1=middle, 2=right
-  return e.button;
+  return typeof e.button === "number" && e.button >= 0 ? e.button : 0;
+}
+
+const pressedButtons = new Set();
+const activePointerIds = new Set();
+let wheelAccumX = 0;
+let wheelAccumY = 0;
+
+function releasePointerCaptureIfHeld(pointerId) {
+  if (typeof pointerId !== "number") return;
+  activePointerIds.delete(pointerId);
+  if (typeof inputOverlay.releasePointerCapture === "function") {
+    try {
+      if (typeof inputOverlay.hasPointerCapture !== "function" || inputOverlay.hasPointerCapture(pointerId)) {
+        inputOverlay.releasePointerCapture(pointerId);
+      }
+    } catch {}
+  }
+}
+
+function releaseAllPressedButtons(reason) {
+  if (pressedButtons.size === 0 && activePointerIds.size === 0) return;
+  if (reason !== "cleanup" && isConnected()) {
+    flushPendingMouseMove();
+  }
+  const buttons = Array.from(pressedButtons);
+  pressedButtons.clear();
+  for (const pointerId of Array.from(activePointerIds)) {
+    releasePointerCaptureIfHeld(pointerId);
+  }
+  for (const btn of buttons) {
+    debugLog("input", "pointer_release_all", { button: btn, reason });
+    sendButtonUp(btn);
+  }
 }
 
 let pendingMouseMove = null;
@@ -1651,7 +1879,7 @@ function flushPendingMouseMove() {
 }
 
 // --- Event handlers ---
-function onMouseMove(e) {
+function onPointerMove(e) {
   if (!isConnected()) return;
   if (!pendingMouseMove) {
     pendingMouseMove = { clientX: e.clientX, clientY: e.clientY, buttons: e.buttons };
@@ -1668,32 +1896,84 @@ function onMouseMove(e) {
   }
 }
 
-function onMouseDown(e) {
+function onPointerDown(e) {
   if (!isConnected()) return;
   cancelPendingMouseMove();
-  e.preventDefault();
-  setKeyboardCaptured(true, { trigger: "overlay_mousedown" });
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  if (typeof e.pointerId === "number" && typeof inputOverlay.setPointerCapture === "function") {
+    try {
+      inputOverlay.setPointerCapture(e.pointerId);
+      activePointerIds.add(e.pointerId);
+    } catch {}
+  }
+  setKeyboardCaptured(true, { trigger: "overlay_pointerdown" });
   const [x, y] = videoCoords(e);
-  debugLog("input", "mouse_down", { x, y, button: e.button });
+  const btn = mapButton(e);
+  pressedButtons.add(btn);
+  debugLog("input", "pointer_down", { x, y, button: btn, pointerType: e.pointerType || "mouse" });
   sendMouseMove(x, y);
-  sendButtonDown(mapButton(e));
+  sendButtonDown(btn);
 }
 
-function onMouseUp(e) {
+function onPointerUp(e) {
   if (!isConnected()) return;
   flushPendingMouseMove();
-  e.preventDefault();
-  debugLog("input", "mouse_up", { button: e.button });
-  sendButtonUp(mapButton(e));
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  releasePointerCaptureIfHeld(e.pointerId);
+  const btn = mapButton(e);
+  const released = [];
+  if (pressedButtons.delete(btn)) {
+    released.push(btn);
+  }
+  if (typeof e.buttons !== "number" || e.buttons === 0) {
+    for (const remaining of Array.from(pressedButtons)) {
+      pressedButtons.delete(remaining);
+      released.push(remaining);
+    }
+  }
+  for (const b of released) {
+    debugLog("input", "pointer_up", { button: b, pointerType: e.pointerType || "mouse" });
+    sendButtonUp(b);
+  }
+}
+
+function onPointerCancel(e) {
+  releasePointerCaptureIfHeld(e.pointerId);
+  releaseAllPressedButtons("pointercancel");
+}
+
+function onLostPointerCapture(e) {
+  if (typeof e.pointerId === "number") {
+    activePointerIds.delete(e.pointerId);
+  }
+  releaseAllPressedButtons("lostpointercapture");
 }
 
 function onWheel(e) {
   if (!isConnected()) return;
-  e.preventDefault();
-  const dx = Math.round(e.deltaX);
-  const dy = Math.round(e.deltaY);
-  debugLog("input", "wheel", { deltaX: dx, deltaY: dy });
-  sendScroll(dx, dy);
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  flushPendingMouseMove();
+  let scaleX = 1;
+  let scaleY = 1;
+  if (e.deltaMode === 1) {
+    scaleX = WHEEL_LINE_PX;
+    scaleY = WHEEL_LINE_PX;
+  } else if (e.deltaMode === 2) {
+    const rect = getVideoRect();
+    scaleX = rect && rect.width > 0 ? rect.width : 800;
+    scaleY = rect && rect.height > 0 ? rect.height : 600;
+  }
+  wheelAccumX += (Number(e.deltaX) || 0) * scaleX;
+  wheelAccumY += (Number(e.deltaY) || 0) * scaleY;
+  const dx = Math.trunc(wheelAccumX);
+  const dy = Math.trunc(wheelAccumY);
+  wheelAccumX -= dx;
+  wheelAccumY -= dy;
+  if (dx === 0 && dy === 0) return;
+  const clampedDx = clampInt16(dx);
+  const clampedDy = clampInt16(dy);
+  debugLog("input", "wheel", { deltaX: clampedDx, deltaY: clampedDy });
+  sendScroll(clampedDx, clampedDy);
 }
 
 function onContextMenu(e) {
@@ -1705,29 +1985,47 @@ function isLocalControlFocused() {
   return active === urlInput || active === btnConnect || tabBar.contains(active);
 }
 
+function isPrintableNonAsciiKey(key) {
+  if (typeof key !== "string" || key.length === 0) return false;
+  const chars = Array.from(key);
+  if (chars.length !== 1) return false;
+  const cp = chars[0].codePointAt(0);
+  return cp !== undefined && cp > 0x7E;
+}
+
 function onKeyDown(e) {
   if (!isConnected() || !keyboardCaptured) return;
-  if (e.isComposing || e.keyCode === 229) return;
+  if (isComposing || e.isComposing || e.keyCode === 229) return;
   // Don't capture if URL input, connect button, or tab bar is focused
   if (isLocalControlFocused()) return;
-  e.preventDefault();
+  if (e.key === "Dead" || e.key === "Process") return;
   const ks = keyToKeysym(e);
   if (ks) {
+    if (typeof e.preventDefault === "function") e.preventDefault();
     debugLog("input", "key_down", { key: e.key, code: e.code, keysym: ks });
     sendKeyDown(ks);
+    return;
+  }
+  const isAltGraph = Boolean(typeof e.getModifierState === "function" && e.getModifierState("AltGraph"));
+  const hasShortcutModifier = Boolean(e.metaKey || (e.ctrlKey && !e.altKey && !isAltGraph));
+  if (!hasShortcutModifier && isPrintableNonAsciiKey(e.key)) {
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    debugLog("input", "insert_text", { text: e.key, source: "keydown" });
+    sendInsertText(e.key);
+    imeInput.value = "";
   }
 }
 
 function onKeyUp(e) {
   if (!isConnected() || !keyboardCaptured) return;
-  if (e.isComposing || e.keyCode === 229) return;
+  if (isComposing || e.isComposing || e.keyCode === 229) return;
   const ks = keyToKeysym(e);
   if (!ks) return;
   // Always forward modifier key releases even when URL input or tab bar is focused,
   // so the remote doesn't get stuck with a modifier held down.
   const isModifier = ks >= 0xFFE1 && ks <= 0xFFEE;
   if (isLocalControlFocused() && !isModifier) return;
-  e.preventDefault();
+  if (typeof e.preventDefault === "function") e.preventDefault();
   debugLog("input", "key_up", { key: e.key, code: e.code, keysym: ks });
   sendKeyUp(ks);
 }
@@ -1739,6 +2037,24 @@ function onCompositionEnd(e) {
   if (e.data) sendInsertText(e.data);
   imeInput.value = "";
 }
+function onCompositionCancel() {
+  isComposing = false;
+  imeInput.value = "";
+  debugLog("input", "composition_cancel");
+}
+function onImeInput(e) {
+  if (!isConnected() || !keyboardCaptured) {
+    imeInput.value = "";
+    return;
+  }
+  if (isComposing || e.isComposing || e.inputType === "insertFromComposition") return;
+  if (imeInput.value) {
+    const text = imeInput.value;
+    imeInput.value = "";
+    debugLog("input", "insert_text", { text, source: "ime_input" });
+    sendInsertText(text);
+  }
+}
 
 // --- WebRTC ---
 function clearConnectTimeout() {
@@ -1748,12 +2064,18 @@ function clearConnectTimeout() {
   }
 }
 
+function clearIceDisconnectTimer() {
+  if (iceDisconnectTimer !== null) {
+    clearTimeout(iceDisconnectTimer);
+    iceDisconnectTimer = null;
+  }
+}
+
 function startConnectTimeout(attemptId) {
   clearConnectTimeout();
   connectTimeoutTimer = setTimeout(() => {
     if (attemptId !== connectAttemptId || connState !== "connecting") return;
     debugLog("webrtc", "connect_timeout", { attemptId, timeoutMs: CONNECT_TIMEOUT_MS });
-    invoke("stream.close", {}).catch(() => {});
     failConnection(attemptId, OVERLAY_MESSAGES.timeout, "timeout");
   }, CONNECT_TIMEOUT_MS);
 }
@@ -1761,8 +2083,14 @@ function startConnectTimeout(attemptId) {
 function cleanupResources(reason) {
   debugLog("webrtc", "cleanup", { reason: reason || "internal" });
   cancelPendingMouseMove();
+  releaseAllPressedButtons("cleanup");
+  wheelAccumX = 0;
+  wheelAccumY = 0;
+  isComposing = false;
+  imeInput.value = "";
   invalidateVideoRect();
   clearConnectTimeout();
+  clearIceDisconnectTimer();
   if (abortIceGathering) {
     const fn = abortIceGathering;
     abortIceGathering = null;
@@ -1788,12 +2116,14 @@ function cleanupResources(reason) {
     videoEl.srcObject.getTracks().forEach(t => t.stop());
     videoEl.srcObject = null;
   }
+  statusRes.textContent = "";
   stopTabPolling();
 }
 
 function failConnection(attemptId, userMessage, reason) {
   if (attemptId !== connectAttemptId) return;
   connectAttemptId++;
+  invoke("stream.close", {}).catch(() => {});
   cleanupResources(reason || "error");
   setConnectionState("error", {
     reason: reason || "error",
@@ -1882,15 +2212,25 @@ async function connect() {
       const state = peer.iceConnectionState;
       debugLog("webrtc", "ice_state", { attemptId, state });
       if (state === "connected" || state === "completed") {
+        clearIceDisconnectTimer();
         if (connState === "connected") {
           setStatus("connected", "Connected");
         } else if (connState === "connecting") {
           setStatus("connecting", "Opening input channel...");
         }
       } else if (state === "failed") {
+        clearIceDisconnectTimer();
         failConnection(attemptId, formatUserError("ICE failed", "ice"), "network");
       } else if (state === "disconnected") {
-        failConnection(attemptId, formatUserError("ICE disconnected", "ice"), "network");
+        setStatus("connecting", "Reconnecting...");
+        if (iceDisconnectTimer === null) {
+          iceDisconnectTimer = setTimeout(() => {
+            iceDisconnectTimer = null;
+            if (attemptId !== connectAttemptId) return;
+            debugLog("webrtc", "ice_disconnect_timeout", { attemptId, graceMs: ICE_DISCONNECT_GRACE_MS });
+            failConnection(attemptId, formatUserError("ICE disconnected", "ice"), "network");
+          }, ICE_DISCONNECT_GRACE_MS);
+        }
       } else if (state === "checking" && connState === "connecting") {
         setStatus("connecting", "Establishing connection...");
       }
@@ -1970,7 +2310,6 @@ async function connect() {
     if (attemptId !== connectAttemptId) return;
     const rawMessage = err && err.message ? err.message : String(err);
     debugLog("webrtc", "connect_failed", { attemptId, message: rawMessage });
-    invoke("stream.close", {}).catch(() => {});
     failConnection(attemptId, formatUserError(err, "connect"), "error");
   }
 }
@@ -2028,6 +2367,7 @@ document.addEventListener("visibilitychange", () => {
   if (!isConnected()) return;
 
   if (document.hidden) {
+    releaseAllPressedButtons("visibilitychange");
     hiddenSince = Date.now();
     debugLog("lifecycle", "tab_hidden", { timeout: IDLE_TIMEOUT_MS });
     // Switch to idle heartbeat — each tick also checks idle timeout
@@ -2051,9 +2391,11 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // --- Event binding ---
-inputOverlay.addEventListener("mousemove", onMouseMove);
-inputOverlay.addEventListener("mousedown", onMouseDown);
-inputOverlay.addEventListener("mouseup", onMouseUp);
+inputOverlay.addEventListener("pointermove", onPointerMove);
+inputOverlay.addEventListener("pointerdown", onPointerDown);
+inputOverlay.addEventListener("pointerup", onPointerUp);
+inputOverlay.addEventListener("pointercancel", onPointerCancel);
+inputOverlay.addEventListener("lostpointercapture", onLostPointerCapture);
 inputOverlay.addEventListener("wheel", onWheel, { passive: false });
 inputOverlay.addEventListener("contextmenu", onContextMenu);
 
@@ -2062,6 +2404,8 @@ document.addEventListener("keyup", onKeyUp);
 
 imeInput.addEventListener("compositionstart", onCompositionStart);
 imeInput.addEventListener("compositionend", onCompositionEnd);
+imeInput.addEventListener("compositioncancel", onCompositionCancel);
+imeInput.addEventListener("input", onImeInput);
 
 btnConnect.addEventListener("click", () => {
   if (connState === "connected") disconnect("user");
@@ -2119,6 +2463,12 @@ inputOverlay.addEventListener("click", () => {
 window.addEventListener("focus", () => {
   if (!isConnected()) return;
   releaseAllModifiers();
+});
+
+// Release any held remote pointer buttons if the window loses focus mid-drag.
+window.addEventListener("blur", () => {
+  if (!isConnected()) return;
+  releaseAllPressedButtons("window_blur");
 });
 
 // Cleanup on page unload
