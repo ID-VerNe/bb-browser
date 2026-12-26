@@ -1,6 +1,6 @@
 # Privacy Policy — bb-browser
 
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-26
 
 ## What bb-browser does
 
@@ -108,7 +108,10 @@ the next section.
 |----------|------|--------------|----------------------|
 | **Screenshot PNG (daemon)** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/browser/screenshots/<timestamp>.png` | Each `screenshot` command; the daemon returns a `pinix://browser/screenshots/<timestamp>.png` URI to the file | Retained until you delete it; not removed when the tab closes or the daemon stops |
 | **Screenshot PNG (CLI)** | The path you pass to `bb-browser screenshot [path] --tab <id>`, or `<os tmpdir>/bb-screenshot-<timestamp>.png` by default (`packages/cli/src/commands/screenshot.ts`) | Each `screenshot` command when the daemon returns PNG data | Retained until you delete it; not removed when the tab closes or the daemon stops |
-| **Downloaded image** | The path you pass to `bb-browser download <url\|ref> <path> --tab <id>` (resolved to an absolute path by the CLI; writes are refused inside `$BB_BROWSER_HOME`, `command-dispatch.ts`) | Each `download` command; bytes are written atomically to exactly that path via a temp file | Retained until you delete it; the daemon never cleans it up |
+| **Downloaded image / file** | The path you pass to `bb-browser download <url\|ref> <path> --tab <id>` or `download wait <path> --tab <id>` (resolved to an absolute path by the CLI; writes are refused inside `$BB_BROWSER_HOME`, `command-dispatch.ts`) | Each `download` command; bytes are written atomically to that path | Retained until you delete it; the daemon never cleans it up |
+| **Trace export bundles & spill assets** | Exported `.zip` / `.json` at the path you pass to `trace stop [path]` / `trace export [path]` (default `$PINIX_HOME/data/browser/traces/`); per-action `--screenshots` / `--snapshots` spill to a temp directory during capture (capped at 100 MiB `MAX_TRACE_SPILLED_BYTES`) | When `trace start --screenshots/--snapshots` or `trace stop/export` is used | Exported bundles are retained until you delete them; spill temp dirs are cleaned on next `trace start` / daemon exit |
+| **Screen recordings** | The `.webm` / `.mp4` path passed to `record start [path]` (default `$PINIX_HOME/data/browser/recordings/`, writes refused inside `$BB_BROWSER_HOME`) | When `bb-browser record start` is used (requires host `ffmpeg`) | Retained until you delete it |
+| **Encrypted auth vault (opt-in)** | `$BB_BROWSER_HOME/vault.enc` (mode `0600`, AES-256-GCM + scrypt) and, if neither `BB_AUTH_VAULT_KEY`/`BB_BROWSER_VAULT_KEY` nor an OS keychain is used, `$BB_BROWSER_HOME/.vault.key` (mode `0600`) | Only when you explicitly run `bb-browser auth save` | Retained locally until you run `bb-browser auth delete` or delete the file; never transmitted externally |
 | **Hub clip data** | `$PINIX_HOME` (or `~/.pinix` if unset) `/data/<clip>/...` | Hub clip write commands persist clip assets/data | Retained until you delete it |
 | **Daemon state file** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/daemon.json`, mode `0600`; holds PID, host, port, bearer token, CDP host/port (and optional CDP WebSocket URL) | Daemon starts | Removed on graceful shutdown (SIGINT, SIGTERM, or `POST /shutdown`) |
 | **Chrome discovery files & managed profile** | `$BB_BROWSER_HOME` (or `~/.bb-browser` if unset) `/browser/version`, `/browser/cdp-port`, downloaded Chrome under `/browser/chrome-<platform>/`; daemon-launched Chrome profile under `$BB_BROWSER_HOME/chrome-data` (`chrome.ts`), CLI-launched profile under `~/.bb-browser/browser/user-data` (`cdp-discovery.ts`, hardcoded home dir) | Chrome launch and CDP discovery | Discovery files and profile are kept across launches; not auto-cleaned on stop |
@@ -125,8 +128,11 @@ the next section.
 - No browsing data is transmitted to external servers in local mode (only the
   configured-interval npm registry version check, default 6h, plus optional downloads/updates)
 - No analytics or telemetry
-- No cookies or credentials are persisted to a separate store; the `cookies`
-  command reads them in memory for the selected tab and does not write them to disk
+- No cookies are persisted to a separate store; the `cookies` command reads them
+  in memory for the selected tab and does not write them to disk. Credentials are
+  only persisted locally if you explicitly opt in via `bb-browser auth save`
+  (encrypted with AES-256-GCM in `$BB_BROWSER_HOME/vault.enc`, mode `0600`, never
+  transmitted externally)
 
 ## Hub mode (`--hub`)
 
@@ -134,11 +140,12 @@ When the daemon registers to a Pinix Hub, remote callers can invoke the `browser
 clip over the Hub connection. In that mode:
 
 - A remote caller only gets an **allowlist** of commands (navigation, observation
-  that does not run attacker-supplied code, interaction, tab/frame/dialog,
+  that does not run attacker-supplied code, interaction, tab/session/frame/dialog,
   stream; the `site_*` methods are also classified as remote-allowed in
   `security.ts`, though the daemon currently registers only non-site commands on
   the browser clip). Sensitive commands — `eval`, `cookies`, `source`, `network`,
-  `trace`, `console`, `errors`, `upload`, `download` — are refused by default.
+  `trace`, `console`, `errors`, `upload`, `download`, `clipboard`, `auth`,
+  `record` — are refused by default.
 - Remote callers may only navigate to `http:`, `https:`, and `about:blank` URLs,
   and are kept off loopback and private networks; `file://` stays local-only.
 - If `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) is set, every remote command invoke

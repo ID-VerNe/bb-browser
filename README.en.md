@@ -212,6 +212,8 @@ Six platforms, six dimensions, structured JSON. Faster and broader than any huma
 
 ```bash
 bb-browser open https://example.com    # prints tabId, e.g. 8c08
+bb-browser open                        # open a blank about:blank tab (stage routes before navigating)
+bb-browser batch "open" "network route *analytics* --abort" "goto https://example.com" "snap -i"  # single POST /batch
 bb-browser goto https://example.com/next --tab 8c08   # navigate in the same tab
 bb-browser snap -i --tab 8c08          # accessibility tree
 bb-browser click '@3' --tab 8c08       # click element (quote @ref in PowerShell)
@@ -219,10 +221,16 @@ bb-browser fill '@5' "hello" --tab 8c08  # fill input
 bb-browser check '@7' --tab 8c08       # check checkbox (reads back state to verify)
 bb-browser upload '@5' "./file.png" --tab 8c08   # upload file
 bb-browser upload 'input[type=file]' "./a.pdf" --nth 1 --tab 8c08  # upload 2nd selector match
-bb-browser frame "#iframe-id" --tab 8c08  # switch into a same-origin iframe (eval follows)
+bb-browser frame list --tab 8c08          # list all frames (same-origin, cross-origin OOPIF, nested)
+bb-browser frame "#iframe-id" --tab 8c08  # switch into an iframe by selector, ref, name, or URL
 bb-browser frame main --tab 8c08          # back to the main frame
 bb-browser dialog accept --tab 8c08       # arm-first; handles an already-open dialog immediately
 bb-browser dialog accept "text" --tab 8c08 # arm a handler that accepts a prompt with text
+bb-browser dialog status --tab 8c08       # inspect pending dialog, armed handler, and auto-accept state
+bb-browser dialog disarm --tab 8c08       # clear an armed dialog handler
+bb-browser clipboard read --tab 8c08      # read clipboard text (requires secure context)
+bb-browser get box '@3' --tab 8c08        # get element bounding box (also: get attr, get count)
+bb-browser scroll into-view '@3' --tab 8c08  # scroll element into view (or scroll down 400 --selector ".list")
 bb-browser press Enter --tab 8c08        # send a key
 bb-browser press Control+a --wait-for "document.readyState==='complete'" --timeout 5000 --tab 8c08
 bb-browser press Ctrl+V --tab 8c08       # chord (Ctrl/Meta/Alt/Shift aliases); native paste is not guaranteed, see note below
@@ -231,16 +239,25 @@ bb-browser eval "fetch('/api/me').then(r=>r.json())" --tab 8c08  # authenticated
 bb-browser eval "const t = document.title; t" --tab 8c08 --scoped   # isolated scope, repeatable const
 bb-browser eval "(async()=>{await new Promise(r=>setTimeout(r,45000));return 'done'})()" --tab 8c08 --timeout 60000  # 60s per eval
 bb-browser network requests --with-body --json --tab 8c08        # capture traffic
-bb-browser trace start --tab 8c08        # record action + network timeline
+bb-browser network route "*/api/*" --body '{"ok":true}' --status 200 --header "X-Mock: 1" --resource-type Fetch --tab 8c08
+bb-browser network offline on --tab 8c08  # toggle offline emulation
+bb-browser trace start --screenshots --snapshots --tab 8c08  # record action + network + console/error timeline
 bb-browser trace events --tab 8c08       # inspect the timeline
-bb-browser trace stop                    # stop recording (data kept)
+bb-browser trace stop trace.zip          # stop and export portable .zip/.json bundle (data kept in memory)
+bb-browser record start demo.webm --cursor --tab 8c08  # record tab video via CDP screencast + ffmpeg
+bb-browser record stop --tab 8c08        # stop recording
 bb-browser status                        # managed browser / daemon state
-bb-browser screenshot page.png --tab 8c08      # take screenshot
+bb-browser screenshot page.png --annotate --tab 8c08  # screenshot with numbered interactive ref overlays
 bb-browser screenshot full.png --full --wait-for "document.querySelector('#app')" --wait-network-idle --timeout 10000 --tab 8c08  # full-page screenshot after content/network settles
 bb-browser click '@new-secret' --tab 8c08 --wait-for "document.querySelectorAll('input').length > 0" --wait-network-idle --timeout 10000
 bb-browser snap -i --tab 8c08 --wait-for "document.querySelectorAll('input').length > 0" --wait-network-idle --timeout 10000  # wait for hydration before snapshot
 bb-browser download https://example.com/a.png ./a.png --tab 8c08  # download an image by URL
-bb-browser download '@3' ./hero.png --tab 8c08   # download an image by snapshot ref
+bb-browser download '@3' ./hero.png --tab 8c08   # download an image or click-triggered browser download by ref
+bb-browser download wait ./report.pdf --timeout 30000 --tab 8c08  # wait for a browser download
+bb-browser --session agent-a open https://example.com  # run in an isolated CDP browser context
+bb-browser session list                  # list active named sessions
+bb-browser auth save work --url https://app.example.com/login --username alice  # save encrypted login profile
+bb-browser auth login work --tab 8c08    # fill origin-verified credentials from AES-256-GCM vault
 ```
 
 Run `bb-browser <command> --help` to see just that command's arguments and options.
@@ -251,28 +268,33 @@ Run `bb-browser <command> --help` to see just that command's arguments and optio
 
 | Group | Commands |
 |-------|----------|
-| Navigation | `open <url> [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `goto <url> --tab <tabId>`, `back`, `forward`, `reload`, `close` |
-| Observe | `snap [-i] [-c] [-d <n>] [-s <selector>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]` (alias `snapshot`), `screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `download <url\|ref> <path>`, `get text\|url\|title\|value\|html [ref]`, `eval "<js>" [--tab <tabId> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
-| Interact | `click <ref> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `hover <ref>`, `fill <ref> <text>`, `type <ref> <text>`, `check <ref>`, `uncheck <ref>`, `select <ref> <value>`, `upload <ref\|selector> <files...> [-s <selector>] [--nth <index>]`, `press <key> [--wait-for <js>] [--timeout <ms>]`, `scroll <up\|down\|left\|right> [px]` |
-| Frame / dialog | `frame <selector>`, `frame main`, `dialog accept\|dismiss ["text"]` |
-| Tabs | `tab [list]`, `tab new [url]`, `tab select <ref>` |
-| Site | `site list`, `site search <query>`, `site info <name>`, `site recommend [--days <n>]`, `site update`, `site run <name> [args...]`, `site <name> [args...]` |
-| Debug | `network requests\|route\|unroute\|clear`, `console [--clear]`, `errors [--clear]`, `trace start\|events\|body\|stop\|status`, `cookies [--filter <str>]`, `source grep <pattern>` |
+| Navigation | `open [url] [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `batch "<cmd1>" ... \| --stdin [--continue-on-error] [--timeout <ms>] [--tab <tabId>]`, `goto <url> --tab <tabId>`, `back`, `forward`, `reload`, `close` |
+| Observe | `snap [-i] [-c] [-d <n>] [-s <selector>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]` (alias `snapshot`), `screenshot [path] [--full] [--annotate] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `download <url\|ref> <path> [--timeout <ms>]`, `download wait <path> [--timeout <ms>] [--since <seq>]`, `download list [--since <seq>]`, `get text\|url\|title\|value\|html [ref]`, `get attr <name> <ref>`, `get count <selector>`, `get box <ref\|selector>`, `eval "<js>" [--tab <tabId> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
+| Interact | `click <ref> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`, `hover <ref>`, `fill <ref> <text>`, `type <ref> <text>`, `check <ref>`, `uncheck <ref>`, `select <ref> <value>`, `upload <ref\|selector> <files...> [-s <selector>] [--nth <index>]`, `press <key> [--wait-for <js>] [--timeout <ms>]`, `clipboard read\|write [text]`, `scroll <up\|down\|left\|right> [px] [--selector <sel>]`, `scroll into-view <ref\|selector>` |
+| Frame / dialog | `frame list`, `frame <target>`, `frame main`, `dialog accept\|dismiss ["text"]`, `dialog status`, `dialog disarm` |
+| Tabs & sessions | `tab [list]`, `tab new [url] [--isolated-context <name>]`, `tab select <ref>`, `session [list]`, `session close <name>`, `session close-all`, `auth save\|login\|list\|delete` (global `--session <name>` / `BB_BROWSER_SESSION`) |
+| Site | `site list`, `site search <query>`, `site info <name>`, `site recommend [--days <n>]`, `site update`, `site run <name> [args...] [--raw-envelope]`, `site <name> [args...] [--raw-envelope]` |
+| Debug | `network requests\|route\|routes\|unroute\|offline\|clear`, `console [--clear] [--since <seq>]`, `errors [--clear] [--since <seq>]`, `trace start\|events\|body\|stop\|export\|status`, `record start\|stop\|status`, `cookies [--filter <str>]`, `source grep <pattern>` |
 | Config | `config [list]`, `config get update-interval`, `config set update-interval <duration>`, `config unset update-interval` |
 | Process / misc | `daemon start\|status\|stop\|shutdown`, `daemon --foreground\|run [daemon opts]`, `status`, `guide`, `star` |
 
 `--tab <id>` (the short ID printed by `open`) is required by the navigation, observe,
-interact, frame/dialog and debug commands above — **except `trace`**, whose `--tab` is
-optional; `open --tab` is also optional (omit to open a new tab, pass it to reuse an
-existing tab); and `eval` takes either `--tab <id>` or `--domain <host>`. It is **not**
-required for the `tab` group, the `site` group, `daemon`, `config`, `guide`, `star` or `status`.
+interact (including `clipboard`), frame/dialog and debug commands above — **except `trace`
+and `record`**, whose `--tab` is optional; `open` without `--tab` opens a new tab (and
+omitting `url` creates a blank `about:blank` tab); `batch` accepts an optional default
+`--tab` and automatically propagates the `tab` returned by an `open` step to subsequent
+steps; `eval` takes either `--tab <id>` or `--domain <host>`; and `auth login` requires
+`--tab <id>` (while `auth save`/`list`/`delete` do not). It is **not** required for the
+`tab` group, `session` group, `site` group, `daemon`, `config`, `guide`, `star` or `status`.
 
 Every command except `guide` and `star` (which print plain text only and ignore `--json`)
 supports `--json` output; `--jq <expr>` is **only supported on `site` commands**
 (and implies `--json`). Passing `--jq` to any other command fails with an explicit error
 (`--jq 仅支持 site 命令（当前命令: ...）`) and a non-zero exit code. Within the `site`
-group, `--jq` actually applies to `site <name>`, `site run` and `site recommend`;
-`site list/info/search/update` accept `--jq` without error but do not apply the filter.
+group, `--jq` applies across all `site` subcommands (`site <name>`, `site run`,
+`site recommend`, `site list`, `site search`, `site info`, and `site update`). By default,
+`site <name>` / `site run` unwraps `__pinix_site_result` carrier envelopes and returns
+the inner `data`; pass `--raw-envelope` to keep the raw carrier metadata.
 
 `snap` refs are 0-based (output looks like `button [ref=0]`) and can be passed as `@0`
 or `0`. `snap -c/--compact` omits the `<tag>` suffix and shortens text/name truncation
@@ -298,8 +320,11 @@ bb-browser site info xueqiu/stock   # view adapter args, example, domain
 answers the next one. If a dialog is already open when the command runs, that
 pending dialog is handled right away instead of waiting for another one. The
 handler is not cleared after it fires — subsequent dialogs keep being handled the same
-way until a later `dialog` command overrides it. The optional `[text]` for `accept` is
-only used for `prompt` dialogs.
+way until overridden or cleared with `dialog disarm`. Use `dialog status` to inspect any
+pending dialog, armed handler, and auto-accept state. By default, unarmed `alert` and
+`beforeunload` dialogs are automatically accepted so they cannot wedge CDP sessions
+(disable with daemon `--no-auto-dialog` or `BB_BROWSER_NO_AUTO_DIALOG=1`). The optional
+`[text]` for `accept` is only used for `prompt` dialogs.
 
 `check` / `uncheck` toggle state via real page events (native `input[type=checkbox|radio]`
 and ARIA widgets with `aria-checked` go through `click()`; non-`input` custom elements with a
@@ -331,12 +356,14 @@ snapshot ref.
   top-level scope in the tab, so top-level `const`/`let`/`class` declarations persist and
   re-declaring an identifier throws `SyntaxError` (the error output includes a hint);
   wrapping in an IIFE also isolates declarations.
-- After `frame <selector>` switches to a same-origin iframe, subsequent `eval` runs in that
-  iframe's document context (`document` points to the iframe document); `frame main` returns
-  to the top document. If the iframe navigated or was removed, `eval` errors and tells you to
-  re-run `frame` or `frame main`.
-- `click` installs its landing probe in the ref's own document window (via `rootChain`), so
-  refs inside same-origin iframes are covered too.
+- After `frame <target>` switches to an iframe (same-origin, cross-origin OOPIF, or nested;
+  matched by CSS selector, ref, frame name, or URL), subsequent frame-scoped commands
+  (`snap`, `eval`, `click`, `fill`, `get`, etc.) route to that frame (`document` points to
+  the iframe document); `frame list` lists all frames and `frame main` returns to the top
+  document. Main-frame navigation or frame detachment automatically resets the active frame;
+  if the target frame is gone, commands error and prompt you to re-run `frame` or `frame main`.
+- `click` installs its landing probe in the ref's own document window (via `rootChain` or
+  the active OOPIF session), so refs inside iframes are covered too.
 
 ### `eval` return values
 
@@ -431,20 +458,40 @@ bits. To turn all of that off and attach to your own browser instead, use
 `--no-chrome` (or `BB_BROWSER_NO_CHROME=1`) together with `BB_BROWSER_CDP_URL` /
 `--cdp-host`.
 
+### Isolated sessions & security boundaries
+
+- **Named isolated sessions**: pass `--session <name>` (or set `BB_BROWSER_SESSION`, matching
+  `[a-zA-Z0-9_-]+`, max 64 chars) — or create a tab with `tab new --isolated-context <name>`
+  — to partition cookies, storage, and tabs inside a dedicated CDP `BrowserContext`. Manage
+  them with `session list`, `session close <name>`, and `session close-all`.
+- **Encrypted auth vault**: `auth save <profile> --url <url> --username <user>` stores
+  credentials in `$BB_BROWSER_HOME/vault.enc` (`0600`) encrypted with AES-256-GCM + scrypt
+  (password via `--password`, `BB_AUTH_PASSWORD`, or stdin; master key via `BB_AUTH_VAULT_KEY` /
+  `BB_BROWSER_VAULT_KEY`, OS keychain, or `0600` `.vault.key`). `auth login <profile> --tab <id>`
+  verifies the active tab's origin matches the saved profile before filling the login form
+  (add `--no-submit` to fill without submitting).
+- **Domain allowlist**: start the daemon with `--allowed-domains "example.com,*.example.com"`
+  (or `BB_ALLOWED_DOMAINS`) to restrict both navigations and sub-resource fetches for CLI and
+  Hub callers.
+- **Content boundaries**: start the daemon with `--content-boundaries` (or
+  `BB_CONTENT_BOUNDARIES=1`) to wrap untrusted page output (`snap`, `get`, `eval`) in
+  per-process 128-bit CSPRNG nonce markers so downstream LLMs can separate page data from
+  instructions.
+
 ### Hub mode security
 
 When the daemon runs with `--hub`, anyone who can reach the Hub can invoke the
 `browser` clip. Remote callers get an allowlist of the commands registered on the
-`browser` clip (navigation, observation, interaction, tabs, frames, dialogs,
+`browser` clip (navigation, observation, interaction, tabs/sessions, frames, dialogs,
 stream) — `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors`,
-`upload` and `download` are refused. `site_*` commands are allowlisted in
-`security.ts`, but `hub-bridge.ts` filters the `site` group out of `BROWSER_COMMANDS`
-(only non-site commands plus stream are registered). Three environment variables adjust
-that policy (see [SECURITY.md](SECURITY.md)):
+`upload`, `download`, `clipboard`, `auth` and `record` are refused. `site_*` commands are
+allowlisted in `security.ts`, but `hub-bridge.ts` filters the `site` group out of
+`BROWSER_COMMANDS` (only non-site commands plus stream are registered). Three environment
+variables adjust that policy (see [SECURITY.md](SECURITY.md)):
 
 | Variable | Default | Effect |
 |---|---|---|
-| `BB_ALLOW_SENSITIVE_REMOTE` | unset (deny) | `1` re-enables `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors`, `upload` and `download` for remote callers. They stay available to the local CLI regardless. |
+| `BB_ALLOW_SENSITIVE_REMOTE` | unset (deny) | `1` re-enables `eval`, `cookies`, `source`, `network`, `trace`, `console`, `errors`, `upload`, `download`, `clipboard`, `auth` and `record` for remote callers. They stay available to the local CLI regardless. |
 | `BB_ALLOW_PRIVATE_NETWORK_REMOTE` | unset (deny) | `1` lets remote callers navigate to loopback / RFC1918 hosts. |
 | `BB_CLIP_TOKEN` (or `PINIX_CLIP_TOKEN`) | unset | When set, the clip registers as `tokenProtected` and every remote invoke must carry this token. The Hub only forwards it — verification happens here. The clip data read/write path cannot carry the token yet (`DataCommand` has no `clip_token` field); with a token set, data commands are refused with a diagnosable error instead of being passed through. With no token set, data I/O runs ungated. |
 

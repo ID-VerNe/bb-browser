@@ -109,7 +109,7 @@ bb-browser site zhihu/hot     # 开搞
 
 ### OpenClaw
 
-如果你使用 [OpenClaw](https://openclaw.ai)，adapter JS 可以直接通过 OpenClaw 内置浏览器运行，不需要额外配置浏览器；CLI 仍会自动拉起本地 daemon 用于读取 adapter 元数据（`site_info`）：
+如果你使用 [OpenClaw](https://openclaw.ai)，目录查询（`site list`、`site search`、`site info`）会直接读取本地 adapter 文件，`--openclaw` 会直接通过 OpenClaw 内置浏览器运行 adapter JS — 无需本地 daemon 或额外浏览器配置。`--tab <id>` 可指定 OpenClaw 标签页，新打开的标签页会自动轮询等待页面就绪：
 
 ```bash
 bb-browser site reddit/hot --openclaw
@@ -198,6 +198,8 @@ bb-browser site 36kr/newsflash
 
 ```bash
 bb-browser open https://example.com    # 输出 tabId，如 8c08
+bb-browser open                        # 打开 about:blank 空白标签页（便于先挂路由再导航）
+bb-browser batch "open" "network route *analytics* --abort" "goto https://example.com" "snap -i"  # 单次 POST /batch
 bb-browser goto https://example.com/next --tab 8c08   # 在当前 tab 导航（保持上下文）
 bb-browser snap -i --tab 8c08          # 可访问性树
 bb-browser click '@3' --tab 8c08       # 点击元素（PowerShell 下 @ref 需加单引号）
@@ -205,10 +207,16 @@ bb-browser fill '@5' "hello" --tab 8c08  # 填写输入框
 bb-browser check '@7' --tab 8c08       # 勾选复选框（回读校验状态）
 bb-browser upload '@5' "./file.png" --tab 8c08   # 上传本地文件
 bb-browser upload 'input[type=file]' "./a.pdf" --nth 1 --tab 8c08  # 按选择器上传第 2 个匹配
-bb-browser frame "#iframe-id" --tab 8c08  # 切换到同源 iframe（后续 eval 跟随）
+bb-browser frame list --tab 8c08          # 列出所有 frame（同源、跨域 OOPIF 与嵌套）
+bb-browser frame "#iframe-id" --tab 8c08  # 按选择器、ref、name 或 URL 切换到 iframe
 bb-browser frame main --tab 8c08          # 返回主 frame
 bb-browser dialog accept --tab 8c08       # 先 arm 再触发；已有待处理对话框时立即接受它
 bb-browser dialog accept "text" --tab 8c08 # arm 一个对 prompt 输入文本并接受的处理器
+bb-browser dialog status --tab 8c08       # 查看待处理对话框、已装配处理器与自动接受状态
+bb-browser dialog disarm --tab 8c08       # 解除已装配的对话框处理器
+bb-browser clipboard read --tab 8c08      # 读取剪贴板文本（需要安全上下文）
+bb-browser get box '@3' --tab 8c08        # 获取元素边界框（还支持 get attr、get count）
+bb-browser scroll into-view '@3' --tab 8c08  # 滚动元素进入视口（或 scroll down 400 --selector ".list"）
 bb-browser press Enter --tab 8c08        # 发送按键
 bb-browser press Control+a --wait-for "document.readyState==='complete'" --timeout 5000 --tab 8c08
 bb-browser press Ctrl+V --tab 8c08       # 组合键（Ctrl/Meta/Alt/Shift 别名均可）；不保证原生粘贴，见下方说明
@@ -217,16 +225,25 @@ bb-browser eval "fetch('/api/me').then(r=>r.json())" --tab 8c08  # 带登录态�
 bb-browser eval "const t = document.title; t" --tab 8c08 --scoped   # 隔离作用域，可重复声明 const
 bb-browser eval "(async()=>{await new Promise(r=>setTimeout(r,45000));return 'done'})()" --tab 8c08 --timeout 60000  # 单条 eval 60s
 bb-browser network requests --with-body --json --tab 8c08        # 抓包
-bb-browser trace start --tab 8c08        # 录制操作 + 网络时间线
+bb-browser network route "*/api/*" --body '{"ok":true}' --status 200 --header "X-Mock: 1" --resource-type Fetch --tab 8c08
+bb-browser network offline on --tab 8c08  # 切换离线模式
+bb-browser trace start --screenshots --snapshots --tab 8c08  # 录制操作 + 网络 + 控制台/错误时间线
 bb-browser trace events --tab 8c08       # 查看时间线
-bb-browser trace stop                    # 停止录制（数据保留）
+bb-browser trace stop trace.zip          # 停止并导出便携 .zip/.json 包（内存数据保留）
+bb-browser record start demo.webm --cursor --tab 8c08  # 通过 CDP screencast + ffmpeg 录制标签页视频
+bb-browser record stop --tab 8c08        # 停止录制
 bb-browser status                        # 受管浏览器 / daemon 状态
-bb-browser screenshot page.png --tab 8c08      # 截图
+bb-browser screenshot page.png --annotate --tab 8c08  # 截图并叠加可交互元素编号与 ref 图例
 bb-browser screenshot full.png --full --wait-for "document.querySelector('#app')" --wait-network-idle --timeout 10000 --tab 8c08  # 等待内容/网络就绪后整页截图
 bb-browser click '@new-secret' --tab 8c08 --wait-for "document.querySelectorAll('input').length > 0" --wait-network-idle --timeout 10000
 bb-browser snap -i --tab 8c08 --wait-for "document.querySelectorAll('input').length > 0" --wait-network-idle --timeout 10000  # 等 hydration 完成再快照
 bb-browser download https://example.com/a.png ./a.png --tab 8c08  # 按 URL 下载图片
-bb-browser download '@3' ./hero.png --tab 8c08   # 按快照 ref 下载图片
+bb-browser download '@3' ./hero.png --tab 8c08   # 按快照 ref 下载图片或点击触发浏览器下载
+bb-browser download wait ./report.pdf --timeout 30000 --tab 8c08  # 等待浏览器下载完成
+bb-browser --session agent-a open https://example.com  # 在隔离的 CDP BrowserContext 会话中运行
+bb-browser session list                  # 查看活动命名会话
+bb-browser auth save work --url https://app.example.com/login --username alice  # 保存加密凭证配置
+bb-browser auth login work --tab 8c08    # 从 AES-256-GCM 凭证库校验 origin 后填充登录表单
 ```
 
 `bb-browser <command> --help` 可只查看该命令的参数与选项。
@@ -237,26 +254,29 @@ bb-browser download '@3' ./hero.png --tab 8c08   # 按快照 ref 下载图片
 
 | 分组 | 命令 |
 |------|------|
-| 导航 | `open <url> [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`goto <url> --tab <tabId>`、`back`、`forward`、`reload`、`close` |
-| 观察 | `snap [-i] [-c] [-d <n>] [-s <selector>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`（别名 `snapshot`）、`screenshot [path] [--full] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`download <url\|ref> <path>`、`get text\|url\|title\|value\|html [ref]`、`eval "<js>" [--tab <tabId> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
-| 交互 | `click <ref> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`hover <ref>`、`fill <ref> <text>`、`type <ref> <text>`、`check <ref>`、`uncheck <ref>`、`select <ref> <value>`、`upload <ref\|selector> <files...> [-s <selector>] [--nth <index>]`、`press <key> [--wait-for <js>] [--timeout <ms>]`、`scroll <up\|down\|left\|right> [px]` |
-| Frame / 对话框 | `frame <selector>`、`frame main`、`dialog accept\|dismiss ["text"]` |
-| Tab | `tab [list]`、`tab new [url]`、`tab select <ref>` |
-| Site | `site list`、`site search <query>`、`site info <name>`、`site recommend [--days <n>]`、`site update`、`site run <name> [args...]`、`site <name> [args...]` |
-| 调试 | `network requests\|route\|unroute\|clear`、`console [--clear]`、`errors [--clear]`、`trace start\|events\|body\|stop\|status`、`cookies [--filter <str>]`、`source grep <pattern>` |
+| 导航 | `open [url] [--tab <tabId>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`batch "<cmd1>" ... \| --stdin [--continue-on-error] [--timeout <ms>] [--tab <tabId>]`、`goto <url> --tab <tabId>`、`back`、`forward`、`reload`、`close` |
+| 观察 | `snap [-i] [-c] [-d <n>] [-s <selector>] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`（别名 `snapshot`）、`screenshot [path] [--full] [--annotate] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`download <url\|ref> <path> [--timeout <ms>]`、`download wait <path> [--timeout <ms>] [--since <seq>]`、`download list [--since <seq>]`、`get text\|url\|title\|value\|html [ref]`、`get attr <name> <ref>`、`get count <selector>`、`get box <ref\|selector>`、`eval "<js>" [--tab <tabId> \| --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]` |
+| 交互 | `click <ref> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]`、`hover <ref>`、`fill <ref> <text>`、`type <ref> <text>`、`check <ref>`、`uncheck <ref>`、`select <ref> <value>`、`upload <ref\|selector> <files...> [-s <selector>] [--nth <index>]`、`press <key> [--wait-for <js>] [--timeout <ms>]`、`clipboard read\|write [text]`、`scroll <up\|down\|left\|right> [px] [--selector <sel>]`、`scroll into-view <ref\|selector>` |
+| Frame / 对话框 | `frame list`、`frame <target>`、`frame main`、`dialog accept\|dismiss ["text"]`、`dialog status`、`dialog disarm` |
+| Tab 与会话 | `tab [list]`、`tab new [url] [--isolated-context <name>]`、`tab select <ref>`、`session [list]`、`session close <name>`、`session close-all`、`auth save\|login\|list\|delete`（全局 `--session <name>` / `BB_BROWSER_SESSION`） |
+| Site | `site list`、`site search <query>`、`site info <name>`、`site recommend [--days <n>]`、`site update`、`site run <name> [args...] [--raw-envelope]`、`site <name> [args...] [--raw-envelope]` |
+| 调试 | `network requests\|route\|routes\|unroute\|offline\|clear`、`console [--clear] [--since <seq>]`、`errors [--clear] [--since <seq>]`、`trace start\|events\|body\|stop\|export\|status`、`record start\|stop\|status`、`cookies [--filter <str>]`、`source grep <pattern>` |
 | 配置 | `config [list]`、`config get update-interval`、`config set update-interval <duration>`、`config unset update-interval` |
 | 进程 / 杂项 | `daemon start\|status\|stop\|shutdown`、`daemon --foreground\|run [daemon opts]`、`status`、`guide`、`star` |
 
-`--tab <id>`（`open` 输出的短 ID）对上述导航、观察、交互、Frame/对话框和调试命令都是必填的
-——**`trace` 除外**，其 `--tab` 可选；`open` 的 `--tab` 也是可选的（省略时新建标签页，
-指定时在已有标签页打开）；`eval` 在 `--tab <id>` 与 `--domain <host>` 中二选一。
-`tab` 组、`site` 组、`daemon`、`config`、`guide`、`star`、`status` 不需要 `--tab`。
+`--tab <id>`（`open` 输出的短 ID）对上述导航、观察、交互（含 `clipboard`）、Frame/对话框和调试命令都是必填的
+——**`trace` 与 `record` 除外**，其 `--tab` 可选；`open` 的 `--tab` 也是可选的（省略时新建标签页，
+同时省略 `url` 则创建 `about:blank` 空白页）；`batch` 支持可选的默认 `--tab`，并会自动将 `open`
+步骤返回的 `tab` 传递给后续省略 `--tab` 的步骤；`eval` 在 `--tab <id>` 与 `--domain <host>` 中二选一；
+`auth login` 需要 `--tab <id>`（`auth save`/`list`/`delete` 不需要）。
+`tab` 组、`session` 组、`site` 组、`daemon`、`config`、`guide`、`star`、`status` 不需要 `--tab`。
 
 除 `guide` 与 `star` 外（这两个命令只输出纯文本，忽略 `--json`），所有命令都支持 `--json` 输出；
 `--jq <expr>` **仅支持 `site` 命令**（并隐含 `--json`）。在其它命令上使用 `--jq` 会直接报错
 （`--jq 仅支持 site 命令（当前命令: ...）`）并以非零退出码结束。在 `site` 组内，`--jq`
-实际生效于 `site <name>`、`site run` 和 `site recommend`；`site list/info/search/update`
-带 `--jq` 不会报错但也不应用过滤。
+对所有 `site` 子命令均生效（`site <name>`、`site run`、`site recommend`、`site list`、
+`site search`、`site info`、`site update`）。默认情况下 `site <name>` / `site run`
+会自动解包 `__pinix_site_result` carrier 信封并返回其中的 `data`；传入 `--raw-envelope` 可保留原始元数据。
 
 `snap` 输出的 ref 从 0 起始（形如 `button [ref=0]`），命令行中用 `@0` 或 `0` 引用；
 `snap -c/--compact` 会省略 `<tag>` 后缀，并把文本/名称的截断长度分别从 120/80 缩短到
@@ -278,7 +298,10 @@ bb-browser site info xueqiu/stock   # 查看 adapter 参数、示例、域名
 
 `dialog` 采用 arm-first 语义：在触发对话框之前运行，armed 的处理器会响应下一次弹出的对话框；
 如果运行命令时已有待处理对话框，则立即处理该对话框，而不是再等下一个。处理器触发后不会清空，
-后续弹窗仍按该设置处理，直到被新的 `dialog` 命令覆盖。`accept [text]` 只对 prompt 对话框填入文本。
+后续弹窗仍按该设置处理，直到被新的 `dialog` 命令覆盖或由 `dialog disarm` 解除。可用 `dialog status`
+查看待处理对话框、已装配处理器与自动接受状态。默认情况下，未装配处理器时的 `alert` 和 `beforeunload`
+弹窗会自动接受，以免阻塞 CDP 会话（可通过 daemon `--no-auto-dialog` 或 `BB_BROWSER_NO_AUTO_DIALOG=1`
+关闭）。`accept [text]` 只对 prompt 对话框填入文本。
 
 `check` / `uncheck` 会触发真实页面事件切换状态（原生 `input[type=checkbox|radio]` 与带
 `aria-checked` 的 ARIA 控件走 `click()`；非 `input` 且暴露布尔 `.checked` 属性的自定义元素
@@ -302,11 +325,13 @@ bb-browser site info xueqiu/stock   # 查看 adapter 参数、示例、域名
   可重复声明同名变量（支持 `--args`、Promise 和表达式返回值）。默认情况下 `eval` 共享当前 tab
   的页面顶层作用域，顶层 `const`/`let`/`class` 声明会持久保留，重复声明同名标识符会报
   `SyntaxError`（错误输出附带提示）；也可以用 IIFE 包裹脚本。
-- `frame <selector>` 切换到同源 iframe 后，后续 `eval` 在该 iframe 的文档上下文中执行
-  （`document` 指向 iframe 文档）；`frame main` 切回主文档。若 iframe 已导航或被移除，
-  会报错提示重新 `frame` 或 `frame main`。
-- `click` 的落点探针会安装在 ref 自身所在的文档窗口（通过 `rootChain` 支持同源 iframe 内的
-  ref）。
+- `frame <target>` 切换到 iframe（支持同源、跨域 OOPIF 与嵌套；可按 CSS 选择器、ref、frame name
+  或 URL 匹配）后，后续 frame 作用域命令（`snap`、`eval`、`click`、`fill`、`get` 等）均路由到该
+  iframe 的文档上下文中执行（`document` 指向 iframe 文档）；`frame list` 列出全部 frame，`frame main`
+  切回主文档。主 frame 导航或目标 frame 销毁时会自动重置；若目标 iframe 已移除，会报错提示重新 `frame`
+  或 `frame main`。
+- `click` 的落点探针会安装在 ref 自身所在的文档窗口（通过 `rootChain` 或当前 OOPIF 会话），覆盖
+  iframe 内的 ref。
 
 ### `eval` 返回值
 
@@ -390,18 +415,35 @@ Chrome for Testing（`~/.bb-browser/browser/`）→ 自动下载一份 Chrome fo
 符号链接和可执行位。想完全关掉这套管理并自己起浏览器，用 `--no-chrome`（或
 `BB_BROWSER_NO_CHROME=1`）配 `BB_BROWSER_CDP_URL` / `--cdp-host`。
 
+### 隔离会话与安全边界
+
+- **命名隔离会话**：通过全局 `--session <name>`（或环境变量 `BB_BROWSER_SESSION`，匹配
+  `[a-zA-Z0-9_-]+`，最长 64 字符）或 `tab new --isolated-context <name>`，在独立的 CDP
+  `BrowserContext` 中隔离 Cookie、存储与标签页；用 `session list`、`session close <name>`、
+  `session close-all` 管理会话。
+- **加密凭证库**：`auth save <profile> --url <url> --username <user>` 使用 AES-256-GCM + scrypt
+  将凭证加密存入 `$BB_BROWSER_HOME/vault.enc`（权限 `0600`；密码可通过 `--password`、`BB_AUTH_PASSWORD`
+  或标准输入传入；主密钥优先级：`BB_AUTH_VAULT_KEY`/`BB_BROWSER_VAULT_KEY` > 系统钥匙串 > `0600`
+  `.vault.key`）。`auth login <profile> --tab <id>` 会先校验当前页面 origin 与配置匹配再填充登录表单
+  （加 `--no-submit` 可只填充不提交）。
+- **域名白名单**：启动 daemon 时传入 `--allowed-domains "example.com,*.example.com"`（或设置
+  `BB_ALLOWED_DOMAINS`），对 CLI 与 Hub 调用方的页面导航及子资源请求统一生效。
+- **不可信内容边界**：启动 daemon 时传入 `--content-boundaries`（或设置 `BB_CONTENT_BOUNDARIES=1`），
+  使用每进程 128-bit CSPRNG 随机 nonce 标记包裹 `snap` / `get` / `eval` 返回的页面内容，帮助下游 LLM
+  区分页面数据与可信指令。
+
 ### Hub 模式安全
 
 daemon 以 `--hub` 启动时，任何能访问到 Hub 的调用者都可以调用 `browser` clip。
-远程调用者只能使用 `browser` clip 上注册的 allowlist 命令（导航、观察、交互、tab、frame、对话框、
-stream）；`eval`、`cookies`、`source`、`network`、`trace`、`console`、
-`errors`、`upload`、`download` 会被拒绝。`site_*` 命令在 `security.ts` 中属于允许列表，
+远程调用者只能使用 `browser` clip 上注册的 allowlist 命令（导航、观察、交互、tab/会话、frame、对话框、
+stream）；`eval`、`cookies`、`source`、`network`、`trace`、`console`、`errors`、`upload`、
+`download`、`clipboard`、`auth`、`record` 会被拒绝。`site_*` 命令在 `security.ts` 中属于允许列表，
 但 `hub-bridge.ts` 的 `BROWSER_COMMANDS` 过滤掉了 `site` 组（仅注册非 site 命令 + stream）。
 三个环境变量可调整该策略（见 [SECURITY.md](SECURITY.md)）：
 
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
-| `BB_ALLOW_SENSITIVE_REMOTE` | 未设置（拒绝） | 置 `1` 后为远程调用者重新开放 `eval`、`cookies`、`source`、`network`、`trace`、`console`、`errors`、`upload`、`download`；本地 CLI 不受影响。 |
+| `BB_ALLOW_SENSITIVE_REMOTE` | 未设置（拒绝） | 置 `1` 后为远程调用者重新开放 `eval`、`cookies`、`source`、`network`、`trace`、`console`、`errors`、`upload`、`download`、`clipboard`、`auth`、`record`；本地 CLI 不受影响。 |
 | `BB_ALLOW_PRIVATE_NETWORK_REMOTE` | 未设置（拒绝） | 置 `1` 后允许远程调用者导航到回环 / RFC1918 私网地址。 |
 | `BB_CLIP_TOKEN`（或 `PINIX_CLIP_TOKEN`） | 未设置 | 设置后 clip 以 `tokenProtected` 注册，每次远程 invoke 都必须携带该 token；Hub 只转发，校验在 daemon 侧完成。clip **data** 通道不在此列：`pinix.v2.DataCommand` 没有 `clip_token` 字段，所以设了 token 后 data 命令会被直接拒绝，而不是无门禁放行；未设 token 时 data 通道无门禁。 |
 
