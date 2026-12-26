@@ -146,11 +146,12 @@ export const COMMANDS: CommandDef[] = [
   },
   {
     method: "get", group: "observe",
-    description: "Get element text, attribute, or page-level values (url, title)",
+    description: "Get element text, attribute, count, bounding box, or page-level values (url, title)",
     requiresTab: true,
     params: {
-      attribute: { type: "string", required: true, position: 0, description: "Attribute to retrieve (text/url/title/value/html)" },
-      ref: { type: "string", required: false, description: "Element ref from snapshot (optional for url/title)" },
+      attribute: { type: "string", required: true, position: 0, description: "Attribute to retrieve (text/url/title/value/html/count/box or any HTML attribute name)" },
+      ref: { type: "string", required: false, description: "Element ref from snapshot (optional for url/title; ref or selector for box)" },
+      selector: { type: "string", required: false, description: "CSS selector (used by get count and get box)" },
       tab: { type: "string", required: true, description: "Tab short ID" },
     },
   },
@@ -251,11 +252,23 @@ export const COMMANDS: CommandDef[] = [
   },
   {
     method: "scroll", group: "interact",
-    description: "Scroll the page in a given direction",
+    description: "Scroll the page, a container selector, or scroll an element into view",
     requiresTab: true,
     params: {
-      direction: { type: "string", required: true, position: 0, description: "Scroll direction (up/down/left/right)" },
-      pixels: { type: "number", required: false, description: "Scroll distance in pixels", default: 300 },
+      direction: { type: "string", required: true, position: 0, description: "Scroll direction (up/down/left/right) or into-view" },
+      pixels: { type: "number", required: false, description: "Scroll distance in pixels (for directional scroll)", default: 300 },
+      ref: { type: "string", required: false, description: "Target element ref (for scroll into-view)" },
+      selector: { type: "string", required: false, description: "Target CSS selector (container for directional scroll, or element for scroll into-view)" },
+      tab: { type: "string", required: true, description: "Tab short ID" },
+    },
+  },
+  {
+    method: "clipboard", group: "interact",
+    description: "Read or write clipboard text via the browser clipboard API",
+    requiresTab: true,
+    params: {
+      action: { type: "string", required: true, position: 0, description: "Clipboard action: read or write" },
+      text: { type: "string", required: false, position: 1, description: "Text to write to the clipboard (required for write)" },
       tab: { type: "string", required: true, description: "Tab short ID" },
     },
   },
@@ -332,10 +345,10 @@ export const COMMANDS: CommandDef[] = [
   },
   {
     method: "dialog", group: "frame",
-    description: "Arm a handler for the next browser dialog (alert, confirm, prompt, beforeunload). If a dialog is already open, handle it immediately",
+    description: "Inspect, disarm, or arm/handle browser dialogs (alert, confirm, prompt, beforeunload)",
     requiresTab: true,
     params: {
-      dialogResponse: { type: "string", required: true, position: 0, description: "How to respond: accept or dismiss", default: "accept" },
+      dialogResponse: { type: "string", required: true, position: 0, description: "Dialog action: accept, dismiss, status, or disarm", default: "accept" },
       promptText: { type: "string", required: false, description: "Text to enter in a prompt dialog (optional, used with accept)" },
       tab: { type: "string", required: true, description: "Tab short ID" },
     },

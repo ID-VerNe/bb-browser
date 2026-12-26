@@ -16,13 +16,15 @@ export interface DialogOptions {
   ensure?: () => Promise<void>;
 }
 
+export type DialogSubCommand = "accept" | "dismiss" | "status" | "disarm";
+
 export async function dialogCommand(
   subCommand: string,
   promptText?: string,
   options: DialogOptions = {}
 ): Promise<void> {
-  if (!subCommand || !["accept", "dismiss"].includes(subCommand)) {
-    throw new Error("请使用 'dialog accept [text]' 或 'dialog dismiss'");
+  if (!subCommand || !["accept", "dismiss", "status", "disarm"].includes(subCommand)) {
+    throw new Error("请使用 'dialog accept [text]'、'dialog dismiss'、'dialog status' 或 'dialog disarm'");
   }
 
   const ensure = options.ensure ?? ensureDaemonRunning;
@@ -30,7 +32,7 @@ export async function dialogCommand(
 
   const request: Request = {
     method: "dialog",
-    dialogResponse: subCommand as "accept" | "dismiss",
+    dialogResponse: subCommand as DialogSubCommand,
     promptText: subCommand === "accept" ? promptText : undefined,
     tabId: options.tabId,
   };
@@ -41,6 +43,31 @@ export async function dialogCommand(
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
+  } else if (subCommand === "status") {
+    const info = result.dialogInfo;
+    const pending = info?.pendingDialog;
+    const handler = info?.dialogHandler;
+    const autoDialog = info?.autoDialog ?? true;
+    console.log(
+      pending
+        ? `待处理对话框: ${pending.type} (${JSON.stringify(pending.message)})`
+        : "待处理对话框: 无",
+    );
+    if (handler) {
+      const actionLabel = handler.accept ? "accept" : "dismiss";
+      const promptLabel =
+        handler.promptText !== undefined ? ` (promptText: ${JSON.stringify(handler.promptText)})` : "";
+      console.log(`已装配处理器: ${actionLabel}${promptLabel}`);
+    } else {
+      console.log("已装配处理器: 无");
+    }
+    console.log(`自动接受安全对话框 (alert/beforeunload): ${autoDialog ? "已启用" : "已禁用"}`);
+  } else if (subCommand === "disarm") {
+    if (result.dialogInfo?.wasArmed) {
+      console.log("已解除对话框处理器");
+    } else {
+      console.log("当前没有已装配的对话框处理器");
+    }
   } else {
     const dialogInfo = result.dialogInfo;
     if (!dialogInfo) {

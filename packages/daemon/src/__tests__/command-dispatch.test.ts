@@ -2555,3 +2555,272 @@ describe("convertBuildDomTreeResult hoisted role mapping", () => {
     assert.equal(refs["14"].role, "constructor");
   });
 });
+
+describe("clipboard, get attr/count/box, and scroll targeting dispatch", () => {
+  function createFeatureCdp(overrides: {
+    originInfo?: { origin: string; href: string; isSecureContext: boolean };
+    grantError?: string;
+    clipboardText?: string;
+    queryCount?: number;
+    selectorNodeIds?: number[];
+    boxResult?: { x: number; y: number; width: number; height: number } | null;
+    attrValue?: string;
+    scrollNotFound?: boolean;
+  } = {}) {
+    const tabManager = new TabStateManager();
+    const tab = tabManager.addTab("target-feat");
+    tab.refs["1"] = {
+      backendDOMNodeId: 101,
+      role: "button",
+      name: "Action",
+      tagName: "button",
+    };
+    const calls: Array<{ scope: string; method: string; params: Record<string, unknown> }> = [];
+    let writtenClipboard: string | undefined;
+
+    const cdp = {
+      tabManager,
+      autoDialog: true,
+      ensurePageTarget: async () => ({
+        id: "target-feat",
+        type: "page",
+        title: "Feature Page",
+        url: overrides.originInfo?.href ?? "https://example.com/app",
+      }),
+      browserCommand: async <T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+        calls.push({ scope: "browser", method, params });
+        if (method === "Browser.grantPermissions" && overrides.grantError) {
+          throw new Error(overrides.grantError);
+        }
+        return {} as T;
+      },
+      pageCommand: async <T = unknown>(_targetId: string, method: string, params: Record<string, unknown> = {}): Promise<T> => {
+        calls.push({ scope: "page", method, params });
+        if (method === "DOM.getDocument") return { root: { nodeId: 1 } } as T;
+        if (method === "DOM.querySelectorAll") {
+          return { nodeIds: overrides.selectorNodeIds ?? [55] } as T;
+        }
+        if (method === "DOM.describeNode") {
+          return { node: { backendNodeId: 202 } } as T;
+        }
+        return {} as T;
+      },
+      sessionCommand: async <T = unknown>(_targetId: string, method: string, params: Record<string, unknown> = {}): Promise<T> => {
+        calls.push({ scope: "session", method, params });
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: `obj-${params.backendNodeId}` } } as T;
+        }
+        if (method === "Runtime.callFunctionOn") {
+          const decl = String(params.functionDeclaration ?? "");
+          if (decl.includes("getBoundingClientRect")) {
+            return {
+              result: {
+                value: overrides.boxResult !== undefined
+                  ? overrides.boxResult
+                  : { x: 10, y: 20, width: 120, height: 40 },
+              },
+            } as T;
+          }
+          if (decl.includes("scrollIntoView")) {
+            return { result: { value: { ok: true, x: 0, y: 450 } } } as T;
+          }
+          if (decl.includes("getAttribute")) {
+            return { result: { value: overrides.attrValue ?? "https://example.com/docs" } } as T;
+          }
+        }
+        return {} as T;
+      },
+      evaluate: async <T = unknown>(_targetId: string, expression: string): Promise<T> => {
+        calls.push({ scope: "eval", method: "Runtime.evaluate", params: { expression } });
+        if (expression.includes("isSecureContext")) {
+          return (overrides.originInfo ?? {
+            origin: "https://example.com",
+            href: "https://example.com/app",
+            isSecureContext: true,
+          }) as T;
+        }
+        if (expression.includes("navigator.clipboard.readText")) {
+          return (overrides.clipboardText ?? "copied-value") as T;
+        }
+        if (expression.includes("navigator.clipboard.writeText")) {
+          const match = /writeText\((.*)\);/.exec(expression);
+          writtenClipboard = match ? JSON.parse(match[1]) : undefined;
+          return true as T;
+        }
+        if (expression.includes("target.scrollBy")) {
+          if (overrides.scrollNotFound) {
+            return { notFound: true, scrolled: false, x: 0, y: 0 } as T;
+          }
+          return { notFound: false, scrolled: true, x: 0, y: 300 } as T;
+        }
+        if (expression.includes("document.querySelectorAll")) {
+          return (overrides.queryCount ?? 3) as T;
+        }
+        return undefined as T;
+      },
+    } as unknown as CdpConnection;
+
+    return { cdp, tab, calls, getWrittenClipboard: () => writtenClipboard };
+  }
+
+  it("reads clipboard after granting clipboardReadWrite and soft-focusing", async () => {
+    const { cdp, tab, calls } = createFeatureCdp({ clipboardText: "secret-clip" });
+    const res = await dispatchRequest(cdp, {
+      method: "clipboard",
+      action: "read",
+      tabId: tab.shortId,
+    });
+    assert.ifError(res.error);
+    assert.equal(res.result?.value, "secret-clip");
+    const grant = calls.find((c) => c.method === "Browser.grantPermissions");
+    assert.deepEqual(grant?.params, {
+      origin: "https://example.com",
+      permissions: ["clipboardReadWrite"],
+    });
+    assert.ok(calls.some((c) => c.method === "Page.setWebLifecycleState"));
+  });
+
+  it("writes clipboard after granting clipboardSanitizedWrite", async () => {
+    const { cdp, tab, calls, getWrittenClipboard } = createFeatureCdp();
+    const res = await dispatchRequest(cdp, {
+      method: "clipboard",
+      action: "write",
+      text: "Hello, world",
+      tabId: tab.shortId,
+    });
+    assert.ifError(res.error);
+    assert.equal(getWrittenClipboard(), "Hello, world");
+    const grant = calls.find((c) => c.method === "Browser.grantPermissions");
+    assert.deepEqual(grant?.params, {
+      origin: "https://example.com",
+      permissions: ["clipboardSanitizedWrite"],
+    });
+  });
+
+  it("rejects clipboard on insecure origins without calling Browser.grantPermissions", async () => {
+    const { cdp, tab, calls } = createFeatureCdp({
+      originInfo: { origin: "http://example.com", href: "http://example.com/page", isSecureContext: false },
+    });
+    const res = await dispatchRequest(cdp, {
+      method: "clipboard",
+      action: "read",
+      tabId: tab.shortId,
+    });
+    assert.ok(res.error);
+    assert.match(res.error!.message, /secure origin/i);
+    assert.equal(calls.some((c) => c.method === "Browser.grantPermissions"), false);
+  });
+
+  it("surfaces Browser.grantPermissions errors cleanly", async () => {
+    const { cdp, tab } = createFeatureCdp({ grantError: "Permission denied by policy" });
+    const res = await dispatchRequest(cdp, {
+      method: "clipboard",
+      action: "write",
+      text: "x",
+      tabId: tab.shortId,
+    });
+    assert.ok(res.error);
+    assert.match(res.error!.message, /Failed to grant clipboard permission/);
+    assert.match(res.error!.message, /Permission denied by policy/);
+  });
+
+  it("supports get attr <name> <ref>, get count <selector> (including 0), and get box <ref|selector>", async () => {
+    const { cdp, tab } = createFeatureCdp({ attrValue: "https://example.com/docs", queryCount: 0 });
+
+    const attrRes = await dispatchRequest(cdp, {
+      method: "get",
+      attribute: "href",
+      ref: "1",
+      tabId: tab.shortId,
+    });
+    assert.ifError(attrRes.error);
+    assert.equal(attrRes.result?.value, "https://example.com/docs");
+
+    const countRes = await dispatchRequest(cdp, {
+      method: "get",
+      attribute: "count",
+      selector: ".missing-item",
+      tabId: tab.shortId,
+    });
+    assert.ifError(countRes.error);
+    assert.equal(countRes.result?.count, 0);
+
+    const boxByRef = await dispatchRequest(cdp, {
+      method: "get",
+      attribute: "box",
+      ref: "1",
+      tabId: tab.shortId,
+    });
+    assert.ifError(boxByRef.error);
+    assert.deepEqual(boxByRef.result?.box, { x: 10, y: 20, width: 120, height: 40 });
+
+    const boxBySelector = await dispatchRequest(cdp, {
+      method: "get",
+      attribute: "box",
+      selector: "#hero",
+      tabId: tab.shortId,
+    });
+    assert.ifError(boxBySelector.error);
+    assert.deepEqual(boxBySelector.result?.box, { x: 10, y: 20, width: 120, height: 40 });
+  });
+
+  it("errors when get box or scroll into-view matches zero elements", async () => {
+    const { cdp, tab } = createFeatureCdp({ selectorNodeIds: [] });
+
+    const boxRes = await dispatchRequest(cdp, {
+      method: "get",
+      attribute: "box",
+      selector: ".does-not-exist",
+      tabId: tab.shortId,
+    });
+    assert.ok(boxRes.error);
+    assert.match(boxRes.error!.message, /Element not found for selector: \.does-not-exist/);
+
+    const intoViewRes = await dispatchRequest(cdp, {
+      method: "scroll",
+      direction: "into-view",
+      selector: ".does-not-exist",
+      tabId: tab.shortId,
+    });
+    assert.ok(intoViewRes.error);
+    assert.match(intoViewRes.error!.message, /Element not found for selector: \.does-not-exist/);
+  });
+
+  it("supports scroll into-view by ref/selector and directional scroll --selector", async () => {
+    const { cdp, tab, calls } = createFeatureCdp();
+
+    const intoView = await dispatchRequest(cdp, {
+      method: "scroll",
+      direction: "into-view",
+      ref: "1",
+      tabId: tab.shortId,
+    });
+    assert.ifError(intoView.error);
+    assert.deepEqual(intoView.result?.scrollOffset, { scrolled: true, x: 0, y: 450 });
+
+    const containerScroll = await dispatchRequest(cdp, {
+      method: "scroll",
+      direction: "down",
+      pixels: 250,
+      selector: ".scroll-pane",
+      tabId: tab.shortId,
+    });
+    assert.ifError(containerScroll.error);
+    assert.deepEqual(containerScroll.result?.scrollOffset, { scrolled: true, x: 0, y: 300 });
+    const evalCall = calls.find(
+      (c) => c.method === "Runtime.evaluate" && String(c.params.expression).includes(".scroll-pane"),
+    );
+    assert.ok(evalCall, "scrollByOffset should embed target selector");
+
+    const missing = createFeatureCdp({ scrollNotFound: true });
+    const missingRes = await dispatchRequest(missing.cdp, {
+      method: "scroll",
+      direction: "down",
+      pixels: 100,
+      selector: ".missing-pane",
+      tabId: missing.tab.shortId,
+    });
+    assert.ok(missingRes.error);
+    assert.match(missingRes.error!.message, /Element not found for selector: \.missing-pane/);
+  });
+});

@@ -267,6 +267,35 @@ describe("parseArgs (#158)", () => {
     assert.equal(rawEnv.flags.json, true);
     assert.deepEqual(rawEnv.args, ["hackernews/top"]);
   });
+
+  it("parses clipboard, get attr/count/box, scroll into-view/--selector, and dialog status/disarm", () => {
+    const clipWrite = parse("clipboard", "write", "Hello, world", "--tab", "t1");
+    assert.equal(clipWrite.command, "clipboard");
+    assert.deepEqual(clipWrite.args, ["write", "Hello, world"]);
+    assert.equal(clipWrite.flags.tab, "t1");
+
+    const getAttr = parse("get", "attr", "href", "@3", "--tab", "t1");
+    assert.equal(getAttr.command, "get");
+    assert.deepEqual(getAttr.args, ["attr", "href", "@3"]);
+
+    const getCount = parse("get", "count", ".item", "--tab", "t1");
+    assert.equal(getCount.command, "get");
+    assert.deepEqual(getCount.args, ["count", ".item"]);
+
+    const scrollIntoView = parse("scroll", "into-view", "#footer", "--tab", "t1");
+    assert.equal(scrollIntoView.command, "scroll");
+    assert.deepEqual(scrollIntoView.args, ["into-view", "#footer"]);
+
+    const scrollContainer = parse("scroll", "down", "400", "--selector", ".list", "--tab", "t1");
+    assert.equal(scrollContainer.command, "scroll");
+    assert.deepEqual(scrollContainer.args, ["down", "400"]);
+    assert.equal(scrollContainer.flags.selector, ".list");
+
+    const dialogStatus = parse("dialog", "status", "--json", "--tab", "t1");
+    assert.equal(dialogStatus.command, "dialog");
+    assert.deepEqual(dialogStatus.args, ["status"]);
+    assert.equal(dialogStatus.flags.json, true);
+  });
 });
 
 describe("scroll pixel validation (#158)", () => {

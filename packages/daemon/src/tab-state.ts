@@ -134,6 +134,12 @@ export class TabState {
   pendingDialog: { type: string; message: string } | null = null;
 
   /**
+   * Auto-handled dialog notices queued to be surfaced once in
+   * `ResponseData.warning` on the next successful response for this tab.
+   */
+  autoHandledDialogs: Array<{ type: string; message: string }> = [];
+
+  /**
    * Active network interception rules (Fetch domain). Installed by
    * `network route` and dropped together with the tab.
    */
@@ -192,6 +198,26 @@ export class TabState {
     }
 
     return seq;
+  }
+
+  /** Record an auto-handled dialog so the next response for this tab can surface a warning. */
+  recordAutoHandledDialog(type: string, message: string): void {
+    if (this.autoHandledDialogs.length >= 20) {
+      this.autoHandledDialogs.shift();
+    }
+    this.autoHandledDialogs.push({ type, message });
+  }
+
+  /**
+   * Consume and format all pending auto-handled dialog notices once.
+   * Returns undefined when there are no queued notices.
+   */
+  consumeAutoHandledDialogWarning(): string | undefined {
+    if (this.autoHandledDialogs.length === 0) return undefined;
+    const notices = this.autoHandledDialogs.splice(0, this.autoHandledDialogs.length);
+    return notices
+      .map((d) => `Auto-accepted ${d.type} dialog: ${JSON.stringify(d.message)}`)
+      .join("; ");
   }
 
   // --------------- Network events ---------------

@@ -20,6 +20,7 @@ import { checkCommand, uncheckCommand } from "./commands/check.js";
 import { selectCommand } from "./commands/select.js";
 import { uploadCommand } from "./commands/upload.js";
 import { downloadCommand } from "./commands/download.js";
+import { clipboardCommand } from "./commands/clipboard.js";
 import { evalCommand } from "./commands/eval.js";
 import { tabCommand } from "./commands/tab.js";
 import { frameCommand, frameMainCommand } from "./commands/frame.js";
@@ -65,7 +66,7 @@ const VERSION = BUILD_VERSION;
 
 // Commands that require --tab
 const TAB_REQUIRED_COMMANDS = new Set([
-  "snap", "screenshot", "get", "download",
+  "snap", "screenshot", "get", "download", "clipboard",
   "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
   "press", "scroll", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
@@ -107,10 +108,13 @@ bb-browser - AI Agent 浏览器自动化工具
   select <ref> <val>           下拉框选择 (--tab required)
   upload <ref|sel> <files...>  上传本地文件 (--tab required)
   press <key>                  发送按键/组合键（Control+a、Ctrl+V；Ctrl+V 不保证原生粘贴）(--tab required)
-  scroll <dir> [px]            滚动页面 (--tab required)
+  clipboard <read|write> [txt] 读写页面剪贴板文本 (--tab required)
+  scroll <dir> [px] [-s sel]   滚动页面或容器 (--tab required)
+  scroll into-view <ref|sel>   滚动直到目标元素进入视口 (--tab required)
 
 页面信息：
-  get text|url|title|value|html [ref]  获取页面内容 (--tab required)
+  get text|url|title|value|html|attr|count|box [args...]
+                               获取页面内容、任意属性、元素数量或边界框 (--tab required)
   screenshot [path] [--full]   截图 (--tab required；支持 --wait-for/--wait-network-idle)
   download <url|ref> <path>    下载页面图片到本地 (--tab required)
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
@@ -129,6 +133,8 @@ Frame / 对话框：
   frame main                   回到主 frame (--tab required)
   dialog accept [text]         先 arm 再触发；已有待处理对话框时直接接受它 (--tab required)
   dialog dismiss               先 arm 再触发；已有待处理对话框时直接取消它 (--tab required)
+  dialog status                查看待处理对话框、已装配处理器与自动接受状态 (--tab required)
+  dialog disarm                解除已装配的对话框处理器（不影响已打开弹窗）(--tab required)
 
 调试：
   network requests [filter]    查看网络请求 (--tab required)
@@ -484,20 +490,71 @@ async function main(): Promise<void> {
       }
 
       case "get": {
-        const attribute = parsed.args[0] as GetAttribute | undefined;
-        if (!attribute) {
+        const subCommand = parsed.args[0];
+        if (!subCommand) {
           throw new CliUsageError(
-            "用法：bb-browser get <text|url|title|value|html> [ref] --tab <tabId>",
+            "用法：bb-browser get <text|url|title|value|html|attr|count|box> [args...] --tab <tabId>",
           );
         }
-        if (!["text", "url", "title", "value", "html"].includes(attribute)) {
+        if (subCommand === "attr") {
+          const attrName = parsed.args[1];
+          const ref = parsed.args[2];
+          if (!attrName || !ref) {
+            throw new CliUsageError(
+              "用法：bb-browser get attr <name> <ref> --tab <tabId>",
+            );
+          }
+          await getCommand(attrName, ref, { json: parsed.flags.json, tabId: globalTabId });
+          break;
+        }
+        if (subCommand === "count") {
+          const selector = parsed.args[1] ?? parsed.flags.selector;
+          if (!selector) {
+            throw new CliUsageError(
+              "用法：bb-browser get count <selector> --tab <tabId>",
+            );
+          }
+          await getCommand("count", selector, {
+            json: parsed.flags.json,
+            tabId: globalTabId,
+            selector: parsed.flags.selector,
+          });
+          break;
+        }
+        if (subCommand === "box") {
+          const target = parsed.args[1];
+          if (!target && !parsed.flags.selector) {
+            throw new CliUsageError(
+              "用法：bb-browser get box <ref|selector> --tab <tabId>",
+            );
+          }
+          await getCommand("box", target, {
+            json: parsed.flags.json,
+            tabId: globalTabId,
+            selector: parsed.flags.selector,
+          });
+          break;
+        }
+        if (!["text", "url", "title", "value", "html"].includes(subCommand)) {
           throw new CliUsageError(
-            `错误：未知属性 "${attribute}"`,
-            "支持的属性：text, url, title, value, html",
+            `错误：未知属性 "${subCommand}"`,
+            "支持的属性：text, url, title, value, html, attr, count, box",
           );
         }
         const ref = parsed.args[1];
-        await getCommand(attribute, ref, { json: parsed.flags.json, tabId: globalTabId });
+        await getCommand(subCommand as GetAttribute, ref, { json: parsed.flags.json, tabId: globalTabId });
+        break;
+      }
+
+      case "clipboard": {
+        const action = parsed.args[0];
+        if (!action) {
+          throw new CliUsageError(
+            "用法：bb-browser clipboard <read|write> [text] --tab <tabId>",
+          );
+        }
+        const text = parsed.args.length > 1 ? parsed.args.slice(1).join(" ") : undefined;
+        await clipboardCommand(action, text, { json: parsed.flags.json, tabId: globalTabId });
         break;
       }
 
@@ -595,13 +652,18 @@ async function main(): Promise<void> {
 
       case "scroll": {
         const direction = parsed.args[0];
-        const pixels = parsed.args[1];
+        const pixelsOrTarget = parsed.args[1];
         if (!direction) {
           throw new CliUsageError(
-            "用法：bb-browser scroll <up|down|left|right> [pixels] --tab <tabId>",
+            "用法：bb-browser scroll <up|down|left|right> [pixels] [--selector <sel>] --tab <tabId>",
+            "      bb-browser scroll into-view <ref|selector> --tab <tabId>",
           );
         }
-        await scrollCommand(direction, pixels, { json: parsed.flags.json, tabId: globalTabId });
+        await scrollCommand(direction, pixelsOrTarget, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          selector: parsed.flags.selector,
+        });
         break;
       }
 
@@ -635,7 +697,7 @@ async function main(): Promise<void> {
         const subCommand = parsed.args[0];
         if (!subCommand) {
           throw new CliUsageError(
-            "用法：bb-browser dialog <accept|dismiss> [text] --tab <tabId>",
+            "用法：bb-browser dialog <accept|dismiss|status|disarm> [text] --tab <tabId>",
           );
         }
         const promptText = parsed.args[1];

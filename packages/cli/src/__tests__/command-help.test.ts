@@ -5,7 +5,7 @@ import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 const CLI_COMMANDS = [
   "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
-  "select", "upload", "download", "eval", "daemon", "tab", "status", "frame",
+  "select", "upload", "download", "clipboard", "eval", "daemon", "tab", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
   "config", "guide", "star",
 ];
@@ -90,6 +90,25 @@ describe("per-command help", () => {
     assert.match(help, /bb-browser config set update-interval <duration>/);
     assert.match(help, /默认 6h/);
     assert.match(help, /BB_BROWSER_UPDATE_INTERVAL/);
+  });
+
+  it("documents clipboard, extended get, scroll targeting, and dialog controls", () => {
+    const clipboardHelp = getCommandHelp("clipboard")!;
+    assert.match(clipboardHelp, /clipboard read/);
+    assert.match(clipboardHelp, /clipboard write <text>/);
+
+    const getHelp = getCommandHelp("get")!;
+    assert.match(getHelp, /get attr <name> <ref>/);
+    assert.match(getHelp, /get count <selector>/);
+    assert.match(getHelp, /get box <ref\|selector>/);
+
+    const scrollHelp = getCommandHelp("scroll")!;
+    assert.match(scrollHelp, /scroll into-view <ref\|selector>/);
+    assert.ok(scrollHelp.includes("--selector <sel>"));
+
+    const dialogHelp = getCommandHelp("dialog")!;
+    assert.match(dialogHelp, /dialog status/);
+    assert.match(dialogHelp, /dialog disarm/);
   });
 
   it("resolves aliases and returns null for unknown commands", () => {
