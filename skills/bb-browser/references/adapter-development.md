@@ -278,23 +278,27 @@ const fiber = document.querySelector('#App')._reactRootContainer?._internalRoot?
 # 保存到私有目录（优先级高于社区库）
 # 文件路径：~/.bb-browser/sites/platform/command.js
 
-# 可选：查看 adapter 元信息（参数、示例、域名、只读标记）
+# 可选：查看 adapter 元信息（直接读取本地文件，无需启动 daemon；支持 --json / --jq）
 bb-browser site info platform/command
 
 # 测试运行
 bb-browser site platform/command "test query" --json
 
+# 可选：保留原始 __pinix_site_result carrier 元数据（默认自动解包 data）
+bb-browser site platform/command "test query" --raw-envelope --json
+
 # 验证输出格式（文本模式会 pretty-print adapter 返回的 JSON）
 bb-browser site platform/command "test query"
 
-# 可选：用 --jq 在结果上应用 jq 过滤（仅 site 命令支持）
+# 可选：用内置 --jq 在结果上过滤（支持所有 site 子命令，含 select / contains / length / keys / 切片）
 bb-browser site platform/command "test query" --jq '.items[] | {title}'
 ```
 
 说明：
-- 匹配多个同名 adapter 时私有目录 `~/.bb-browser/sites/` 优先于社区目录 `~/.bb-browser/bb-sites/`（`packages/daemon/src/site-adapter.ts:284-293`）。
-- 同目录下的 `_helper.js` 会被自动前置注入到同目录 adapter 的执行上下文中（`packages/daemon/src/site-adapter.ts:470-478`）。
-- 运行 site 命令时会尝试在后台静默更新社区库（`startSilentUpdate`，`packages/cli/src/commands/site.ts:1211-1212`）。
+- 匹配多个同名 adapter 时私有目录 `~/.bb-browser/sites/` 优先于社区目录 `~/.bb-browser/bb-sites/`。
+- `site list` / `site search` / `site info` 直接扫描本地文件，不依赖 daemon 或浏览器。
+- 同目录下的 `_helper.js` 会被自动前置注入到同目录 adapter 的执行上下文中（daemon 路径）。
+- 运行 site 命令时会尝试在后台静默更新社区库（`startSilentUpdate`）。
 
 ## Step 5：贡献社区
 

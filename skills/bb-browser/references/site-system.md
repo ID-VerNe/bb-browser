@@ -4,7 +4,7 @@
 
 Site 系统通过 adapter（适配器）将网站功能 CLI 化。每个 adapter 是一个 JS 文件，在用户真实浏览器中执行，复用登录态，返回结构化 JSON。
 
-`site` 命令不需要 `--tab`（可显式传 `--tab <tabId>` 指定目标 tab）。当前实测：`bb-browser site list --json` 返回 **50 个平台 / 146 条记录**（2026-12-23，HEAD `0e1201b`），其中包含 `twitter/_helper`、`xueqiu/_helper` 两个内部 helper 模块（由运行器自动前置加载，不能单独运行），即 144 条可运行命令。具体数量和列表以 `bb-browser site list` 实际输出为准。
+`site` 命令不需要 `--tab`（可显式传 `--tab <tabId>` 指定目标 tab）。目录与元信息查询（`site list` / `site search` / `site info` / `site recommend` / `site update`）**直接读取本地 adapter 文件，不启动本地 daemon 或 Chrome**，可完全离线查看本地与已拉取的社区目录。当前实测：`bb-browser site list --json` 返回 **50 个平台 / 146 条记录**（2026-12-23），其中包含 `twitter/_helper`、`xueqiu/_helper` 两个内部 helper 模块（由运行器自动前置加载，不能单独运行），即 144 条可运行命令。具体数量和列表以 `bb-browser site list` 实际输出为准。
 
 <!-- 证据来源：packages/daemon/src/site-adapter.ts:192-254 parseSiteMeta / :259-293 scanSites+getAllSites；packages/cli/src/commands/site.ts:247-334 -->
 
@@ -36,7 +36,7 @@ bb-browser site update
 bb-browser guide
 ```
 
-> 注意：`site list` / `site info` / `site search` / `site update` 的 `--jq` 目前不会生效（`packages/cli/src/commands/site.ts` 只在 `siteRecommend()` L892-894 与 `siteRun()` L1013-1019、L1103-1109 调用 jq，即仅 `site <adapter>` / `site run` / `site recommend` 生效），但 CLI 仍只允许 `site` 命令使用 `--jq`（其它命令带 `--jq` 会报 `--jq 仅支持 site 命令`）。
+> 注意：`--jq` 现已通过统一的 `emitSiteOutput` 在**所有 `site` 子命令**（`site list` / `site search` / `site info` / `site recommend` / `site update` / `site <adapter>` / `site run`）上生效；其它非 `site` 命令带 `--jq` 会报错 `--jq 仅支持 site 命令`。运行 adapter 时还可加 `--raw-envelope` 保留原始 `__pinix_site_result` carrier 元数据（默认自动解包 `data`）。
 
 ## 参数传递
 
@@ -84,7 +84,7 @@ bb-browser site twitter/search "AI agent" --count 20
 
 域名匹配规则（`matchTabOrigin`，`site-adapter.ts:299-311`）：协议必须是 http/https；若 `domain` 带显式端口则要求 `host` 完全一致，否则为精确匹配或子域名匹配（如 `x.com` 匹配 `api.x.com`），不区分大小写。
 
-OpenClaw 路径（`--openclaw`）在新建 tab 时固定等待 3 秒（`packages/cli/src/commands/site.ts:983`）。
+OpenClaw 路径（`--openclaw`）支持 `--tab <id>` 精准匹配 OpenClaw 标签页；新建 tab 时通过 `ocWaitForTabReady` 轮询 `document.readyState` 与 `location.href` 等待页面就绪（默认超时 10 秒、200ms 轮询，不再固定等待 3 秒）。
 
 <!-- 证据来源：packages/daemon/src/site-adapter.ts:63-80 常量与 siteReadyTimeoutMs()、:333-507 executeSiteAdapter()、:299-311 matchTabOrigin() -->
 
@@ -268,19 +268,24 @@ bb-browser site reddit/thread https://www.reddit.com/r/LocalLLaMA/comments/...
 bb-browser site arxiv/search "transformer attention mechanism"
 ```
 
-## 与 --json / --jq 配合
+## 与 --json / --jq / --raw-envelope 配合
 
-site 命令支持 `--json` 输出结构化数据；运行 adapter 时输出 `{"result": <adapter 返回值>}`：
+所有 `site` 子命令都支持 `--json` 与 `--jq`（`--jq` 隐含 `--json`）：
+- 目录/元信息子命令（`site list` / `site search` / `site info` / `site recommend` / `site update`）在 `--json` 下直接输出顶层数组或对象；
+- 运行 adapter（`site <name>` / `site run`）在 `--json` 下输出 `{"result": <adapter 返回值>}`；若需保留原始 `__pinix_site_result` carrier 元数据而不自动解包 `data`，加 `--raw-envelope`。
 
 ```bash
 bb-browser site zhihu/hot --json
 bb-browser site twitter/search "AI" --json
+bb-browser site twitter/search "AI" --raw-envelope --json
 
-# --jq 隐含 --json，对 adapter 结果应用 jq 过滤（仅 site <adapter> / site run / site recommend 生效）
+# --jq 对任意 site 子命令的数据应用内置 jq 过滤
 bb-browser site xueqiu/hot-stock 5 --jq '.items[] | {name, changePercent}'
+bb-browser site list --jq '.[] | select(.domain | contains("github")) | .name'
+bb-browser site reddit/hot --jq '.posts[:5] | length'
 ```
 
-非 site 命令带 `--jq` 会报 `--jq 仅支持 site 命令（当前命令: ...）` 并以退出码 1 结束。
+内置 `--jq` 支持的语法：`.field`、`.[]`、`.[0]`、`.[-1]`、切片 `.[0:5]` / `.[:5]` / `.[2:]`、对象构造 `{a, b: .c}`、管道 `|`、`length`、`keys`、`contains("text")`、`select(.x == 1 | != | < | <= | > | >=)` 以及 `select(.name | contains("text"))`。需要更复杂的完整 jq 语法时，改用管道：`bb-browser site ... --json | jq '...'`。非 site 命令带 `--jq` 会报 `--jq 仅支持 site 命令（当前命令: ...）` 并以退出码 1 结束。
 
 ## 更多信息
 
