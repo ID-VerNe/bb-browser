@@ -17,6 +17,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { convertBuildDomTreeResult, parseRef, resolveBackendNodeIdByRootChain } from "../command-dispatch.js";
+import {
+  buildFrameViewportOffsetScript,
+  buildProbeScopePrelude,
+  buildRootChainResolveScript,
+} from "../root-chain.js";
 import type { CdpConnection } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 
@@ -326,20 +331,137 @@ describe("resolveBackendNodeIdByRootChain", () => {
   });
 });
 
+describe("root-chain shared script builders", () => {
+  it("buildRootChainResolveScript returns null when a shadow root or frame document is closed/missing", () => {
+    const host = stub("DIV"); // no shadowRoot
+    const doc = stub("#document", [stub("HTML", [stub("BODY", [host])])]);
+
+    const shadowScript = buildRootChainResolveScript([
+      { kind: "shadow", path: "html/body/div[1]" },
+      { path: "button[1]" },
+    ]);
+    assert.equal(runExpression(shadowScript, doc), null);
+
+    const frame = stub("IFRAME"); // no contentDocument (cross-origin)
+    const frameDoc = stub("#document", [stub("HTML", [stub("BODY", [frame])])]);
+    const frameScript = buildRootChainResolveScript([
+      { kind: "frame", path: "html/body/iframe[1]" },
+      { path: "html/body/button[1]" },
+    ]);
+    assert.equal(runExpression(frameScript, frameDoc), null);
+  });
+
+  it("buildFrameViewportOffsetScript accumulates rect and border offsets across shadow and nested frames", () => {
+    const button = stub("BUTTON");
+    const innerDoc = stub("#document", [stub("HTML", [stub("BODY", [button])])]);
+    const innerFrame = stub("IFRAME", [], {
+      frame: innerDoc,
+      rect: { left: 12, top: 8 },
+      clientLeft: 2,
+      clientTop: 3,
+    });
+    const outerDoc = stub("#document", [stub("HTML", [stub("BODY", [innerFrame])])]);
+    const outerFrame = stub("IFRAME", [], {
+      frame: outerDoc,
+      rect: { left: 100, top: 50 },
+      clientLeft: 4,
+      clientTop: 5,
+    });
+    const host = stub("X-HOST", [], { shadow: [outerFrame] });
+    const topDoc = stub("#document", [stub("HTML", [stub("BODY", [host])])]);
+
+    const script = buildFrameViewportOffsetScript([
+      { kind: "shadow", path: "html/body/x-host" },
+      { kind: "frame", path: "iframe[1]" },
+      { kind: "frame", path: "html/body/iframe[1]" },
+      { path: "html/body/button[1]" },
+    ]);
+
+    assert.deepEqual(runExpression(script, topDoc), {
+      x: 100 + 4 + 12 + 2,
+      y: 50 + 5 + 8 + 3,
+    });
+  });
+
+  it("buildFrameViewportOffsetScript returns null when a frame is inaccessible or leaf is missing", () => {
+    const crossOriginFrame = stub("IFRAME", [], { rect: { left: 10, top: 20 } });
+    const topDoc = stub("#document", [stub("HTML", [stub("BODY", [crossOriginFrame])])]);
+
+    const script = buildFrameViewportOffsetScript([
+      { kind: "frame", path: "html/body/iframe[1]" },
+      { path: "html/body/button[1]" },
+    ]);
+    assert.equal(runExpression(script, topDoc), null);
+  });
+
+  it("buildProbeScopePrelude resolves top window for empty scope and frame window for framed refs", () => {
+    const topWindow = { name: "top" };
+    const frameWindow = { name: "child-frame" };
+    const button = stub("BUTTON", [], { ownerDocument: { defaultView: frameWindow } });
+    const shell = stub("X-SHELL", [], { shadow: [button] });
+    const frameDoc = stub("#document", [stub("HTML", [stub("BODY", [shell])])]);
+    const frame = stub("IFRAME", [], { frame: frameDoc });
+    const topDoc = stub("#document", [stub("HTML", [stub("BODY", [frame])])]);
+
+    const evalPrelude = (prelude: string, doc: unknown, win: unknown) => {
+      const fn = new Function("document", "window", `${prelude}\nreturn scopeWindow;`) as (
+        d: unknown,
+        w: unknown,
+      ) => unknown;
+      return fn(doc, win);
+    };
+
+    assert.equal(evalPrelude(buildProbeScopePrelude([]), topDoc, topWindow), topWindow);
+
+    const scopedPrelude = buildProbeScopePrelude([
+      { kind: "frame", path: "html/body/iframe[1]" },
+      { kind: "shadow", path: "html/body/x-shell" },
+      { path: "button[1]" },
+    ]);
+    assert.match(scopedPrelude, /"kind":"frame"/);
+    assert.equal(evalPrelude(scopedPrelude, topDoc, topWindow), frameWindow);
+
+    const stalePrelude = buildProbeScopePrelude([
+      { kind: "frame", path: "html/body/iframe[1]" },
+      { path: "html/body/missing[1]" },
+    ]);
+    assert.equal(evalPrelude(stalePrelude, topDoc, topWindow), null);
+  });
+});
+
 type Stub = {
   nodeName: string;
   children: Stub[];
   shadowRoot?: { children: Stub[] };
   contentDocument?: Stub;
+  ownerDocument?: { defaultView: unknown };
+  clientLeft?: number;
+  clientTop?: number;
+  getBoundingClientRect?: () => { left: number; top: number };
 };
 
 /**
  * Minimal stand-in for an element with its `shadowRoot` and `contentDocument`:
- * those three fields are the only ones the generated resolver reads.
+ * those fields are the only ones the generated root-chain scripts read.
  */
-function stub(nodeName: string, children: Stub[] = [], hops: { shadow?: Stub[]; frame?: Stub } = {}): Stub {
+function stub(
+  nodeName: string,
+  children: Stub[] = [],
+  hops: {
+    shadow?: Stub[];
+    frame?: Stub;
+    ownerDocument?: { defaultView: unknown };
+    rect?: { left: number; top: number };
+    clientLeft?: number;
+    clientTop?: number;
+  } = {},
+): Stub {
   const node: Stub = { nodeName, children };
   if (hops.shadow) node.shadowRoot = { children: hops.shadow };
   if (hops.frame) node.contentDocument = hops.frame;
+  if (hops.ownerDocument) node.ownerDocument = hops.ownerDocument;
+  if (hops.rect) node.getBoundingClientRect = () => hops.rect!;
+  if (hops.clientLeft !== undefined) node.clientLeft = hops.clientLeft;
+  if (hops.clientTop !== undefined) node.clientTop = hops.clientTop;
   return node;
 }

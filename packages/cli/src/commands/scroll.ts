@@ -7,8 +7,9 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import { isRef, parseRef } from "../ref-utils.js";
 
 export interface ScrollOptions {
   json?: boolean;
@@ -23,10 +24,6 @@ export type ScrollDirection = "up" | "down" | "left" | "right" | "into-view";
 
 const VALID_DIRECTIONS: ScrollDirection[] = ["up", "down", "left", "right", "into-view"];
 const DEFAULT_PIXELS = 300;
-
-function isLikelyRef(target: string): boolean {
-  return target.startsWith("@") || /^\d+$/.test(target);
-}
 
 export async function scrollCommand(
   direction: string,
@@ -45,18 +42,18 @@ export async function scrollCommand(
       throw new Error("scroll into-view 需要 <ref|selector> 参数，如: scroll into-view @5");
     }
 
-    const ensure = options.ensure ?? ensureDaemonRunning;
+    const ensure = options.ensure ?? ensureDaemon;
     await ensure();
 
     const useSelector = options.selector !== undefined && pixelsOrTarget === undefined
       ? true
-      : !isLikelyRef(target);
+      : !isRef(target);
     const request: Request = {
       method: "scroll",
       direction: "into-view",
       ...(useSelector
         ? { selector: target }
-        : { ref: target.startsWith("@") ? target.slice(1) : target }),
+        : { ref: parseRef(target) }),
       tabId: options.tabId,
     };
 
@@ -87,7 +84,7 @@ export async function scrollCommand(
     }
   }
 
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = {

@@ -1154,7 +1154,12 @@ export class CdpConnection {
     }
     if (method === "Runtime.executionContextsCleared") {
       this.frameExecutionContexts.delete(targetId);
-      this.tabManager.getTab(targetId)?.invalidateChallengeCache();
+      const tab = this.tabManager.getTab(targetId);
+      if (tab) {
+        tab.activeFrameId = null;
+        tab.refs = {};
+        tab.invalidateChallengeCache();
+      }
       return;
     }
 
@@ -1174,11 +1179,29 @@ export class CdpConnection {
     const tab = this.tabManager.getTab(targetId);
     if (!tab) return;
 
-    // Navigation events invalidate per-tab challenge cache
+    // Navigation events invalidate per-tab challenge cache and reset active frame state
     if (method === "Page.frameNavigated") {
       const frame = params.frame as JsonObject | undefined;
       if (!frame?.parentId) {
+        tab.activeFrameId = null;
+        tab.refs = {};
         tab.invalidateChallengeCache();
+      }
+      return;
+    }
+
+    if (method === "Page.frameDetached") {
+      const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+      if (frameId) {
+        const byFrame = this.frameExecutionContexts.get(targetId);
+        if (byFrame) {
+          byFrame.delete(frameId);
+          if (byFrame.size === 0) this.frameExecutionContexts.delete(targetId);
+        }
+        if (tab.activeFrameId === frameId) {
+          tab.activeFrameId = null;
+          tab.refs = {};
+        }
       }
       return;
     }
@@ -1485,7 +1508,9 @@ export class CdpConnection {
     const tab = this.tabManager.addTab(targetId);
     if (hadTab) {
       // Re-attaching after a same-tab navigation detach: old-session requests
-      // can no longer finish on this session.
+      // and frame bindings can no longer finish on this session.
+      tab.activeFrameId = null;
+      tab.refs = {};
       tab.clearPendingNetworkRequests();
       tab.invalidateChallengeCache();
     }
@@ -1905,39 +1930,38 @@ export class CdpConnection {
   }
 
   /**
-   * Send a page-scoped command. If the tab has an active iframe,
-   * the frameId is injected into the params.
+   * Send a page-scoped command on the target's CDP session.
    */
   async pageCommand<T = unknown>(
     targetId: string,
     method: string,
     params: JsonObject = {},
   ): Promise<T> {
-    const tab = this.tabManager.getTab(targetId);
-    const frameId = tab?.activeFrameId;
-    return this.sessionCommand<T>(
-      targetId,
-      method,
-      frameId ? { ...params, frameId } : params,
-    );
+    return this.sessionCommand<T>(targetId, method, params);
   }
 
   /**
    * Evaluate JavaScript expression on a target.
+   *
+   * `contextId` targets a specific execution context (e.g. the active iframe);
+   * when omitted, evaluation runs in the page's default main-frame context.
    */
   async evaluate<T>(
     targetId: string,
     expression: string,
     returnByValue = true,
+    contextId?: number,
   ): Promise<T> {
-    const result = await this.sessionCommand<{
-      result: { type?: string; value?: T; objectId?: string };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(targetId, "Runtime.evaluate", {
+    const params: JsonObject = {
       expression,
       awaitPromise: true,
       returnByValue,
-    });
+    };
+    if (contextId !== undefined) params.contextId = contextId;
+    const result = await this.sessionCommand<{
+      result: { type?: string; value?: T; objectId?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(targetId, "Runtime.evaluate", params);
     if (result.exceptionDetails) {
       throw new Error(
         result.exceptionDetails.exception?.description ||
