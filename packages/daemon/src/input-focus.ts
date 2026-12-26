@@ -121,13 +121,11 @@ export async function armInputProbe(
   targetId: string,
   event: ProbeEvent,
   scope: InputProbeScope = [],
+  frameTarget?: { sessionId?: string; contextId?: number },
 ): Promise<string | null> {
   const token = `bb-probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  try {
-    const armed = await cdp.evaluate<boolean>(
-      targetId,
-      `(() => {
-        ${probeScopePrelude(scope)}
+  const script = `(() => {
+        ${probeScopePrelude(frameTarget ? [] : scope)}
         const win = scopeWindow;
         if (!win) return false;
         const key = ${JSON.stringify(PROBE_KEY)};
@@ -139,8 +137,19 @@ export async function armInputProbe(
         win[key] = guard;
         win.addEventListener(guard.event, guard.handler, { capture: true, passive: true });
         return true;
-      })()`,
-    );
+      })()`;
+  try {
+    const armed =
+      frameTarget?.sessionId && typeof cdp.evaluateInSession === "function"
+        ? await cdp.evaluateInSession<boolean>(
+            frameTarget.sessionId,
+            script,
+            true,
+            frameTarget.contextId,
+          )
+        : frameTarget?.contextId !== undefined
+          ? await cdp.evaluate<boolean>(targetId, script, true, frameTarget.contextId)
+          : await cdp.evaluate<boolean>(targetId, script);
     return armed ? token : null;
   } catch {
     return null;
@@ -163,16 +172,10 @@ export async function readInputProbe(
   targetId: string,
   token: string,
   scope: InputProbeScope = [],
+  frameTarget?: { sessionId?: string; contextId?: number },
 ): Promise<InputProbeResult | null> {
-  try {
-    const result = await cdp.evaluate<{
-      token: string | null;
-      seen: boolean;
-      visibility: string;
-    }>(
-      targetId,
-      `(() => {
-        ${probeScopePrelude(scope)}
+  const script = `(() => {
+        ${probeScopePrelude(frameTarget ? [] : scope)}
         const win = scopeWindow;
         const key = ${JSON.stringify(PROBE_KEY)};
         if (!win) return { token: null, seen: false, visibility: document.visibilityState };
@@ -181,8 +184,20 @@ export async function readInputProbe(
         if (!guard) return { token: null, seen: false, visibility: win.document.visibilityState };
         if (typeof guard.remove === "function") guard.remove();
         return { token: guard.token, seen: !!guard.seen, visibility: win.document.visibilityState };
-      })()`,
-    );
+      })()`;
+  type ProbeRaw = { token: string | null; seen: boolean; visibility: string };
+  try {
+    const result =
+      frameTarget?.sessionId && typeof cdp.evaluateInSession === "function"
+        ? await cdp.evaluateInSession<ProbeRaw>(
+            frameTarget.sessionId,
+            script,
+            true,
+            frameTarget.contextId,
+          )
+        : frameTarget?.contextId !== undefined
+          ? await cdp.evaluate<ProbeRaw>(targetId, script, true, frameTarget.contextId)
+          : await cdp.evaluate<ProbeRaw>(targetId, script);
     if (!result || result.token !== token) return null;
     return { seen: result.seen, visibility: normalizeVisibility(result.visibility) };
   } catch {
@@ -438,13 +453,14 @@ export async function replayWithFocusEmulation(
   targetId: string,
   replay: () => Promise<void>,
   scope: InputProbeScope = [],
+  frameTarget?: { sessionId?: string; contextId?: number },
 ): Promise<ReplayStatus> {
-  const token = await armInputProbe(cdp, targetId, "mousedown", scope);
+  const token = await armInputProbe(cdp, targetId, "mousedown", scope, frameTarget);
 
   if (!(await setFocusEmulation(cdp, targetId, true))) {
     // Nothing was replayed, so there is no reading to take — just take the probe
     // back down; leaving it would keep a capture listener on the page.
-    if (token) await readInputProbe(cdp, targetId, token, scope);
+    if (token) await readInputProbe(cdp, targetId, token, scope, frameTarget);
     return "skipped";
   }
 
@@ -452,7 +468,7 @@ export async function replayWithFocusEmulation(
   try {
     await replay();
   } finally {
-    if (token) reading = await readInputProbe(cdp, targetId, token, scope);
+    if (token) reading = await readInputProbe(cdp, targetId, token, scope, frameTarget);
     await setFocusEmulation(cdp, targetId, false);
   }
 
@@ -527,7 +543,7 @@ export async function scrollByOffset(
   deltaX: number,
   deltaY: number,
   selector?: string,
-  contextId?: number,
+  frameTarget?: { sessionId?: string; contextId?: number } | number,
 ): Promise<{ scrolled: boolean; x: number; y: number }> {
   const selectorLiteral = selector !== undefined ? JSON.stringify(selector) : "null";
   const script = `(() => {
@@ -591,12 +607,30 @@ export async function scrollByOffset(
       y: Math.round(afterY),
     };
   })()`;
-  const result = await cdp.evaluate<{ notFound?: boolean; scrolled: boolean; x: number; y: number }>(
-    targetId,
-    script,
-    true,
-    contextId,
-  );
+  type ScrollResult = { notFound?: boolean; scrolled: boolean; x: number; y: number };
+  const normalizedTarget =
+    typeof frameTarget === "number" ? { contextId: frameTarget } : frameTarget;
+  let result: ScrollResult;
+  if (normalizedTarget?.sessionId && typeof cdp.evaluateInSession === "function") {
+    result = await cdp.evaluateInSession<ScrollResult>(
+      normalizedTarget.sessionId,
+      script,
+      true,
+      normalizedTarget.contextId,
+    );
+  } else if (normalizedTarget?.contextId !== undefined) {
+    result = await cdp.evaluate<ScrollResult>(
+      targetId,
+      script,
+      true,
+      normalizedTarget.contextId,
+    );
+  } else {
+    result = await cdp.evaluate<ScrollResult>(
+      targetId,
+      script,
+    );
+  }
   if (result && result.notFound) {
     throw new Error(`Element not found for selector: ${selector}`);
   }

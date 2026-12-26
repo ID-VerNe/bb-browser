@@ -317,9 +317,13 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     summary: "查看受管浏览器与 daemon 状态。",
   },
   frame: {
-    usage: ["bb-browser frame <selector> --tab <tabId>", "bb-browser frame main --tab <tabId>"],
-    summary: "切换到匹配的 iframe；frame main 回到主 frame。",
-    args: [["selector", "iframe 的 CSS 选择器，或 main"]],
+    usage: [
+      "bb-browser frame list --tab <tabId>",
+      "bb-browser frame <target> --tab <tabId>",
+      "bb-browser frame main --tab <tabId>",
+    ],
+    summary: "列出页面所有 frame，或切换到匹配的 iframe（支持同源、跨域 OOPIF 与嵌套）；frame main 回到主 frame。",
+    args: [["target", "list | main | iframe 的 CSS 选择器、元素 ref（@3）、name 或 URL"]],
     options: [TAB_OPTION],
   },
   dialog: {

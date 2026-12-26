@@ -124,6 +124,17 @@ export interface ChallengeCacheEntry {
   checkedAt: number;
 }
 
+/** Mapping from a frameId to its owning CDP session and metadata. */
+export interface FrameSessionMapping {
+  frameId: string;
+  sessionId: string;
+  targetId: string;
+  isOopif: boolean;
+  parentFrameId?: string;
+  url?: string;
+  name?: string;
+}
+
 export class TabState {
   readonly targetId: string;
   shortId: string;
@@ -152,6 +163,17 @@ export class TabState {
 
   /** Active frame ID for iframe navigation, null = main frame. */
   activeFrameId: string | null = null;
+
+  /**
+   * When the active frame detaches (e.g. OOPIF target closed or iframe removed),
+   * `activeFrameId` is immediately reset to `null` and the detached frame ID is
+   * recorded here so the next frame-scoped command returns an actionable error
+   * instead of silently falling back to the main frame.
+   */
+  detachedFrameId: string | null = null;
+
+  /** Mapping from frameId -> owning CDP session metadata (page or OOPIF). */
+  frameSessions = new Map<string, FrameSessionMapping>();
 
   /** Dialog auto-handler config. */
   dialogHandler: { accept: boolean; promptText?: string } | null = null;
@@ -472,6 +494,53 @@ export class TabState {
 
   clearErrors(): void {
     this.jsErrors.clear();
+  }
+
+  // --------------- Frame session mappings ---------------
+
+  setFrameSession(mapping: FrameSessionMapping): void {
+    const existing = this.frameSessions.get(mapping.frameId);
+    this.frameSessions.set(mapping.frameId, {
+      ...existing,
+      ...mapping,
+    });
+  }
+
+  getFrameSession(frameId: string): FrameSessionMapping | undefined {
+    return this.frameSessions.get(frameId);
+  }
+
+  removeFrameSession(frameId: string): boolean {
+    const removed = this.frameSessions.delete(frameId);
+    if (this.activeFrameId === frameId) {
+      this.detachedFrameId = frameId;
+      this.activeFrameId = null;
+    }
+    return removed;
+  }
+
+  /**
+   * Remove all frame mappings owned by a detached CDP session.
+   * If the active frame belonged to that session, resets `activeFrameId` to
+   * `null` and records `detachedFrameId`.
+   */
+  removeSessionsBySessionId(sessionId: string): string[] {
+    const removed: string[] = [];
+    for (const [frameId, mapping] of this.frameSessions) {
+      if (mapping.sessionId === sessionId) {
+        this.frameSessions.delete(frameId);
+        removed.push(frameId);
+      }
+    }
+    if (this.activeFrameId && removed.includes(this.activeFrameId)) {
+      this.detachedFrameId = this.activeFrameId;
+      this.activeFrameId = null;
+    }
+    return removed;
+  }
+
+  clearFrameSessions(): void {
+    this.frameSessions.clear();
   }
 
   // --------------- Challenge detection cache ---------------

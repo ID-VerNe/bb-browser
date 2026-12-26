@@ -71,6 +71,7 @@ export const REMOTE_ALLOWED_COMMANDS = [
   "session_close_all",
   "frame",
   "frame_main",
+  "frame_list",
   "dialog",
   // site adapters — fixed URLs, no local file access
   "site_list",

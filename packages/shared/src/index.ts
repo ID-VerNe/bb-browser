@@ -12,6 +12,7 @@ export {
   type ConsoleMessageInfo,
   type DownloadEntry,
   type DownloadedFileInfo,
+  type FrameListEntry,
   type JSErrorInfo,
   type NetworkRequestInfo,
   type NetworkRouteInfo,
