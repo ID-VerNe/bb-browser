@@ -85,7 +85,7 @@ bb-browser site bilibili/search "query" --openclaw
 
 ## Filtering with --jq
 
-Use `--jq` to extract specific fields (no need for `--json`, it's implied):
+Use `--jq` to extract specific fields (no need for `--json`, it's implied). `--jq` works across all `site` subcommands (`list`, `search`, `info`, `recommend`, `update`, `run`, and `site <adapter>`):
 
 ```bash
 # Just stock names
@@ -94,9 +94,12 @@ bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[].name'
 # Specific fields as objects
 bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[] | {name, changePercent, heat}'
 
-# Filter results
-bb-browser site reddit/hot --openclaw --jq '.posts[] | {title, score}'
+# Filter results with select / contains / slicing / length / keys
+bb-browser site reddit/hot --openclaw --jq '.posts[] | select(.score > 100) | {title, score}'
+bb-browser site list --jq '.[] | select(.domain | contains("github")) | .name'
 ```
+
+Built-in `--jq` supports `.field`, `.[]`, `.[0]`, `.[-1]`, `.[0:5]`, `.[:5]`, `.[2:]`, `{a, b: .c}`, `|`, `length`, `keys`, `contains("text")`, and `select(...)`. For full `jq` syntax, pipe `--json | jq '...'`. Pass `--raw-envelope` if you need to inspect the raw `__pinix_site_result` carrier metadata instead of auto-unwrapped `data`.
 
 ## View adapter details
 
@@ -121,6 +124,8 @@ Adapters run inside OpenClaw's browser tabs. If a site requires login:
 4. Retry the command
 
 When an adapter returns `{error}` without its own `hint`, bb-browser checks `error` against `/401|403|unauthorized|forbidden|not.?logged|login.?required|sign.?in|auth/i` and suggests: `Please log in to https://<domain> in your OpenClaw browser first, then retry.` An adapter-provided `hint` takes precedence.
+
+> Note: Isolated named sessions (`--session` / `session`), AES-256-GCM auth vault (`auth`), and daemon security containment (`--allowed-domains`, `--content-boundaries`) are local-daemon features and do not apply to the `--openclaw` bridge path, which runs directly inside OpenClaw's browser tabs.
 
 ## Creating New Adapters
 
