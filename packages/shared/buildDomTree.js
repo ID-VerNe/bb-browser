@@ -192,7 +192,7 @@ window.buildDomTree = (
     highlightOverlays: true,
   },
 ) => {
-  const { showHighlightElements, focusHighlightIndex, viewportExpansion, startHighlightIndex, startId, debugMode } =
+  const { showHighlightElements, focusHighlightIndex, viewportExpansion, startHighlightIndex, startId } =
     args;
   // Highlight overlays are a *visual* aid only: they draw boxes on the page but
   // contribute nothing to the snapshot (tag/attrs/xpath/highlightIndex are all
@@ -294,7 +294,7 @@ window.buildDomTree = (
 
   // Clean up any previous highlights before building a new tree
   if (window._highlightCleanupFunctions && window._highlightCleanupFunctions.length) {
-    window._highlightCleanupFunctions.forEach(fn => { try { fn(); } catch {} });
+    window._highlightCleanupFunctions.forEach(fn => { try { fn(); } catch { /* ignore stale cleanup errors */ } });
     window._highlightCleanupFunctions = [];
   }
   const existingContainer = document.getElementById(HIGHLIGHT_CONTAINER_ID);
@@ -565,8 +565,6 @@ window.buildDomTree = (
       return 0; // No parent means no siblings
     }
 
-    const tagName = currentElement.nodeName.toLowerCase();
-
     let byChild = siblingPositionCache.get(parentNode);
     if (!byChild) {
       // One pass over children to assign each its 1-based same-tag position.
@@ -747,7 +745,7 @@ window.buildDomTree = (
             checkOpacity: true,
             checkVisibilityCSS: true,
           });
-        } catch (e) {
+        } catch {
           // Fallback if checkVisibility is not supported
           const style = window.getComputedStyle(parentElement);
           return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
@@ -798,7 +796,7 @@ window.buildDomTree = (
           checkOpacity: true,
           checkVisibilityCSS: true,
         });
-      } catch (e) {
+      } catch {
         // Fallback if checkVisibility is not supported
         const style = window.getComputedStyle(parentElement);
         return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
@@ -954,7 +952,7 @@ window.buildDomTree = (
           return true;
         }
       }
-    } catch (e) {
+    } catch {
       // console.warn(`Could not check event listeners for ${element.tagName}:`, e);
       // If checking listeners fails, rely on other checks
     }
@@ -1029,7 +1027,7 @@ window.buildDomTree = (
           current = current.parentElement;
         }
         return false;
-      } catch (e) {
+      } catch {
         return true;
       }
     }
@@ -1059,7 +1057,7 @@ window.buildDomTree = (
           current = current.parentElement;
         }
         return false;
-      } catch (e) {
+      } catch {
         return true;
       }
     });
@@ -1270,7 +1268,7 @@ window.buildDomTree = (
       if (COMMON_EVENT_ATTRS.some(attr => element.hasAttribute(attr))) {
         return true;
       }
-    } catch (e) {
+    } catch {
       // console.warn(`Could not check event listeners for ${element.tagName}:`, e);
       // If checking listeners fails, rely on other checks
     }
