@@ -9,7 +9,7 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 
 export interface GotoOptions {
@@ -28,7 +28,7 @@ export async function gotoCommand(
     throw new Error("Missing URL parameter");
   }
 
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = {

@@ -12,8 +12,9 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import { isRef, parseRef } from "../ref-utils.js";
 
 export interface GetOptions {
   json?: boolean;
@@ -26,14 +27,6 @@ export interface GetOptions {
 
 /** 支持的 get 属性类型（内置属性或任意 HTML 属性名） */
 export type GetAttribute = "text" | "url" | "title" | "value" | "html" | "count" | "box" | (string & {});
-
-function parseRef(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
-}
-
-function isLikelyRef(target: string): boolean {
-  return target.startsWith("@") || /^\d+$/.test(target);
-}
 
 export async function getCommand(
   attribute: GetAttribute,
@@ -48,7 +41,7 @@ export async function getCommand(
     if (!selector) {
       throw new Error("get count 需要 selector 参数，如: get count \".item\"");
     }
-    const ensure = options.ensure ?? ensureDaemonRunning;
+    const ensure = options.ensure ?? ensureDaemon;
     await ensure();
 
     const request: Request = {
@@ -76,12 +69,12 @@ export async function getCommand(
     if (!target) {
       throw new Error("get box 需要 ref 或 selector 参数，如: get box @5 或 get box \"#submit\"");
     }
-    const ensure = options.ensure ?? ensureDaemonRunning;
+    const ensure = options.ensure ?? ensureDaemon;
     await ensure();
 
     const useSelector = options.selector !== undefined && ref === undefined
       ? true
-      : !isLikelyRef(target);
+      : !isRef(target);
     const request: Request = {
       method: "get",
       attribute: "box",
@@ -107,7 +100,7 @@ export async function getCommand(
     return;
   }
 
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = {

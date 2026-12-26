@@ -6,7 +6,6 @@
 export {
   type ActionType,
   type ConsoleMessageInfo,
-  type DaemonStatus,
   type JSErrorInfo,
   type NetworkRequestInfo,
   type RefInfo,
@@ -32,9 +31,6 @@ export {
   DAEMON_PORT,
   MAX_TIMEOUT_MS,
   PROTOCOL_VERSION,
-  SSE_HEARTBEAT_INTERVAL,
-  SSE_MAX_RECONNECT_ATTEMPTS,
-  SSE_RECONNECT_DELAY,
   formatEvalTimeoutMessage,
 } from "./constants.js";
 
@@ -44,7 +40,6 @@ export {
   COMMANDS,
   commandToJsonSchema,
   getCommand,
-  getCommandsByGroup,
 } from "./commands.js";
 
 export {
@@ -69,7 +64,6 @@ export {
 } from "./daemon-client.js";
 
 export {
-  type BrowserPlatform,
   type BrowserProbe,
   type BrowserResolveDeps,
   browserProbes,
