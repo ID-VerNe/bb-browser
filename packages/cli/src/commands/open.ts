@@ -12,7 +12,7 @@ import { normalizeNavigationUrl } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { CliCommandError, unwrapCommandResponse, type CliErrorContext } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 import { getSiteHintForDomain } from "./site.js";
 
@@ -55,7 +55,7 @@ export async function openCommand(
   }
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
 
   // 确保 Daemon 运行
   await ensure();

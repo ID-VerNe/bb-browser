@@ -31,6 +31,7 @@ import {
   normalizeNavigationUrl,
 } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
+import { buildFrameViewportOffsetScript, buildRootChainResolveScript } from "./root-chain.js";
 import type { TabState } from "./tab-state.js";
 import { findSite, getAllSites, executeSiteAdapter } from "./site-adapter.js";
 import {
@@ -991,57 +992,7 @@ export async function resolveBackendNodeIdByRootChain(
   ref: string,
   steps: RootChainStep[],
 ): Promise<number> {
-  const script = `(() => {
-    const steps = ${JSON.stringify(steps)};
-    // 'tag[2]' -> the 2nd direct child named 'tag'. The producer emits the index
-    // only when the tag repeats among its siblings, and it counts 1-based, so 0
-    // means "the only element of its type". Parsed by hand instead of a regex
-    // because this code is generated inside a template literal, where every
-    // backslash would have to be doubled.
-    //
-    // Descent, not CSS: 'section > div > button' means "a button with some
-    // ancestor section" and matches at any depth, so a look-alike nested inside
-    // the root wins on document order and the wrong element gets clicked with no
-    // error. XPath's child::section is anchored at the root's own children, and
-    // that anchoring is exactly what a chain means.
-    const descend = (container, segment) => {
-      const open = segment.indexOf('[');
-      const tag = (open < 0 ? segment : segment.slice(0, open)).toLowerCase();
-      const close = open < 0 ? -1 : segment.indexOf(']', open);
-      const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
-      const matches = [];
-      // nodeName, matching the producer: getElementPosition filters siblings by
-      // nodeName.toLowerCase(), and both sides lowercase here too, so HTML and SVG
-      // tags agree. (tagName would work identically once lowercased -- the
-      // choice is symmetry with the producer, not a casing requirement.)
-      const children = container.children;
-      for (let i = 0; i < children.length; i += 1) {
-        if (children[i].nodeName.toLowerCase() === tag) matches.push(children[i]);
-      }
-      return matches[index > 0 ? index - 1 : 0] || null;
-    };
-    let root = document;
-    let element = null;
-    for (let i = 0; i < steps.length; i += 1) {
-      // Each step is a whole path relative to its root ('html/body/div[2]'), not
-      // a single segment, so every slash starts a fresh descent from the nearest
-      // ancestor reached so far.
-      const path = steps[i].path.split('/').filter(Boolean);
-      for (let j = 0; j < path.length; j += 1) {
-        element = descend(root, path[j]);
-        if (!element) return null;
-        root = element;
-      }
-      // A closed shadow root has no shadowRoot, and a cross-origin frame has no
-      // contentDocument. Either way there is no way in; fail instead of falling
-      // back to something that might resolve elsewhere.
-      if (steps[i].kind === 'shadow') root = element.shadowRoot;
-      else if (steps[i].kind === 'frame') root = element.contentDocument;
-      else root = null;
-      if (i < steps.length - 1 && !root) return null;
-    }
-    return element;
-  })()`;
+  const script = buildRootChainResolveScript(steps);
 
   const described = steps.map((step) => (step.kind ? step.kind + ":" : "") + step.path).join(" > ");
   const evaluated = await cdp.sessionCommand<{
@@ -1132,51 +1083,7 @@ async function frameViewportOffset(
   steps: RootChainStep[],
 ): Promise<{ x: number; y: number } | null> {
   if (!steps.some((step) => step.kind === "frame")) return { x: 0, y: 0 };
-  const script = `(() => {
-    const steps = ${JSON.stringify(steps)};
-    // Same indexed descent as the resolver, for the same reason: a CSS
-    // descendant combinator matches at any depth and would find a look-alike.
-    const descend = (container, segment) => {
-      const open = segment.indexOf('[');
-      const tag = (open < 0 ? segment : segment.slice(0, open)).toLowerCase();
-      const close = open < 0 ? -1 : segment.indexOf(']', open);
-      const index = close < 0 ? 0 : Number(segment.slice(open + 1, close)) || 0;
-      const matches = [];
-      const children = container.children;
-      for (let i = 0; i < children.length; i += 1) {
-        if (children[i].nodeName.toLowerCase() === tag) matches.push(children[i]);
-      }
-      return matches[index > 0 ? index - 1 : 0] || null;
-    };
-    let root = document;
-    let x = 0;
-    let y = 0;
-    for (let i = 0; i < steps.length; i += 1) {
-      const path = steps[i].path.split('/').filter(Boolean);
-      let element = null;
-      for (let j = 0; j < path.length; j += 1) {
-        element = descend(root, path[j]);
-        if (!element) return null;
-        root = element;
-      }
-      if (steps[i].kind === 'shadow') {
-        root = element.shadowRoot;
-        if (!root) return null;
-      } else if (steps[i].kind === 'frame') {
-        // Border-box origin plus the frame's own border: the content viewport of
-        // the frame starts inside its border, and a click is dispatched in the
-        // parent's coordinate space.
-        const rect = element.getBoundingClientRect();
-        x += rect.left + (element.clientLeft || 0);
-        y += rect.top + (element.clientTop || 0);
-        root = element.contentDocument;
-        if (!root) return null;
-      } else {
-        break; // last step: the target element itself
-      }
-    }
-    return { x, y };
-  })()`;
+  const script = buildFrameViewportOffsetScript(steps);
 
   const evaluated = await cdp.sessionCommand<{
     result?: { value?: { x?: number; y?: number } | null };

@@ -6,8 +6,9 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import { parseRef } from "../ref-utils.js";
 
 export interface TypeOptions {
   json?: boolean;
@@ -15,10 +16,6 @@ export interface TypeOptions {
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
-}
-
-function parseRef(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
 }
 
 export async function typeCommand(
@@ -29,7 +26,7 @@ export async function typeCommand(
   if (!ref) throw new Error("缺少 ref 参数");
   if (text === undefined || text === null) throw new Error("缺少 text 参数");
 
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = {

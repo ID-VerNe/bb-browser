@@ -8,7 +8,7 @@ import os from "os";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { CliCommandError, unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate, waitForNetworkIdle } from "../wait-for.js";
 
@@ -65,7 +65,7 @@ export async function screenshotCommand(
   // Validation happens before ensure(): a request that can never run must not
   // spawn a daemon (and, on first use, a managed Chrome).
   const send = options.send ?? sendCommand;
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   if (options.waitFor || options.waitNetworkIdle) {

@@ -25,9 +25,6 @@ export const DAEMON_HOST = "127.0.0.1";
  */
 export const PROTOCOL_VERSION = 2;
 
-/** SSE 心跳间隔（毫秒） - 15秒确保 MV3 Service Worker 不休眠 */
-export const SSE_HEARTBEAT_INTERVAL = 15000; // 15 秒
-
 /** 命令执行超时时间（毫秒） */
 export const COMMAND_TIMEOUT = Number(process.env.BB_BROWSER_TIMEOUT) || 30000; // 默认 30 秒，可通过环境变量覆盖
 
@@ -49,9 +46,3 @@ export function formatEvalTimeoutMessage(timeoutMs: number): string {
     `Raise the limit per command with '--timeout <ms>' or change the default with BB_BROWSER_TIMEOUT.`
   );
 }
-
-/** SSE 重连延迟（毫秒） */
-export const SSE_RECONNECT_DELAY = 3000; // 3 秒
-
-/** SSE 最大重连尝试次数 */
-export const SSE_MAX_RECONNECT_ATTEMPTS = 5;
