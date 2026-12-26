@@ -2566,11 +2566,15 @@ export async function dispatchRequest(
   // open without tabId opens a brand-new tab; handle before ensurePageTarget()
   // so we avoid redundant Target.getTargets round-trips and work with 0 tabs.
   if (request.method === "open" && tabRef === undefined) {
-    if (!request.url) return fail("Missing url parameter");
+    if (request.url !== undefined && typeof request.url !== "string") {
+      return fail("Invalid url parameter");
+    }
+    const hasUrl = typeof request.url === "string" && request.url.trim().length > 0;
+    const rawUrl = hasUrl ? request.url! : "about:blank";
     let url: string;
     try {
       url = await guardNavigationUrl(
-        request.url,
+        rawUrl,
         source,
         options.resolveAddresses,
         effectiveAllowedDomains,
@@ -2587,6 +2591,8 @@ export async function dispatchRequest(
     // sent, so every initial-load request (document, inline fetch/XHR)
     // happens before the daemon is listening and is lost from `network` /
     // `pendingRequests` (#150).
+    // When no URL is provided, stay on `about:blank` and skip Page.navigate so
+    // callers can stage network routes or state before the first navigation.
     const created = await cdp.browserCommand<{ targetId: string }>(
       "Target.createTarget",
       {
@@ -2604,6 +2610,14 @@ export async function dispatchRequest(
     await cdp.attachAndEnable(created.targetId);
     const newTab = cdp.tabManager.getTab(created.targetId);
     const seq = newTab?.recordAction({ action: 'open', url });
+    if (!hasUrl) {
+      return ok({
+        url,
+        tabId: created.targetId,
+        tab: newTab?.shortId ?? created.targetId.slice(-4).toLowerCase(),
+        seq,
+      });
+    }
     await cdp.pageCommand(created.targetId, "Page.navigate", { url });
     newTab?.invalidateChallengeCache();
     return ok(await withChallengeWarning(cdp, created.targetId, {

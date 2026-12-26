@@ -88,6 +88,10 @@ export interface ParsedArgs {
     passwordSelector?: string;
     submitSelector?: string;
     noSubmit?: boolean;
+    /** batch: read commands from stdin (JSONL or one command per line). */
+    stdin?: boolean;
+    /** batch: continue executing remaining steps after a step fails. */
+    continueOnError?: boolean;
   };
 }
 
@@ -173,6 +177,8 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--clear": { field: "clear" },
   "--content-boundaries": { field: "contentBoundaries" },
   "--no-submit": { field: "noSubmit" },
+  "--stdin": { field: "stdin" },
+  "--continue-on-error": { field: "continueOnError" },
 };
 
 /**

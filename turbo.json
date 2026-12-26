@@ -1,5 +1,12 @@
 {
   "$schema": "https://turbo.build/schema.json",
+  "globalDependencies": [
+    "tsconfig.base.json",
+    "eslint.config.mjs",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "package.json"
+  ],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
@@ -28,6 +35,76 @@
         "BB_FIXTURE_READY_TIMEOUT_MS",
         "BB_PAGE_READY_TIMEOUT_MS"
       ]
+    },
+    "@bb-browser/daemon#test": {
+      "dependsOn": ["build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/Dockerfile",
+        "$TURBO_ROOT$/web/**",
+        "$TURBO_ROOT$/packages/**/*.test.ts"
+      ],
+      "outputs": [],
+      "passThroughEnv": [
+        "BB_FIXTURE_READY_TIMEOUT_MS",
+        "BB_PAGE_READY_TIMEOUT_MS"
+      ]
+    },
+    "@bb-browser/daemon#test:unit": {
+      "dependsOn": ["build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/Dockerfile",
+        "$TURBO_ROOT$/web/**",
+        "$TURBO_ROOT$/packages/**/*.test.ts"
+      ],
+      "outputs": []
+    },
+    "@bb-browser/daemon#test:browser": {
+      "dependsOn": ["build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/Dockerfile",
+        "$TURBO_ROOT$/web/**",
+        "$TURBO_ROOT$/packages/**/*.test.ts"
+      ],
+      "outputs": [],
+      "passThroughEnv": [
+        "BB_FIXTURE_READY_TIMEOUT_MS",
+        "BB_PAGE_READY_TIMEOUT_MS"
+      ]
+    },
+    "@bb-browser/cli#test": {
+      "dependsOn": ["build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/daemon/src/**"
+      ],
+      "outputs": []
+    },
+    "@bb-browser/cli#test:unit": {
+      "dependsOn": ["build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/daemon/src/**"
+      ],
+      "outputs": []
+    },
+    "@bb-browser/shared#test": {
+      "dependsOn": ["build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.github/workflows/publish.yml"
+      ],
+      "outputs": []
+    },
+    "@bb-browser/shared#test:unit": {
+      "dependsOn": ["build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.github/workflows/publish.yml"
+      ],
+      "outputs": []
     },
     "typecheck": {
       "dependsOn": ["^build"],

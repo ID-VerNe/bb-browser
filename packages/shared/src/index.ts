@@ -6,6 +6,9 @@
 export {
   type ActionType,
   type AuthProfileSummary,
+  type BatchRequest,
+  type BatchResponse,
+  type BatchStepResult,
   type ConsoleMessageInfo,
   type JSErrorInfo,
   type NetworkRequestInfo,

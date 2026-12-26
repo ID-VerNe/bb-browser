@@ -214,8 +214,21 @@ Chrome 始终以有头模式启动，不使用 `--headless=new`。macOS 上没�
 ### Docker 构建
 
 ```bash
-# 构建（单阶段，下载预编译 bb-viewer + Chrome，阿里云 apt/npm 镜像）
+# 自包含多阶段构建（无需在宿主机预先执行 pnpm build，默认使用官方 Debian / npm 源，依赖由 pnpm-lock.yaml 锁定）
 docker build --platform linux/amd64 -t bb-browser:amd64 .
+
+# 可选：受限网络下通过 build-arg 覆盖 apt / npm 镜像源
+docker build --platform linux/amd64 \
+  --build-arg APT_MIRROR=mirrors.aliyun.com \
+  --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+  -t bb-browser:amd64 .
+
+# 本地 Hadolint 检查与容器冒烟验证（与 .github/workflows/ci.yml 中的 docker job 一致）
+docker run --rm -i hadolint/hadolint:v2.17.0-alpine < Dockerfile
+docker run -d --name bb-smoke -p 127.0.0.1:19824:19824 bb-browser:amd64 \
+  --host 0.0.0.0 --no-chrome --cdp-ws-url ws://127.0.0.1:9/devtools/browser/none --token smoke-token
+curl -fsS -H "Authorization: Bearer smoke-token" http://127.0.0.1:19824/status
+docker rm -f bb-smoke
 
 # 运行（TURN 凭证自动从 Hub API 获取，不需要配置）
 docker run -d --platform linux/amd64 --name bb-browser \
