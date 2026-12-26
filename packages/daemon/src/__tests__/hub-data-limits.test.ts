@@ -216,6 +216,111 @@ describe("handleDataCommand size limits and async I/O", () => {
     });
   });
 
+  it("updates cached clip bytes on delete and allows subsequent writes within quota", async () => {
+    await withTempPinixHome(async (pinixHome, clipDir) => {
+      const env = { PINIX_HOME: pinixHome, BB_MAX_DATA_FILE_BYTES: "100", BB_MAX_CLIP_DATA_BYTES: "120" };
+
+      await handleDataCommand(
+        makeDataCmd({ operation: "write", path: "a.bin", content: new Uint8Array(60).fill(0x61) }),
+        env,
+      );
+      await handleDataCommand(
+        makeDataCmd({ operation: "write", path: "b.bin", content: new Uint8Array(60).fill(0x62) }),
+        env,
+      );
+      await assert.rejects(
+        () => handleDataCommand(makeDataCmd({ operation: "write", path: "c.bin", content: new Uint8Array(10) }), env),
+        /Clip data quota exceeded/,
+      );
+
+      // Deleting a.bin frees 60 bytes so writing a 60-byte c.bin succeeds.
+      await handleDataCommand(makeDataCmd({ operation: "delete", path: "a.bin" }), env);
+      assert.equal(existsSync(join(clipDir, "a.bin")), false);
+
+      await handleDataCommand(
+        makeDataCmd({ operation: "write", path: "c.bin", content: new Uint8Array(60).fill(0x63) }),
+        env,
+      );
+      assert.equal(existsSync(join(clipDir, "c.bin")), true);
+
+      // Deleting a missing file still throws ENOENT.
+      await assert.rejects(
+        () => handleDataCommand(makeDataCmd({ operation: "delete", path: "missing.bin" }), env),
+        /ENOENT/,
+      );
+    });
+  });
+
+  it("enforces exact quota across concurrent writes and reconciles external additions and removals", async () => {
+    await withTempPinixHome(async (pinixHome, clipDir) => {
+      const env = { PINIX_HOME: pinixHome, BB_MAX_DATA_FILE_BYTES: "50", BB_MAX_CLIP_DATA_BYTES: "100" };
+
+      // 4 concurrent 40-byte writes against a 100-byte quota: exactly 2 must succeed and 2 must fail.
+      const results = await Promise.allSettled(
+        [0, 1, 2, 3].map((i) =>
+          handleDataCommand(
+            makeDataCmd({ operation: "write", path: `concurrent-${i}.bin`, content: new Uint8Array(40).fill(i) }),
+            env,
+          ),
+        ),
+      );
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+      assert.equal(fulfilled.length, 2, "exactly two 40-byte writes fit in 100-byte quota");
+      assert.equal(rejected.length, 2, "remaining two writes must be rejected");
+
+      // External file addition (simulating daemon screenshot bypassing withClipWriteLock):
+      // total on disk is now 80 + 20 = 100 bytes; next 1-byte write must reconcile and fail.
+      writeFileSync(join(clipDir, "external-shot.png"), Buffer.alloc(20, 0xaa));
+      await assert.rejects(
+        () => handleDataCommand(makeDataCmd({ operation: "write", path: "over.bin", content: new Uint8Array(1) }), env),
+        /Clip data quota exceeded/,
+      );
+
+      // External file removal: removing external-shot.png frees 20 bytes; reconciling allows a 20-byte write.
+      rmSync(join(clipDir, "external-shot.png"));
+      await handleDataCommand(
+        makeDataCmd({ operation: "write", path: "fits.bin", content: new Uint8Array(20).fill(0x55) }),
+        env,
+      );
+      assert.equal(existsSync(join(clipDir, "fits.bin")), true);
+    });
+  });
+
+  it("handles 2,000 files quickly with parallel directory scanning and cached steady-state writes", async () => {
+    await withTempPinixHome(async (pinixHome, clipDir) => {
+      const shotsDir = join(clipDir, "screenshots");
+      mkdirSync(shotsDir, { recursive: true });
+      const payload = Buffer.alloc(16, 0x11);
+      for (let i = 0; i < 2000; i++) {
+        writeFileSync(join(shotsDir, `shot-${i}.png`), payload);
+      }
+
+      const env = {
+        PINIX_HOME: pinixHome,
+        BB_MAX_DATA_FILE_BYTES: String(1024 * 1024),
+        BB_MAX_CLIP_DATA_BYTES: String(50 * 1024 * 1024),
+      };
+
+      // Cold write triggers parallel directory scan (2,000 * 16 = 32,000 bytes).
+      await handleDataCommand(
+        makeDataCmd({ operation: "write", path: "warm-0.bin", content: new Uint8Array(100) }),
+        env,
+      );
+
+      // Subsequent steady-state writes hit the cache without rescanning 2,000 files.
+      const start = performance.now();
+      for (let i = 1; i <= 10; i++) {
+        await handleDataCommand(
+          makeDataCmd({ operation: "write", path: `warm-${i}.bin`, content: new Uint8Array(100) }),
+          env,
+        );
+      }
+      const elapsedMs = performance.now() - start;
+      assert.ok(elapsedMs < 2000, `10 cached writes across 2,000-file clip took ${elapsedMs.toFixed(1)}ms`);
+    });
+  });
+
   it("rejects reading a file on disk that exceeds the single-file limit via stat precheck", async () => {
     await withTempPinixHome(async (pinixHome, clipDir) => {
       mkdirSync(clipDir, { recursive: true });

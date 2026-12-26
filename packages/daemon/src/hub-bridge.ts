@@ -17,6 +17,7 @@ createWriteStream,
   unlinkSync,
 } from "node:fs";
 import {
+  access as accessAsync,
   lstat as lstatAsync,
   mkdir as mkdirAsync,
   readdir as readdirAsync,
@@ -69,7 +70,7 @@ import {
   assertDataCommandTokenUnsupported,
   assertHubCommandAllowed,
   expectedClipToken,
-  resolveWithinRoot,
+  resolveWithinRootAsync,
   sanitizeClipName,
   verifyClipToken,
 } from "./security.js";
@@ -699,14 +700,14 @@ export interface DataCommandResult {
   stat?: DataCommandStat;
 }
 
-function clipDataDir(clipName: string, env: NodeJS.ProcessEnv = process.env): string {
+async function clipDataDir(clipName: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
   // This daemon only registers the browser clip, so any other alias is a
   // caller-supplied attempt to reach a sibling clip's data directory.
   const alias = sanitizeClipName(clipName);
   if (alias !== BROWSER_CLIP_ALIAS) {
     throw new Error(`Unknown clip: ${alias}`);
   }
-  return resolveWithinRoot(getPinixDataRoot(env), alias);
+  return resolveWithinRootAsync(getPinixDataRoot(env), alias);
 }
 
 function guessMime(name: string): string {
@@ -720,30 +721,76 @@ function guessMime(name: string): string {
   return map[ext] || "application/octet-stream";
 }
 
-async function computeDirectoryBytes(dirPath: string): Promise<number> {
-  let entries;
-  try {
-    entries = await readdirAsync(dirPath, { withFileTypes: true });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
-    throw err;
-  }
+const DIRECTORY_SCAN_CONCURRENCY = 32;
+const CLIP_BYTES_CACHE_TTL_MS = 5_000;
 
+interface ClipBytesCacheEntry {
+  bytes: number;
+  reconciledAt: number;
+}
+
+const clipBytesCache = new Map<string, ClipBytesCacheEntry>();
+
+async function computeDirectoryBytes(dirPath: string): Promise<number> {
+  const queue: Array<{ type: "dir" | "file"; path: string }> = [{ type: "dir", path: dirPath }];
+  let queueHead = 0;
   let total = 0;
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const entryPath = join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      total += await computeDirectoryBytes(entryPath);
-    } else if (entry.isFile()) {
-      try {
-        const info = await lstatAsync(entryPath);
-        if (info.isFile()) total += info.size;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-      }
+  let active = 0;
+  let firstError: unknown = null;
+  let doneResolve!: () => void;
+  const done = new Promise<void>((resolveDone) => { doneResolve = resolveDone; });
+
+  const schedule = () => {
+    while (!firstError && active < DIRECTORY_SCAN_CONCURRENCY && queueHead < queue.length) {
+      const item = queue[queueHead++];
+      active++;
+      void (async () => {
+        try {
+          if (item.type === "dir") {
+            let entries;
+            try {
+              entries = await readdirAsync(item.path, { withFileTypes: true });
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+              throw err;
+            }
+            for (const entry of entries) {
+              if (entry.isSymbolicLink()) continue;
+              const entryPath = join(item.path, entry.name);
+              if (entry.isDirectory()) {
+                queue.push({ type: "dir", path: entryPath });
+              } else if (entry.isFile()) {
+                queue.push({ type: "file", path: entryPath });
+              }
+            }
+          } else {
+            try {
+              const info = await lstatAsync(item.path);
+              if (info.isFile()) total += info.size;
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+            }
+          }
+        } catch (err) {
+          if (firstError === null) firstError = err;
+        } finally {
+          active--;
+          if (!firstError && queueHead < queue.length) {
+            schedule();
+          } else if (active === 0) {
+            doneResolve();
+          }
+        }
+      })();
     }
-  }
+    if (active === 0) {
+      doneResolve();
+    }
+  };
+
+  schedule();
+  await done;
+  if (firstError !== null) throw firstError;
   return total;
 }
 
@@ -778,10 +825,10 @@ export async function handleDataCommand(
   if (!operation) throw new Error("operation is required");
   if (operation !== "list" && !dataPath) throw new Error("path is required");
 
-  // `resolveWithinRoot` is the single source of truth for containment
+  // `resolveWithinRootAsync` is the single source of truth for containment
   // (lexical + symlink); no second, weaker path check.
-  const dataDir = clipDataDir(clipName, env);
-  const fullPath = dataPath ? resolveWithinRoot(dataDir, dataPath) : dataDir;
+  const dataDir = await clipDataDir(clipName, env);
+  const fullPath = dataPath ? await resolveWithinRootAsync(dataDir, dataPath) : dataDir;
   const maxFileBytes = getMaxDataFileBytes(env);
 
   switch (operation) {
@@ -814,16 +861,40 @@ export async function handleDataCommand(
           if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
         }
 
-        const currentClipBytes = await computeDirectoryBytes(dataDir);
+        const cached = clipBytesCache.get(dataDir);
+        const now = Date.now();
+        const needsReconcile =
+          !cached ||
+          now - cached.reconciledAt >= CLIP_BYTES_CACHE_TTL_MS ||
+          cached.bytes >= maxClipBytes - maxFileBytes ||
+          Math.max(0, cached.bytes - existingBytes) + content.byteLength > maxClipBytes;
+
+        let currentClipBytes: number;
+        let reconciledAt: number;
+        if (needsReconcile) {
+          currentClipBytes = await computeDirectoryBytes(dataDir);
+          reconciledAt = Date.now();
+        } else {
+          currentClipBytes = cached.bytes;
+          reconciledAt = cached.reconciledAt;
+        }
+
         const projectedClipBytes = Math.max(0, currentClipBytes - existingBytes) + content.byteLength;
         if (projectedClipBytes > maxClipBytes) {
+          clipBytesCache.set(dataDir, { bytes: currentClipBytes, reconciledAt });
           throw new Error(
             `Clip data quota exceeded (${projectedClipBytes} bytes would exceed limit of ${maxClipBytes} bytes)`,
           );
         }
 
-        await mkdirAsync(dirname(fullPath), { recursive: true });
-        await writeFileAsync(fullPath, content);
+        try {
+          await mkdirAsync(dirname(fullPath), { recursive: true });
+          await writeFileAsync(fullPath, content);
+        } catch (err) {
+          clipBytesCache.delete(dataDir);
+          throw err;
+        }
+        clipBytesCache.set(dataDir, { bytes: projectedClipBytes, reconciledAt });
       });
       return { uri: `pinix://${clipName}/${dataPath}` };
     }
@@ -847,7 +918,33 @@ export async function handleDataCommand(
       return { entries };
     }
     case "delete": {
-      await unlinkAsync(fullPath);
+      await withClipWriteLock(dataDir, async () => {
+        let deletedBytes = 0;
+        try {
+          const info = await lstatAsync(fullPath);
+          if (info.isFile()) {
+            deletedBytes = info.size;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            clipBytesCache.delete(dataDir);
+            throw err;
+          }
+        }
+        try {
+          await unlinkAsync(fullPath);
+        } catch (err) {
+          clipBytesCache.delete(dataDir);
+          throw err;
+        }
+        const cached = clipBytesCache.get(dataDir);
+        if (cached) {
+          clipBytesCache.set(dataDir, {
+            bytes: Math.max(0, cached.bytes - deletedBytes),
+            reconciledAt: cached.reconciledAt,
+          });
+        }
+      });
       return { uri: `pinix://${clipName}/${dataPath}` };
     }
     case "stat": {
@@ -1304,14 +1401,17 @@ await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
       ];
       let webDir: string | null = null;
       for (const candidate of webDirCandidates) {
-        if (existsSync(candidate)) {
+        try {
+          await accessAsync(candidate);
           webDir = candidate;
           break;
+        } catch {
+          // try next candidate
         }
       }
       if (!webDir) throw new Error("web directory not found");
 
-      const fullPath = resolveWithinRoot(webDir, filePath);
+      const fullPath = await resolveWithinRootAsync(webDir, filePath);
 
       const content = await this.readWebFile(fullPath);
       if (queue.isClosed) return;

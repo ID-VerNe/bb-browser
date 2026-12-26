@@ -147,6 +147,91 @@ describe("network valid input", () => {
     assert.deepEqual(seenLimits, [500]);
     assert.equal(res.result?.networkRequests?.length, 3);
   });
+
+  it("clones network request items when withBody is true without mutating TabState", async () => {
+    addRequest("req-ok", "https://example.com/api/ok", "GET", 200);
+    addRequest("req-err", "https://example.com/api/err", "GET", 200);
+    tab.addNetworkRequest("req-fail", {
+      url: "https://example.com/api/fail",
+      method: "GET",
+      type: "xhr",
+      timestamp: 1,
+    });
+    tab.updateNetworkFailure("req-fail", "net::ERR_FAILED");
+
+    const bodyCalls: string[] = [];
+    const bodyCdp = {
+      tabManager,
+      ensurePageTarget: async () => ({
+        id: "target-1234",
+        type: "page",
+        title: "Test",
+        url: "http://example.com",
+      }),
+      sessionCommand: async <T = unknown>(
+        _targetId: string,
+        method: string,
+        params: any = {},
+      ): Promise<T> => {
+        if (method === "Network.getResponseBody") {
+          bodyCalls.push(params.requestId);
+          if (params.requestId === "req-ok") {
+            return { body: "{\"ok\":true}", base64Encoded: false } as T;
+          }
+          if (params.requestId === "req-err") {
+            throw new Error("No resource with given identifier found");
+          }
+        }
+        return {} as T;
+      },
+      browserCommand: async <T = unknown>(): Promise<T> => ({} as T),
+    } as unknown as CdpConnection;
+
+    const withBodyRes = await dispatchRequest(
+      bodyCdp,
+      networkRequest({ action: "requests", withBody: true }),
+    );
+    assert.equal(withBodyRes.error, undefined);
+    assert.deepEqual(bodyCalls, ["req-ok", "req-err"], "failed requests must skip Network.getResponseBody");
+
+    const returned = withBodyRes.result?.networkRequests ?? [];
+    const okItem = returned.find((r) => r.requestId === "req-ok");
+    const errItem = returned.find((r) => r.requestId === "req-err");
+    const failItem = returned.find((r) => r.requestId === "req-fail");
+    assert.equal(okItem?.responseBody, "{\"ok\":true}");
+    assert.equal(okItem?.responseBodyBase64, false);
+    assert.equal(errItem?.bodyError, "No resource with given identifier found");
+    assert.equal(failItem?.responseBody, undefined);
+    assert.equal(failItem?.bodyError, undefined);
+
+    // Live TabState ring buffer entries must remain unmutated.
+    for (const stored of tab.networkRequests.toArray()) {
+      assert.equal(stored.responseBody, undefined, `TabState entry ${stored.requestId} must not retain responseBody`);
+      assert.equal(stored.responseBodyBase64, undefined, `TabState entry ${stored.requestId} must not retain responseBodyBase64`);
+      assert.equal(stored.bodyError, undefined, `TabState entry ${stored.requestId} must not retain bodyError`);
+    }
+
+    // Subsequent non-body query and limit: 1 poll must omit body fields.
+    const nonBodyRes = await dispatchRequest(
+      bodyCdp,
+      networkRequest({ action: "requests", withBody: false }),
+    );
+    assert.equal(nonBodyRes.error, undefined);
+    for (const item of nonBodyRes.result?.networkRequests ?? []) {
+      assert.equal(item.responseBody, undefined);
+      assert.equal(item.responseBodyBase64, undefined);
+      assert.equal(item.bodyError, undefined);
+    }
+
+    const pollRes = await dispatchRequest(
+      bodyCdp,
+      networkRequest({ action: "requests", limit: 1 }),
+    );
+    assert.equal(pollRes.error, undefined);
+    assert.equal(pollRes.result?.networkRequests?.length, 1);
+    assert.equal(pollRes.result?.networkRequests?.[0]?.responseBody, undefined);
+    assert.equal(pollRes.result?.networkRequests?.[0]?.bodyError, undefined);
+  });
 });
 
 describe("network invalid input (#156)", () => {

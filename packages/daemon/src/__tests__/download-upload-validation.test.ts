@@ -8,9 +8,10 @@
 
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Request } from "@bb-browser/shared";
 import { TabStateManager, type TabState } from "../tab-state.js";
 import { dispatchRequest } from "../command-dispatch.js";
@@ -300,5 +301,140 @@ describe("download daemon home symlink protection", () => {
       else process.env.BB_BROWSER_HOME = prevHome;
       rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  it("cleans up newly created parent directory on download failure and leaves no temp files", async () => {
+    const base = mkdtempSync(join(tmpdir(), "bb-dl-cleanup-"));
+    const home = join(base, "bb-home");
+    mkdirSync(home, { recursive: true });
+    const prevHome = process.env.BB_BROWSER_HOME;
+    try {
+      process.env.BB_BROWSER_HOME = home;
+      const failCdp = {
+        tabManager,
+        ensurePageTarget: async () => ({
+          id: "target-1234",
+          type: "page",
+          title: "Test",
+          url: "http://127.0.0.1:8080/page",
+        }),
+        sessionCommand: async <T = unknown>(_targetId: string, method: string): Promise<T> => {
+          if (method === "Network.loadNetworkResource") {
+            return {
+              resource: {
+                success: false,
+                netErrorName: "ERR_CONNECTION_REFUSED",
+              },
+            } as T;
+          }
+          return {} as T;
+        },
+        browserCommand: async <T = unknown>(): Promise<T> => ({} as T),
+      } as unknown as CdpConnection;
+
+      const outputPath = join(base, "should-not-remain", "fail.png");
+      const res = await dispatchRequest(
+        failCdp,
+        makeRequest({ url: "http://127.0.0.1:8080/marker.png", path: outputPath }),
+      );
+      assert.ok(res.error);
+      assert.equal(existsSync(outputPath), false);
+      assert.equal(existsSync(join(base, "should-not-remain")), false);
+    } finally {
+      if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevHome;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("async upload, screenshot, and non-blocking fs checks", () => {
+  it("maps missing files and directories cleanly in async upload validation", async () => {
+    const base = mkdtempSync(join(tmpdir(), "bb-upload-async-"));
+    try {
+      const missingPath = join(base, "does-not-exist.txt");
+      const missingRes = await dispatchRequest(cdp, {
+        method: "upload",
+        tabId: tab.shortId,
+        ref: "0",
+        files: [missingPath],
+      } as Request);
+      assert.match(missingRes.error?.message ?? "", /File not found:/);
+
+      const dirRes = await dispatchRequest(cdp, {
+        method: "upload",
+        tabId: tab.shortId,
+        ref: "0",
+        files: [base],
+      } as Request);
+      assert.match(dirRes.error?.message ?? "", /Path is a directory, not a file:/);
+
+      // Comma-separated string where one file exists as a whole path vs split list.
+      const commaFile = join(base, "a,b.txt");
+      writeFileSync(commaFile, "hello");
+      const singleCommaRes = await dispatchRequest(cdp, {
+        method: "upload",
+        tabId: tab.shortId,
+        ref: "0",
+        files: commaFile,
+      } as Request);
+      // Validation passes and proceeds to ref lookup (which fails since ref 0 is not registered).
+      assert.match(singleCommaRes.error?.message ?? "", /Unknown ref: 0/);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("writes screenshots asynchronously to PINIX_HOME/data/browser/screenshots", async () => {
+    const base = mkdtempSync(join(tmpdir(), "bb-screenshot-async-"));
+    const prevPinixHome = process.env.PINIX_HOME;
+    try {
+      process.env.PINIX_HOME = base;
+      const shotCdp = {
+        tabManager,
+        ensurePageTarget: async () => ({
+          id: "target-1234",
+          type: "page",
+          title: "Test",
+          url: "http://example.com",
+        }),
+        sessionCommand: async <T = unknown>(_targetId: string, method: string): Promise<T> => {
+          if (method === "Page.captureScreenshot") {
+            return { data: SAMPLE_PNG.toString("base64") } as T;
+          }
+          if (method === "Runtime.evaluate") {
+            return { result: { value: "visible" } } as T;
+          }
+          return {} as T;
+        },
+        evaluate: async <T = unknown>(): Promise<T> => "visible" as T,
+        browserCommand: async <T = unknown>(): Promise<T> => ({} as T),
+      } as unknown as CdpConnection;
+
+      const res = await dispatchRequest(shotCdp, {
+        method: "screenshot",
+        tabId: tab.shortId,
+      } as Request);
+      assert.equal(res.error, undefined, `unexpected screenshot error: ${res.error?.message}`);
+      const uri = String(res.result?.path ?? "");
+      assert.match(uri, /^pinix:\/\/browser\/screenshots\/\d+\.png$/);
+      const filename = uri.split("/").pop()!;
+      const savedPath = join(base, "data", "browser", "screenshots", filename);
+      assert.deepEqual(readFileSync(savedPath), SAMPLE_PNG);
+    } finally {
+      if (prevPinixHome === undefined) delete process.env.PINIX_HOME;
+      else process.env.PINIX_HOME = prevPinixHome;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("contains no blocking writeFileSync or renameSync calls in command-dispatch.ts", () => {
+    const srcPath = join(dirname(fileURLToPath(import.meta.url)), "..", "command-dispatch.ts");
+    const source = readFileSync(srcPath, "utf8");
+    assert.equal(/\bwriteFileSync\b/.test(source), false, "writeFileSync must not remain in command-dispatch.ts");
+    assert.equal(/\brenameSync\b/.test(source), false, "renameSync must not remain in command-dispatch.ts");
+    assert.equal(/\bmkdirSync\b/.test(source), false, "mkdirSync must not remain in command-dispatch.ts");
+    assert.equal(/\bstatSync\b/.test(source), false, "statSync must not remain in command-dispatch.ts");
+    assert.equal(/\bexistsSync\b/.test(source), false, "existsSync must not remain in command-dispatch.ts");
   });
 });

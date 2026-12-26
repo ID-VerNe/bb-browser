@@ -5,8 +5,9 @@
  * CdpConnection + TabStateManager for per-tab state and seq tracking.
  */
 
-import { createHash } from "node:crypto";
-import { readFileSync, mkdirSync, writeFileSync, existsSync, statSync, renameSync, unlinkSync, rmdirSync, realpathSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { access, mkdir, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -43,7 +44,7 @@ import {
   assertNavigableUrl,
   assertRemoteUrlPublic,
   isPathInside,
-  resolveWithExistingAncestor,
+  resolveWithExistingAncestorAsync,
   type AddressResolver,
   type InvokeSource,
 } from "./security.js";
@@ -1983,6 +1984,114 @@ export async function dispatchRequest(
     }
   }
 
+  // open without tabId opens a brand-new tab; handle before ensurePageTarget()
+  // so we avoid redundant Target.getTargets round-trips and work with 0 tabs.
+  if (request.method === "open" && tabRef === undefined) {
+    if (!request.url) return fail("Missing url parameter");
+    let url: string;
+    try {
+      url = await guardNavigationUrl(request.url, source, options.resolveAddresses);
+    } catch (error) {
+      return fail(error);
+    }
+    // Create the tab blank first, attach and enable Network (and the other
+    // domains) via attachAndEnable(), and only then navigate. Passing the
+    // URL to Target.createTarget starts the load before Network.enable is
+    // sent, so every initial-load request (document, inline fetch/XHR)
+    // happens before the daemon is listening and is lost from `network` /
+    // `pendingRequests` (#150).
+    const created = await cdp.browserCommand<{ targetId: string }>(
+      "Target.createTarget",
+      { url: "about:blank", background: true },
+    );
+    await cdp.attachAndEnable(created.targetId);
+    cdp.currentTargetId = created.targetId;
+    const newTab = cdp.tabManager.getTab(created.targetId);
+    const seq = newTab?.recordAction({ action: 'open', url });
+    await cdp.pageCommand(created.targetId, "Page.navigate", { url });
+    newTab?.invalidateChallengeCache();
+    return ok(await withChallengeWarning(cdp, created.targetId, {
+      url,
+      tabId: created.targetId,
+      tab: newTab?.shortId ?? created.targetId.slice(-4).toLowerCase(),
+      seq,
+    }));
+  }
+
+  // tab_list queries targets directly without needing a pre-resolved page target.
+  if (request.method === "tab_list") {
+    const targets = (await cdp.getTargets()).filter((t) => t.type === "page");
+    const tabs = targets.map((t, index) => {
+      const tState = cdp.tabManager.getTab(t.id);
+      return {
+        index,
+        url: t.url,
+        title: t.title,
+        active: t.id === cdp.currentTargetId || (!cdp.currentTargetId && index === 0),
+        tabId: t.id,
+        tab: tState?.shortId ?? t.id.slice(-4).toLowerCase(),
+      };
+    });
+    return ok({
+      tabs,
+      activeIndex: tabs.findIndex((t) => t.active),
+    });
+  }
+
+  // Site adapter commands read local metadata or resolve their own target in executeSiteAdapter.
+  if (request.method === "site_list") {
+    const sites = await getAllSites();
+    return ok({
+      sites: sites.map(s => ({
+        name: s.name, description: s.description, domain: s.domain, source: s.source,
+      })),
+    } as ExtResponseData);
+  }
+
+  if (request.method === "site_info") {
+    const name = request.siteName;
+    if (!name) return fail("Missing siteName");
+    const site = await findSite(name);
+    if (!site) return fail(`Site adapter "${name}" not found`);
+    return ok({
+      name: site.name, description: site.description, domain: site.domain,
+      startPath: site.startPath,
+      args: site.args, example: site.example, readOnly: site.readOnly,
+    } as ExtResponseData);
+  }
+
+  if (request.method === "site_search") {
+    const query = (request.query || "").toLowerCase();
+    const sites = await getAllSites();
+    const matches = sites.filter(s =>
+      s.name.toLowerCase().includes(query) ||
+      s.description?.toLowerCase().includes(query) ||
+      s.domain?.toLowerCase().includes(query),
+    );
+    return ok({
+      sites: matches.map(s => ({
+        name: s.name, description: s.description, domain: s.domain, source: s.source,
+      })),
+    } as ExtResponseData);
+  }
+
+  if (request.method === "site_run") {
+    const name = request.siteName;
+    const args = request.siteArgs || {};
+    if (!name) return fail("Missing siteName");
+    try {
+      const result = await executeSiteAdapter(cdp, name, args, request.tabId, {
+        rawEnvelope: request.rawEnvelope,
+      });
+      return ok({
+        tab: result.tab,
+        result: result.result,
+      } as ExtResponseData);
+    } catch (error) {
+      return fail(error);
+    }
+  }
+
   const target = await cdp.ensurePageTarget(
     tabRef !== undefined && !useCurrentTab ? String(tabRef) : undefined,
   );
@@ -1996,6 +2105,7 @@ export async function dispatchRequest(
     // Navigation
     // -----------------------------------------------------------------------
     case "open": {
+      // open without tabId is handled before ensurePageTarget() above.
       if (!request.url) return fail("Missing url parameter");
       let url: string;
       try {
@@ -2004,30 +2114,6 @@ export async function dispatchRequest(
         return fail(error);
       }
       const seq = tab.recordAction({ action: 'open', url });
-      if (tabRef === undefined) {
-        // No specific tab requested — open in new tab.
-        //
-        // Create the tab blank first, attach and enable Network (and the other
-        // domains) via ensurePageTarget(), and only then navigate. Passing the
-        // URL to Target.createTarget starts the load before Network.enable is
-        // sent, so every initial-load request (document, inline fetch/XHR)
-        // happens before the daemon is listening and is lost from `network` /
-        // `pendingRequests` (#150).
-        const created = await cdp.browserCommand<{ targetId: string }>(
-          "Target.createTarget",
-          { url: "about:blank", background: true },
-        );
-        const newTarget = await cdp.ensurePageTarget(created.targetId);
-        await cdp.pageCommand(newTarget.id, "Page.navigate", { url });
-        const newTab = cdp.tabManager.getTab(newTarget.id);
-        newTab?.invalidateChallengeCache();
-        return ok(await withChallengeWarning(cdp, newTarget.id, {
-          url,
-          tabId: newTarget.id,
-          tab: newTab?.shortId ?? newTarget.id.slice(-4).toLowerCase(),
-          seq,
-        }));
-      }
       await cdp.pageCommand(target.id, "Page.navigate", { url });
       tab.refs = {};
       tab.invalidateChallengeCache();
@@ -2150,9 +2236,9 @@ export async function dispatchRequest(
         return fail(mapped);
       }
       const dataDir = path.join(process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"), "data", "browser", "screenshots");
-      mkdirSync(dataDir, { recursive: true });
+      await mkdir(dataDir, { recursive: true });
       const filename = `${Date.now()}.png`;
-      writeFileSync(path.join(dataDir, filename), Buffer.from(result.data, "base64"));
+      await writeFile(path.join(dataDir, filename), Buffer.from(result.data, "base64"));
       const data: Record<string, unknown> = {
         path: `pinix://browser/screenshots/${filename}`,
         fullPage: Boolean(request.fullPage),
@@ -2191,21 +2277,28 @@ export async function dispatchRequest(
       }
 
       const absolutePath = path.resolve(request.path);
-      if (existsSync(absolutePath) && statSync(absolutePath).isDirectory()) {
-        return fail(`Output path is a directory: ${absolutePath}`);
+      try {
+        if ((await stat(absolutePath)).isDirectory()) {
+          return fail(`Output path is a directory: ${absolutePath}`);
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          return fail(err);
+        }
       }
       // Refuse the whole daemon home, not just two filenames: win32 paths are
       // case-insensitive, and a symlinked ancestor can spell a protected path
       // differently even when trailing subdirectories do not exist yet.
       // Canonicalize the deepest existing ancestor on both sides.
       const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
-      const canonicalHome = resolveWithExistingAncestor(browserHome);
-      const canonicalOutput = resolveWithExistingAncestor(absolutePath);
+      const canonicalHome = await resolveWithExistingAncestorAsync(browserHome);
+      const canonicalOutput = await resolveWithExistingAncestorAsync(absolutePath);
       if (isPathInside(canonicalHome, canonicalOutput)) {
         return fail(`Refusing to write inside daemon home: ${absolutePath}`);
       }
 
-      const temporaryPath = `${absolutePath}.tmp-${process.pid}-${Date.now()}`;
+      const temporaryPath = `${absolutePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
       let createdDirectory = false;
       try {
         const { data: buffer, mimeType } = await fetchImageBytes(cdp, target.id, imageUrl);
@@ -2213,28 +2306,28 @@ export async function dispatchRequest(
           throw new Error(`Image too large: ${buffer.length} bytes (limit ${MAX_IMAGE_BYTES})`);
         }
         const parent = path.dirname(absolutePath);
-        if (!existsSync(parent)) {
-          mkdirSync(parent, { recursive: true });
+        const createdDir = await mkdir(parent, { recursive: true });
+        if (createdDir !== undefined) {
           createdDirectory = true;
         }
-        const resolvedParent = realpathSync(parent);
-        const currentCanonicalHome = resolveWithExistingAncestor(browserHome);
+        const resolvedParent = await realpath(parent);
+        const currentCanonicalHome = await resolveWithExistingAncestorAsync(browserHome);
         if (
           isPathInside(currentCanonicalHome, resolvedParent) ||
           isPathInside(currentCanonicalHome, path.join(resolvedParent, path.basename(absolutePath)))
         ) {
           throw new Error(`Refusing to write inside daemon home: ${absolutePath}`);
         }
-        writeFileSync(temporaryPath, buffer);
-        renameSync(temporaryPath, absolutePath);
+        await writeFile(temporaryPath, buffer);
+        await rename(temporaryPath, absolutePath);
         return ok({
           downloadedImage: { path: absolutePath, bytes: buffer.length, mimeType },
           tab: shortId,
         });
       } catch (error) {
-        try { unlinkSync(temporaryPath); } catch { /* best effort cleanup */ }
+        try { await unlink(temporaryPath); } catch { /* best effort cleanup */ }
         if (createdDirectory) {
-          try { rmdirSync(path.dirname(absolutePath)); } catch { /* non-empty or absent */ }
+          try { await rmdir(path.dirname(absolutePath)); } catch { /* non-empty or absent */ }
         }
         return fail(error);
       }
@@ -2490,7 +2583,14 @@ export async function dispatchRequest(
           } catch { /* fall through to string parsing */ }
         }
         if (fileList.length === 0) {
-          if (existsSync(raw)) {
+          let rawExists = false;
+          try {
+            await access(raw);
+            rawExists = true;
+          } catch {
+            rawExists = false;
+          }
+          if (rawExists) {
             fileList = [raw];
           } else if (raw.includes(",")) {
             fileList = raw.split(",").map((s) => s.trim()).filter(Boolean);
@@ -2510,14 +2610,15 @@ export async function dispatchRequest(
 
       const resolvedFiles = fileList.map((f) => path.resolve(f));
       for (const filePath of resolvedFiles) {
-        if (!existsSync(filePath)) {
-          return fail(`File not found: ${filePath}`);
-        }
         try {
-          if (statSync(filePath).isDirectory()) {
+          if ((await stat(filePath)).isDirectory()) {
             return fail(`Path is a directory, not a file: ${filePath}`);
           }
-        } catch {
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === "ENOENT" || code === "ENOTDIR") {
+            return fail(`File not found: ${filePath}`);
+          }
           return fail(`Cannot access file: ${filePath}`);
         }
       }
@@ -2852,26 +2953,7 @@ export async function dispatchRequest(
     // -----------------------------------------------------------------------
     // Tab management
     // -----------------------------------------------------------------------
-    case "tab_list": {
-      const targets = (await cdp.getTargets()).filter((t) => t.type === "page");
-      const tabs = targets.map((t, index) => {
-        const tState = cdp.tabManager.getTab(t.id);
-        return {
-          index,
-          url: t.url,
-          title: t.title,
-          active: t.id === cdp.currentTargetId || (!cdp.currentTargetId && index === 0),
-          tabId: t.id,
-          tab: tState?.shortId ?? t.id.slice(-4).toLowerCase(),
-        };
-      });
-      return ok({
-        tabs,
-        activeIndex: tabs.findIndex((t) => t.active),
-      });
-    }
-
-    // tab_new is handled before ensurePageTarget() above
+    // tab_list and tab_new are handled before ensurePageTarget() above
 
     case "tab_select": {
       // Semantics: switch Chrome's active tab, nothing more. `Target.activateTarget`
@@ -3098,21 +3180,30 @@ export async function dispatchRequest(
           if (request.excludeStatic) {
             items = items.filter(item => !isStaticAsset(item.url));
           }
-          // Fetch response bodies if requested
+          // Fetch response bodies if requested (shallow-clone so TabState
+          // RingBuffer entries never pin response payloads in memory)
           if (request.withBody) {
-            await Promise.all(
+            items = await Promise.all(
               items.map(async (item) => {
-                if (item.failed || item.responseBody !== undefined || item.bodyError !== undefined) return;
+                if (item.failed || item.responseBody !== undefined || item.bodyError !== undefined) {
+                  return item;
+                }
                 try {
                   const body = await cdp.sessionCommand<{ body: string; base64Encoded: boolean }>(
                     target.id,
                     "Network.getResponseBody",
                     { requestId: item.requestId },
                   );
-                  item.responseBody = body.body;
-                  item.responseBodyBase64 = body.base64Encoded;
+                  return {
+                    ...item,
+                    responseBody: body.body,
+                    responseBodyBase64: body.base64Encoded,
+                  };
                 } catch (error) {
-                  item.bodyError = error instanceof Error ? error.message : String(error);
+                  return {
+                    ...item,
+                    bodyError: error instanceof Error ? error.message : String(error),
+                  };
                 }
               }),
             );
@@ -3503,58 +3594,8 @@ export async function dispatchRequest(
     // -----------------------------------------------------------------------
     // Site adapters
     // -----------------------------------------------------------------------
-    case "site_list": {
-      const sites = await getAllSites();
-      return ok({
-        sites: sites.map(s => ({
-          name: s.name, description: s.description, domain: s.domain, source: s.source,
-        })),
-      } as ExtResponseData);
-    }
-
-    case "site_info": {
-      const name = request.siteName;
-      if (!name) return fail("Missing siteName");
-      const site = await findSite(name);
-      if (!site) return fail(`Site adapter "${name}" not found`);
-      return ok({
-        name: site.name, description: site.description, domain: site.domain,
-        startPath: site.startPath,
-        args: site.args, example: site.example, readOnly: site.readOnly,
-      } as ExtResponseData);
-    }
-
-    case "site_search": {
-      const query = (request.query || "").toLowerCase();
-      const sites = await getAllSites();
-      const matches = sites.filter(s =>
-        s.name.toLowerCase().includes(query) ||
-        s.description?.toLowerCase().includes(query) ||
-        s.domain?.toLowerCase().includes(query),
-      );
-      return ok({
-        sites: matches.map(s => ({
-          name: s.name, description: s.description, domain: s.domain, source: s.source,
-        })),
-      } as ExtResponseData);
-    }
-
-    case "site_run": {
-      const name = request.siteName;
-      const args = request.siteArgs || {};
-      if (!name) return fail("Missing siteName");
-      try {
-        const result = await executeSiteAdapter(cdp, name, args, request.tabId, {
-          rawEnvelope: request.rawEnvelope,
-        });
-        return ok({
-          tab: result.tab,
-          result: result.result,
-        } as ExtResponseData);
-      } catch (error) {
-        return fail(error);
-      }
-    }
+    // site_list, site_info, site_search, and site_run are handled before
+    // ensurePageTarget() above.
 
     default:
       return fail(`Unknown method: ${request.method}`);

@@ -182,7 +182,6 @@ const ENABLE_DOMAINS = [
   "Runtime.enable",
   "Network.enable",
   "DOM.enable",
-  "Accessibility.enable",
 ];
 
 describe("CdpConnection attach with a blocked Page.enable (#142)", () => {
@@ -222,6 +221,11 @@ describe("CdpConnection attach with a blocked Page.enable (#142)", () => {
           `${domain} must still be requested after Page.enable timed out`,
         );
       }
+      assert.equal(
+        fake.requestedMethods.includes("Accessibility.enable"),
+        false,
+        "Accessibility.enable must never be requested",
+      );
 
       // An already-open dialog is recorded as pending; the daemon must still
       // answer it directly instead of being stuck behind attach.

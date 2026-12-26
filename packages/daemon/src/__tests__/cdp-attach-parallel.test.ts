@@ -27,7 +27,6 @@ const ENABLE_METHODS = new Set([
   "Runtime.enable",
   "Network.enable",
   "DOM.enable",
-  "Accessibility.enable",
 ]);
 
 interface TargetInfo {
@@ -45,6 +44,7 @@ interface HeldCommand {
 interface FakeCdp {
   port: number;
   attachTargets: string[];
+  allMethods: string[];
   getVersionCount: number;
   maxConcurrentAttaches: number;
   maxConcurrentEnablesPerSession: number;
@@ -64,6 +64,7 @@ async function startFakeCdp(options: {
   const sockets = new Set<any>();
   const held: HeldCommand[] = [];
   const attachTargets: string[] = [];
+  const allMethods: string[] = [];
   const enablesBySession = new Map<string, string[]>();
   const inFlightEnablesBySession = new Map<string, number>();
   let inFlightAttaches = 0;
@@ -71,6 +72,7 @@ async function startFakeCdp(options: {
   const state: FakeCdp = {
     port: 0,
     attachTargets,
+    allMethods,
     getVersionCount: 0,
     maxConcurrentAttaches: 0,
     maxConcurrentEnablesPerSession: 0,
@@ -112,6 +114,9 @@ async function startFakeCdp(options: {
     socket.on("error", () => {});
     socket.on("message", (raw: any) => {
       const message = JSON.parse(String(raw));
+      if (typeof message.method === "string") {
+        allMethods.push(message.method);
+      }
       if (message.method === "Browser.getVersion") {
         state.getVersionCount += 1;
       }
@@ -221,7 +226,7 @@ async function until(predicate: () => boolean, label: string, timeoutMs = 2000):
 }
 
 describe("CdpConnection parallel tab attach and domain enables", () => {
-  it("attaches page targets concurrently within the default concurrency bound, enables all 5 domains in parallel, and sends zero Browser.getVersion commands", async () => {
+  it("attaches page targets concurrently within the default concurrency bound, enables all 4 domains in parallel, and sends zero Browser.getVersion or Accessibility.enable commands", async () => {
     const targets = makePages(14);
     const fake = await startFakeCdp({
       targets,
@@ -251,8 +256,13 @@ describe("CdpConnection parallel tab attach and domain enables", () => {
       );
       assert.equal(
         fake.maxConcurrentEnablesPerSession,
-        5,
-        "all five domain enables must be dispatched in parallel per tab",
+        4,
+        "all four domain enables must be dispatched in parallel per tab",
+      );
+      assert.equal(
+        fake.allMethods.includes("Accessibility.enable"),
+        false,
+        "Accessibility.enable must never be sent during tab attach",
       );
 
       for (const target of targets) {
@@ -299,7 +309,12 @@ describe("CdpConnection parallel tab attach and domain enables", () => {
 
       assert.equal(cdp.hasSession("target-1"), true);
       assert.equal(fake.getVersionCount, 0);
-      assert.equal(fake.held.length, 5, "all five blocked domain enables must be in flight");
+      assert.equal(fake.held.length, 4, "all four blocked domain enables must be in flight");
+      assert.equal(
+        fake.allMethods.includes("Accessibility.enable"),
+        false,
+        "Accessibility.enable must never be sent",
+      );
       assert.ok(
         elapsedMs < attachEnableTimeoutMs * 3,
         `expected ~1x attachEnableTimeoutMs (${attachEnableTimeoutMs}ms), took ${elapsedMs.toFixed(1)}ms`,
