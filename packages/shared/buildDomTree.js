@@ -180,6 +180,20 @@
     'onblur',
   ];
   const HEURISTIC_INTERACTIVE_CLASS_RE = /\b(btn|clickable|menu|item|entry|link)\b/i;
+  // Keep in sync with CONSUMED_DOM_ATTRIBUTES in packages/daemon/src/command-dispatch.ts.
+  const CONSUMED_ATTRIBUTES = new Set([
+    'role',
+    'type',
+    'data-1p-ignore',
+    'name',
+    'id',
+    'aria-label',
+    'placeholder',
+    'autocomplete',
+    'value',
+    'title',
+    'alt',
+  ]);
 
 window.buildDomTree = (
   args = {
@@ -1306,8 +1320,8 @@ window.buildDomTree = (
    * @param {boolean} isParentHighlighted - Whether the parent node is highlighted.
    * @returns {boolean} Whether the element was highlighted.
    */
-  function handleHighlighting(nodeData, node, parentIframe, isParentHighlighted) {
-    if (!nodeData.isInteractive) return false; // Not interactive, definitely don't highlight
+  function handleHighlighting(nodeData, node, parentIframe, isParentHighlighted, isInteractive) {
+    if (!isInteractive) return false; // Not interactive, definitely don't highlight
 
     let shouldHighlight = false;
     if (!isParentHighlighted) {
@@ -1315,7 +1329,7 @@ window.buildDomTree = (
       shouldHighlight = true;
     } else {
       // Parent *was* highlighted. Only highlight this node if it represents a distinct interaction.
-      if (isElementDistinctInteraction(node, nodeData.isInteractive)) {
+      if (isElementDistinctInteraction(node, isInteractive)) {
         shouldHighlight = true;
       } else {
         // console.log(`Skipping highlight for ${nodeData.tagName} (parent highlighted)`);
@@ -1325,11 +1339,14 @@ window.buildDomTree = (
 
     if (shouldHighlight) {
       // Check viewport status before assigning index and highlighting
-      nodeData.isInViewport = isInExpandedViewport(node, viewportExpansion);
+      const inViewport = isInExpandedViewport(node, viewportExpansion);
+      if (debugMode) {
+        nodeData.isInViewport = inViewport;
+      }
 
       // When viewportExpansion is -1, all interactive elements should get a highlight index
       // regardless of viewport status
-      if (nodeData.isInViewport || viewportExpansion === -1) {
+      if (inViewport || viewportExpansion === -1) {
         nodeData.highlightIndex = highlightIndex++;
 
         if (doHighlightElements) {
@@ -1396,17 +1413,23 @@ window.buildDomTree = (
 
     // Special handling for root node (body)
     if (node === document.body) {
+      const children = [];
       const nodeData = {
         tagName: 'body',
-        attributes: {},
-        xpath: '/body',
-        children: [],
       };
+      if (debugMode) {
+        nodeData.attributes = {};
+        nodeData.xpath = '/body';
+      }
 
       // Process children of body
       for (const child of Array.from(node.childNodes)) {
         const domElement = buildDomTree(child, parentIframe, false, depth + 1); // Body's children have no highlighted parent initially
-        if (domElement) nodeData.children.push(domElement);
+        if (domElement) children.push(domElement);
+      }
+
+      if (children.length > 0 || debugMode) {
+        nodeData.children = children;
       }
 
       const id = `${ID.current++}`;
@@ -1433,11 +1456,14 @@ window.buildDomTree = (
       }
 
       const id = `${ID.current++}`;
-      DOM_HASH_MAP[id] = {
+      const textNodeData = {
         type: 'TEXT_NODE',
         text: textContent,
-        isVisible: isTextNodeVisible(node),
       };
+      if (debugMode) {
+        textNodeData.isVisible = isTextNodeVisible(node);
+      }
+      DOM_HASH_MAP[id] = textNodeData;
       return id;
     }
 
@@ -1490,30 +1516,30 @@ window.buildDomTree = (
       }
     } nodeData - The node data object.
      */
+    const tagName = node.tagName.toLowerCase();
+    const children = [];
     const nodeData = {
-      tagName: node.tagName.toLowerCase(),
-      attributes: {},
-      xpath: getXPathTree(node, true),
-      children: [],
+      tagName,
     };
-
-    // Shadow-hosted elements carry the whole chain, not a path: `xpath` above
-    // stops at the boundary and lost the segment that sits directly under the
-    // shadow root, and the daemon cannot rebuild the chain from the flat node
-    // map (a projected child's host is not on its parentNode chain).
-    const rootChain = getRootChain(node);
-    if (rootChain) nodeData.rootChain = rootChain;
+    if (debugMode) {
+      nodeData.attributes = {};
+    }
 
     // Get attributes for interactive elements or potential text containers
     if (
       isInteractiveCandidate(node) ||
-      node.tagName.toLowerCase() === 'iframe' ||
-      node.tagName.toLowerCase() === 'body'
+      tagName === 'iframe' ||
+      tagName === 'body'
     ) {
       const attributeNames = node.getAttributeNames?.() || [];
+      let attrs = nodeData.attributes;
       for (const name of attributeNames) {
-        const value = node.getAttribute(name);
-        nodeData.attributes[name] = value;
+        if (!debugMode && !CONSUMED_ATTRIBUTES.has(name)) continue;
+        if (!attrs) {
+          attrs = {};
+          nodeData.attributes = attrs;
+        }
+        attrs[name] = node.getAttribute(name);
       }
 
       // The `value` attribute only holds the default value; React-controlled
@@ -1522,7 +1548,7 @@ window.buildDomTree = (
       // show the placeholder (#201). Capture the current property separately;
       // the daemon decides whether to display or mask it. `undefined` (old
       // script / inaccessible node) leaves the attribute fallback intact.
-      if (nodeData.tagName === 'input' || nodeData.tagName === 'textarea') {
+      if (tagName === 'input' || tagName === 'textarea') {
         try {
           if (typeof node.value === 'string') {
             nodeData.liveValue = node.value;
@@ -1537,31 +1563,46 @@ window.buildDomTree = (
     let nodeWasHighlighted = false;
     // Perform visibility, interactivity, and highlighting checks
     if (node.nodeType === Node.ELEMENT_NODE) {
-      nodeData.isVisible = isElementVisible(node); // isElementVisible uses offsetWidth/Height, which is fine
-      if (nodeData.isVisible) {
-        nodeData.isTopElement = isTopElement(node);
+      const isVisible = isElementVisible(node); // isElementVisible uses offsetWidth/Height, which is fine
+      if (debugMode) nodeData.isVisible = isVisible;
+      if (isVisible) {
+        const isTop = isTopElement(node);
+        if (debugMode) nodeData.isTopElement = isTop;
 
         // Special handling for ARIA menu containers - check interactivity even if not top element
         const role = node.getAttribute('role');
         const isMenuContainer = role === 'menu' || role === 'menubar' || role === 'listbox';
 
-        if (nodeData.isTopElement || isMenuContainer) {
-          nodeData.isInteractive = isInteractiveElement(node);
+        if (isTop || isMenuContainer) {
+          const isInteractive = isInteractiveElement(node);
+          if (debugMode) nodeData.isInteractive = isInteractive;
           // Call the dedicated highlighting function
-          nodeWasHighlighted = handleHighlighting(nodeData, node, parentIframe, isParentHighlighted);
+          nodeWasHighlighted = handleHighlighting(nodeData, node, parentIframe, isParentHighlighted, isInteractive);
         }
       }
     }
 
+    // Defer path and rootChain computation until highlighting is decided:
+    // convertBuildDomTreeResult only reads xpath/rootChain for highlighted refs.
+    if (nodeWasHighlighted || debugMode) {
+      nodeData.xpath = getXPathTree(node, true);
+      // Shadow-hosted elements carry the whole chain, not a path: `xpath` above
+      // stops at the boundary and lost the segment that sits directly under the
+      // shadow root, and the daemon cannot rebuild the chain from the flat node
+      // map (a projected child's host is not on its parentNode chain).
+      const rootChain = getRootChain(node);
+      if (rootChain) nodeData.rootChain = rootChain;
+    }
+
     // Process children, with special handling for iframes and rich text editors
     if (node.tagName) {
-      const tagName = node.tagName.toLowerCase();
-
       // Handle iframes
       if (tagName === 'iframe') {
         const rect = getCachedBoundingRect(node);
-        nodeData.attributes['computedHeight'] = String(Math.ceil(rect.height));
-        nodeData.attributes['computedWidth'] = String(Math.ceil(rect.width));
+        if (debugMode) {
+          nodeData.attributes['computedHeight'] = String(Math.ceil(rect.height));
+          nodeData.attributes['computedWidth'] = String(Math.ceil(rect.width));
+        }
 
         // Check if iframe should be skipped (invisible tracking/ad iframes)
         const shouldSkipIframe =
@@ -1578,10 +1619,14 @@ window.buildDomTree = (
 
         if (shouldSkipIframe) {
           // Skip processing invisible/tracking iframes entirely
-          nodeData.attributes['skipped'] = 'invisible-tracking-iframe';
+          if (debugMode) {
+            nodeData.attributes['skipped'] = 'invisible-tracking-iframe';
+          }
         } else if (isRestrictiveSandbox) {
           // Set error directly for sandboxed iframes we know will fail
-          nodeData.attributes['error'] = 'Cross-origin iframe access blocked by sandbox';
+          if (debugMode) {
+            nodeData.attributes['error'] = 'Cross-origin iframe access blocked by sandbox';
+          }
         } else {
           // Only attempt access for iframes that might succeed
           try {
@@ -1589,11 +1634,13 @@ window.buildDomTree = (
             if (iframeDoc && iframeDoc.childNodes) {
               for (const child of Array.from(iframeDoc.childNodes)) {
                 const domElement = buildDomTree(child, node, false, depth + 1);
-                if (domElement) nodeData.children.push(domElement);
+                if (domElement) children.push(domElement);
               }
             }
           } catch (e) {
-            nodeData.attributes['error'] = e.message;
+            if (debugMode) {
+              nodeData.attributes['error'] = e.message;
+            }
             // Only log unexpected errors, not predictable ones
             if (!e.message.includes('cross-origin') && !e.message.includes('origin "null"')) {
               console.warn('Unable to access iframe:', e);
@@ -1612,15 +1659,15 @@ window.buildDomTree = (
         // Process all child nodes to capture formatted text
         for (const child of Array.from(node.childNodes)) {
           const domElement = buildDomTree(child, parentIframe, nodeWasHighlighted, depth + 1);
-          if (domElement) nodeData.children.push(domElement);
+          if (domElement) children.push(domElement);
         }
       } else {
         // Handle shadow DOM
         if (node.shadowRoot) {
-          nodeData.shadowRoot = true;
+          if (debugMode) nodeData.shadowRoot = true;
           for (const child of Array.from(node.shadowRoot.childNodes)) {
             const domElement = buildDomTree(child, parentIframe, nodeWasHighlighted, depth + 1);
-            if (domElement) nodeData.children.push(domElement);
+            if (domElement) children.push(domElement);
           }
         }
         // Handle regular elements
@@ -1628,13 +1675,13 @@ window.buildDomTree = (
           // Pass the highlighted status of the *current* node to its children
           const passHighlightStatusToChild = nodeWasHighlighted || isParentHighlighted;
           const domElement = buildDomTree(child, parentIframe, passHighlightStatusToChild, depth + 1);
-          if (domElement) nodeData.children.push(domElement);
+          if (domElement) children.push(domElement);
         }
       }
     }
 
     // Skip empty anchor tags only if they have no dimensions and no children
-    if (nodeData.tagName === 'a' && nodeData.children.length === 0 && !nodeData.attributes.href) {
+    if (tagName === 'a' && children.length === 0 && !node.getAttribute('href')) {
       // Check if the anchor has actual dimensions
       const rect = getCachedBoundingRect(node);
       const hasSize = (rect && rect.width > 0 && rect.height > 0) || node.offsetWidth > 0 || node.offsetHeight > 0;
@@ -1642,6 +1689,10 @@ window.buildDomTree = (
       if (!hasSize) {
         return null;
       }
+    }
+
+    if (children.length > 0 || debugMode) {
+      nodeData.children = children;
     }
 
     const id = `${ID.current++}`;

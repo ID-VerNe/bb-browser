@@ -10,6 +10,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { CONSUMED_DOM_ATTRIBUTES, convertBuildDomTreeResult } from "../command-dispatch.js";
 
 const BUILD_SCRIPT = readFileSync(new URL("../../../shared/buildDomTree.js", import.meta.url), "utf8");
 
@@ -257,7 +258,7 @@ function createHarness() {
   vm.runInContext(BUILD_SCRIPT, context);
   const buildDomTree = sandboxWindow.buildDomTree as (args: Record<string, unknown>) => {
     rootId: string;
-    map: Record<string, { tagName?: string; highlightIndex?: number; isInteractive?: boolean; attributes?: Record<string, string> }>;
+    map: Record<string, Record<string, unknown>>;
   };
 
   return {
@@ -385,16 +386,22 @@ describe("buildDomTree hot-loop perf regressions", () => {
       showHighlightElements: true,
       focusHighlightIndex: -1,
       viewportExpansion: -1,
-      debugMode: false,
+      debugMode: true,
       startId: 0,
       startHighlightIndex: 0,
       highlightOverlays: false,
     });
 
     const nodes = Object.values(res.map);
-    const linkNode = nodes.find((n) => n.tagName === "div" && n.attributes?.role === "link");
-    const menuNode = nodes.find((n) => n.tagName === "div" && n.attributes?.role === "menu");
-    const nestedLinkNode = nodes.find((n) => n.tagName === "span" && n.attributes?.role === "link");
+    const linkNode = nodes.find(
+      (n) => n.tagName === "div" && (n.attributes as Record<string, string> | undefined)?.role === "link",
+    );
+    const menuNode = nodes.find(
+      (n) => n.tagName === "div" && (n.attributes as Record<string, string> | undefined)?.role === "menu",
+    );
+    const nestedLinkNode = nodes.find(
+      (n) => n.tagName === "span" && (n.attributes as Record<string, string> | undefined)?.role === "link",
+    );
 
     assert.equal(linkNode?.isInteractive, false, "role=link is not in ELEMENT_INTERACTIVE_ROLES");
     assert.equal(menuNode?.isInteractive, true, "role=menu is in ELEMENT_INTERACTIVE_ROLES");
@@ -402,5 +409,147 @@ describe("buildDomTree hot-loop perf regressions", () => {
       nestedLinkNode?.highlightIndex !== undefined,
       "nested interactive role=link is distinct via INTERACTIVE_ROLES",
     );
+  });
+
+  it("omits unread flags, non-highlighted paths, and non-allowlisted attributes by default", () => {
+    const h = createHarness();
+    const wrapper = new h.FakeElement("div", h.doc, {
+      className: "flex items-center gap-2 p-4 bg-white",
+      attrs: {
+        class: "flex items-center gap-2 p-4 bg-white",
+        "data-testid": "card-wrapper",
+        style: "display:flex",
+      },
+    });
+    const heading = new h.FakeElement("h2", h.doc, {
+      attrs: { class: "text-lg font-bold", "data-track": "heading" },
+    });
+    heading.appendChild(new h.FakeText("Sign in", h.doc));
+    wrapper.appendChild(heading);
+
+    const input = new h.FakeElement("input", h.doc, {
+      attrs: {
+        type: "email",
+        name: "email",
+        id: "email-input",
+        placeholder: "you@example.com",
+        "aria-label": "Email address",
+        autocomplete: "email",
+        value: "default@example.com",
+        title: "Work email",
+        class: "input-primary",
+        "data-testid": "email",
+      },
+    }) as unknown as { value?: string } & InstanceType<typeof h.FakeElement>;
+    input.value = "typed@example.com";
+    wrapper.appendChild(input);
+
+    const link = new h.FakeElement("a", h.doc, {
+      attrs: {
+        href: "https://example.com/docs",
+        class: "nav-link",
+        rel: "noopener",
+      },
+    });
+    link.appendChild(new h.FakeText("Docs", h.doc));
+    wrapper.appendChild(link);
+
+    const emptyAnchorNoHref = new h.FakeElement("a", h.doc, {
+      rect: { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 },
+    });
+    emptyAnchorNoHref.offsetWidth = 0;
+    emptyAnchorNoHref.offsetHeight = 0;
+    wrapper.appendChild(emptyAnchorNoHref);
+
+    const emptyAnchorWithHref = new h.FakeElement("a", h.doc, {
+      attrs: { href: "/keep" },
+      rect: { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 },
+    });
+    emptyAnchorWithHref.offsetWidth = 0;
+    emptyAnchorWithHref.offsetHeight = 0;
+    wrapper.appendChild(emptyAnchorWithHref);
+
+    h.doc.body.appendChild(wrapper);
+
+    const compactRes = h.buildDomTree({
+      showHighlightElements: true,
+      focusHighlightIndex: -1,
+      viewportExpansion: -1,
+      debugMode: false,
+      startId: 0,
+      startHighlightIndex: 0,
+      highlightOverlays: false,
+    });
+    const debugRes = h.buildDomTree({
+      showHighlightElements: true,
+      focusHighlightIndex: -1,
+      viewportExpansion: -1,
+      debugMode: true,
+      startId: 0,
+      startHighlightIndex: 0,
+      highlightOverlays: false,
+    });
+
+    const allowlist = new Set<string>(CONSUMED_DOM_ATTRIBUTES);
+    const compactNodes = Object.values(compactRes.map);
+
+    for (const node of compactNodes) {
+      assert.equal("isVisible" in node, false, "default mode must omit isVisible");
+      assert.equal("isTopElement" in node, false, "default mode must omit isTopElement");
+      assert.equal("isInteractive" in node, false, "default mode must omit isInteractive");
+      assert.equal("isInViewport" in node, false, "default mode must omit isInViewport");
+      assert.equal("shadowRoot" in node, false, "default mode must omit shadowRoot");
+
+      if (node.type === "TEXT_NODE") continue;
+
+      if (node.highlightIndex === undefined) {
+        assert.equal("xpath" in node, false, "non-highlighted node must omit xpath");
+        assert.equal("rootChain" in node, false, "non-highlighted node must omit rootChain");
+      } else {
+        assert.equal(typeof node.xpath, "string", "highlighted node must retain xpath");
+      }
+
+      if (node.attributes !== undefined) {
+        const attrKeys = Object.keys(node.attributes as Record<string, string>);
+        assert.ok(attrKeys.length > 0, "empty attributes object must be omitted");
+        for (const key of attrKeys) {
+          assert.ok(allowlist.has(key), `unexpected non-allowlisted attribute serialized: ${key}`);
+        }
+      }
+
+      if (node.children !== undefined) {
+        assert.ok((node.children as string[]).length > 0, "empty children array must be omitted");
+      }
+    }
+
+    // Input retains liveValue and allowlisted attributes, but drops class/data-testid.
+    const inputNode = compactNodes.find((n) => n.tagName === "input");
+    assert.ok(inputNode, "input node must exist");
+    assert.equal(inputNode.liveValue, "typed@example.com");
+    const inputAttrs = inputNode.attributes as Record<string, string>;
+    assert.equal(inputAttrs.type, "email");
+    assert.equal(inputAttrs["aria-label"], "Email address");
+    assert.equal(inputAttrs.class, undefined);
+    assert.equal(inputAttrs["data-testid"], undefined);
+
+    // Anchor pruning via node.getAttribute('href'): empty anchor without href is dropped,
+    // empty anchor with href is preserved (even though href itself is not serialized).
+    const compactAnchors = compactNodes.filter((n) => n.tagName === "a");
+    const debugAnchors = Object.values(debugRes.map).filter((n) => n.tagName === "a");
+    assert.equal(compactAnchors.length, 2, "empty anchor without href must be pruned, with href kept");
+    assert.equal(debugAnchors.length, 2);
+
+    // Byte-for-byte identical snapshot output between compact (debugMode: false) and debugMode: true.
+    for (const opts of [
+      { interactiveOnly: false, compact: false },
+      { interactiveOnly: true, compact: false },
+      { interactiveOnly: false, compact: true },
+    ]) {
+      assert.deepEqual(
+        convertBuildDomTreeResult(compactRes as never, opts),
+        convertBuildDomTreeResult(debugRes as never, opts),
+        `snapshot output must match for ${JSON.stringify(opts)}`,
+      );
+    }
   });
 });

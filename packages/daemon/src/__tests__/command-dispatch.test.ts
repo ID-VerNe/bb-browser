@@ -125,6 +125,12 @@ class FakeCdp {
   resourceTree: Record<string, unknown> = { frame: { id: "main-frame" }, resources: [] };
   /** Optional handler for Page.getResourceContent. */
   resourceContentHandler?: (params: { frameId: string; url: string }) => Promise<{ content: string }>;
+  /** Optional canned result returned when buildSnapshot evaluates buildDomTree. */
+  buildDomTreeResult?: Record<string, unknown>;
+  /** Every args object passed to buildDomTree via buildSnapshot, in call order. */
+  readonly buildDomTreeArgs: Array<Record<string, unknown>> = [];
+  /** Count of CLEANUP_HIGHLIGHTS_SCRIPT evaluations. */
+  highlightCleanupCalls = 0;
   private pressCount = 0;
 
   constructor() {
@@ -193,6 +199,16 @@ class FakeCdp {
       method: "Runtime.evaluate",
       params: { expression, returnByValue, ...(contextId !== undefined ? { contextId } : {}) },
     });
+    if (expression.includes("globalThis.__bbBuildDomTree")) {
+      if (expression.includes("return { hit: true")) {
+        return { hit: false } as T;
+      }
+      const match = /return fn\((\{[\s\S]*?\})\)/.exec(expression);
+      if (match) {
+        this.buildDomTreeArgs.push(JSON.parse(match[1]) as Record<string, unknown>);
+      }
+      return (this.buildDomTreeResult ?? { rootId: "0", map: { "0": { tagName: "body" } } }) as T;
+    }
     if (expression === "document.visibilityState") {
       if (this.failVisibilityRead) throw new Error("Execution context was destroyed");
       return this.visibilityState as T;
@@ -213,6 +229,7 @@ class FakeCdp {
       return { token, ...reading } as T;
     }
     if (expression.includes("playwright-highlight-container")) {
+      this.highlightCleanupCalls += 1;
       return this.visibilityState as T;
     }
     if (expression.includes("scrollBy")) return this.scrollResult as T;
@@ -1840,6 +1857,111 @@ describe("dispatchRequest screenshot", () => {
         /capture failed/,
       );
       assert.equal(cdp.screenshotCalls.length, 1);
+    });
+  });
+
+  it("renders overlays, caches interactive refs, and cleans up after annotate capture", async () => {
+    const cdp = fakeConnection();
+    cdp.buildDomTreeResult = {
+      rootId: "0",
+      map: {
+        "0": { tagName: "body", children: ["1"] },
+        "1": {
+          tagName: "button",
+          xpath: "html/body/button",
+          highlightIndex: 0,
+          attributes: { "aria-label": "Save" },
+        },
+      },
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        includeBase64: true,
+        annotate: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(response.result?.annotated, true);
+      assert.equal(response.result?.snapshotData?.snapshot, 'button [ref=0] "Save"');
+      assert.deepEqual(response.result?.snapshotData?.refs, {
+        "0": {
+          xpath: "html/body/button",
+          rootChain: undefined,
+          role: "button",
+          name: "Save",
+          tagName: "button",
+        },
+      });
+      assert.equal(cdp.buildDomTreeArgs.length, 1);
+      assert.equal(cdp.buildDomTreeArgs[0].highlightOverlays, true);
+      assert.equal(cdp.buildDomTreeArgs[0].viewportExpansion, 0);
+
+      const tab = cdp.tabManager.getTab(cdp.target.id);
+      assert.ok(tab?.refs["0"], "annotated screenshot must cache interactive refs on tab");
+      assert.equal(tab?.refs["0"].name, "Save");
+      // Once before capture + once in finally after capture.
+      assert.equal(cdp.highlightCleanupCalls, 2);
+    });
+  });
+
+  it("uses viewportExpansion -1 when annotate is combined with fullPage", async () => {
+    const cdp = fakeConnection();
+    cdp.layoutMetrics = {
+      cssContentSize: { width: 1280, height: 2400 },
+      cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 },
+    };
+    cdp.buildDomTreeResult = {
+      rootId: "0",
+      map: { "0": { tagName: "body" } },
+    };
+
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        fullPage: true,
+        annotate: true,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(response.result?.annotated, true);
+      assert.equal(response.result?.fullPage, true);
+      assert.equal(response.result?.snapshotData?.snapshot, "");
+      assert.deepEqual(response.result?.snapshotData?.refs, {});
+      assert.equal(cdp.buildDomTreeArgs.length, 1);
+      assert.equal(cdp.buildDomTreeArgs[0].highlightOverlays, true);
+      assert.equal(cdp.buildDomTreeArgs[0].viewportExpansion, -1);
+      assert.equal(cdp.highlightCleanupCalls, 2);
+    });
+  });
+
+  it("cleans up highlight overlays in finally even when Page.captureScreenshot throws", async () => {
+    const cdp = fakeConnection();
+    cdp.buildDomTreeResult = {
+      rootId: "0",
+      map: {
+        "0": { tagName: "body", children: ["1"] },
+        "1": {
+          tagName: "button",
+          xpath: "html/body/button",
+          highlightIndex: 0,
+          attributes: { "aria-label": "Submit" },
+        },
+      },
+    };
+    cdp.screenshotHandler = () => Promise.reject(new Error("capture boom"));
+
+    await withPinixHome(async () => {
+      await assert.rejects(
+        dispatchRequest(cdp, {
+          method: "screenshot",
+          annotate: true,
+        } satisfies Request),
+        /capture boom/,
+      );
+      assert.equal(cdp.buildDomTreeArgs.length, 1);
+      assert.equal(cdp.highlightCleanupCalls, 2, "cleanup must run in finally even when capture throws");
     });
   });
 

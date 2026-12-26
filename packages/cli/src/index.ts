@@ -565,6 +565,7 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           tabId: globalTabId,
           full: parsed.flags.full,
+          annotate: parsed.flags.annotate,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
           timeoutMs,

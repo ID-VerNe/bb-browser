@@ -90,12 +90,12 @@ export interface DispatchOptions {
 interface RawDomTextNode {
   type: "TEXT_NODE";
   text: string;
-  isVisible: boolean;
+  isVisible?: boolean;
 }
 
 interface RawDomElementNode {
   tagName: string;
-  xpath: string | null;
+  xpath?: string | null;
   /**
    * Root chain, outermost boundary first, each segment complete within its own
    * root. Only emitted by buildDomTree for nodes behind a shadow or frame
@@ -103,14 +103,14 @@ interface RawDomElementNode {
    * page from `getRootNode()` — the daemon cannot reconstruct it from this map.
    */
   rootChain?: RootChainStep[];
-  attributes: Record<string, string>;
+  attributes?: Record<string, string>;
   /**
    * Current DOM `value` property for input/textarea, captured by
    * buildDomTree. The `value` attribute is only the default value and is
    * stale for React-controlled fields; this is the live typed value.
    */
   liveValue?: string;
-  children: string[];
+  children?: string[];
   isVisible?: boolean;
   isInteractive?: boolean;
   isTopElement?: boolean;
@@ -118,6 +118,25 @@ interface RawDomElementNode {
   highlightIndex?: number;
   shadowRoot?: boolean;
 }
+
+/**
+ * The exact set of HTML attributes read by `convertBuildDomTreeResult` and its
+ * helpers (`isSensitiveControl`, `resolveControlValue`, `getRole`, `getName`).
+ * Keep in sync with `CONSUMED_ATTRIBUTES` in `packages/shared/buildDomTree.js`.
+ */
+export const CONSUMED_DOM_ATTRIBUTES = [
+  "role",
+  "type",
+  "data-1p-ignore",
+  "name",
+  "id",
+  "aria-label",
+  "placeholder",
+  "autocomplete",
+  "value",
+  "title",
+  "alt",
+] as const;
 
 type RawDomTreeNode = RawDomTextNode | RawDomElementNode;
 
@@ -747,25 +766,33 @@ async function captureHiddenTabScreenshot(
   );
 }
 
+interface BuildSnapshotOptions {
+  highlightOverlays?: boolean;
+  viewportExpansion?: number;
+  interactiveOnly?: boolean;
+}
+
 async function buildSnapshot(
   cdp: CdpConnection,
   targetId: string,
   tab: TabState,
   request: Request,
+  options?: BuildSnapshotOptions,
 ): Promise<SnapshotData> {
   const { script, version } = loadBuildDomTreeScript();
   const rootSelector = request.selector?.trim() || undefined;
   const buildArgs: Record<string, unknown> = {
     showHighlightElements: true,
     focusHighlightIndex: -1,
-    viewportExpansion: -1,
+    viewportExpansion: options?.viewportExpansion ?? -1,
     debugMode: false,
     startId: 0,
     startHighlightIndex: 0,
     // Overlay boxes are visual-only; their DOM writes + layout reads are O(n²)
     // on large pages and were the cause of upstream #182. Snapshot data and
-    // refs do not depend on them.
-    highlightOverlays: false,
+    // refs do not depend on them, so snapshots default to false while
+    // `screenshot --annotate` opts in explicitly.
+    highlightOverlays: options?.highlightOverlays ?? false,
   };
   // Scope is resolved in the page with querySelectorAll: only CSS semantics can
   // tell which subtree belongs to the selector (#116).
@@ -804,7 +831,7 @@ async function buildSnapshot(
   }
 
   const snapshot = convertBuildDomTreeResult(value, {
-    interactiveOnly: !!request.interactive,
+    interactiveOnly: options?.interactiveOnly ?? !!request.interactive,
     compact: !!request.compact,
     maxDepth: request.maxDepth,
   });
@@ -2134,20 +2161,42 @@ export async function dispatchRequest(
           clipSize = { width, height };
         }
       }
+      let snapshotData: SnapshotData | undefined;
       let result: { data: string };
       try {
-        result =
-          visibilityState === "hidden"
-            ? await captureHiddenTabScreenshot(cdp, target.id, captureParams)
-            : await cdp.sessionCommand<{ data: string }>(
-                target.id,
-                "Page.captureScreenshot",
-                captureParams,
-              );
-      } catch (error) {
-        const mapped = mapScreenshotCaptureError(error, clipSize);
-        if (mapped === error) throw error;
-        return fail(mapped);
+        if (request.annotate) {
+          snapshotData = await buildSnapshot(
+            cdp,
+            target.id,
+            tab,
+            { ...request, interactive: true },
+            {
+              highlightOverlays: true,
+              viewportExpansion: request.fullPage ? -1 : 0,
+              interactiveOnly: true,
+            },
+          );
+        }
+        try {
+          result =
+            visibilityState === "hidden"
+              ? await captureHiddenTabScreenshot(cdp, target.id, captureParams)
+              : await cdp.sessionCommand<{ data: string }>(
+                  target.id,
+                  "Page.captureScreenshot",
+                  captureParams,
+                );
+        } catch (error) {
+          const mapped = mapScreenshotCaptureError(error, clipSize);
+          if (mapped === error) throw error;
+          return fail(mapped);
+        }
+      } finally {
+        if (request.annotate) {
+          await cdp
+            .evaluate<string>(target.id, CLEANUP_HIGHLIGHTS_SCRIPT, true)
+            .catch(() => undefined);
+        }
       }
       const dataDir = path.join(process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"), "data", "browser", "screenshots");
       mkdirSync(dataDir, { recursive: true });
@@ -2158,6 +2207,10 @@ export async function dispatchRequest(
         fullPage: Boolean(request.fullPage),
         tab: shortId,
       };
+      if (request.annotate) {
+        data.annotated = true;
+        data.snapshotData = snapshotData;
+      }
       if (request.includeBase64) {
         data.dataUrl = `data:image/png;base64,${result.data}`;
       }

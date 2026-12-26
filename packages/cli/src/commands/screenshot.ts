@@ -19,6 +19,8 @@ export interface ScreenshotOptions {
   tabId?: string | number;
   /** Capture the whole scrollable page instead of just the viewport. */
   full?: boolean;
+  /** Overlay numbered labels on interactive elements and print ref legend. */
+  annotate?: boolean;
   /** Boolean JS expression polled before the screenshot is taken. */
   waitFor?: string;
   /** Wait until the tab has no in-flight network requests for a short window. */
@@ -83,6 +85,7 @@ export async function screenshotCommand(
     tabId: options.tabId,
     includeBase64: true,
     ...(options.full ? { fullPage: true } : {}),
+    ...(options.annotate ? { annotate: true } : {}),
   };
 
   const response: Response = await send(request);
@@ -93,6 +96,15 @@ export async function screenshotCommand(
     // viewport-only capture for --full. Fail loudly and point at the restart.
     throw new Error(
       "Daemon does not support full-page screenshots (--full). " +
+      "Restart it after updating: bb-browser daemon stop",
+    );
+  }
+
+  if (options.annotate && result.annotated !== true) {
+    // Old daemons ignore unknown request fields and would silently return an
+    // unannotated capture without overlays or refs. Fail loudly.
+    throw new Error(
+      "Daemon does not support annotated screenshots (--annotate). " +
       "Restart it after updating: bb-browser daemon stop",
     );
   }
@@ -108,11 +120,19 @@ export async function screenshotCommand(
   }
 
   if (options.json) {
-    console.log(JSON.stringify({
+    const payload: Record<string, unknown> = {
       path: filePath,
       pinixPath: result.path,
-    }, null, 2));
+    };
+    if (options.annotate) {
+      payload.refs = result.snapshotData?.refs ?? {};
+      payload.snapshot = result.snapshotData?.snapshot ?? "";
+    }
+    console.log(JSON.stringify(payload, null, 2));
   } else {
     console.log(`截图已保存: ${filePath}`);
+    if (options.annotate && result.snapshotData?.snapshot) {
+      console.log(result.snapshotData.snapshot);
+    }
   }
 }

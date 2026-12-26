@@ -50,6 +50,8 @@ export interface ParsedArgs {
     timeoutRaw?: string;
     /** Capture the full scrollable page (screenshot). */
     full?: boolean;
+    /** Overlay numbered labels on interactive elements (screenshot). */
+    annotate?: boolean;
     /** Wait for network idle before taking a screenshot. */
     waitNetworkIdle?: boolean;
     /** 0-based index among selector matches (upload, #182). */
@@ -138,6 +140,7 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--compact": { field: "compact" },
   "-c": { field: "compact" },
   "--full": { field: "full" },
+  "--annotate": { field: "annotate" },
   "--scoped": { field: "scoped" },
   "--wait-network-idle": { field: "waitNetworkIdle" },
   "--exclude-static": { field: "excludeStatic" },

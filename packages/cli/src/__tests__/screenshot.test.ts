@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
 import { screenshotCommand } from "../commands/screenshot.js";
+import { parseArgs } from "../parse-args.js";
 import { countInFlightRequests, waitForNetworkIdle } from "../wait-for.js";
 
 const noEnsure = async () => {};
@@ -407,5 +408,112 @@ describe("screenshot command", () => {
     await run;
     assert.equal(done, true);
     assert.ok(polls > 1);
+  });
+
+  it("parses --annotate as a boolean flag", () => {
+    const on = parseArgs(["node", "bb-browser", "screenshot", "out.png", "--annotate", "--tab", "ab12"]);
+    assert.equal(on.command, "screenshot");
+    assert.deepEqual(on.args, ["out.png"]);
+    assert.equal(on.flags.annotate, true);
+
+    const off = parseArgs(["node", "bb-browser", "screenshot", "--annotate=false", "--tab", "ab12"]);
+    assert.equal(off.flags.annotate, false);
+  });
+
+  it("forwards annotate, prints ref legend in text mode, and includes refs/snapshot in --json", async () => {
+    const requests: Request[] = [];
+    const snapshotData = {
+      snapshot: 'button [ref=0] "Submit"\nlink [ref=1] "Docs"',
+      refs: {
+        "0": { xpath: "html/body/button", role: "button", name: "Submit", tagName: "button" },
+        "1": { xpath: "html/body/a", role: "link", name: "Docs", tagName: "a" },
+      },
+    };
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      return {
+        result: {
+          dataUrl: "data:image/png;base64,Zm9v",
+          path: "pinix://browser/screenshots/annotated.png",
+          fullPage: false,
+          annotated: true,
+          snapshotData,
+        },
+      };
+    };
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+
+    try {
+      await withTempOutput(async (outputPath) => {
+        await screenshotCommand(outputPath, {
+          tabId: "ab12",
+          annotate: true,
+          ensure: noEnsure,
+          send,
+        });
+        assert.equal(logs.length, 2);
+        assert.match(logs[0], /截图已保存:/);
+        assert.equal(logs[1], snapshotData.snapshot);
+
+        logs.length = 0;
+        await screenshotCommand(outputPath, {
+          tabId: "ab12",
+          annotate: true,
+          json: true,
+          ensure: noEnsure,
+          send,
+        });
+        assert.equal(logs.length, 1);
+        const parsed = JSON.parse(logs[0]) as {
+          path: string;
+          pinixPath: string;
+          refs: Record<string, unknown>;
+          snapshot: string;
+        };
+        assert.equal(parsed.path, outputPath);
+        assert.equal(parsed.pinixPath, "pinix://browser/screenshots/annotated.png");
+        assert.deepEqual(parsed.refs, snapshotData.refs);
+        assert.equal(parsed.snapshot, snapshotData.snapshot);
+      });
+    } finally {
+      console.log = origLog;
+    }
+
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].annotate, true);
+    assert.equal(requests[1].annotate, true);
+  });
+
+  it("fails loudly when --annotate reaches an old daemon that ignores annotate", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      return {
+        result: {
+          dataUrl: "data:image/png;base64,Zm9v",
+          path: "pinix://browser/screenshots/old.png",
+          fullPage: false,
+        },
+      };
+    };
+
+    await withTempOutput(async (outputPath) => {
+      await assert.rejects(
+        screenshotCommand(outputPath, {
+          tabId: "ab12",
+          annotate: true,
+          ensure: noEnsure,
+          send,
+        }),
+        /Daemon does not support annotated screenshots \(--annotate\)/,
+      );
+      assert.equal(existsSync(outputPath), false, "must not save an unannotated image");
+    });
+    assert.equal(requests[0].annotate, true);
   });
 });
