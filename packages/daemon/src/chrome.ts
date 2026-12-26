@@ -36,10 +36,14 @@ import { verifyFileSha256 } from "./security.js";
 // Constants
 // ---------------------------------------------------------------------------
 
-const BROWSER_DIR = path.join(
-  process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser"),
-  "browser",
-);
+function getBrowserDir(): string {
+  return path.join(
+    process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser"),
+    "browser",
+  );
+}
+
+const BROWSER_DIR = getBrowserDir();
 
 /** Exported so tests can assert the installed version without copying it (#90). */
 export const CHROME_VERSION = "149.0.7827.22";
@@ -108,23 +112,19 @@ export function findSystemChrome(): string | null {
   });
 }
 
-/** Dedicated profile owned by the daemon; never the user's everyday profile. */
+/** Dedicated profile shared by CLI and daemon; never the user's everyday profile. */
 export function defaultChromeUserDataDir(): string {
-  return path.join(
-    process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser"),
-    "chrome-data",
-  );
+  return path.join(getBrowserDir(), "user-data");
 }
 
 /**
  * Find a dedicated bb-browser profile that belongs to the requested CDP port.
- * The CLI historically writes this profile under `~/.bb-browser/browser/user-data`
- * and a `cdp-port` file; `BB_BROWSER_HOME` is honored by the daemon but was not
- * by the older CLI path, so both locations are checked.
+ * Both CLI and daemon now share `<BB_BROWSER_HOME || ~/.bb-browser>/browser/user-data`
+ * and a `cdp-port` file; both the active home and `~/.bb-browser/browser` are checked.
  */
 export function findManagedBrowserUserDataDir(port?: number): string | null {
   const legacyBrowserDir = path.join(os.homedir(), ".bb-browser", "browser");
-  const browserDirs = [...new Set([BROWSER_DIR, legacyBrowserDir])];
+  const browserDirs = [...new Set([getBrowserDir(), legacyBrowserDir])];
 
   for (const browserDir of browserDirs) {
     const userDataDir = path.join(browserDir, "user-data");
@@ -689,6 +689,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export interface LaunchOptions {
   windowSize?: string; // e.g. "1920,1080"
   userDataDir?: string;
+  /** Launch off-screen / hidden for explicit background or container workflows. */
+  offscreen?: boolean;
 }
 
 export interface ChromeManagerDeps {
@@ -762,19 +764,21 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
 
       const userDataDir = options?.userDataDir ?? defaultChromeUserDataDir();
       const windowSize = options?.windowSize ?? process.env.CHROME_WINDOW_SIZE ?? "1920,1080";
+      const offscreen =
+        options?.offscreen === true ||
+        process.env.BB_CHROME_OFFSCREEN === "1" ||
+        process.env.BB_BROWSER_BACKGROUND === "1";
 
       mkdirSync(userDataDir, { recursive: true });
 
-      // Always run headed. On macOS Chrome renders off-screen (no visible
-      // window without a focused user session). On Linux Docker, Xvfb
-      // provides the virtual display. Headless mode is intentionally
-      // avoided — it lacks full GUI APIs and gets flagged by anti-bot
-      // systems (Google, etc.).
+      // Always run headed. Interactive desktop sessions open a visible window so
+      // users can sign in when using the managed fallback profile. Off-screen
+      // positioning is gated behind explicit background/container configuration.
       const args = [
         `--remote-debugging-port=${port}`,
         `--user-data-dir=${userDataDir}`,
         `--window-size=${windowSize}`,
-        "--window-position=-3200,-3200",
+        ...(offscreen ? ["--window-position=-3200,-3200"] : []),
         "--no-first-run",
         "--disable-default-apps",
       ];
@@ -792,10 +796,10 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
       const label = isSystem ? "system Chrome" : `managed Chrome ${installedVersion() ?? ""}`;
       console.error(`${LOG_PREFIX} Launching ${label.trim()} on port ${port}`);
 
-const child = spawnProcess(binary, args, {
+      const child = spawnProcess(binary, args, {
         stdio: ["ignore", "ignore", "pipe"],
         detached: false,
-        windowsHide: true,
+        ...(offscreen ? { windowsHide: true } : {}),
       });
 
       child.stderr?.on("data", (data: Buffer) => {
@@ -812,8 +816,9 @@ const child = spawnProcess(binary, args, {
       });
 
       // Write CDP port file for discovery
-      const portFile = path.join(BROWSER_DIR, "cdp-port");
-      mkdirSync(BROWSER_DIR, { recursive: true });
+      const browserDir = getBrowserDir();
+      const portFile = path.join(browserDir, "cdp-port");
+      mkdirSync(browserDir, { recursive: true });
       writeFileSync(portFile, String(port));
 
       return child;

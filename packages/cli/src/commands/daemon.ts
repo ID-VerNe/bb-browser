@@ -8,6 +8,9 @@ import {
 
 export interface DaemonOptions {
   json?: boolean;
+  /** Test seams — production reads live daemon status and daemon.json. */
+  getStatus?: () => Promise<Record<string, unknown> | null>;
+  readDaemonInfo?: () => Promise<{ host: string; port: number } | null>;
 }
 
 export type DaemonCliAction =
@@ -65,7 +68,7 @@ export function resolveDaemonCli(
 export async function statusCommand(
   options: DaemonOptions = {}
 ): Promise<void> {
-  const status = await getDaemonStatus();
+  const status = await (options.getStatus ?? getDaemonStatus)();
 
   if (!status) {
     if (options.json) {
@@ -79,7 +82,7 @@ export async function statusCommand(
 
   // The bound port can differ from the default after a fallback (#217), and
   // daemon.json is the only place that knows it.
-  const info = await readDaemonJson();
+  const info = await (options.readDaemonInfo ?? readDaemonJson)();
   const address = info ? `${info.host}:${info.port}` : null;
 
   if (options.json) {
@@ -91,6 +94,33 @@ export async function statusCommand(
   console.log(`Daemon running: ${status.running ? "yes" : "no"}`);
   console.log(`Address:        ${address ?? "unknown"}`);
   console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
+  if (status.cdpConnected) {
+    const cdpHost = typeof status.cdpHost === "string" ? status.cdpHost : undefined;
+    const cdpPort = typeof status.cdpPort === "number" ? status.cdpPort : undefined;
+    if (cdpHost && cdpPort !== undefined) {
+      console.log(`CDP endpoint:   ${cdpHost}:${cdpPort}`);
+    }
+    const chrome = status.chrome as
+      | {
+          managed?: boolean;
+          ownership?: string;
+          userDataDir?: string;
+        }
+      | null
+      | undefined;
+    if (chrome?.ownership) {
+      const modeDesc =
+        chrome.ownership === "external"
+          ? "personal/external"
+          : chrome.ownership === "detached" || chrome.ownership === "child"
+            ? "managed profile"
+            : "disabled";
+      console.log(`Browser mode:   ${chrome.ownership} (${modeDesc})`);
+    }
+    if (chrome?.userDataDir) {
+      console.log(`Profile dir:    ${chrome.userDataDir}`);
+    }
+  }
   if (!status.cdpConnected && status.cdpReconnecting) {
     console.log(`CDP reconnecting: attempt ${status.cdpReconnectAttempts ?? 0}`);
     if (status.lastCdpError) console.log(`CDP last error:   ${status.lastCdpError}`);

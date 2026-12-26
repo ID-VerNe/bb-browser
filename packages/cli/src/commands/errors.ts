@@ -50,6 +50,9 @@ export async function errorsCommand(options: ErrorsOptions = {}): Promise<void> 
   if (errors.length === 0) {
     console.log("没有 JS 错误");
     console.log("提示: errors 命令会自动开始监控");
+    if (result.cursor !== undefined) {
+      console.log(`cursor: ${result.cursor}`);
+    }
     return;
   }
 
@@ -65,5 +68,8 @@ export async function errorsCommand(options: ErrorsOptions = {}): Promise<void> 
       console.log(err.stackTrace.split('\n').map(line => `    ${line}`).join('\n'));
     }
     console.log("");
+  }
+  if (result.cursor !== undefined) {
+    console.log(`cursor: ${result.cursor}`);
   }
 }

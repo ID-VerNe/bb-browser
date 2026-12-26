@@ -2455,6 +2455,7 @@ export async function dispatchRequest(
       name: site.name, description: site.description, domain: site.domain,
       startPath: site.startPath,
       args: site.args, example: site.example, readOnly: site.readOnly,
+      source: site.source, filePath: site.filePath,
     } as ExtResponseData);
   }
 
@@ -2898,7 +2899,12 @@ export async function dispatchRequest(
         await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
           type: "mouseMoved", x: point.x, y: point.y, button: "none",
         });
-        return ok({ tab: shortId, seq });
+        return ok({
+          tab: shortId,
+          seq,
+          ...(refInfo?.role ? { role: refInfo.role } : {}),
+          ...(refInfo?.name ? { name: refInfo.name } : {}),
+        });
       }
 
       const replayStatus = await performClickRef(cdp, target.id, tab, request.ref);
@@ -2906,6 +2912,8 @@ export async function dispatchRequest(
       return ok({
         tab: shortId,
         seq,
+        ...(refInfo?.role ? { role: refInfo.role } : {}),
+        ...(refInfo?.name ? { name: refInfo.name } : {}),
         ...(replayStatus ? { replay: replayStatus } : {}),
       });
     }

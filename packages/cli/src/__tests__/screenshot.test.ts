@@ -470,15 +470,25 @@ describe("screenshot command", () => {
         });
         assert.equal(logs.length, 1);
         const parsed = JSON.parse(logs[0]) as {
-          path: string;
-          pinixPath: string;
-          refs: Record<string, unknown>;
-          snapshot: string;
+          result: {
+            screenshotPath: string;
+            fullPage?: boolean;
+            annotated?: boolean;
+            snapshotData?: { refs: Record<string, unknown>; snapshot: string };
+            dataUrl?: string;
+            path?: string;
+          };
+          pinixPath?: string;
         };
-        assert.equal(parsed.path, outputPath);
-        assert.equal(parsed.pinixPath, "pinix://browser/screenshots/annotated.png");
-        assert.deepEqual(parsed.refs, snapshotData.refs);
-        assert.equal(parsed.snapshot, snapshotData.snapshot);
+        assert.equal(parsed.result.screenshotPath, outputPath);
+        assert.equal(parsed.result.fullPage, false);
+        assert.equal(parsed.result.annotated, true);
+        assert.equal(parsed.result.dataUrl, undefined);
+        assert.equal(parsed.result.path, undefined);
+        assert.equal(parsed.pinixPath, undefined);
+        assert.equal(logs[0].includes("pinix://"), false);
+        assert.deepEqual(parsed.result.snapshotData?.refs, snapshotData.refs);
+        assert.equal(parsed.result.snapshotData?.snapshot, snapshotData.snapshot);
       });
     } finally {
       console.log = origLog;
@@ -487,6 +497,70 @@ describe("screenshot command", () => {
     assert.equal(requests.length, 2);
     assert.equal(requests[0].annotate, true);
     assert.equal(requests[1].annotate, true);
+  });
+
+  it("throws CliCommandError when dataUrl is missing even if internal path is present", async () => {
+    const send = async (): Promise<Response> => ({
+      result: {
+        path: "pinix://browser/screenshots/only-internal.png",
+        tab: "ab12",
+      },
+    });
+
+    await withTempOutput(async (outputPath) => {
+      await assert.rejects(
+        screenshotCommand(outputPath, {
+          tabId: "ab12",
+          json: true,
+          ensure: noEnsure,
+          send,
+        }),
+        /Screenshot returned no image data/,
+      );
+      assert.equal(existsSync(outputPath), false, "must not write file when dataUrl is absent");
+    });
+  });
+
+  it("emits standard Response envelope with screenshotPath, tab, and fullPage without pinix paths", async () => {
+    const send = async (): Promise<Response> => ({
+      result: {
+        dataUrl: "data:image/png;base64,Zm9v",
+        path: "pinix://browser/screenshots/test.png",
+        tab: "ab12",
+        fullPage: true,
+      },
+    });
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+
+    try {
+      await withTempOutput(async (outputPath) => {
+        await screenshotCommand(outputPath, {
+          tabId: "ab12",
+          full: true,
+          json: true,
+          ensure: noEnsure,
+          send,
+        });
+        assert.equal(existsSync(outputPath), true);
+        assert.equal(logs.length, 1);
+        const parsed = JSON.parse(logs[0]) as { result: Record<string, unknown> };
+        assert.deepEqual(parsed, {
+          result: {
+            screenshotPath: outputPath,
+            tab: "ab12",
+            fullPage: true,
+          },
+        });
+        assert.equal(logs[0].includes("pinix://"), false);
+      });
+    } finally {
+      console.log = origLog;
+    }
   });
 
   it("fails loudly when --annotate reaches an old daemon that ignores annotate", async () => {

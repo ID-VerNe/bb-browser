@@ -27,22 +27,24 @@ import {
   type Response,
   type SiteMeta,
 } from "@bb-browser/shared";
-import { handleJqResponse, sendCommand } from "../client.js";
+import { sendCommand } from "../client.js";
 import {
   CliCommandError,
   CliUsageError,
   cliErrorFromResponseError,
   unwrapCommandResponse,
 } from "../cli-errors.js";
-import { tryDaemonCommand } from "../daemon-manager.js";
+import { getDaemonStatus, tryDaemonCommand } from "../daemon-manager.js";
 import { getHistoryDomains } from "../history-sqlite.js";
+import { applyJq } from "../jq.js";
+import type { OCTab, OcWaitForTabReadyOptions } from "../openclaw-bridge.js";
 import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
 import {
   existsSync,
   mkdirSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { resolveSiteErrorHint } from "../site-errors.js";
+import { resolveSiteErrorHint, type SiteBrowserMode } from "../site-errors.js";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
@@ -115,6 +117,14 @@ export function getAdapterReportHint(name: string): string {
 /** detached HEAD 时无法确定要更新的分支 */
 const DETACHED_HEAD_ERROR = "Detached HEAD: 无法确定要更新的分支，请先 git checkout main";
 
+export interface OpenClawBridgeOverrides {
+  ocGetTabs?: () => OCTab[];
+  ocFindTabByDomain?: (tabs: OCTab[], domain: string) => OCTab | undefined;
+  ocOpenTab?: (url: string) => string;
+  ocEvaluate?: (targetId: string, fn: string) => unknown;
+  ocWaitForTabReady?: (targetId: string, options?: OcWaitForTabReadyOptions) => Promise<void>;
+}
+
 export interface SiteOptions {
   json?: boolean;
   tabId?: string | number;
@@ -124,6 +134,79 @@ export interface SiteOptions {
   openclaw?: boolean;
   /** 原始 argv（不含 node 与脚本路径）。全局 parseArgs 会丢弃未识别的 --flag，adapter 参数必须从这里取 */
   rawArgs?: string[];
+  /** Test seams — production uses local catalog loaders, daemon client, and OpenClaw bridge. */
+  loadSites?: () => Promise<SiteMeta[]>;
+  lookupSite?: (name: string) => Promise<SiteMeta | null>;
+  send?: (request: Request) => Promise<Response>;
+  getStatus?: () => Promise<Record<string, unknown> | null>;
+  openclawBridge?: OpenClawBridgeOverrides;
+}
+
+/**
+ * Shared JSON / `--jq` / text output helper for all `site` subcommands.
+ * When `--jq` is provided, filters `data` directly; when `--json` is provided,
+ * prints either `{ result: data }` (`envelope: true`, used by `site run`) or
+ * top-level JSON (`envelope: false`, used by catalog/meta subcommands).
+ */
+function emitSiteOutput(
+  data: unknown,
+  options: SiteOptions,
+  renderText: () => void,
+  { envelope = false }: { envelope?: boolean } = {},
+): void {
+  if (options.jq) {
+    const expr = normalizeSiteJqExpr(data, options.jq);
+    const results = applyJq(data, expr);
+    for (const r of results) {
+      console.log(typeof r === "string" ? r : JSON.stringify(r));
+    }
+    return;
+  }
+
+  if (options.json) {
+    console.log(envelope ? JSON.stringify({ result: data }) : JSON.stringify(data, null, 2));
+    return;
+  }
+
+  renderText();
+}
+
+async function resolveActiveBrowserMode(options: SiteOptions): Promise<SiteBrowserMode> {
+  try {
+    const status = await (options.getStatus ?? getDaemonStatus)();
+    const ownership = (status?.chrome as { ownership?: string } | null | undefined)?.ownership;
+    if (ownership === "external") return "personal";
+    if (ownership === "child" || ownership === "detached") return "managed";
+  } catch {
+    // Fall back to generic browser wording if daemon status cannot be queried.
+  }
+  return "unknown";
+}
+
+function resolveOpenClawTabById(tabs: OCTab[], requestedTabId: string | number): OCTab {
+  const wanted = String(requestedTabId).trim();
+  const exact = tabs.find((tab) => tab.targetId === wanted);
+  if (exact) return exact;
+
+  const prefixMatches = tabs.filter((tab) => tab.targetId.startsWith(wanted));
+  if (prefixMatches.length === 1) return prefixMatches[0];
+  if (prefixMatches.length > 1) {
+    throw new CliCommandError(
+      `OpenClaw tab "${wanted}" is ambiguous (${prefixMatches.length} matching tabs).`,
+      {
+        hint: "Pass a longer or full targetId to --tab.",
+        action: "npx openclaw browser tabs --json",
+      },
+    );
+  }
+
+  throw new CliCommandError(
+    `OpenClaw tab "${wanted}" not found.`,
+    {
+      hint: "Run OpenClaw browser tabs to list available tab IDs, or omit --tab to match by domain.",
+      action: "npx openclaw browser tabs --json",
+    },
+  );
 }
 
 /**
@@ -235,80 +318,71 @@ export async function findLocalSiteFile(
 // ── 子命令 ──────────────────────────────────────────────────────
 
 async function siteList(options: SiteOptions): Promise<void> {
-  const resp: Response = await sendCommand({
-    method: "site_list",
-  } as Request);
+  const allSites = await (options.loadSites ?? getAllSites)();
+  const sites = allSites.map((s) => ({
+    name: s.name,
+    description: s.description,
+    domain: s.domain,
+    source: s.source,
+  }));
 
-  const result = unwrapCommandResponse(resp, "site_list failed");
-
-  const sites: Array<{ name: string; description: string; domain: string; source: string }> =
-    (result as any)?.sites || [];
-
-  if (sites.length === 0) {
-    if (options.json) {
-      console.log("[]");
+  emitSiteOutput(sites, options, () => {
+    if (sites.length === 0) {
+      console.log("未找到任何 site adapter。");
+      console.log("  安装社区 adapter: bb-browser site update");
+      console.log(`  私有 adapter 目录: ${LOCAL_SITES_DIR}`);
       return;
     }
-    console.log("未找到任何 site adapter。");
-    console.log("  安装社区 adapter: bb-browser site update");
-    console.log(`  私有 adapter 目录: ${LOCAL_SITES_DIR}`);
-    return;
-  }
 
-  if (options.json) {
-    console.log(JSON.stringify(sites, null, 2));
-    return;
-  }
-
-  const groups = new Map<string, typeof sites>();
-  for (const s of sites) {
-    const platform = s.name.split("/")[0];
-    if (!groups.has(platform)) groups.set(platform, []);
-    groups.get(platform)!.push(s);
-  }
-
-  for (const [platform, items] of groups) {
-    console.log(`\n${platform}/`);
-    for (const s of items) {
-      const cmd = s.name.split("/").slice(1).join("/");
-      const src = s.source === "local" ? " (local)" : "";
-      const desc = s.description ? ` - ${s.description}` : "";
-      console.log(`  ${cmd.padEnd(20)}${desc}${src}`);
+    const groups = new Map<string, typeof sites>();
+    for (const s of sites) {
+      const platform = s.name.split("/")[0];
+      if (!groups.has(platform)) groups.set(platform, []);
+      groups.get(platform)!.push(s);
     }
-  }
-  console.log();
+
+    for (const [platform, items] of groups) {
+      console.log(`\n${platform}/`);
+      for (const s of items) {
+        const cmd = s.name.split("/").slice(1).join("/");
+        const src = s.source === "local" ? " (local)" : "";
+        const desc = s.description ? ` - ${s.description}` : "";
+        console.log(`  ${cmd.padEnd(20)}${desc}${src}`);
+      }
+    }
+    console.log();
+  });
 }
 
 async function siteSearch(query: string, options: SiteOptions): Promise<void> {
-  const resp: Response = await sendCommand({
-    method: "site_search",
-    query,
-  } as Request);
+  const normalizedQuery = query.toLowerCase();
+  const allSites = await (options.loadSites ?? getAllSites)();
+  const matches = allSites
+    .filter(
+      (s) =>
+        s.name.toLowerCase().includes(normalizedQuery) ||
+        s.description?.toLowerCase().includes(normalizedQuery) ||
+        s.domain?.toLowerCase().includes(normalizedQuery),
+    )
+    .map((s) => ({
+      name: s.name,
+      description: s.description,
+      domain: s.domain,
+      source: s.source,
+    }));
 
-  const result = unwrapCommandResponse(resp, "site_search failed");
-
-  const matches: Array<{ name: string; description: string; domain: string; source: string }> =
-    (result as any)?.sites || [];
-
-  if (matches.length === 0) {
-    if (options.json) {
-      console.log("[]");
+  emitSiteOutput(matches, options, () => {
+    if (matches.length === 0) {
+      console.log(`未找到匹配 "${query}" 的 adapter。`);
+      console.log("  查看所有: bb-browser site list");
       return;
     }
-    console.log(`未找到匹配 "${query}" 的 adapter。`);
-    console.log("  查看所有: bb-browser site list");
-    return;
-  }
 
-  if (options.json) {
-    console.log(JSON.stringify(matches, null, 2));
-    return;
-  }
-
-  for (const s of matches) {
-    const src = s.source === "local" ? " (local)" : "";
-    console.log(`${s.name.padEnd(24)} ${s.description}${src}`);
-  }
+    for (const s of matches) {
+      const src = s.source === "local" ? " (local)" : "";
+      console.log(`${s.name.padEnd(24)} ${s.description}${src}`);
+    }
+  });
 }
 
 /** 把 git argv 拼成可读也可直接执行的一行命令 */
@@ -761,66 +835,71 @@ const manualAction = formatGitCommand(["clone", "--", communityRepo, COMMUNITY_S
   }
 
   const sites = await scanSites(COMMUNITY_SITES_DIR, "community");
-  if (options.json) {
-    console.log(JSON.stringify({
-      success: true,
-      updateMode,
-      communityRepo,
-      communityDir: COMMUNITY_SITES_DIR,
-      siteCount: sites.length,
-      ...(sourceMigration ? { sourceMigration: formatSourceMigration(sourceMigration) } : {}),
-    }, null, 2));
-    return;
-  }
+  const updatePayload = {
+    success: true,
+    updateMode,
+    communityRepo,
+    communityDir: COMMUNITY_SITES_DIR,
+    siteCount: sites.length,
+    ...(sourceMigration ? { sourceMigration: formatSourceMigration(sourceMigration) } : {}),
+  };
 
-  console.log(`已安装 ${sites.length} 个社区 adapter。`);
-  console.log(`⭐ Like bb-browser? → bb-browser star`);
+  emitSiteOutput(updatePayload, options, () => {
+    console.log(`已安装 ${sites.length} 个社区 adapter。`);
+    console.log(`⭐ Like bb-browser? → bb-browser star`);
+  });
 }
 
 async function siteInfo(name: string, options: SiteOptions): Promise<void> {
-  const resp: Response = await sendCommand({
-    method: "site_info",
-    siteName: name,
-  } as Request);
+  const site = await (options.lookupSite ?? findSite)(name);
 
-  if (resp.error || !resp.result) {
-    throw cliErrorFromResponseError(resp.error, `adapter "${name}" not found`, {
+  if (!site) {
+    throw new CliCommandError(`Site adapter "${name}" not found`, {
       action: "bb-browser site list",
     });
   }
 
-  const site = resp.result as any;
+  const payload = {
+    name: site.name,
+    description: site.description,
+    domain: site.domain,
+    ...(site.startPath !== undefined ? { startPath: site.startPath } : {}),
+    args: site.args,
+    example: site.example,
+    readOnly: site.readOnly,
+    source: site.source,
+    filePath: site.filePath,
+  };
 
-  if (options.json) {
-    console.log(JSON.stringify({
-      name: site.name, description: site.description, domain: site.domain,
-      args: site.args, example: site.example, readOnly: site.readOnly,
-    }, null, 2));
-    return;
-  }
+  emitSiteOutput(payload, options, () => {
+    console.log(`${site.name} — ${site.description}`);
+    console.log();
+    console.log("参数：");
 
-  console.log(`${site.name} — ${site.description}`);
-  console.log();
-  console.log("参数：");
-
-  const argEntries = Object.entries(site.args || {});
-  if (argEntries.length === 0) {
-    console.log("  （无）");
-  } else {
-    for (const [argName, argDef] of argEntries) {
-      const ad = argDef as { required?: boolean; description?: string };
-      const requiredText = ad.required ? "必填" : "可选";
-      const description = ad.description || "";
-      console.log(`  ${argName} (${requiredText})    ${description}`.trimEnd());
+    const argEntries = Object.entries(site.args || {});
+    if (argEntries.length === 0) {
+      console.log("  （无）");
+    } else {
+      for (const [argName, argDef] of argEntries) {
+        const requiredText = argDef.required ? "必填" : "可选";
+        const description = argDef.description || "";
+        const patternText = argDef.pattern ? ` [pattern: ${argDef.pattern}]` : "";
+        console.log(`  ${argName} (${requiredText})    ${description}${patternText}`.trimEnd());
+      }
     }
-  }
 
-  console.log();
-  console.log("示例：");
-  console.log(`  ${site.example || `bb-browser site ${name}`}`);
-  console.log();
-  console.log(`域名：${site.domain || "（未声明）"}`);
-  console.log(`只读：${site.readOnly ? "是" : "否"}`);
+    console.log();
+    console.log("示例：");
+    console.log(`  ${site.example || `bb-browser site ${name}`}`);
+    console.log();
+    console.log(`域名：${site.domain || "（未声明）"}`);
+    if (site.startPath) {
+      console.log(`起始路径：${site.startPath}`);
+    }
+    console.log(`只读：${site.readOnly ? "是" : "否"}`);
+    console.log(`来源：${site.source}`);
+    console.log(`文件：${site.filePath}`);
+  });
 }
 
 async function siteRecommend(options: SiteOptions): Promise<void> {
@@ -865,44 +944,38 @@ async function siteRecommend(options: SiteOptions): Promise<void> {
     not_available: notAvailable,
   };
 
-  if (options.jq) {
-    handleJqResponse({ result: jsonData as any });
-  }
+  emitSiteOutput(jsonData, options, () => {
+    console.log(`基于你个人浏览器最近 ${days} 天的浏览记录：`);
+    console.log();
 
-  if (options.json) {
-    console.log(JSON.stringify(jsonData, null, 2));
-    return;
-  }
-
-  console.log(`基于你最近 ${days} 天的浏览记录：`);
-  console.log();
-
-  console.log("🎯 你常用这些网站，可以直接用：");
-  console.log();
-  if (available.length === 0) {
-    console.log("  （暂无匹配的 adapter）");
-  } else {
-    for (const item of available) {
-      console.log(`  ${item.domain.padEnd(20)} ${item.visits} 次访问    ${item.adapterCount} 个命令`);
-      console.log(`    试试: ${item.adapters[0]?.example || `bb-browser site ${item.adapters[0]?.name || ""}`}`);
-      console.log();
+    console.log("🎯 你常访问这些网站，已有对应 adapter：");
+    console.log("   （注：推荐来自个人浏览器历史；若当前使用独立托管窗口而非附加个人 Chrome，需要登录的网站需先在托管窗口登录一次，或开启 Chrome 远程调试以复用个人登录态）");
+    console.log();
+    if (available.length === 0) {
+      console.log("  （暂无匹配的 adapter）");
+    } else {
+      for (const item of available) {
+        console.log(`  ${item.domain.padEnd(20)} ${item.visits} 次访问    ${item.adapterCount} 个命令`);
+        console.log(`    试试: ${item.adapters[0]?.example || `bb-browser site ${item.adapters[0]?.name || ""}`}`);
+        console.log();
+      }
     }
-  }
 
-  console.log("📋 你常用但还没有 adapter：");
-  console.log();
-  if (notAvailable.length === 0) {
-    console.log("  （暂无）");
-  } else {
-    for (const item of notAvailable) {
-      console.log(`  ${item.domain.padEnd(20)} ${item.visits} 次访问`);
+    console.log("📋 你常用但还没有 adapter：");
+    console.log();
+    if (notAvailable.length === 0) {
+      console.log("  （暂无）");
+    } else {
+      for (const item of notAvailable) {
+        console.log(`  ${item.domain.padEnd(20)} ${item.visits} 次访问`);
+      }
     }
-  }
 
-  console.log();
-  console.log('💡 跟你的 AI Agent 说 "把 notion.so CLI 化"，它就能自动完成。');
-  console.log();
-  console.log(`所有分析纯本地完成。用 --days 7 只看最近一周。`);
+    console.log();
+    console.log('💡 跟你的 AI Agent 说 "把 notion.so CLI 化"，它就能自动完成。');
+    console.log();
+    console.log(`所有分析纯本地完成。用 --days 7 只看最近一周。`);
+  });
 }
 
 async function siteRun(
@@ -910,39 +983,37 @@ async function siteRun(
   args: string[],
   options: SiteOptions
 ): Promise<void> {
-  // OpenClaw path — alternative execution, kept in CLI
+  const lookup = options.lookupSite ?? findSite;
+
+  // OpenClaw path — runs directly from local adapter files without starting the daemon
   if (options.openclaw) {
-    // Need site meta for openclaw path — fetch from daemon
-    const infoResp: Response = await sendCommand({
-      method: "site_info",
-      siteName: name,
-    } as Request);
-    const site = infoResp.result ? (infoResp.result as any) : null;
+    const site = await lookup(name);
     if (!site) {
-      throw cliErrorFromResponseError(infoResp.error, `site "${name}" not found`, {
+      throw new CliCommandError(`Site adapter "${name}" not found`, {
         action: "bb-browser site list",
       });
     }
 
-    // Parse args for openclaw (need arg names from site meta)
     const argMap = parseSiteArgs(args, site.args || {});
 
-    // Fetch JS content from daemon is not feasible, so read locally for openclaw
-    // This is a CLI-only fallback path
-    const siteJsPath = await findLocalSiteFile(name);
-    if (!siteJsPath) {
-      throw new CliCommandError(`Cannot find JS file for "${name}" locally (openclaw requires local files)`);
-    }
-
-    const jsContent = await readFile(siteJsPath, "utf-8");
+    const jsContent = await readFile(site.filePath, "utf-8");
     const jsBody = jsContent.replace(/\/\*\s*@meta[\s\S]*?\*\//, "").trim();
     const argsJson = JSON.stringify(argMap);
 
-    const { ocGetTabs, ocFindTabByDomain, ocOpenTab, ocEvaluate } = await import("../openclaw-bridge.js");
+    const bridgeModule = options.openclawBridge ? null : await import("../openclaw-bridge.js");
+    const ocGetTabs = options.openclawBridge?.ocGetTabs ?? bridgeModule!.ocGetTabs;
+    const ocFindTabByDomain = options.openclawBridge?.ocFindTabByDomain ?? bridgeModule!.ocFindTabByDomain;
+    const ocOpenTab = options.openclawBridge?.ocOpenTab ?? bridgeModule!.ocOpenTab;
+    const ocEvaluate = options.openclawBridge?.ocEvaluate ?? bridgeModule!.ocEvaluate;
+    const ocWaitForTabReady = options.openclawBridge?.ocWaitForTabReady ?? bridgeModule!.ocWaitForTabReady;
 
     let targetId: string;
 
-    if (site.domain) {
+    if (options.tabId !== undefined) {
+      const tabs = ocGetTabs();
+      const matchedTab = resolveOpenClawTabById(tabs, options.tabId);
+      targetId = matchedTab.targetId;
+    } else if (site.domain) {
       const tabs = ocGetTabs();
       const existing = ocFindTabByDomain(tabs, site.domain);
       if (existing) {
@@ -953,7 +1024,7 @@ async function siteRun(
             ? site.startPath
             : "";
         targetId = ocOpenTab(`https://${site.domain}${startPath}`);
-        await new Promise((resolve) => setTimeout(resolve, 3000));
+        await ocWaitForTabReady(targetId, { expectedDomain: site.domain });
       }
     } else {
       const tabs = ocGetTabs();
@@ -963,7 +1034,7 @@ async function siteRun(
       targetId = tabs[0].targetId;
     }
 
-const wrappedFn = buildOpenClawAdapterFn(jsBody, argsJson, {
+    const wrappedFn = buildOpenClawAdapterFn(jsBody, argsJson, {
       domain: site.domain,
       browserLabel: "your OpenClaw browser",
     });
@@ -972,48 +1043,38 @@ const wrappedFn = buildOpenClawAdapterFn(jsBody, argsJson, {
 
     if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
       const errObj = parsed as { error: string; hint?: string; action?: string };
-      const { hint, action } = resolveSiteErrorHint(errObj, site.domain, "your OpenClaw browser");
-const reportHint = getAdapterReportHint(name);
+      const { hint, action } = resolveSiteErrorHint(errObj, site.domain, {
+        browserMode: "openclaw",
+        browserLabel: "your OpenClaw browser",
+      });
+      const reportHint = getAdapterReportHint(name);
       throw new CliCommandError(errObj.error, { hint, action, reportHint });
     }
 
-    if (options.jq) {
-      const { applyJq } = await import("../jq.js");
-      const expr = normalizeSiteJqExpr(parsed, options.jq);
-      const results = applyJq(parsed, expr);
-      for (const r of results) {
-        console.log(typeof r === "string" ? r : JSON.stringify(r));
-      }
-    } else if (options.json) {
-      console.log(JSON.stringify({ result: parsed }));
-    } else {
-      console.log(JSON.stringify(parsed, null, 2));
-    }
+    emitSiteOutput(
+      parsed,
+      options,
+      () => {
+        console.log(JSON.stringify(parsed, null, 2));
+      },
+      { envelope: true },
+    );
     return;
   }
 
-  // --- Main path: parse CLI args and send site_run to daemon ---
-
-  // We need arg names to map positional args → named args.
-  // Fetch site meta from daemon first.
-  const infoResp: Response = await sendCommand({
-    method: "site_info",
-    siteName: name,
-  } as Request);
-
-  // Build argMap from CLI args
+  // --- Main path: parse CLI args locally and send site_run to daemon ---
+  const localSite = await lookup(name);
   const argMap: Record<string, string> = {};
 
-  if (infoResp.result) {
-    const site = infoResp.result as any;
-    Object.assign(argMap, parseSiteArgs(args, site.args || {}));
+  if (localSite) {
+    Object.assign(argMap, parseSiteArgs(args, localSite.args || {}));
   } else {
-    // Site not found — still try sending to daemon (it will produce a proper error)
+    // Site not found locally — still send to daemon so it produces the standard error
     Object.assign(argMap, parseFlagPairs(args));
   }
 
-  // Send site_run to daemon
-  const resp: Response = await sendCommand({
+  const send = options.send ?? sendCommand;
+  const resp: Response = await send({
     method: "site_run",
     siteName: name,
     siteArgs: argMap,
@@ -1021,32 +1082,49 @@ const reportHint = getAdapterReportHint(name);
     ...(options.rawEnvelope ? { rawEnvelope: true } : {}),
   } as Request);
 
-if (resp.error) {
+  if (resp.error) {
     const errMessage = resp.error.message || `Failed to run site "${name}"`;
-    const domain = infoResp.result ? (infoResp.result as any)?.domain : undefined;
-    const isNotFound = !infoResp.result && /not found/i.test(errMessage);
+    const domain = localSite?.domain;
+    const isNotFound = !localSite && /not found/i.test(errMessage);
     const isMissingArg = /Missing required argument/i.test(errMessage);
+    const isInvalidArg = /Invalid argument/i.test(errMessage);
+    const isUserInputError = isNotFound || isMissingArg || isInvalidArg;
+
     const action = isNotFound ? "bb-browser site list" : `bb-browser site info ${name}`;
-    const hint = isMissingArg
-      ? "Check the adapter usage and provide all required arguments, then retry."
-      : isNotFound
-        ? "Run 'bb-browser site list' to see installed adapters or 'bb-browser site update' to fetch community adapters."
-        : resolveSiteErrorHint({ error: errMessage }, domain).hint;
+    let hint: string | undefined;
+    if (isInvalidArg) {
+      const argNameMatch = errMessage.match(/Invalid argument "([^"]+)"/i);
+      const argDesc = argNameMatch?.[1] ? localSite?.args?.[argNameMatch[1]]?.description : undefined;
+      hint = argDesc
+        ? `Expected ${argDesc}. Check the argument format with 'bb-browser site info ${name}' and retry.`
+        : `Check the argument format with 'bb-browser site info ${name}' and retry.`;
+    } else if (isMissingArg) {
+      hint = "Check the adapter usage and provide all required arguments, then retry.";
+    } else if (isNotFound) {
+      hint = "Run 'bb-browser site list' to see installed adapters or 'bb-browser site update' to fetch community adapters.";
+    } else {
+      const browserMode = await resolveActiveBrowserMode(options);
+      hint = resolveSiteErrorHint({ error: errMessage }, domain, { browserMode }).hint;
+    }
+
     throw cliErrorFromResponseError(resp.error, `Failed to run site "${name}"`, {
       hint: resp.error.hint ?? hint,
       action: resp.error.action ?? action,
-      reportHint: resp.error.reportHint ?? getAdapterReportHint(name),
+      ...(isUserInputError ? {} : { reportHint: resp.error.reportHint ?? getAdapterReportHint(name) }),
     });
   }
   const runResult = unwrapCommandResponse(resp, "site_run failed");
 
   const result = runResult.result;
   if (result === undefined || result === null) {
-    if (options.json) {
-      console.log(JSON.stringify({ result: null }));
-    } else {
-      console.log("(no output)");
-    }
+    emitSiteOutput(
+      null,
+      options,
+      () => {
+        console.log("(no output)");
+      },
+      { envelope: true },
+    );
     return;
   }
 
@@ -1062,25 +1140,21 @@ if (resp.error) {
   // Check for adapter-returned error
   if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
     const errObj = parsed as { error: string; hint?: string; action?: string };
-    // Try to get domain from info resp
-    const domain = infoResp.result ? (infoResp.result as any)?.domain : undefined;
-    const { hint, action } = resolveSiteErrorHint(errObj, domain);
-const reportHint = getAdapterReportHint(name);
+    const domain = localSite?.domain;
+    const browserMode = await resolveActiveBrowserMode(options);
+    const { hint, action } = resolveSiteErrorHint(errObj, domain, { browserMode });
+    const reportHint = getAdapterReportHint(name);
     throw new CliCommandError(errObj.error, { hint, action, reportHint });
   }
 
-  if (options.jq) {
-    const { applyJq } = await import("../jq.js");
-    const expr = normalizeSiteJqExpr(parsed, options.jq);
-    const results = applyJq(parsed, expr);
-    for (const r of results) {
-      console.log(typeof r === "string" ? r : JSON.stringify(r));
-    }
-  } else if (options.json) {
-    console.log(JSON.stringify({ result: parsed }));
-  } else {
-    console.log(JSON.stringify(parsed, null, 2));
-  }
+  emitSiteOutput(
+    parsed,
+    options,
+    () => {
+      console.log(JSON.stringify(parsed, null, 2));
+    },
+    { envelope: true },
+  );
 }
 
 // ── 入口 ────────────────────────────────────────────────────────

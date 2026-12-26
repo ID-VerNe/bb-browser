@@ -8,19 +8,19 @@ allowed-tools: Bash(bb-browser:*)
 
 ## 首次使用
 
-首次操作直接 `bb-browser open <目标URL>` 即可：daemon / Chrome 不在时会自动拉起，
-**不需要**先打开某个固定页面（如 localhost:8000）。实测（2026-12-08）：未在 8000
-端口起任何服务，直接 `bb-browser open https://example.com` 即成功返回 tabId 并加载页面。
+首次操作直接 `bb-browser open <目标URL>` 即可：**不需要**先打开某个固定页面（如 localhost:8000）。
+- 若个人 Chrome 已开启远程调试（`DevToolsActivePort` 或本地 `9222`），bb-browser 会**优先自动附加到个人 Chrome**，直接复用已有登录态。
+- 若未开启个人 Chrome 远程调试，bb-browser 会自动启动一个可见的持久化托管 Chrome 窗口（`~/.bb-browser/browser/user-data`）并在 stderr 输出一次性提示；需要登录的网站在该窗口登录一次即可持久保存，运行 `bb-browser status` 可查看当前连接的 CDP 端点、模式（`external` / `detached` / `child`）与 profile 路径。
 
 ## 核心价值
 
-通过浏览器 + 用户登录态，可以获取：
+通过真实浏览器（附加个人 Chrome 或持久化托管窗口），可以获取：
 - 公域信息：任意公开网页、搜索结果、新闻资讯
 - 私域信息：内部系统、企业应用、登录后页面、个人账户数据
 
 还可以代替用户执行浏览器操作：表单填写、按钮点击、数据提取、截图保存、批量操作。
 
-运行在用户真实浏览器中，复用已登录的账号，不触发反爬检测。
+运行在真实浏览器中，复用个人 Chrome 或持久化托管 profile 的登录态，不触发反爬检测。
 
 ## 快速开始
 

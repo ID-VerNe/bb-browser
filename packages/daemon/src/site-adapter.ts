@@ -673,8 +673,12 @@ export async function executeSiteAdapter(
         );
       }
       if (typeof rawValue !== "string" || !regex.test(rawValue)) {
+        const desc = argDef.description?.trim();
+        const detail = desc
+          ? `${desc} (expected format: ${argDef.pattern})`
+          : `value does not match expected format (pattern: ${argDef.pattern})`;
         throw new Error(
-          `Invalid argument "${argName}" for site adapter "${name}": value does not match pattern ${argDef.pattern}`,
+          `Invalid argument "${argName}" for site adapter "${name}": ${detail}`,
         );
       }
     }

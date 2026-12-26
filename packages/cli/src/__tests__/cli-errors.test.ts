@@ -547,9 +547,6 @@ describe("CLI end-to-end daemon error handling (built artifact only)", () => {
           ["source", "grep", "foo", "--tab", "t1", "--json"],
           ["trace", "status", "--json"],
           ["tab", "list", "--json"],
-          ["site", "list", "--json"],
-          ["site", "search", "reddit", "--json"],
-          ["site", "info", "reddit/thread", "--json"],
           ["site", "run", "reddit/thread", "--json"],
         ];
 

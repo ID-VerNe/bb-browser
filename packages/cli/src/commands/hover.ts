@@ -42,8 +42,8 @@ export async function hoverCommand(
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else {
-    const role = (result as any)?.role ?? "element";
-    const name = (result as any)?.name;
+    const role = result.role ?? "element";
+    const name = result.name;
     if (name) {
       console.log(`已悬停: ${role} "${name}"`);
     } else {

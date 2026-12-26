@@ -117,6 +117,78 @@ describe("createChromeManager().launch() sandbox gating", () => {
   });
 });
 
+describe("managed Chrome profile path and visible-by-default launch", () => {
+  let savedOffscreen: string | undefined;
+  let savedBackground: string | undefined;
+
+  beforeEach(() => {
+    savedOffscreen = process.env.BB_CHROME_OFFSCREEN;
+    savedBackground = process.env.BB_BROWSER_BACKGROUND;
+    delete process.env.BB_CHROME_OFFSCREEN;
+    delete process.env.BB_BROWSER_BACKGROUND;
+  });
+
+  afterEach(() => {
+    if (savedOffscreen === undefined) delete process.env.BB_CHROME_OFFSCREEN;
+    else process.env.BB_CHROME_OFFSCREEN = savedOffscreen;
+    if (savedBackground === undefined) delete process.env.BB_BROWSER_BACKGROUND;
+    else process.env.BB_BROWSER_BACKGROUND = savedBackground;
+  });
+
+  it("unifies defaultChromeUserDataDir() under <BB_BROWSER_HOME>/browser/user-data", () => {
+    assert.equal(chrome.defaultChromeUserDataDir(), path.join(home, "browser", "user-data"));
+  });
+
+  it("launches visibly by default without off-screen position or windowsHide", () => {
+    let capturedArgs: string[] = [];
+    let capturedOpts: SpawnOptions | undefined;
+    const manager = chrome.createChromeManager({
+      findSystemChrome: () => fakeChrome,
+      spawn: ((_cmd: string, args?: readonly string[], opts?: SpawnOptions) => {
+        capturedArgs = args ? [...args] : [];
+        capturedOpts = opts;
+        return createFakeChild();
+      }) as typeof import("node:child_process").spawn,
+    });
+
+    manager.launch(9333, { userDataDir: path.join(home, "profile") });
+    assert.equal(capturedArgs.includes("--window-position=-3200,-3200"), false);
+    assert.equal(capturedOpts?.windowsHide, undefined);
+  });
+
+  it("gates --window-position=-3200,-3200 and windowsHide behind offscreen option or env", () => {
+    const capture = (launchOpts?: { offscreen?: boolean }) => {
+      let capturedArgs: string[] = [];
+      let capturedOpts: SpawnOptions | undefined;
+      const manager = chrome.createChromeManager({
+        findSystemChrome: () => fakeChrome,
+        spawn: ((_cmd: string, args?: readonly string[], opts?: SpawnOptions) => {
+          capturedArgs = args ? [...args] : [];
+          capturedOpts = opts;
+          return createFakeChild();
+        }) as typeof import("node:child_process").spawn,
+      });
+      manager.launch(9333, { userDataDir: path.join(home, "profile"), ...launchOpts });
+      return { capturedArgs, capturedOpts };
+    };
+
+    const byOption = capture({ offscreen: true });
+    assert.equal(byOption.capturedArgs.includes("--window-position=-3200,-3200"), true);
+    assert.equal(byOption.capturedOpts?.windowsHide, true);
+
+    process.env.BB_CHROME_OFFSCREEN = "1";
+    const byOffscreenEnv = capture();
+    assert.equal(byOffscreenEnv.capturedArgs.includes("--window-position=-3200,-3200"), true);
+    assert.equal(byOffscreenEnv.capturedOpts?.windowsHide, true);
+    delete process.env.BB_CHROME_OFFSCREEN;
+
+    process.env.BB_BROWSER_BACKGROUND = "1";
+    const byBgEnv = capture();
+    assert.equal(byBgEnv.capturedArgs.includes("--window-position=-3200,-3200"), true);
+    assert.equal(byBgEnv.capturedOpts?.windowsHide, true);
+  });
+});
+
 describe("Dockerfile hardening invariants", () => {
   const dockerfilePath = path.resolve(import.meta.dirname, "../../../../Dockerfile");
   const dockerfile = readFileSync(dockerfilePath, "utf8");
