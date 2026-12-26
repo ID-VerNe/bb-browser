@@ -28,7 +28,13 @@ import {
   type SnapshotData,
   type TraceEntry,
   type TraceStatus,
+  type VaultOptions,
+  deleteVaultProfile,
+  getVaultProfile,
+  listVaultProfiles,
   normalizeNavigationUrl,
+  saveVaultProfile,
+  validateSessionName,
 } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import type { TabState } from "./tab-state.js";
@@ -41,11 +47,13 @@ import {
   withRouteLock,
 } from "./network-routes.js";
 import {
+  assertDomainAllowed,
   assertHubCommandAllowed,
   assertNavigableUrl,
   assertRemoteUrlPublic,
   isPathInside,
   resolveWithExistingAncestorAsync,
+  wrapWithContentBoundary,
   type AddressResolver,
   type InvokeSource,
 } from "./security.js";
@@ -87,6 +95,12 @@ export interface DispatchOptions {
   source?: InvokeSource;
   /** Optional DNS resolver override for remote host checks (tests). */
   resolveAddresses?: AddressResolver;
+  /** Optional domain allowlist enforced on navigation and sub-resource requests. */
+  allowedDomains?: readonly string[];
+  /** Per-process CSPRNG nonce for wrapping untrusted page output (`--content-boundaries`). */
+  contentBoundaryNonce?: string;
+  /** Optional vault directory/env override (primarily for tests). */
+  vaultOptions?: VaultOptions;
 }
 
 interface RawDomTextNode {
@@ -1752,12 +1766,23 @@ async function resolveTabByDomain(
   cdp: CdpConnection,
   domain: string,
   source: InvokeSource,
+  sessionName?: string,
+  options?: { resolveAddresses?: AddressResolver; allowedDomains?: readonly string[] },
 ): Promise<{ targetId: string; shortId: string; tab: TabState }> {
   const validatedDomain = normalizeAndValidateDomain(domain);
+  const effectiveAllowedDomains = options?.allowedDomains ?? cdp.allowedDomains;
 
-  // Search existing tabs for a hostname match
-  const targets = (await cdp.getTargets()).filter(t => t.type === "page");
-  for (const t of targets) {
+  // Search existing tabs in the requested session scope for a hostname match
+  const resolveSession = (t: { id: string; browserContextId?: string }): string | undefined =>
+    typeof cdp.resolveTargetSession === "function"
+      ? cdp.resolveTargetSession(t as Parameters<CdpConnection["resolveTargetSession"]>[0])
+      : undefined;
+  const allPageTargets = (await cdp.getTargets()).filter(t => t.type === "page");
+  const scopedTargets = sessionName
+    ? allPageTargets.filter(t => resolveSession(t) === sessionName)
+    : allPageTargets.filter(t => resolveSession(t) === undefined);
+
+  for (const t of scopedTargets) {
     if (matchTabDomain(t.url, validatedDomain)) {
       await cdp.attachAndEnable(t.id);
       const tabState = cdp.tabManager.getTab(t.id);
@@ -1768,11 +1793,25 @@ async function resolveTabByDomain(
   }
 
   // No matching tab — guard URL before creating a new target and waiting for initial load
-  const url = await guardNavigationUrl(`https://${validatedDomain}`, source);
+  const url = await guardNavigationUrl(
+    `https://${validatedDomain}`,
+    source,
+    options?.resolveAddresses,
+    effectiveAllowedDomains,
+  );
+  const namedSession = sessionName ? await cdp.ensureSessionContext(sessionName) : undefined;
   const created = await cdp.browserCommand<{ targetId: string }>(
     "Target.createTarget",
-    { url, background: true },
+    {
+      url,
+      background: true,
+      ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
+    },
   );
+  if (namedSession) {
+    cdp.tabManager.assignTargetToSession(created.targetId, namedSession.name);
+    cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
+  }
   await cdp.attachAndEnable(created.targetId);
 
   // Wait for the page to reach a loadable state (DOMContentLoaded or timeout)
@@ -1817,12 +1856,226 @@ async function guardNavigationUrl(
   rawUrl: unknown,
   source: InvokeSource,
   resolveAddresses?: AddressResolver,
+  allowedDomains?: readonly string[],
 ): Promise<string> {
   const url = typeof rawUrl === "string" ? normalizeNavigationUrl(rawUrl) : rawUrl;
   assertNavigableUrl(url, source);
+  if (typeof url === "string") {
+    assertDomainAllowed(url, allowedDomains);
+  }
   if (source !== "hub" || typeof url !== "string") return url as string;
   await assertRemoteUrlPublic(url, process.env, resolveAddresses);
   return url;
+}
+
+function resolveOriginSafe(url?: string): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    return parsed.origin && parsed.origin !== "null" ? parsed.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function wrapContentIfEnabled(
+  content: string,
+  nonce: string | undefined,
+  type: string,
+  url?: string,
+): string {
+  if (!nonce) return content;
+  return wrapWithContentBoundary(content, nonce, {
+    type,
+    origin: resolveOriginSafe(url),
+  });
+}
+
+function wrapEvalResultIfEnabled(
+  result: unknown,
+  nonce: string | undefined,
+  url?: string,
+): unknown {
+  if (!nonce) return result;
+  const serialized = typeof result === "string" ? result : JSON.stringify(result);
+  return wrapWithContentBoundary(serialized ?? "undefined", nonce, {
+    type: "eval",
+    origin: resolveOriginSafe(url),
+  });
+}
+
+/**
+ * Resolve a CSS selector (or one of several candidate selectors) to a CDP
+ * `backendNodeId` without passing any secret values into page JS.
+ */
+async function findInputBackendNodeId(
+  cdp: CdpConnection,
+  targetId: string,
+  selectors: readonly string[],
+): Promise<number | null> {
+  const doc = await cdp.sessionCommand<{ root: { nodeId: number } }>(
+    targetId,
+    "DOM.getDocument",
+    { depth: 0 },
+  );
+  for (const selector of selectors) {
+    try {
+      const queried = await cdp.sessionCommand<{ nodeId: number }>(
+        targetId,
+        "DOM.querySelector",
+        { nodeId: doc.root.nodeId, selector },
+      );
+      if (queried.nodeId) {
+        const described = await cdp.sessionCommand<{ node: { backendNodeId: number } }>(
+          targetId,
+          "DOM.describeNode",
+          { nodeId: queried.nodeId },
+        );
+        if (described.node?.backendNodeId) {
+          return described.node.backendNodeId;
+        }
+      }
+    } catch {
+      // Try next candidate selector
+    }
+  }
+  return null;
+}
+
+function scrubSecretFromMessage(message: string, secret: string): string {
+  if (!secret) return message;
+  return message.split(secret).join("[REDACTED]");
+}
+
+const DEFAULT_USERNAME_SELECTORS = [
+  'input[autocomplete="username"]',
+  'input[type="email"]',
+  'input[name*="user" i]',
+  'input[name*="email" i]',
+  'input[name*="login" i]',
+  'input[id*="user" i]',
+  'input[id*="email" i]',
+  'input[type="text"]',
+];
+
+const DEFAULT_PASSWORD_SELECTORS = [
+  'input[type="password"]',
+  'input[autocomplete="current-password"]',
+  'input[name*="pass" i]',
+];
+
+const DEFAULT_SUBMIT_SELECTORS = [
+  'button[type="submit"]',
+  'input[type="submit"]',
+  'form button:not([type="button"]):not([type="reset"])',
+];
+
+async function handleAuthLogin(
+  cdp: CdpConnection,
+  target: { id: string; url: string },
+  tab: TabState,
+  request: Request,
+  vaultOptions?: VaultOptions,
+): Promise<Response> {
+  const profileName = request.profile?.trim();
+  if (!profileName) {
+    return fail("Missing profile name for auth login");
+  }
+
+  let profile;
+  try {
+    profile = getVaultProfile(profileName, vaultOptions);
+  } catch (error) {
+    return fail(error);
+  }
+  if (!profile) {
+    return fail(`Auth profile "${profileName}" not found in vault`);
+  }
+
+  // Verify active page origin matches the stored profile origin before touching any input.
+  let currentUrl = target.url;
+  try {
+    const liveHref = await cdp.evaluate<string>(target.id, "location.href", true);
+    if (typeof liveHref === "string" && liveHref) {
+      currentUrl = liveHref;
+    }
+  } catch {
+    // Fall back to target.url if page evaluation is unavailable
+  }
+
+  const currentOrigin = resolveOriginSafe(currentUrl);
+  if (!currentOrigin || currentOrigin !== profile.origin) {
+    return fail(
+      `Origin mismatch for auth profile "${profile.name}": active page origin is ` +
+        `"${currentOrigin ?? currentUrl}", expected "${profile.origin}". Refusing to fill credentials.`,
+    );
+  }
+
+  const usernameSelectors = profile.usernameSelector
+    ? [profile.usernameSelector]
+    : DEFAULT_USERNAME_SELECTORS;
+  const passwordSelectors = profile.passwordSelector
+    ? [profile.passwordSelector]
+    : DEFAULT_PASSWORD_SELECTORS;
+
+  try {
+    const usernameNodeId = await findInputBackendNodeId(cdp, target.id, usernameSelectors);
+    if (!usernameNodeId) {
+      return fail(
+        `Could not locate username field for profile "${profile.name}"` +
+          (profile.usernameSelector ? ` (selector: ${profile.usernameSelector})` : ""),
+      );
+    }
+
+    const passwordNodeId = await findInputBackendNodeId(cdp, target.id, passwordSelectors);
+    if (!passwordNodeId) {
+      return fail(
+        `Could not locate password field for profile "${profile.name}"` +
+          (profile.passwordSelector ? ` (selector: ${profile.passwordSelector})` : ""),
+      );
+    }
+
+    await ensureSoftFocus(cdp, target.id);
+    await insertTextIntoNode(cdp, target.id, usernameNodeId, profile.username, true);
+    await insertTextIntoNode(cdp, target.id, passwordNodeId, profile.password, true);
+
+    let submitted = false;
+    if (!request.noSubmit) {
+      const submitSelectors = profile.submitSelector
+        ? [profile.submitSelector]
+        : DEFAULT_SUBMIT_SELECTORS;
+      const submitNodeId = await findInputBackendNodeId(cdp, target.id, submitSelectors);
+      if (submitNodeId) {
+        const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+          target.id,
+          "DOM.resolveNode",
+          { backendNodeId: submitNodeId },
+        );
+        await cdp.sessionCommand(target.id, "Runtime.callFunctionOn", {
+          objectId: resolved.object.objectId,
+          functionDeclaration: "function() { if (typeof this.click === 'function') this.click(); }",
+          returnByValue: true,
+        });
+        submitted = true;
+      }
+    }
+
+    // Record action WITHOUT any plaintext credentials or username values.
+    const seq = tab.recordAction({ action: "auth_login", url: currentOrigin });
+    return ok({
+      tab: tab.shortId,
+      seq,
+      authResult: {
+        profile: profile.name,
+        origin: currentOrigin,
+        username: profile.username,
+        submitted,
+      },
+    });
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    return fail(scrubSecretFromMessage(rawMsg, profile.password));
+  }
 }
 
 /**
@@ -2058,6 +2311,113 @@ export async function dispatchRequest(
       return fail(error);
     }
   }
+  // Validate optional session name before touching CDP.
+  let sessionName: string | undefined;
+  if (request.session !== undefined && request.session !== "") {
+    try {
+      sessionName = validateSessionName(request.session);
+    } catch (error) {
+      return fail(error);
+    }
+  }
+  const effectiveAllowedDomains = options.allowedDomains ?? cdp.allowedDomains;
+  const contentBoundaryNonce = options.contentBoundaryNonce;
+
+  // Session management commands (no page target required).
+  if (request.method === "session_list") {
+    const sessions = cdp.tabManager.allSessions().map((s) => ({
+      name: s.name,
+      browserContextId: s.browserContextId,
+      tabCount: s.targetIds.size,
+      ...(s.currentTargetId ? { currentTargetId: s.currentTargetId } : {}),
+    }));
+    return ok({ sessions });
+  }
+
+  if (request.method === "session_close") {
+    const targetSession = sessionName;
+    if (!targetSession) {
+      return fail("Missing session name. Usage: bb-browser session close <name>");
+    }
+    try {
+      const disposed = await cdp.disposeSession(targetSession);
+      if (!disposed.existed) {
+        return fail(`Session "${targetSession}" not found`);
+      }
+      return ok({ closedSessions: [targetSession] });
+    } catch (error) {
+      return fail(error);
+    }
+  }
+
+  if (request.method === "session_close_all") {
+    const active = cdp.tabManager.allSessions();
+    const closedSessions: string[] = [];
+    for (const s of active) {
+      try {
+        await cdp.disposeSession(s.name);
+        closedSessions.push(s.name);
+      } catch (error) {
+        return fail(error);
+      }
+    }
+    return ok({ closedSessions });
+  }
+
+  // Non-tab auth vault commands (`list`, `save`, `delete`). `auth login` needs
+  // a target tab and is handled after `ensurePageTarget()` below.
+  if (request.method === "auth" && request.action !== "login") {
+    const authAction = request.action;
+    try {
+      if (authAction === "list") {
+        const authProfiles = listVaultProfiles(options.vaultOptions);
+        return ok({ authProfiles });
+      }
+      if (authAction === "save") {
+        if (!request.profile) return fail("Missing profile name for auth save");
+        if (!request.url) return fail("Missing url for auth save");
+        if (!request.username) return fail("Missing username for auth save");
+        if (!request.password) return fail("Missing password for auth save");
+        const saved = saveVaultProfile(
+          {
+            name: request.profile,
+            url: request.url,
+            username: request.username,
+            password: request.password,
+            usernameSelector: request.usernameSelector,
+            passwordSelector: request.passwordSelector,
+            submitSelector: request.submitSelector,
+          },
+          options.vaultOptions,
+        );
+        return ok({
+          authResult: {
+            profile: saved.name,
+            origin: saved.origin,
+            username: saved.username,
+          },
+        });
+      }
+      if (authAction === "delete") {
+        if (!request.profile) return fail("Missing profile name for auth delete");
+        const deleted = deleteVaultProfile(request.profile, options.vaultOptions);
+        if (!deleted) {
+          return fail(`Auth profile "${request.profile}" not found`);
+        }
+        return ok({
+          authResult: {
+            profile: request.profile,
+            deleted: true,
+          },
+        });
+      }
+      return fail(`Unknown auth action: ${JSON.stringify(authAction)}. Use save, login, list, or delete.`);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return fail(request.password ? scrubSecretFromMessage(msg, request.password) : msg);
+    }
+  }
+
   // Resolve target from request.tabId (supports short IDs)
   const tabRef = request.tabId;
   const useCurrentTab = tabRef === "current";
@@ -2066,15 +2426,34 @@ export async function dispatchRequest(
   // so handle it before ensurePageTarget().
   if (request.method === "tab_new") {
     let url = request.url ?? "about:blank";
+    let targetSessionName = sessionName;
+    if (request.isolatedContext !== undefined && request.isolatedContext !== "") {
+      try {
+        targetSessionName = validateSessionName(request.isolatedContext);
+      } catch (error) {
+        return fail(error);
+      }
+    }
     try {
-      url = await guardNavigationUrl(url, source, options.resolveAddresses);
+      url = await guardNavigationUrl(url, source, options.resolveAddresses, effectiveAllowedDomains);
     } catch (error) {
       return fail(error);
     }
+    const namedSession = targetSessionName
+      ? await cdp.ensureSessionContext(targetSessionName)
+      : undefined;
     const created = await cdp.browserCommand<{ targetId: string }>(
       "Target.createTarget",
-      { url, background: true },
+      {
+        url,
+        background: true,
+        ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
+      },
     );
+    if (namedSession) {
+      cdp.tabManager.assignTargetToSession(created.targetId, namedSession.name);
+      cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
+    }
     await cdp.attachAndEnable(created.targetId);
     const newTab = cdp.tabManager.getTab(created.targetId);
     return ok({
@@ -2090,13 +2469,17 @@ export async function dispatchRequest(
   if (request.method === "eval" && request.domain && tabRef === undefined) {
     if (!request.script) return fail("Missing script parameter");
     try {
-      const resolved = await resolveTabByDomain(cdp, request.domain, source);
+      const resolved = await resolveTabByDomain(cdp, request.domain, source, sessionName, {
+        resolveAddresses: options.resolveAddresses,
+        allowedDomains: effectiveAllowedDomains,
+      });
       if (resolved.tab.pendingDialog) {
         return buildPendingDialogError(resolved.tab);
       }
       const seq = resolved.tab.recordAction({ action: 'eval', url: request.domain });
 
-      const result = await runEvalScript(cdp, resolved.targetId, resolved.tab, request);
+      const rawResult = await runEvalScript(cdp, resolved.targetId, resolved.tab, request);
+      const result = wrapEvalResultIfEnabled(rawResult, contentBoundaryNonce, `https://${request.domain}`);
       return attachAutoDialogWarning(
         resolved.tab,
         ok(await withChallengeWarning(cdp, resolved.targetId, { result, tab: resolved.shortId, seq })),
@@ -2112,10 +2495,18 @@ export async function dispatchRequest(
     if (!request.url) return fail("Missing url parameter");
     let url: string;
     try {
-      url = await guardNavigationUrl(request.url, source, options.resolveAddresses);
+      url = await guardNavigationUrl(
+        request.url,
+        source,
+        options.resolveAddresses,
+        effectiveAllowedDomains,
+      );
     } catch (error) {
       return fail(error);
     }
+    const namedSession = sessionName
+      ? await cdp.ensureSessionContext(sessionName)
+      : undefined;
     // Create the tab blank first, attach and enable Network (and the other
     // domains) via attachAndEnable(), and only then navigate. Passing the
     // URL to Target.createTarget starts the load before Network.enable is
@@ -2124,10 +2515,19 @@ export async function dispatchRequest(
     // `pendingRequests` (#150).
     const created = await cdp.browserCommand<{ targetId: string }>(
       "Target.createTarget",
-      { url: "about:blank", background: true },
+      {
+        url: "about:blank",
+        background: true,
+        ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
+      },
     );
+    if (namedSession) {
+      cdp.tabManager.assignTargetToSession(created.targetId, namedSession.name);
+      cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
+    } else {
+      cdp.currentTargetId = created.targetId;
+    }
     await cdp.attachAndEnable(created.targetId);
-    cdp.currentTargetId = created.targetId;
     const newTab = cdp.tabManager.getTab(created.targetId);
     const seq = newTab?.recordAction({ action: 'open', url });
     await cdp.pageCommand(created.targetId, "Page.navigate", { url });
@@ -2142,14 +2542,24 @@ export async function dispatchRequest(
 
   // tab_list queries targets directly without needing a pre-resolved page target.
   if (request.method === "tab_list") {
-    const targets = (await cdp.getTargets()).filter((t) => t.type === "page");
+    const resolveSession = (t: { id: string; browserContextId?: string }): string | undefined =>
+      typeof cdp.resolveTargetSession === "function"
+        ? cdp.resolveTargetSession(t as Parameters<CdpConnection["resolveTargetSession"]>[0])
+        : undefined;
+    const allTargets = (await cdp.getTargets()).filter((t) => t.type === "page");
+    const targets = sessionName
+      ? allTargets.filter((t) => resolveSession(t) === sessionName)
+      : allTargets.filter((t) => resolveSession(t) === undefined);
+    const activeTargetId = sessionName
+      ? cdp.tabManager.getSession(sessionName)?.currentTargetId
+      : cdp.currentTargetId;
     const tabs = targets.map((t, index) => {
       const tState = cdp.tabManager.getTab(t.id);
       return {
         index,
         url: t.url,
         title: t.title,
-        active: t.id === cdp.currentTargetId || (!cdp.currentTargetId && index === 0),
+        active: t.id === activeTargetId || (!activeTargetId && index === 0),
         tabId: t.id,
         tab: tState?.shortId ?? t.id.slice(-4).toLowerCase(),
       };
@@ -2216,6 +2626,7 @@ export async function dispatchRequest(
 
   const target = await cdp.ensurePageTarget(
     tabRef !== undefined && !useCurrentTab ? String(tabRef) : undefined,
+    sessionName,
   );
   const tab = cdp.tabManager.getTab(target.id);
   if (!tab) throw new Error("Internal error: tab state not found");
@@ -2236,7 +2647,12 @@ export async function dispatchRequest(
       if (!request.url) return fail("Missing url parameter");
       let url: string;
       try {
-        url = await guardNavigationUrl(request.url, source, options.resolveAddresses);
+        url = await guardNavigationUrl(
+          request.url,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
       } catch (error) {
         return fail(error);
       }
@@ -2257,7 +2673,12 @@ export async function dispatchRequest(
       if (!request.url) return fail("Missing url");
       let url: string;
       try {
-        url = await guardNavigationUrl(request.url, source, options.resolveAddresses);
+        url = await guardNavigationUrl(
+          request.url,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
       } catch (error) {
         return fail(error);
       }
@@ -2309,6 +2730,17 @@ export async function dispatchRequest(
         // Includes "Selector matched no elements: <sel>" and an unparsable
         // selector, both of which must not fall back to the whole page.
         return fail(error);
+      }
+      if (contentBoundaryNonce) {
+        snapshotData = {
+          ...snapshotData,
+          snapshot: wrapContentIfEnabled(
+            snapshotData.snapshot,
+            contentBoundaryNonce,
+            "snapshot",
+            target.url,
+          ),
+        };
       }
       return ok(await withChallengeWarning(cdp, target.id, {
         title: target.title,
@@ -2930,14 +3362,16 @@ export async function dispatchRequest(
     case "get": {
       if (!request.attribute) return fail("Missing attribute parameter");
       if (request.attribute === "url" && !request.ref) {
+        const rawUrl = await cdp.evaluate<string>(target.id, "location.href", true);
         return ok(await withChallengeWarning(cdp, target.id, {
-          value: await cdp.evaluate<string>(target.id, "location.href", true),
+          value: wrapContentIfEnabled(rawUrl, contentBoundaryNonce, "get:url", target.url),
           tab: shortId,
         }));
       }
       if (request.attribute === "title" && !request.ref) {
+        const rawTitle = await cdp.evaluate<string>(target.id, "document.title", true);
         return ok(await withChallengeWarning(cdp, target.id, {
-          value: await cdp.evaluate<string>(target.id, "document.title", true),
+          value: wrapContentIfEnabled(rawTitle, contentBoundaryNonce, "get:title", target.url),
           tab: shortId,
         }));
       }
@@ -2998,7 +3432,10 @@ export async function dispatchRequest(
       } catch (error) {
         return fail(error);
       }
-      return ok(await withChallengeWarning(cdp, target.id, { value, tab: shortId }));
+      return ok(await withChallengeWarning(cdp, target.id, {
+        value: wrapContentIfEnabled(value, contentBoundaryNonce, `get:${request.attribute}`, target.url),
+        tab: shortId,
+      }));
     }
 
     case "press": {
@@ -3261,11 +3698,16 @@ export async function dispatchRequest(
       if (!request.script) return fail("Missing script parameter");
       const seq = tab.recordAction({ action: 'eval' });
       try {
-        const result = await runEvalScript(cdp, target.id, tab, request);
+        const rawResult = await runEvalScript(cdp, target.id, tab, request);
+        const result = wrapEvalResultIfEnabled(rawResult, contentBoundaryNonce, target.url);
         return ok(await withChallengeWarning(cdp, target.id, { result, tab: shortId, seq }));
       } catch (error) {
         return fail(error);
       }
+    }
+
+    case "auth": {
+      return handleAuthLogin(cdp, target, tab, request, options.vaultOptions);
     }
 
     // -----------------------------------------------------------------------
@@ -3587,7 +4029,7 @@ export async function dispatchRequest(
           return withRouteLock(tab, async () => {
             const previous = tab.networkRoutes;
             tab.networkRoutes = upsertRoute(previous, route);
-            const applied = await syncFetchInterception(tabSender(cdp, tab), tab);
+            const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains);
             if (applied.error) {
               // Restore the exact previous set (not just drop the pattern — the
               // new rule may have replaced an older one).
@@ -3601,7 +4043,7 @@ export async function dispatchRequest(
           return withRouteLock(tab, async () => {
             const previous = tab.networkRoutes;
             tab.networkRoutes = removeRoute(previous, request.url);
-            const applied = await syncFetchInterception(tabSender(cdp, tab), tab);
+            const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains);
             if (applied.error) {
               tab.networkRoutes = previous;
               return fail(`Failed to remove route: ${applied.error}`);

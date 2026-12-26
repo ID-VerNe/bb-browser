@@ -7,9 +7,18 @@ import { applyJq } from "./jq.js";
 import { daemonCommand, ensureDaemon } from "./daemon-manager.js";
 
 let jqExpression: string | undefined;
+let defaultSession: string | undefined;
 
 export function setJqExpression(expression?: string): void {
   jqExpression = expression;
+}
+
+export function setDefaultSession(session?: string): void {
+  defaultSession = session;
+}
+
+export function getDefaultSession(): string | undefined {
+  return defaultSession;
 }
 
 function printJqResults(response: Response): never {
@@ -37,5 +46,9 @@ export async function sendCommand(
   options: SendCommandOptions = {},
 ): Promise<Response> {
   await ensureDaemon();
-  return daemonCommand(request, options.timeoutMs);
+  const payload =
+    request.session === undefined && defaultSession !== undefined
+      ? { ...request, session: defaultSession }
+      : request;
+  return daemonCommand(payload, options.timeoutMs);
 }

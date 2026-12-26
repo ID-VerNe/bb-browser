@@ -14,6 +14,8 @@
  * cost at all.
  */
 
+import { isSubresourceUrlAllowed } from "./security.js";
+
 export type RouteAction = "abort" | "fulfill" | "continue";
 
 export interface NetworkRoute {
@@ -152,7 +154,13 @@ export function matchRoute(routes: NetworkRoute[], url: string): NetworkRoute | 
  * `continue` rules are not registered at all: pausing every request just to
  * continue it would slow the page down for no benefit.
  */
-export function toFetchPatterns(routes: NetworkRoute[]): FetchPattern[] {
+export function toFetchPatterns(
+  routes: NetworkRoute[],
+  allowedDomains?: readonly string[],
+): FetchPattern[] {
+  if (allowedDomains && allowedDomains.length > 0) {
+    return [{ urlPattern: "*", requestStage: "Request" as const }];
+  }
   return routes
     .filter((route) => route.action !== "continue")
     .map((route) => ({
@@ -169,12 +177,18 @@ export interface PausedRequest {
 
 /**
  * Decide what to do with a paused request.
- * Returns `undefined` when nothing matches (caller should continue it).
+ * Domain allowlist blocks take priority over user route rules so a mock/continue
+ * route cannot bypass `--allowed-domains`.
+ * Returns `{ action: "continue" }` when nothing matches.
  */
 export function planPausedRequest(
   routes: NetworkRoute[],
   url: string,
-): { action: RouteAction; route?: NetworkRoute } {
+  allowedDomains?: readonly string[],
+): { action: RouteAction; route?: NetworkRoute; blockedByAllowlist?: boolean } {
+  if (allowedDomains && allowedDomains.length > 0 && !isSubresourceUrlAllowed(url, allowedDomains)) {
+    return { action: "abort", blockedByAllowlist: true };
+  }
   const route = matchRoute(routes, url);
   if (!route) return { action: "continue" };
   return { action: route.action, route };
@@ -262,8 +276,9 @@ export function withRouteLock<T>(owner: object, fn: () => Promise<T>): Promise<T
 export async function syncFetchInterception(
   send: CdpSender,
   tab: InterceptionState,
+  allowedDomains?: readonly string[],
 ): Promise<{ error?: string }> {
-  const patterns = toFetchPatterns(tab.networkRoutes);
+  const patterns = toFetchPatterns(tab.networkRoutes, allowedDomains);
   try {
     if (patterns.length === 0) {
       if (!tab.fetchEnabled) return {};
@@ -291,10 +306,11 @@ export async function respondToPausedRequest(
   requestId: string,
   url: string,
   method?: string,
+  allowedDomains?: readonly string[],
 ): Promise<RouteAction> {
   let action: RouteAction = "continue";
   try {
-    const plan = planPausedRequest(routes, url);
+    const plan = planPausedRequest(routes, url, allowedDomains);
     action = plan.action;
     if (plan.action === "abort") {
       await send("Fetch.failRequest", buildAbortParams(requestId));

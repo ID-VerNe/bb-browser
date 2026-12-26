@@ -9,8 +9,8 @@
 
 import { request as httpRequest } from "node:http";
 import WebSocket from "ws";
-import { COMMAND_TIMEOUT } from "@bb-browser/shared";
-import { TabStateManager, type TabState } from "./tab-state.js";
+import { COMMAND_TIMEOUT, validateSessionName } from "@bb-browser/shared";
+import { TabStateManager, type NamedSession, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
 import { serializeRemoteObject, type RawRemoteObject } from "./eval-serialize.js";
 import {
@@ -49,6 +49,7 @@ export interface CdpTargetInfo {
   type: string;
   title: string;
   url: string;
+  browserContextId?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +216,8 @@ export interface CdpConnectionOptions {
   onConnectionSuccess?: () => void;
   /** Called after a failed connect attempt; `everConnected` is pre-failure state. */
   onConnectionFailure?: (error: unknown, everConnected: boolean) => void;
+  /** Optional domain allowlist enforced on sub-resource requests via CDP Fetch. */
+  allowedDomains?: readonly string[];
 }
 
 export class CdpConnection {
@@ -248,6 +251,10 @@ export class CdpConnection {
   readonly browserWebSocketUrl: string | undefined;
   readonly tabManager: TabStateManager;
   readonly autoDialog: boolean;
+  readonly allowedDomains: readonly string[];
+
+  /** In-flight named session context creations (coalesces concurrent calls). */
+  private creatingSessions = new Map<string, Promise<NamedSession>>();
 
   /** Current (most recently selected) target ID. */
   currentTargetId: string | undefined;
@@ -306,6 +313,7 @@ export class CdpConnection {
     this.browserWebSocketUrl = browserWebSocketUrl;
     this.tabManager = tabManager;
     this.autoDialog = options.autoDialog ?? true;
+    this.allowedDomains = options.allowedDomains ?? [];
     this.autoReconnect = options.autoReconnect ?? true;
     this.reconnectDelays = options.reconnectDelaysMs ?? CDP_RECONNECT_DELAYS_MS;
     this.connectAttemptTimeoutMs = options.connectAttemptTimeoutMs ?? CONNECT_ATTEMPT_TIMEOUT_MS;
@@ -924,6 +932,14 @@ export class CdpConnection {
         if (targetInfo?.type === "page" && typeof targetInfo.targetId === "string") {
           const newTargetId = targetInfo.targetId;
           const openerId = typeof targetInfo.openerId === "string" ? targetInfo.openerId : undefined;
+          const browserContextId =
+            typeof targetInfo.browserContextId === "string" ? targetInfo.browserContextId : undefined;
+          if (browserContextId) {
+            const ownerSession = this.tabManager.getSessionByContextId(browserContextId);
+            if (ownerSession) {
+              this.tabManager.assignTargetToSession(newTargetId, ownerSession.name);
+            }
+          }
           this.attachAndEnable(newTargetId).catch(() => {});
 
           // Auto-join trace session if opener is being traced
@@ -1067,6 +1083,7 @@ export class CdpConnection {
       requestId,
       url,
       method,
+      this.allowedDomains,
     );
   }
 
@@ -1092,7 +1109,7 @@ export class CdpConnection {
     void withRouteLock(tab, async () => {
       // A brand-new session never has Fetch enabled.
       tab.fetchEnabled = false;
-      const applied = await syncFetchInterception(send, tab);
+      const applied = await syncFetchInterception(send, tab, this.allowedDomains);
       if (applied.error) tab.fetchEnabled = false;
     });
   }
@@ -1560,6 +1577,7 @@ export class CdpConnection {
         type: string;
         title: string;
         url: string;
+        browserContextId?: string;
       }>;
     }>("Target.getTargets");
 
@@ -1568,7 +1586,86 @@ export class CdpConnection {
       type: t.type,
       title: t.title,
       url: t.url,
+      ...(t.browserContextId ? { browserContextId: t.browserContextId } : {}),
     }));
+  }
+
+  /**
+   * Ensure a named isolated CDP browser context exists, creating it on demand
+   * with `disposeOnDetach: true`. Concurrent calls for the same session name
+   * share one creation promise.
+   */
+  async ensureSessionContext(sessionName: string): Promise<NamedSession> {
+    const validName = validateSessionName(sessionName);
+    const existing = this.tabManager.getSession(validName);
+    if (existing) return existing;
+
+    const inflight = this.creatingSessions.get(validName);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
+      const created = await this.browserCommand<{ browserContextId: string }>(
+        "Target.createBrowserContext",
+        { disposeOnDetach: true },
+      );
+      return this.tabManager.registerSession(validName, created.browserContextId);
+    })();
+    this.creatingSessions.set(validName, promise);
+    try {
+      return await promise;
+    } finally {
+      this.creatingSessions.delete(validName);
+    }
+  }
+
+  /**
+   * Dispose a named session's CDP browser context and clean up all tracked
+   * tabs/sessions owned by it.
+   */
+  async disposeSession(sessionName: string): Promise<{ existed: boolean; closedTabs: number }> {
+    const validName = validateSessionName(sessionName);
+    const session = this.tabManager.getSession(validName);
+    if (!session) {
+      return { existed: false, closedTabs: 0 };
+    }
+    const ownedTargetIds = Array.from(session.targetIds);
+    this.tabManager.removeSession(validName);
+
+    try {
+      await this.browserCommand("Target.disposeBrowserContext", {
+        browserContextId: session.browserContextId,
+      });
+    } finally {
+      for (const targetId of ownedTargetIds) {
+        const sid = this.sessions.get(targetId);
+        if (sid) {
+          this.sessions.delete(targetId);
+          this.attachedTargets.delete(sid);
+          this.frameExecutionContexts.delete(targetId);
+          this.rejectSessionCommandsForSession(sid, `Session closed: ${validName}`);
+        }
+        this.tabManager.removeTab(targetId);
+        if (this.currentTargetId === targetId) {
+          this.currentTargetId = undefined;
+        }
+      }
+    }
+
+    return { existed: true, closedTabs: ownedTargetIds.length };
+  }
+
+  /** Determine which named session (if any) owns a target. */
+  resolveTargetSession(target: CdpTargetInfo): string | undefined {
+    const mapped = this.tabManager.getSessionForTarget(target.id);
+    if (mapped) return mapped;
+    if (target.browserContextId) {
+      const byCtx = this.tabManager.getSessionByContextId(target.browserContextId);
+      if (byCtx) {
+        this.tabManager.assignTargetToSession(target.id, byCtx.name);
+        return byCtx.name;
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -1576,11 +1673,58 @@ export class CdpConnection {
    *   - short ID string
    *   - full target ID string
    *   - numeric index
-   *   - undefined (use currentTargetId or first page)
+   *   - undefined (use session/global currentTargetId or first page in scope)
+   *
+   * When `sessionName` is provided, only targets belonging to that session are
+   * accessible; referencing a tab owned by another session (or the default
+   * session) fails with a clear cross-session error.
    */
-  async ensurePageTarget(tabRef?: string | number): Promise<CdpTargetInfo> {
-    const targets = (await this.getTargets()).filter((t) => t.type === "page");
-    if (targets.length === 0) throw new Error("No page target found");
+  async ensurePageTarget(
+    tabRef?: string | number,
+    sessionName?: string,
+  ): Promise<CdpTargetInfo> {
+    const allPageTargets = (await this.getTargets()).filter((t) => t.type === "page");
+    if (allPageTargets.length === 0) throw new Error("No page target found");
+
+    // Check cross-session access when an explicit tabRef (shortId or targetId) is given.
+    if (typeof tabRef === "string") {
+      const resolvedGlobalId = this.tabManager.resolveShortId(tabRef);
+      const matchedGlobal =
+        (resolvedGlobalId ? allPageTargets.find((t) => t.id === resolvedGlobalId) : undefined) ??
+        allPageTargets.find((t) => t.id === tabRef);
+      if (matchedGlobal) {
+        const owner = this.resolveTargetSession(matchedGlobal);
+        if (sessionName && owner !== sessionName) {
+          throw new Error(
+            `Tab "${tabRef}" belongs to ${owner ? `session "${owner}"` : "the default session"}, ` +
+              `not session "${sessionName}". Cross-session tab access is not allowed.`,
+          );
+        }
+        if (!sessionName && owner) {
+          throw new Error(
+            `Tab "${tabRef}" belongs to session "${owner}", not the default session. ` +
+              `Pass --session ${owner} to operate on it.`,
+          );
+        }
+      }
+    }
+
+    const targets = sessionName
+      ? allPageTargets.filter((t) => this.resolveTargetSession(t) === sessionName)
+      : allPageTargets.filter((t) => this.resolveTargetSession(t) === undefined);
+
+    if (targets.length === 0) {
+      if (sessionName) {
+        throw new Error(
+          `No page target found in session "${sessionName}". ` +
+            `Run 'bb-browser --session ${sessionName} open <url>' first.`,
+        );
+      }
+      throw new Error("No page target found");
+    }
+
+    const activeSession = sessionName ? this.tabManager.getSession(sessionName) : undefined;
+    const preferredTargetId = sessionName ? activeSession?.currentTargetId : this.currentTargetId;
 
     let target: CdpTargetInfo | undefined;
 
@@ -1603,21 +1747,28 @@ export class CdpConnection {
       }
     } else if (typeof tabRef === "number") {
       target = targets[tabRef];
-    } else if (this.currentTargetId) {
-      target = targets.find((t) => t.id === this.currentTargetId);
+    } else if (preferredTargetId) {
+      target = targets.find((t) => t.id === preferredTargetId);
     }
 
     if (typeof tabRef === "string" && !target) {
+      const listCmd = sessionName
+        ? `bb-browser --session ${sessionName} tab list`
+        : "bb-browser tab list";
       throw new Error(
         `Tab not found: ${tabRef}\n` +
-          "Run 'bb-browser tab list' to see current tabs. " +
+          `Run '${listCmd}' to see current tabs. ` +
           "If the tab list changed, the daemon may have restarted (on Windows, sandboxed shells can kill background daemons); " +
           "run 'bb-browser daemon --foreground' in a separate shell to keep it alive.",
       );
     }
 
     target ??= targets[0];
-    this.currentTargetId = target.id;
+    if (sessionName) {
+      this.tabManager.setSessionCurrentTarget(sessionName, target.id);
+    } else {
+      this.currentTargetId = target.id;
+    }
     await this.attachAndEnable(target.id);
     return target;
   }

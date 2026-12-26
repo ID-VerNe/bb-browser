@@ -250,10 +250,43 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
   tab: {
     usage: [
       "bb-browser tab [list]",
-      "bb-browser tab new [url]",
+      "bb-browser tab new [url] [--isolated-context <name>]",
       "bb-browser tab select <ref>",
     ],
     summary: "列出、新建或切换标签页；ref 可为短 ID、targetId 或索引。",
+    options: [
+      ["--isolated-context <name>", "tab new：在独立的 CDP BrowserContext 会话中创建新标签页"],
+    ],
+  },
+  session: {
+    usage: [
+      "bb-browser session [list]",
+      "bb-browser session close <name>",
+      "bb-browser session close-all",
+    ],
+    summary: "列出或关闭隔离的命名浏览器上下文会话（配合全局 --session <name> 使用）。",
+    args: [
+      ["subcommand", "list | close <name> | close-all"],
+    ],
+  },
+  auth: {
+    usage: [
+      "bb-browser auth save <profile> --url <url> --username <user> [--password <pass>]",
+      "bb-browser auth login <profile> --tab <tabId> [--no-submit]",
+      "bb-browser auth list",
+      "bb-browser auth delete <profile>",
+    ],
+    summary: "管理 AES-256-GCM 加密凭证库，并在校验页面 origin 匹配后安全填充登录表单。",
+    options: [
+      ["--url <url>", "save：目标登录页 URL（用于 origin 校验）"],
+      ["--username <user>", "save：用户名"],
+      ["--password <pass>", "save：密码（也可通过 BB_AUTH_PASSWORD 环境变量或标准输入传入）"],
+      ["--username-selector <sel>", "save：自定义用户名输入框 CSS 选择器"],
+      ["--password-selector <sel>", "save：自定义密码输入框 CSS 选择器"],
+      ["--submit-selector <sel>", "save：自定义提交按钮 CSS 选择器"],
+      ["--no-submit", "login：仅填充凭证，不自动提交表单"],
+      TAB_OPTION,
+    ],
   },
   status: {
     usage: ["bb-browser status"],
@@ -395,6 +428,8 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       ["--token <token>", "Bearer 认证 token（透传 daemon）"],
       ["--hub <url>", "启用 Hub 模式（透传 daemon）"],
       ["--hub-token <token>", "Hub 认证 token（透传 daemon）"],
+      ["--allowed-domains <list>", "逗号分隔的允许域名白名单（如 example.com,*.example.com，也可设 BB_ALLOWED_DOMAINS）"],
+      ["--content-boundaries", "使用每进程随机 nonce 边界包裹 snap/get/eval 返回的页面内容（也可设 BB_CONTENT_BOUNDARIES=1）"],
     ],
   },
   config: {

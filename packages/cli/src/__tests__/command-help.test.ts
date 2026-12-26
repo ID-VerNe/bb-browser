@@ -5,7 +5,7 @@ import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 const CLI_COMMANDS = [
   "open", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
-  "select", "upload", "download", "clipboard", "eval", "daemon", "tab", "status", "frame",
+  "select", "upload", "download", "clipboard", "eval", "daemon", "tab", "session", "auth", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "site",
   "config", "guide", "star",
 ];
