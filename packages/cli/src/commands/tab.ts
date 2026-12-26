@@ -109,11 +109,16 @@ export async function tabCommand(
         break;
       }
       case "tab_new": {
+        const tab = result.tab ?? result.tabId;
         const url = result.url ?? "about:blank";
         if (isolatedContext) {
-          console.log(`已在隔离上下文 "${isolatedContext}" 中创建新标签页: ${url}`);
+          console.log(
+            tab
+              ? `已在隔离上下文 "${isolatedContext}" 中创建新标签页 [${tab}]: ${url}`
+              : `已在隔离上下文 "${isolatedContext}" 中创建新标签页: ${url}`
+          );
         } else {
-          console.log(`已创建新标签页: ${url}`);
+          console.log(tab ? `已创建新标签页 [${tab}]: ${url}` : `已创建新标签页: ${url}`);
         }
         break;
       }
