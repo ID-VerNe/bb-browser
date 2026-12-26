@@ -64,10 +64,10 @@ export const COMMANDS: CommandDef[] = [
   // ---------------------------------------------------------------------------
   {
     method: "open", group: "navigate",
-    description: "Navigate to a URL. Opens in a new tab if no tab is specified.",
+    description: "Navigate to a URL, or open a blank tab (about:blank) when URL is omitted.",
     requiresTab: false,
     params: {
-      url: { type: "string", required: true, position: 0, description: "URL to open" },
+      url: { type: "string", required: false, position: 0, description: "URL to open (omit to open a new about:blank tab)" },
       tab: { type: "string", required: false, description: "Tab short ID to navigate in (omit to open in a new tab)" },
       waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression after navigation starts", cliOnly: true },
       waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle after navigation starts", cliOnly: true },

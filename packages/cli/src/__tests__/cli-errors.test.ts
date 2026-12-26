@@ -137,7 +137,7 @@ describe("CLI end-to-end validation output (built artifact only)", () => {
       t.skip("build the CLI to run this end-to-end validation check");
       return;
     }
-    const result = run(["open"]);
+    const result = run(["open", "--tab", "t1"]);
     assert.notEqual(result.status, 0);
     assert.equal(result.stdout.trim(), "", "text error must not leak to stdout");
     assert.match(result.stderr, /错误：缺少 URL 参数/);

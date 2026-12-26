@@ -5,6 +5,9 @@
 
 export {
   type ActionType,
+  type BatchRequest,
+  type BatchResponse,
+  type BatchStepResult,
   type ConsoleMessageInfo,
   type JSErrorInfo,
   type NetworkRequestInfo,

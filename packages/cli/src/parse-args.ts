@@ -73,6 +73,10 @@ export interface ParsedArgs {
     abort?: boolean;
     withBody?: boolean;
     clear?: boolean;
+    /** batch: read commands from stdin (JSONL or one command per line). */
+    stdin?: boolean;
+    /** batch: continue executing remaining steps after a step fails. */
+    continueOnError?: boolean;
   };
 }
 
@@ -147,6 +151,8 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--abort": { field: "abort" },
   "--with-body": { field: "withBody" },
   "--clear": { field: "clear" },
+  "--stdin": { field: "stdin" },
+  "--continue-on-error": { field: "continueOnError" },
 };
 
 /**
