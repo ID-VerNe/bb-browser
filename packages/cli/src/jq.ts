@@ -25,13 +25,89 @@ function splitTopLevel(input: string, separator: string): string[] {
   return parts;
 }
 
+function unsupportedJqError(expr: string): Error {
+  return new Error(
+    `不支持的内置 --jq 表达式: ${expr}\n` +
+      "内置 --jq 支持以下语法:\n" +
+      "  .field / .[] / .[0] / .[-1] / .[0:5] / .[:5] / .[2:]\n" +
+      "  {a, b: .c} / pipe (|) / length / keys / contains(\"text\")\n" +
+      "  select(.x == 1 | != | < | <= | > | >=) / select(.name | contains(\"text\"))\n" +
+      `需要完整 jq 语法时，请改用管道: bb-browser site ... --json | jq '${expr}'`,
+  );
+}
+
 function parseLiteral(value: string): unknown {
   const trimmed = value.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) return JSON.parse(trimmed);
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+    (trimmed.startsWith("{") && trimmed.endsWith("}"))
+  ) {
+    return JSON.parse(trimmed);
+  }
   if (trimmed === "true") return true;
   if (trimmed === "false") return false;
   if (trimmed === "null") return null;
-  return Number(trimmed);
+  const num = Number(trimmed);
+  if (!Number.isNaN(num) && trimmed !== "") return num;
+  throw unsupportedJqError(value);
+}
+
+function jqContains(haystack: unknown, needle: unknown): boolean {
+  if (typeof haystack === "string" && typeof needle === "string") {
+    return haystack.includes(needle);
+  }
+  if (Array.isArray(haystack)) {
+    if (Array.isArray(needle)) {
+      return needle.every((n) => haystack.some((h) => jqContains(h, n)));
+    }
+    return haystack.some((h) => jqContains(h, needle));
+  }
+  if (
+    haystack !== null &&
+    needle !== null &&
+    typeof haystack === "object" &&
+    typeof needle === "object" &&
+    !Array.isArray(haystack) &&
+    !Array.isArray(needle)
+  ) {
+    const hObj = haystack as Record<string, unknown>;
+    const nObj = needle as Record<string, unknown>;
+    return Object.entries(nObj).every(([k, v]) => Object.hasOwn(hObj, k) && jqContains(hObj[k], v));
+  }
+  return haystack === needle;
+}
+
+function jqLength(value: unknown): number | undefined {
+  if (value === null) return 0;
+  if (typeof value === "string" || Array.isArray(value)) return value.length;
+  if (typeof value === "object") return Object.keys(value).length;
+  return undefined;
+}
+
+function jqKeys(value: unknown): Array<string | number> | undefined {
+  if (Array.isArray(value)) return value.map((_, idx) => idx);
+  if (value !== null && typeof value === "object") return Object.keys(value).sort();
+  return undefined;
+}
+
+function compareValues(left: unknown, op: string, right: unknown): boolean {
+  switch (op) {
+    case "==":
+      return left === right;
+    case "!=":
+      return left !== right;
+    case ">":
+      return Number(left) > Number(right);
+    case ">=":
+      return Number(left) >= Number(right);
+    case "<":
+      return Number(left) < Number(right);
+    case "<=":
+      return Number(left) <= Number(right);
+    default:
+      return false;
+  }
 }
 
 function getField(value: unknown, field: string): unknown {
@@ -40,15 +116,33 @@ function getField(value: unknown, field: string): unknown {
 
 function applySegment(inputs: unknown[], expr: string): unknown[] {
   if (expr === ".") return inputs;
-  if (expr.startsWith("select(")) {
-    const match = expr.match(/^select\((.+?)\s*(==|>)\s*(.+)\)$/);
-    if (!match) throw new Error(`不支持的 jq 表达式: ${expr}`);
-    const [, leftExpr, op, rightExpr] = match;
-    const expected = parseLiteral(rightExpr);
-    return inputs.filter((item) => {
-      const left = applyExpression([item], leftExpr)[0];
-      return op === "==" ? left === expected : Number(left) > Number(expected);
-    });
+  if (expr === "length") {
+    return inputs.map((item) => jqLength(item));
+  }
+  if (expr === "keys") {
+    return inputs.map((item) => jqKeys(item));
+  }
+  if (expr.startsWith("contains(") && expr.endsWith(")")) {
+    const inner = expr.slice("contains(".length, -1).trim();
+    const needle = parseLiteral(inner);
+    return inputs.map((item) => jqContains(item, needle));
+  }
+  if (expr.startsWith("select(") && expr.endsWith(")")) {
+    const inner = expr.slice("select(".length, -1).trim();
+    const cmpMatch = inner.match(/^(.+?)\s*(==|!=|>=|<=|>|<)\s*(.+)$/);
+    if (cmpMatch) {
+      const [, leftExpr, op, rightExpr] = cmpMatch;
+      const expected = parseLiteral(rightExpr);
+      return inputs.filter((item) => {
+        const left = applyExpression([item], leftExpr)[0];
+        return compareValues(left, op, expected);
+      });
+    }
+    // Support boolean filter expressions like `select(.name | contains("foo"))` or `select(contains("foo"))`
+    if (inner.includes("contains(")) {
+      return inputs.filter((item) => Boolean(applyExpression([item], inner)[0]));
+    }
+    throw unsupportedJqError(expr);
   }
   if (expr.startsWith("{") && expr.endsWith("}")) {
     const body = expr.slice(1, -1).trim();
@@ -70,7 +164,7 @@ function applySegment(inputs: unknown[], expr: string): unknown[] {
       return obj;
     });
   }
-  if (!expr.startsWith(".")) throw new Error(`不支持的 jq 表达式: ${expr}`);
+  if (!expr.startsWith(".")) throw unsupportedJqError(expr);
 
   let current = inputs;
   let remaining = expr.slice(1);
@@ -79,8 +173,21 @@ function applySegment(inputs: unknown[], expr: string): unknown[] {
       current = current.flatMap((item) => Array.isArray(item) ? item : []);
       remaining = remaining.slice(2);
     } else if (remaining.startsWith("[")) {
+      const sliceMatch = remaining.match(/^\[(-?\d*):(-?\d*)\]/);
+      if (sliceMatch && (sliceMatch[1] !== "" || sliceMatch[2] !== "")) {
+        const start = sliceMatch[1] === "" ? undefined : Number(sliceMatch[1]);
+        const end = sliceMatch[2] === "" ? undefined : Number(sliceMatch[2]);
+        current = current.map((item) => {
+          if (Array.isArray(item) || typeof item === "string") {
+            return item.slice(start, end);
+          }
+          return undefined;
+        });
+        remaining = remaining.slice(sliceMatch[0].length);
+        continue;
+      }
       const match = remaining.match(/^\[(-?\d+)\]/);
-      if (!match) throw new Error(`不支持的 jq 表达式: .${remaining}`);
+      if (!match) throw unsupportedJqError(`.${remaining}`);
       const index = Number(match[1]);
       current = current.map((item) => {
         if (!Array.isArray(item)) return undefined;
@@ -91,7 +198,7 @@ function applySegment(inputs: unknown[], expr: string): unknown[] {
       remaining = remaining.slice(1);
     } else {
       const match = remaining.match(/^([A-Za-z_][A-Za-z0-9_]*)/);
-      if (!match) throw new Error(`不支持的 jq 表达式: .${remaining}`);
+      if (!match) throw unsupportedJqError(`.${remaining}`);
       const field = match[1];
       current = current.map((item) => getField(item, field));
       remaining = remaining.slice(field.length);

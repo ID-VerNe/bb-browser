@@ -32,10 +32,31 @@ const NON_JSON_ERROR_RE =
 const AUTH_ERROR_RE =
   /401|403|unauthorized|forbidden|not.?logged|login.?required|sign.?in|auth/i;
 
+export type SiteBrowserMode = "personal" | "managed" | "openclaw" | "unknown";
+
+export interface ResolveSiteErrorOptions {
+  browserLabel?: string;
+  browserMode?: SiteBrowserMode;
+}
+
+function defaultBrowserLabelForMode(mode?: SiteBrowserMode): string {
+  switch (mode) {
+    case "managed":
+      return "the bb-browser Chrome window (isolated managed profile)";
+    case "personal":
+      return "your personal Chrome browser";
+    case "openclaw":
+      return "your OpenClaw browser";
+    default:
+      return "your browser";
+  }
+}
+
 function classifyFallbackHint(
   errorText: string,
   domain?: string,
   browserLabel = "your browser",
+  browserMode?: SiteBrowserMode,
 ): ResolvedSiteErrorHint {
   const openAction = domain ? `bb-browser open https://${domain}` : "bb-browser tab list";
 
@@ -65,6 +86,14 @@ function classifyFallbackHint(
   }
 
   if (AUTH_ERROR_RE.test(errorText)) {
+    if (browserMode === "managed") {
+      return {
+        hint: domain
+          ? `Please log in to https://${domain} in ${browserLabel} first (or enable Chrome remote debugging to attach your personal Chrome), then retry.`
+          : `Please log in to the site in ${browserLabel} first (or enable Chrome remote debugging to attach your personal Chrome), then retry.`,
+        action: openAction,
+      };
+    }
     return {
       hint: domain
         ? `Please log in to https://${domain} in ${browserLabel} first, then retry.`
@@ -84,7 +113,7 @@ function classifyFallbackHint(
 export function resolveSiteErrorHint(
   errObj: SiteAdapterErrorShape,
   domain?: string,
-  browserLabel = "your browser",
+  browserLabelOrOptions?: string | ResolveSiteErrorOptions,
 ): ResolvedSiteErrorHint {
   const adapterHint =
     typeof errObj.hint === "string" && errObj.hint.trim() ? errObj.hint.trim() : undefined;
@@ -95,7 +124,14 @@ export function resolveSiteErrorHint(
     return { hint: adapterHint, action: adapterAction };
   }
 
-  const fallback = classifyFallbackHint(errObj.error ?? "", domain, browserLabel);
+  const browserMode =
+    typeof browserLabelOrOptions === "object" ? browserLabelOrOptions?.browserMode : undefined;
+  const browserLabel =
+    typeof browserLabelOrOptions === "string"
+      ? browserLabelOrOptions
+      : browserLabelOrOptions?.browserLabel ?? defaultBrowserLabelForMode(browserMode);
+
+  const fallback = classifyFallbackHint(errObj.error ?? "", domain, browserLabel, browserMode);
 
   return {
     hint: adapterHint ?? fallback.hint,

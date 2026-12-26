@@ -4,6 +4,7 @@
 
 import { BUILD_VERSION } from "@bb-browser/shared";
 import { openCommand } from "./commands/open.js";
+import { batchCommand } from "./commands/batch.js";
 import { gotoCommand } from "./commands/goto.js";
 import { snapshotCommand } from "./commands/snapshot.js";
 import { clickCommand } from "./commands/click.js";
@@ -29,6 +30,7 @@ import { networkCommand } from "./commands/network.js";
 import { consoleCommand } from "./commands/console.js";
 import { errorsCommand } from "./commands/errors.js";
 import { traceCommand } from "./commands/trace.js";
+import { recordCommand } from "./commands/record.js";
 import { cookiesCommand } from "./commands/cookies.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
@@ -97,7 +99,8 @@ bb-browser - AI Agent 浏览器自动化工具
   star                         ⭐ Star bb-browser on GitHub
 
 浏览器操作：
-  open <url> [--tab]           打开 URL（新 tab 或指定 tab；支持等待选项）
+  open [url] [--tab]           打开 URL（省略 url 创建 about:blank；新 tab 或指定 tab；支持等待选项）
+  batch "<cmd1>" "<cmd2>" ...  单次请求顺序执行多条命令（支持 --stdin / --continue-on-error）
   goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文）
   snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot；支持等待选项)
   click <ref>                  点击元素 (--tab required；支持导航后等待选项)
@@ -289,13 +292,13 @@ async function main(): Promise<void> {
     switch (parsed.command) {
       case "open": {
         const url = parsed.args[0];
-        if (!url) {
+        const tab = parsed.flags.tab;
+        if (!url && tab !== undefined) {
           throw new CliUsageError(
             "错误：缺少 URL 参数",
-            "用法：bb-browser open <url> [--tab current|<tabId>]",
+            "用法：bb-browser open [url] [--tab current|<tabId>]",
           );
         }
-        const tab = parsed.flags.tab;
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
           : parseTimeoutMs(parsed.flags.timeoutRaw);
@@ -304,6 +307,20 @@ async function main(): Promise<void> {
           tab,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
+        });
+        break;
+      }
+
+      case "batch": {
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await batchCommand(parsed.args, {
+          json: parsed.flags.json,
+          stdin: parsed.flags.stdin,
+          continueOnError: parsed.flags.continueOnError,
+          tabId: globalTabId,
           timeoutMs,
         });
         break;
@@ -449,15 +466,42 @@ async function main(): Promise<void> {
       case "download": {
         const source = parsed.args[0];
         const outputPath = parsed.args[1];
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        if (source === "list") {
+          await downloadCommand("list", undefined, {
+            json: parsed.flags.json,
+            tabId: globalTabId,
+            since: globalSince,
+          });
+          break;
+        }
+        if (source === "wait") {
+          if (!outputPath) {
+            throw new CliUsageError(
+              "错误：缺少输出路径",
+              "用法：bb-browser download wait <path> [--timeout <ms>] [--since <seq>] --tab <tabId>",
+            );
+          }
+          await downloadCommand("wait", outputPath, {
+            json: parsed.flags.json,
+            tabId: globalTabId,
+            timeoutMs,
+            since: globalSince,
+          });
+          break;
+        }
         if (!source || !outputPath) {
           throw new CliUsageError(
             "错误：缺少图片 URL/ref 或输出路径",
-            "用法：bb-browser download <url|ref> <path> --tab <tabId>",
+            "用法：bb-browser download <url|ref> <path> [--timeout <ms>] --tab <tabId>",
           );
         }
         await downloadCommand(source, outputPath, {
           json: parsed.flags.json,
           tabId: globalTabId,
+          timeoutMs,
         });
         break;
       }
@@ -714,10 +758,24 @@ async function main(): Promise<void> {
         const abort = parsed.flags.abort === true;
         const withBody = parsed.flags.withBody === true;
         const body = parsed.flags.body;
+        const headers = parsed.flags.headers;
+        const resourceType = parsed.flags.resourceType;
         const method = parsed.flags.method;
         const statusFilter = parsed.flags.status;
         const excludeStatic = parsed.flags.excludeStatic === true;
-        await networkCommand(subCommand, urlOrFilter, { json: parsed.flags.json, abort, body, withBody, tabId: globalTabId, since: globalSince, method, status: statusFilter, excludeStatic });
+        await networkCommand(subCommand, urlOrFilter, {
+          json: parsed.flags.json,
+          abort,
+          body,
+          headers,
+          resourceType,
+          withBody,
+          tabId: globalTabId,
+          since: globalSince,
+          method,
+          status: statusFilter,
+          excludeStatic,
+        });
         break;
       }
 
@@ -754,10 +812,10 @@ async function main(): Promise<void> {
       }
 
       case "trace": {
-        const subCmd = parsed.args[0] as 'start' | 'stop' | 'status' | 'events' | 'body' | undefined;
-        if (!subCmd || !['start', 'stop', 'status', 'events', 'body'].includes(subCmd)) {
+        const subCmd = parsed.args[0] as 'start' | 'stop' | 'status' | 'events' | 'body' | 'export' | undefined;
+        if (!subCmd || !['start', 'stop', 'status', 'events', 'body', 'export'].includes(subCmd)) {
           throw new CliUsageError(
-            "用法：bb-browser trace <start|stop|status|events|body> [--tab <tabId>]",
+            "用法：bb-browser trace <start|stop|export|status|events|body> [path|requestId] [--tab <tabId>]",
           );
         }
         const f = parsed.flags as Record<string, unknown>;
@@ -768,8 +826,26 @@ async function main(): Promise<void> {
           type: f.type as string | undefined,
           filter: f.filter as string | undefined,
           limit: f.limit as number | undefined,
-          requestId: (f["request-id"] as string | undefined) || parsed.args[1],
+          requestId: (f["request-id"] as string | undefined) || (subCmd === "body" ? parsed.args[1] : undefined),
           excludeStatic: f.excludeStatic as boolean | undefined,
+          path: subCmd === "stop" || subCmd === "export" ? parsed.args[1] : undefined,
+          screenshots: parsed.flags.screenshots,
+          snapshots: parsed.flags.snapshots,
+        });
+        break;
+      }
+
+      case "record": {
+        const subCmd = parsed.args[0] as "start" | "stop" | "status" | undefined;
+        if (!subCmd || !["start", "stop", "status"].includes(subCmd)) {
+          throw new CliUsageError(
+            "用法：bb-browser record <start|stop|status> [path] [--cursor] [--tab <tabId>]",
+          );
+        }
+        await recordCommand(subCmd, subCmd === "start" ? parsed.args[1] : undefined, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          cursor: parsed.flags.cursor,
         });
         break;
       }

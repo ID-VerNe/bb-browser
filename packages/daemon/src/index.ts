@@ -339,9 +339,9 @@ async function main(): Promise<void> {
   }
 
   const chrome = createChromeManager();
-  // The CLI's detached launcher uses browser/user-data; daemon-spawned recovery
-  // historically used chrome-data. Prefer an existing managed profile so a
-  // restart preserves that session and profile lock.
+  // Both CLI and daemon share `<BB_BROWSER_HOME || ~/.bb-browser>/browser/user-data`.
+  // Prefer an existing managed profile matching the requested port so restarts
+  // preserve session state and profile locks.
   const managedUserDataDir = manageChrome
     ? findManagedBrowserUserDataDir(options.cdpPort)
     : null;
@@ -438,6 +438,7 @@ async function main(): Promise<void> {
       hubBridge.stop();
       hubBridge = null;
     }
+    await cdp.recorder.shutdown(cdp).catch(() => {});
     cdp.disconnect();
     await httpServer.stop();
     // Stop the supervisor first so the exit event below cannot schedule a

@@ -2,9 +2,9 @@
  * Client — routes all commands through the daemon HTTP API
  */
 
-import type { Request, Response } from "@bb-browser/shared";
+import type { BatchRequest, BatchResponse, Request, Response } from "@bb-browser/shared";
 import { applyJq } from "./jq.js";
-import { daemonCommand, ensureDaemon } from "./daemon-manager.js";
+import { daemonBatch, daemonCommand, ensureDaemon } from "./daemon-manager.js";
 
 let jqExpression: string | undefined;
 
@@ -38,4 +38,12 @@ export async function sendCommand(
 ): Promise<Response> {
   await ensureDaemon();
   return daemonCommand(request, options.timeoutMs);
+}
+
+export async function sendBatch(
+  request: BatchRequest,
+  options: SendCommandOptions = {},
+): Promise<BatchResponse> {
+  await ensureDaemon();
+  return daemonBatch(request, options.timeoutMs);
 }

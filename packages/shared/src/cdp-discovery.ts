@@ -75,24 +75,39 @@ export function defaultDevToolsActivePortFiles(
 
 /**
  * Parses a `DevToolsActivePort` file payload and returns a matching
- * `CdpEndpoint` for `host` and `port`, or `null` if invalid or mismatched.
+ * `CdpEndpoint` for `host` (and `port` when specified), or `null` if invalid
+ * or mismatched. When `port` is omitted, any valid TCP port (`1..65535`) is
+ * accepted so personal browser `DevToolsActivePort` files can be discovered
+ * without pre-selecting a port.
  */
 export function parseDevToolsActivePort(
   content: string,
   host: string,
-  port: number,
+  port?: number,
 ): CdpEndpoint | null {
   const [rawPort, rawPath] = content.trim().split(/\r?\n/);
-  const activePort = Number.parseInt(rawPort ?? "", 10);
+  const trimmedPort = rawPort?.trim() ?? "";
+  if (!/^\d+$/.test(trimmedPort)) {
+    return null;
+  }
+  const activePort = Number.parseInt(trimmedPort, 10);
   const browserPath = rawPath?.trim();
-  if (activePort !== port || !browserPath?.startsWith("/devtools/browser")) {
+  if (
+    !Number.isInteger(activePort) ||
+    activePort < 1 ||
+    activePort > 65535 ||
+    !browserPath?.startsWith("/devtools/browser")
+  ) {
+    return null;
+  }
+  if (port !== undefined && activePort !== port) {
     return null;
   }
 
   return {
     host,
-    port,
-    browserWebSocketUrl: `ws://${host}:${port}${browserPath}`,
+    port: activePort,
+    browserWebSocketUrl: `ws://${host}:${activePort}${browserPath}`,
   };
 }
 
@@ -107,7 +122,7 @@ export interface TryDevToolsActivePortSyncOptions {
  */
 export function tryDevToolsActivePortSync(
   host: string,
-  port: number,
+  port?: number,
   options: TryDevToolsActivePortSyncOptions = {},
 ): CdpEndpoint | null {
   if (!isLocalHost(host)) return null;
@@ -141,7 +156,7 @@ export interface TryDevToolsActivePortOptions {
  */
 export async function tryDevToolsActivePort(
   host: string,
-  port: number,
+  port?: number,
   options: TryDevToolsActivePortOptions = {},
 ): Promise<CdpEndpoint | null> {
   if (!isLocalHost(host)) return null;

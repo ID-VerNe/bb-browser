@@ -108,6 +108,7 @@ export const REMOTE_SENSITIVE_COMMANDS = [
   "upload",
   "download",
   "clipboard",
+  "record",
 ] as const;
 
 const REMOTE_ALLOWED = new Set<string>(REMOTE_ALLOWED_COMMANDS);

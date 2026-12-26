@@ -121,3 +121,26 @@ test("site --help directs issue reports to ID-VerNe/bb-browser", () => {
   assert.match(help, /bb-browser site github\/issue-create ID-VerNe\/bb-browser/);
   assert.match(help, /https:\/\/github\.com\/ID-VerNe\/bb-sites/);
 });
+
+test("managed browser mode surfaces managed-profile login guidance", () => {
+  const resolved = resolveSiteErrorHint(
+    { error: "HTTP 401" },
+    "x.com",
+    { browserMode: "managed" },
+  );
+  assert.match(resolved.hint ?? "", /isolated managed profile/i);
+  assert.match(resolved.hint ?? "", /remote debugging/i);
+  assert.equal(resolved.action, "bb-browser open https://x.com");
+});
+
+test("personal browser mode uses personal-browser login hint", () => {
+  const resolved = resolveSiteErrorHint(
+    { error: "HTTP 403" },
+    "x.com",
+    { browserMode: "personal" },
+  );
+  assert.equal(
+    resolved.hint,
+    "Please log in to https://x.com in your personal Chrome browser first, then retry.",
+  );
+});

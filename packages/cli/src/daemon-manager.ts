@@ -9,7 +9,7 @@ import { unlink } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
-import type { Request, Response } from "@bb-browser/shared";
+import type { BatchRequest, BatchResponse, Request, Response } from "@bb-browser/shared";
 import {
   BUILD_VERSION,
   COMMAND_TIMEOUT,
@@ -512,6 +512,22 @@ export async function daemonCommand(
     throw new Error("No daemon.json found. Is the daemon running?");
   }
   return httpJson<Response>("POST", "/command", cachedInfo, request, timeoutMs);
+}
+
+/**
+ * Send a batch of commands to the daemon via POST /batch.
+ */
+export async function daemonBatch(
+  request: BatchRequest,
+  timeoutMs: number = COMMAND_TIMEOUT,
+): Promise<BatchResponse> {
+  if (!cachedInfo) {
+    cachedInfo = await readDaemonJson();
+  }
+  if (!cachedInfo) {
+    throw new Error("No daemon.json found. Is the daemon running?");
+  }
+  return httpJson<BatchResponse>("POST", "/batch", cachedInfo, request, timeoutMs);
 }
 
 /**

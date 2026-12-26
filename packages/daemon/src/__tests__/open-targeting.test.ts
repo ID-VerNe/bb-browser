@@ -286,4 +286,40 @@ describe("dispatchRequest open tab targeting", () => {
     assert.deepEqual(fake.ensureCalls, []);
     assert.equal(fake.getTargetsCalls, 0);
   });
+
+  it("opens a blank about:blank tab without Page.navigate when url and tabId are omitted", async () => {
+    const cdp = fakeConnection();
+    const fake = cdp as unknown as FakeCdp;
+    fake.targets = [];
+    fake.currentTargetId = undefined;
+
+    const res = await dispatchRequest(cdp, {
+      method: "open",
+    } satisfies Request);
+
+    assert.equal(res.error, undefined);
+    assert.equal(res.result?.url, "about:blank");
+    assert.equal(res.result?.tabId, fake.createdTargetId);
+    assert.equal(res.result?.tab, "5678");
+    assert.deepEqual(fake.browserCommands, [
+      {
+        method: "Target.createTarget",
+        params: { url: "about:blank", background: true },
+      },
+    ]);
+    assert.deepEqual(fake.attachCalls, [fake.createdTargetId]);
+    assert.deepEqual(fake.pageCommands, []);
+    assert.equal(fake.currentTargetId, fake.createdTargetId);
+  });
+
+  it("still rejects open without url when tabId is explicitly provided", async () => {
+    const cdp = fakeConnection();
+
+    const res = await dispatchRequest(cdp, {
+      method: "open",
+      tabId: "current",
+    } satisfies Request);
+
+    assert.match(res.error?.message ?? "", /Missing url parameter/);
+  });
 });

@@ -7,7 +7,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { access, mkdir, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -45,11 +45,17 @@ import {
 import { findSite, getAllSites, executeSiteAdapter } from "./site-adapter.js";
 import {
   createRoute,
+  normalizeResourceType,
   removeRoute,
   syncFetchInterception,
   upsertRoute,
   withRouteLock,
 } from "./network-routes.js";
+import {
+  exportTraceBundle,
+  resolveSafeArtifactPath,
+  spillTraceAsset,
+} from "./trace-export.js";
 import {
   assertHubCommandAllowed,
   assertNavigableUrl,
@@ -510,13 +516,13 @@ async function fetchImageBytes(
   return { data, mimeType: imageMimeType(url, evaluated.result.value.mimeType) };
 }
 
-/** Read `currentSrc` / `src` out of the element behind an interactive ref. */
-async function resolveImageRef(
+/** Read `currentSrc` / `src` out of the element behind an interactive ref, or null if absent. */
+async function tryResolveImageRef(
   cdp: CdpConnection,
   targetId: string,
   tab: TabState,
   ref: string,
-): Promise<string> {
+): Promise<string | null> {
   const cleanRef = ref.startsWith("@") ? ref.slice(1) : ref;
   const backendNodeId = await parseRef(cdp, targetId, tab, cleanRef);
   const resolved = await cdp.sessionCommand<{ object?: { objectId?: string } }>(
@@ -534,8 +540,238 @@ async function resolveImageRef(
       returnByValue: true,
     },
   );
-  if (!evaluated.result?.value) throw new Error("Element has no currentSrc / src");
-  return evaluated.result.value;
+  return evaluated.result?.value || null;
+}
+
+/** Validate a download output path and enforce the BB_BROWSER_HOME write guard. */
+async function assertDownloadOutputPath(rawPath: unknown): Promise<string> {
+  if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+    throw new Error(
+      `Invalid path: expected a non-empty string, got ${describeInvalidValue(rawPath)}`,
+    );
+  }
+  const absolutePath = path.resolve(rawPath);
+  try {
+    if ((await stat(absolutePath)).isDirectory()) {
+      throw new Error(`Output path is a directory: ${absolutePath}`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw err;
+    }
+  }
+  const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
+  const canonicalHome = await resolveWithExistingAncestorAsync(browserHome);
+  const canonicalOutput = await resolveWithExistingAncestorAsync(absolutePath);
+  if (isPathInside(canonicalHome, canonicalOutput)) {
+    throw new Error(`Refusing to write inside daemon home: ${absolutePath}`);
+  }
+  return absolutePath;
+}
+
+/**
+ * Atomically move a staged download file to `destPath`, handling cross-device
+ * `EXDEV` by copying to a temp sibling in the destination directory first.
+ */
+async function moveFileAtomic(srcPath: string, destPath: string): Promise<number> {
+  const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
+  const parent = path.dirname(destPath);
+  let createdDirectory = false;
+  const tempPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
+  try {
+    const createdDir = await mkdir(parent, { recursive: true });
+    if (createdDir !== undefined) {
+      createdDirectory = true;
+    }
+    const resolvedParent = await realpath(parent);
+    const currentCanonicalHome = await resolveWithExistingAncestorAsync(browserHome);
+    if (
+      isPathInside(currentCanonicalHome, resolvedParent) ||
+      isPathInside(currentCanonicalHome, path.join(resolvedParent, path.basename(destPath)))
+    ) {
+      throw new Error(`Refusing to write inside daemon home: ${destPath}`);
+    }
+    try {
+      await rename(srcPath, destPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EXDEV") {
+        throw err;
+      }
+      await copyFile(srcPath, tempPath);
+      await rename(tempPath, destPath);
+      await unlink(srcPath).catch(() => {});
+    }
+    const info = await stat(destPath);
+    return info.size;
+  } catch (error) {
+    await unlink(tempPath).catch(() => {});
+    if (createdDirectory) {
+      await rmdir(parent).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+const TRACE_STEP_CAPTURE_METHODS = new Set<ActionType>([
+  "open",
+  "goto",
+  "click",
+  "fill",
+  "type",
+  "press",
+  "scroll",
+  "select",
+  "check",
+  "uncheck",
+]);
+
+/**
+ * Best-effort capture of per-action screenshot/snapshot assets into the active
+ * trace session's temp spill directory when `--screenshots` or `--snapshots`
+ * was enabled on `trace start`.
+ */
+async function maybeCaptureTraceStepAssets(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  seq: number,
+): Promise<void> {
+  const session = cdp.tabManager.traceSession;
+  if (!session || !session.active) return;
+  if (!session.screenshots && !session.snapshots) return;
+  if (!cdp.tabManager.isTraced(targetId)) return;
+
+  const entry = session.timeline.find((e) => e.type === "action" && e.seq === seq);
+  if (!entry || entry.type !== "action") return;
+
+  if (session.screenshots) {
+    try {
+      const shot = await cdp.sessionCommand<{ data: string }>(
+        targetId,
+        "Page.captureScreenshot",
+        { format: "png" },
+      );
+      if (shot?.data) {
+        const relPath = await spillTraceAsset(
+          session,
+          "step",
+          "png",
+          Buffer.from(shot.data, "base64"),
+        );
+        if (relPath) entry.screenshot = relPath;
+      }
+    } catch {
+      // Best-effort capture
+    }
+  }
+
+  if (session.snapshots) {
+    try {
+      const snap = await buildSnapshot(cdp, targetId, tab, {
+        method: "snap",
+      });
+      const relPath = await spillTraceAsset(session, "snapshot", "txt", snap.snapshot);
+      if (relPath) entry.snapshot = relPath;
+    } catch {
+      // Best-effort capture
+    }
+  }
+}
+
+/**
+ * Click an element identified by ref using soft focus, input probing, and
+ * focus-emulation replay when needed. Shared by `click` and `download <ref>`.
+ */
+async function performClickRef(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  ref: string,
+): Promise<ResponseData["replay"]> {
+  const refInfo = tab.refs[ref];
+  // Soft focus first: a hidden renderer drops input, but activating the
+  // target would raise the browser window (issue #9). Only a probe that
+  // confirms the press never arrived on a hidden page falls back to a hard
+  // activation, which toggles focus emulation around one replay and leaves
+  // the window where it is.
+  // The probe is armed after the point is resolved so a failure in
+  // parseRef/getInteractablePoint cannot leave a listener behind.
+  await ensureSoftFocus(cdp, targetId);
+  const refFrameId = refInfo?.frameId ?? tab.activeFrameId;
+  const frameTarget = refFrameId
+    ? await resolveActiveFrameTarget(cdp, targetId, tab, refFrameId)
+    : undefined;
+  const backendNodeId = await parseRef(cdp, targetId, tab, ref);
+  // The whole chain, not just its frame segments: a frame can sit inside a
+  // shadow root, and its path means nothing outside that root. Passing the
+  // tail alone made `frameViewportOffset` look the frame up in the top
+  // document and click inside a decoy frame with no error.
+  const point = await getInteractablePoint(
+    cdp,
+    targetId,
+    backendNodeId,
+    refInfo?.rootChain ?? [],
+    tab,
+    frameTarget,
+  );
+  // The probe is installed in the ref's own document window (top window,
+  // or the same-origin iframe's window reached through its root chain), so
+  // events dispatched inside an iframe are observed too. The hit test runs
+  // in that same document: a ref that is itself a frame owner, or a point
+  // covered by a nested frame, routes the press elsewhere, and without a
+  // probe there is no replay (and no double click).
+  const probeScope = refInfo?.rootChain ?? [];
+  const probeFrameTarget = frameTarget?.active
+    ? { sessionId: frameTarget.sessionId, contextId: frameTarget.contextId }
+    : undefined;
+  const canProbe = point.hitIsContent;
+
+  const movePointer = () =>
+    cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: point.x, y: point.y, button: "none",
+    });
+
+  // One critical section per tab (#36). The page-side probe registry is a
+  // single slot, so a concurrent click arming its probe would remove this
+  // one's listener and this press would read a stale token — indistinguishable
+  // from "nothing arrived" except that it resolves to "inconclusive" and the
+  // click is silently assumed to have landed.
+  return withTargetInputLock(targetId, async () => {
+    const probeToken = canProbe
+      ? await armInputProbe(cdp, targetId, "mousedown", probeScope, probeFrameTarget)
+      : null;
+    await movePointer();
+    try {
+      // The pointer is already on the point: sending the second
+      // `mouseMoved` inside `mouseClick` costs another ~5s on a hidden
+      // renderer and changes nothing (#47).
+      await mouseClick(cdp, targetId, point.x, point.y, { pointerAlreadyMoved: true });
+    } catch (err) {
+      // Clear the probe even when the press failed, otherwise the guard and
+      // its capture listener stay in the page until the next click.
+      if (probeToken) await readInputProbe(cdp, targetId, probeToken, probeScope, probeFrameTarget);
+      throw err;
+    }
+    const probe = probeToken
+      ? await readInputProbe(cdp, targetId, probeToken, probeScope, probeFrameTarget)
+      : null;
+    if (!needsHardActivation(probe)) return undefined;
+    // The window is not moved and no focus is taken: the only step that
+    // actually makes a hidden renderer accept input is the scoped
+    // `Emulation.setFocusEmulationEnabled` toggle, applied after the probe
+    // has already answered "was this press dropped".
+    return await replayWithFocusEmulation(
+      cdp,
+      targetId,
+      () =>
+        // Probe said nothing arrived in the target document, so replaying
+        // cannot click twice there.
+        mouseClick(cdp, targetId, point.x, point.y),
+      probeScope,
+      probeFrameTarget,
+    );
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2002,7 +2238,10 @@ async function guardNavigationUrl(
 export function resolveRequestTimeoutMs(
   request: Pick<Request, "method" | "timeoutMs">,
 ): number {
-  if (request.method !== "eval" || request.timeoutMs === undefined) {
+  if (
+    (request.method !== "eval" && request.method !== "download") ||
+    request.timeoutMs === undefined
+  ) {
     return COMMAND_TIMEOUT;
   }
   const timeoutMs = request.timeoutMs;
@@ -2277,10 +2516,14 @@ export async function dispatchRequest(
   // open without tabId opens a brand-new tab; handle before ensurePageTarget()
   // so we avoid redundant Target.getTargets round-trips and work with 0 tabs.
   if (request.method === "open" && tabRef === undefined) {
-    if (!request.url) return fail("Missing url parameter");
+    if (request.url !== undefined && typeof request.url !== "string") {
+      return fail("Invalid url parameter");
+    }
+    const hasUrl = typeof request.url === "string" && request.url.trim().length > 0;
+    const rawUrl = hasUrl ? request.url! : "about:blank";
     let url: string;
     try {
-      url = await guardNavigationUrl(request.url, source, options.resolveAddresses);
+      url = await guardNavigationUrl(rawUrl, source, options.resolveAddresses);
     } catch (error) {
       return fail(error);
     }
@@ -2290,6 +2533,8 @@ export async function dispatchRequest(
     // sent, so every initial-load request (document, inline fetch/XHR)
     // happens before the daemon is listening and is lost from `network` /
     // `pendingRequests` (#150).
+    // When no URL is provided, stay on `about:blank` and skip Page.navigate so
+    // callers can stage network routes or state before the first navigation.
     const created = await cdp.browserCommand<{ targetId: string }>(
       "Target.createTarget",
       { url: "about:blank", background: true },
@@ -2298,6 +2543,14 @@ export async function dispatchRequest(
     cdp.currentTargetId = created.targetId;
     const newTab = cdp.tabManager.getTab(created.targetId);
     const seq = newTab?.recordAction({ action: 'open', url });
+    if (!hasUrl) {
+      return ok({
+        url,
+        tabId: created.targetId,
+        tab: newTab?.shortId ?? created.targetId.slice(-4).toLowerCase(),
+        seq,
+      });
+    }
     await cdp.pageCommand(created.targetId, "Page.navigate", { url });
     newTab?.invalidateChallengeCache();
     return ok(await withChallengeWarning(cdp, created.targetId, {
@@ -2347,6 +2600,7 @@ export async function dispatchRequest(
       name: site.name, description: site.description, domain: site.domain,
       startPath: site.startPath,
       args: site.args, example: site.example, readOnly: site.readOnly,
+      source: site.source, filePath: site.filePath,
     } as ExtResponseData);
   }
 
@@ -2585,57 +2839,163 @@ export async function dispatchRequest(
     }
 
     case "download": {
-      if (
-        typeof request.path !== "string" ||
-        request.path.trim().length === 0
-      ) {
-        return fail(
-          `Invalid path: expected a non-empty string, got ${describeInvalidValue(request.path)}`,
-        );
+      const subCommand = request.action;
+
+      if (subCommand === "list") {
+        const since = request.since;
+        if (
+          since !== undefined &&
+          since !== "last_action" &&
+          !(typeof since === "number" && Number.isFinite(since))
+        ) {
+          return fail(
+            `Invalid since: expected a finite number or "last_action", got ${describeInvalidValue(since)}`,
+          );
+        }
+        const sinceSeq =
+          since === "last_action"
+            ? tab.lastActionSeq
+            : typeof since === "number"
+              ? since
+              : undefined;
+        const { items, cursor } = cdp.tabManager.getDownloads({ since: sinceSeq });
+        return ok({ downloads: items, cursor, tab: shortId });
+      }
+
+      if (subCommand === "wait") {
+        let absolutePath: string;
+        try {
+          absolutePath = await assertDownloadOutputPath(request.path);
+        } catch (error) {
+          return fail(error);
+        }
+        const since = request.since;
+        if (
+          since !== undefined &&
+          since !== "last_action" &&
+          !(typeof since === "number" && Number.isFinite(since))
+        ) {
+          return fail(
+            `Invalid since: expected a finite number or "last_action", got ${describeInvalidValue(since)}`,
+          );
+        }
+        let timeoutMs: number;
+        try {
+          timeoutMs = resolveRequestTimeoutMs(request);
+        } catch (error) {
+          return fail(error);
+        }
+        const sinceSeq =
+          since === "last_action"
+            ? tab.lastActionSeq
+            : typeof since === "number"
+              ? since
+              : tab.lastActionSeq;
+        try {
+          const entry = await cdp.tabManager.waitForDownload({ sinceSeq, timeoutMs });
+          if (!entry.stagingPath) {
+            throw new Error(`Download ${entry.guid} completed without a staged file path`);
+          }
+          const bytes = await moveFileAtomic(entry.stagingPath, absolutePath);
+          return ok({
+            downloadedFile: {
+              path: absolutePath,
+              bytes,
+              suggestedFilename: entry.suggestedFilename,
+              url: entry.url,
+              guid: entry.guid,
+            },
+            tab: shortId,
+          });
+        } catch (error) {
+          return fail(error);
+        }
+      }
+
+      if (subCommand !== undefined) {
+        return fail(`Unknown download subcommand: ${subCommand}`);
+      }
+
+      let absolutePath: string;
+      try {
+        absolutePath = await assertDownloadOutputPath(request.path);
+      } catch (error) {
+        return fail(error);
       }
       if (!request.url && !request.ref) return fail("Missing image URL or ref");
 
-      let imageUrl: string;
+      let imageUrl: string | null = null;
+      if (request.url) {
+        imageUrl = request.url;
+      } else {
+        try {
+          imageUrl = await tryResolveImageRef(cdp, target.id, tab, request.ref!);
+        } catch (error) {
+          return fail(error);
+        }
+      }
+
+      // Non-image ref (e.g. <a download> or <button> triggering a browser download):
+      // arm a download waiter, click the ref via the standard click path, wait for
+      // completion, and atomically move the staged file to `absolutePath`.
+      if (imageUrl === null && request.ref) {
+        let timeoutMs: number;
+        try {
+          timeoutMs = resolveRequestTimeoutMs(request);
+        } catch (error) {
+          return fail(error);
+        }
+        const refInfo = tab.refs[request.ref];
+        const sinceSeq = cdp.tabManager.currentSeq();
+        const seq = tab.recordAction({
+          action: "download",
+          ref: Number(request.ref),
+          text: refInfo?.name?.slice(0, 80),
+          role: refInfo?.role,
+          tag: refInfo?.tagName,
+        });
+        try {
+          await performClickRef(cdp, target.id, tab, request.ref);
+          const entry = await cdp.tabManager.waitForDownload({ sinceSeq, timeoutMs });
+          if (!entry.stagingPath) {
+            throw new Error(`Download ${entry.guid} completed without a staged file path`);
+          }
+          const bytes = await moveFileAtomic(entry.stagingPath, absolutePath);
+          return ok({
+            downloadedFile: {
+              path: absolutePath,
+              bytes,
+              suggestedFilename: entry.suggestedFilename,
+              url: entry.url,
+              guid: entry.guid,
+            },
+            tab: shortId,
+            seq,
+          });
+        } catch (error) {
+          return fail(error);
+        }
+      }
+
+      // Existing image URL / <img> ref download path
       try {
-        imageUrl = request.url ?? (await resolveImageRef(cdp, target.id, tab, request.ref!));
-        assertNavigableUrl(imageUrl, source);
-        const scheme = new URL(imageUrl).protocol;
+        assertNavigableUrl(imageUrl!, source);
+        const scheme = new URL(imageUrl!).protocol;
         if (scheme !== "http:" && scheme !== "https:") {
           throw new Error("Only http/https image URLs are allowed");
         }
         if (source === "hub") {
-          await assertRemoteUrlPublic(imageUrl, process.env, options.resolveAddresses);
+          await assertRemoteUrlPublic(imageUrl!, process.env, options.resolveAddresses);
         }
       } catch (error) {
         return fail(error);
       }
 
-      const absolutePath = path.resolve(request.path);
-      try {
-        if ((await stat(absolutePath)).isDirectory()) {
-          return fail(`Output path is a directory: ${absolutePath}`);
-        }
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") {
-          return fail(err);
-        }
-      }
-      // Refuse the whole daemon home, not just two filenames: win32 paths are
-      // case-insensitive, and a symlinked ancestor can spell a protected path
-      // differently even when trailing subdirectories do not exist yet.
-      // Canonicalize the deepest existing ancestor on both sides.
       const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
-      const canonicalHome = await resolveWithExistingAncestorAsync(browserHome);
-      const canonicalOutput = await resolveWithExistingAncestorAsync(absolutePath);
-      if (isPathInside(canonicalHome, canonicalOutput)) {
-        return fail(`Refusing to write inside daemon home: ${absolutePath}`);
-      }
-
       const temporaryPath = `${absolutePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
       let createdDirectory = false;
       try {
-        const { data: buffer, mimeType } = await fetchImageBytes(cdp, target.id, imageUrl);
+        const { data: buffer, mimeType } = await fetchImageBytes(cdp, target.id, imageUrl!);
         if (buffer.length > MAX_IMAGE_BYTES) {
           throw new Error(`Image too large: ${buffer.length} bytes (limit ${MAX_IMAGE_BYTES})`);
         }
@@ -2681,97 +3041,39 @@ export async function dispatchRequest(
         role: refInfo?.role,
         tag: refInfo?.tagName,
       });
-      // Soft focus first: a hidden renderer drops input, but activating the
-      // target would raise the browser window (issue #9). Only a probe that
-      // confirms the press never arrived on a hidden page falls back to a hard
-      // activation, which toggles focus emulation around one replay and leaves
-      // the window where it is.
-      // The probe is armed after the point is resolved so a failure in
-      // parseRef/getInteractablePoint cannot leave a listener behind.
-      await ensureSoftFocus(cdp, target.id);
-      const refFrameId = refInfo?.frameId ?? tab.activeFrameId;
-      const frameTarget = refFrameId
-        ? await resolveActiveFrameTarget(cdp, target.id, tab, refFrameId)
-        : undefined;
-      const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
-      // The whole chain, not just its frame segments: a frame can sit inside a
-      // shadow root, and its path means nothing outside that root. Passing the
-      // tail alone made `frameViewportOffset` look the frame up in the top
-      // document and click inside a decoy frame with no error.
-      const point = await getInteractablePoint(
-        cdp,
-        target.id,
-        backendNodeId,
-        refInfo?.rootChain ?? [],
-        tab,
-        frameTarget,
-      );
-      // The probe is installed in the ref's own document window (top window,
-      // or the same-origin iframe's window reached through its root chain), so
-      // events dispatched inside an iframe are observed too. The hit test runs
-      // in that same document: a ref that is itself a frame owner, or a point
-      // covered by a nested frame, routes the press elsewhere, and without a
-      // probe there is no replay (and no double click).
-      const probeScope = refInfo?.rootChain ?? [];
-      const probeFrameTarget = frameTarget?.active
-        ? { sessionId: frameTarget.sessionId, contextId: frameTarget.contextId }
-        : undefined;
-      const canProbe = request.method === "click" && point.hitIsContent;
-
-      const movePointer = () =>
-        cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
-          type: "mouseMoved", x: point.x, y: point.y, button: "none",
-        });
-
       if (request.method === "hover") {
-        await movePointer();
-        return ok({ tab: shortId, seq });
-      }
-
-      // One critical section per tab (#36). The page-side probe registry is a
-      // single slot, so a concurrent click arming its probe would remove this
-      // one's listener and this press would read a stale token — indistinguishable
-      // from "nothing arrived" except that it resolves to "inconclusive" and the
-      // click is silently assumed to have landed.
-      const replayStatus = await withTargetInputLock(target.id, async () => {
-        const probeToken = canProbe
-          ? await armInputProbe(cdp, target.id, "mousedown", probeScope, probeFrameTarget)
-          : null;
-        await movePointer();
-        try {
-          // The pointer is already on the point: sending the second
-          // `mouseMoved` inside `mouseClick` costs another ~5s on a hidden
-          // renderer and changes nothing (#47).
-          await mouseClick(cdp, target.id, point.x, point.y, { pointerAlreadyMoved: true });
-        } catch (err) {
-          // Clear the probe even when the press failed, otherwise the guard and
-          // its capture listener stay in the page until the next click.
-          if (probeToken) await readInputProbe(cdp, target.id, probeToken, probeScope, probeFrameTarget);
-          throw err;
-        }
-        const probe = probeToken
-          ? await readInputProbe(cdp, target.id, probeToken, probeScope, probeFrameTarget)
-          : null;
-        if (!needsHardActivation(probe)) return undefined;
-        // The window is not moved and no focus is taken: the only step that
-        // actually makes a hidden renderer accept input is the scoped
-        // `Emulation.setFocusEmulationEnabled` toggle, applied after the probe
-        // has already answered "was this press dropped".
-        return await replayWithFocusEmulation(
+        await ensureSoftFocus(cdp, target.id);
+        const refFrameId = refInfo?.frameId ?? tab.activeFrameId;
+        const frameTarget = refFrameId
+          ? await resolveActiveFrameTarget(cdp, target.id, tab, refFrameId)
+          : undefined;
+        const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
+        const point = await getInteractablePoint(
           cdp,
           target.id,
-          () =>
-            // Probe said nothing arrived in the target document, so replaying
-            // cannot click twice there.
-            mouseClick(cdp, target.id, point.x, point.y),
-          probeScope,
-          probeFrameTarget,
+          backendNodeId,
+          refInfo?.rootChain ?? [],
+          tab,
+          frameTarget,
         );
-      });
+        await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+          type: "mouseMoved", x: point.x, y: point.y, button: "none",
+        });
+        return ok({
+          tab: shortId,
+          seq,
+          ...(refInfo?.role ? { role: refInfo.role } : {}),
+          ...(refInfo?.name ? { name: refInfo.name } : {}),
+        });
+      }
+
+      const replayStatus = await performClickRef(cdp, target.id, tab, request.ref);
 
       return ok({
         tab: shortId,
         seq,
+        ...(refInfo?.role ? { role: refInfo.role } : {}),
+        ...(refInfo?.name ? { name: refInfo.name } : {}),
         ...(replayStatus ? { replay: replayStatus } : {}),
       });
     }
@@ -3898,6 +4200,8 @@ export async function dispatchRequest(
         subCommand !== "requests" &&
         subCommand !== "route" &&
         subCommand !== "unroute" &&
+        subCommand !== "routes" &&
+        subCommand !== "offline" &&
         subCommand !== "clear"
       ) {
         return fail(`Unknown network subcommand: ${subCommand}`);
@@ -4027,9 +4331,17 @@ export async function dispatchRequest(
           });
         }
         case "unroute": {
+          let resourceType: string | undefined;
+          if (request.routeOptions?.resourceType !== undefined) {
+            try {
+              resourceType = normalizeResourceType(request.routeOptions.resourceType);
+            } catch (error) {
+              return fail(error);
+            }
+          }
           return withRouteLock(tab, async () => {
             const previous = tab.networkRoutes;
-            tab.networkRoutes = removeRoute(previous, request.url);
+            tab.networkRoutes = removeRoute(previous, request.url, resourceType);
             const applied = await syncFetchInterception(tabSender(cdp, tab), tab);
             if (applied.error) {
               tab.networkRoutes = previous;
@@ -4037,6 +4349,36 @@ export async function dispatchRequest(
             }
             return ok({ routeCount: tab.networkRoutes.length, tab: shortId });
           });
+        }
+        case "routes": {
+          const networkRoutes = tab.networkRoutes.map((r) => ({
+            pattern: r.pattern,
+            action: r.action,
+            status: r.status,
+            headers: r.headers,
+            ...(r.resourceType ? { resourceType: r.resourceType } : {}),
+            ...(r.body !== undefined ? { body: r.body } : {}),
+          }));
+          return ok({
+            networkRoutes,
+            routeCount: networkRoutes.length,
+            tab: shortId,
+          });
+        }
+        case "offline": {
+          if (typeof request.offline !== "boolean") {
+            return fail(
+              `Invalid offline: expected a boolean, got ${describeInvalidValue(request.offline)}`,
+            );
+          }
+          await cdp.sessionCommand(target.id, "Network.emulateNetworkConditions", {
+            offline: request.offline,
+            latency: 0,
+            downloadThroughput: -1,
+            uploadThroughput: -1,
+          });
+          tab.offline = request.offline;
+          return ok({ offline: tab.offline, tab: shortId });
         }
         case "clear":
           tab.clearNetwork();
@@ -4111,7 +4453,10 @@ export async function dispatchRequest(
           if (tabRef !== undefined) {
             traceTargetId = target.id;
           }
-          const session = tm.traceStart(traceTargetId);
+          const session = tm.traceStart(traceTargetId, {
+            screenshots: Boolean(request.screenshots),
+            snapshots: Boolean(request.snapshots),
+          });
           // Enable human action capture on traced tabs
           for (const tid of session.tracedTabs) {
             cdp.enableHumanCapture(tid).catch(() => {});
@@ -4120,21 +4465,79 @@ export async function dispatchRequest(
             .map(tid => tm.getTabShortId(tid))
             .filter(Boolean) as string[];
           return ok({
-            traceStatus: { recording: true, eventCount: 0, tracedTabs: tracedShortIds } satisfies TraceStatus,
+            traceStatus: {
+              recording: true,
+              eventCount: 0,
+              tracedTabs: tracedShortIds,
+              screenshots: session.screenshots,
+              snapshots: session.snapshots,
+            } satisfies TraceStatus,
             tab: shortId,
           });
         }
         case "stop": {
           const session = tm.traceSession;
           tm.traceStop();
+          const tracedShortIds = session
+            ? (Array.from(session.tracedTabs).map(tid => tm.getTabShortId(tid)).filter(Boolean) as string[])
+            : [];
+          let exportPath: string | undefined;
+          if (request.path !== undefined) {
+            if (!session) return fail("No trace session to export");
+            try {
+              exportPath = await resolveSafeArtifactPath(
+                request.path,
+                "traces",
+                `trace-${Date.now()}.zip`,
+                source,
+              );
+              await exportTraceBundle(session, exportPath, tracedShortIds);
+            } catch (error) {
+              return fail(error);
+            }
+          }
           return ok({
+            ...(exportPath ? { traceExportPath: exportPath } : {}),
             traceStatus: {
               recording: false,
               eventCount: session?.timeline.length ?? 0,
-              tracedTabs: session ? Array.from(session.tracedTabs).map(tid => tm.getTabShortId(tid)).filter(Boolean) as string[] : [],
+              tracedTabs: tracedShortIds,
+              screenshots: session?.screenshots ?? false,
+              snapshots: session?.snapshots ?? false,
+              ...(exportPath ? { exportPath } : {}),
             } satisfies TraceStatus,
             tab: shortId,
           });
+        }
+        case "export": {
+          const session = tm.traceSession;
+          if (!session) return fail("No trace session");
+          const tracedShortIds = Array.from(session.tracedTabs)
+            .map(tid => tm.getTabShortId(tid))
+            .filter(Boolean) as string[];
+          try {
+            const exportPath = await resolveSafeArtifactPath(
+              request.path,
+              "traces",
+              `trace-${Date.now()}.zip`,
+              source,
+            );
+            await exportTraceBundle(session, exportPath, tracedShortIds);
+            return ok({
+              traceExportPath: exportPath,
+              traceStatus: {
+                recording: session.active,
+                eventCount: session.timeline.length,
+                tracedTabs: tracedShortIds,
+                screenshots: session.screenshots,
+                snapshots: session.snapshots,
+                exportPath,
+              } satisfies TraceStatus,
+              tab: shortId,
+            });
+          } catch (error) {
+            return fail(error);
+          }
         }
         case "status": {
           const session = tm.traceSession;
@@ -4143,6 +4546,8 @@ export async function dispatchRequest(
               recording: session?.active ?? false,
               eventCount: session?.timeline.length ?? 0,
               tracedTabs: session ? Array.from(session.tracedTabs).map(tid => tm.getTabShortId(tid)).filter(Boolean) as string[] : [],
+              screenshots: session?.screenshots ?? false,
+              snapshots: session?.snapshots ?? false,
             } satisfies TraceStatus,
             tab: shortId,
           });
@@ -4195,6 +4600,8 @@ export async function dispatchRequest(
               if (e.type === 'request') return e.url.toLowerCase().includes(f);
               if (e.type === 'navigation') return e.url.toLowerCase().includes(f);
               if (e.type === 'action') return (e.text || e.action || '').toLowerCase().includes(f);
+              if (e.type === 'console') return e.text.toLowerCase().includes(f);
+              if (e.type === 'error') return e.message.toLowerCase().includes(f);
               return false;
             });
           }
@@ -4380,6 +4787,50 @@ export async function dispatchRequest(
     }
 
     // -----------------------------------------------------------------------
+    // Screencast video recording
+    // -----------------------------------------------------------------------
+    case "record": {
+      const subCommand = request.action ?? "status";
+      switch (subCommand) {
+        case "start": {
+          try {
+            const outputPath = await resolveSafeArtifactPath(
+              request.path,
+              "recordings",
+              `record-${Date.now()}.webm`,
+              source,
+            );
+            const recordStatus = await cdp.recorder.start(cdp, {
+              targetId: target.id,
+              tabShortId: shortId,
+              outputPath,
+              cursor: Boolean(request.cursor),
+              fps: request.fps,
+              maxWidth: request.maxWidth,
+              maxHeight: request.maxHeight,
+            });
+            return ok({ recordStatus, tab: shortId });
+          } catch (error) {
+            return fail(error);
+          }
+        }
+        case "stop": {
+          try {
+            const recordStatus = await cdp.recorder.stop(cdp);
+            return ok({ recordStatus, tab: shortId });
+          } catch (error) {
+            return fail(error);
+          }
+        }
+        case "status": {
+          return ok({ recordStatus: cdp.recorder.getStatus(), tab: shortId });
+        }
+        default:
+          return fail(`Unknown record subcommand: ${subCommand}`);
+      }
+    }
+
+    // -----------------------------------------------------------------------
     // Site adapters
     // -----------------------------------------------------------------------
     // site_list, site_info, site_search, and site_run are handled before
@@ -4389,6 +4840,14 @@ export async function dispatchRequest(
       return fail(`Unknown method: ${request.method}`);
   }
   })();
+
+  if (
+    !response.error &&
+    response.result?.seq !== undefined &&
+    TRACE_STEP_CAPTURE_METHODS.has(request.method)
+  ) {
+    await maybeCaptureTraceStepAssets(cdp, target.id, tab, response.result.seq);
+  }
 
   const skipDialogWarning =
     (request.method === "dialog" && request.dialogResponse === "status") ||
