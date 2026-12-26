@@ -121,6 +121,99 @@ describe("tryDevToolsActivePort liveness (#33)", () => {
     const endpoint = await tryDevToolsActivePort("127.0.0.1", port);
     assert.equal(endpoint, null);
   });
+
+  it("discovers any live port when expected port is omitted", async () => {
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    const port = wss.address().port as number;
+
+    try {
+      writeActivePortFile(port);
+      const endpoint = await tryDevToolsActivePort("127.0.0.1");
+      assert.ok(endpoint, "a live endpoint on any port should be returned when port is omitted");
+      assert.equal(endpoint.port, port);
+      assert.equal(endpoint.browserWebSocketUrl, `ws://127.0.0.1:${port}${DEVTOOLS_PATH}`);
+    } finally {
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  });
+});
+
+describe("discoverCdpPort personal Chrome first + unified managed fallback", () => {
+  it("discovers live personal DevToolsActivePort on a non-9222 port before launching managed Chrome", async () => {
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", () => resolve()));
+    const port = wss.address().port as number;
+    let launched = false;
+
+    try {
+      writeActivePortFile(port);
+      const endpoint = await discoverCdpPort({
+        cacheFile: path.join(tmpDir, "no-cache.json"),
+        probeDefaultPort: async () => false,
+        launchBrowser: async () => {
+          launched = true;
+          return { host: "127.0.0.1", port: 19999 };
+        },
+      });
+      assert.equal(launched, false, "should not launch managed Chrome when personal Chrome is live");
+      assert.equal(endpoint?.port, port);
+      assert.equal(endpoint?.browserWebSocketUrl, `ws://127.0.0.1:${port}${DEVTOOLS_PATH}`);
+    } finally {
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  });
+
+  it("falls back to loopback 9222 when DevToolsActivePort is stale", async () => {
+    const deadPort = await closedPort();
+    writeActivePortFile(deadPort);
+    let launched = false;
+
+    const endpoint = await discoverCdpPort({
+      cacheFile: path.join(tmpDir, "no-cache-2.json"),
+      probeDefaultPort: async () => true,
+      launchBrowser: async () => {
+        launched = true;
+        return { host: "127.0.0.1", port: 19999 };
+      },
+    });
+    assert.equal(launched, false);
+    assert.deepEqual(endpoint, { host: "127.0.0.1", port: 9222 });
+  });
+
+  it("emits a concise stderr notice on managed fallback and suppresses it when quiet", async () => {
+    const deadPort = await closedPort();
+    writeActivePortFile(deadPort);
+
+    const originalWrite = process.stderr.write.bind(process.stderr);
+    const chunks: string[] = [];
+    process.stderr.write = ((chunk: unknown) => {
+      chunks.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+
+    try {
+      const ep1 = await discoverCdpPort({
+        cacheFile: path.join(tmpDir, "no-cache-3.json"),
+        probeDefaultPort: async () => false,
+        launchBrowser: async () => ({ host: "127.0.0.1", port: 19888 }),
+      });
+      assert.deepEqual(ep1, { host: "127.0.0.1", port: 19888 });
+      assert.match(chunks.join(""), /chrome:\/\/inspect\/#remote-debugging/);
+
+      chunks.length = 0;
+      const ep2 = await discoverCdpPort({
+        cacheFile: path.join(tmpDir, "no-cache-4.json"),
+        probeDefaultPort: async () => false,
+        quiet: true,
+        launchBrowser: async () => ({ host: "127.0.0.1", port: 19889 }),
+      });
+      assert.deepEqual(ep2, { host: "127.0.0.1", port: 19889 });
+      assert.equal(chunks.join(""), "");
+    } finally {
+      process.stderr.write = originalWrite;
+    }
+  });
 });
 
 describe("canConnect", () => {

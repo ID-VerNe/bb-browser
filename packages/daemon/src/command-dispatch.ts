@@ -2179,6 +2179,7 @@ export async function dispatchRequest(
       name: site.name, description: site.description, domain: site.domain,
       startPath: site.startPath,
       args: site.args, example: site.example, readOnly: site.readOnly,
+      source: site.source, filePath: site.filePath,
     } as ExtResponseData);
   }
 
@@ -2530,7 +2531,12 @@ export async function dispatchRequest(
 
       if (request.method === "hover") {
         await movePointer();
-        return ok({ tab: shortId, seq });
+        return ok({
+          tab: shortId,
+          seq,
+          ...(refInfo?.role ? { role: refInfo.role } : {}),
+          ...(refInfo?.name ? { name: refInfo.name } : {}),
+        });
       }
 
       // One critical section per tab (#36). The page-side probe registry is a
@@ -2571,6 +2577,8 @@ export async function dispatchRequest(
       return ok({
         tab: shortId,
         seq,
+        ...(refInfo?.role ? { role: refInfo.role } : {}),
+        ...(refInfo?.name ? { name: refInfo.name } : {}),
         ...(replayStatus ? { replay: replayStatus } : {}),
       });
     }

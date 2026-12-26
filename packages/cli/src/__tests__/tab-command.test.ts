@@ -109,4 +109,29 @@ describe("tabCommand text output", () => {
 
     assert.deepEqual(errors, []);
   });
+
+  it("prints the short tab ID when creating a new tab", async () => {
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...parts: unknown[]) => { logs.push(parts.map(String).join(" ")); };
+    try {
+      await tabCommand(["new", "https://example.com"], {
+        ensure: async () => {},
+        send: async () => ({
+          result: { tab: "a1b2", url: "https://example.com" },
+        } as unknown as Response),
+      });
+      await tabCommand(["new"], {
+        ensure: async () => {},
+        send: async () => ({
+          result: { tabId: "c3d4", url: "about:blank" },
+        } as unknown as Response),
+      });
+    } finally {
+      console.log = originalLog;
+    }
+
+    assert.equal(logs[0], "已创建新标签页 [a1b2]: https://example.com");
+    assert.equal(logs[1], "已创建新标签页 [c3d4]: about:blank");
+  });
 });

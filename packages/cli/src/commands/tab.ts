@@ -98,8 +98,9 @@ export async function tabCommand(
         break;
       }
       case "tab_new": {
+        const tab = result.tab ?? result.tabId;
         const url = result.url ?? "about:blank";
-        console.log(`已创建新标签页: ${url}`);
+        console.log(tab ? `已创建新标签页 [${tab}]: ${url}` : `已创建新标签页: ${url}`);
         break;
       }
       case "tab_select": {

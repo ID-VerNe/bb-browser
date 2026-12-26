@@ -23,7 +23,7 @@
 > `bb-browser` on npm is the unmaintained 0.14.2 **and is affected by
 > GHSA-mj8h-j29c-jjw9 — do not use it.**
 
-You're already logged into Twitter, Reddit, YouTube, Zhihu, Bilibili, LinkedIn, GitHub — bb-browser lets AI agents **use that directly**.
+You're already logged into Twitter, Reddit, YouTube, Zhihu, Bilibili, LinkedIn, GitHub — bb-browser lets AI agents **use that directly** when Chrome remote debugging is enabled, or automatically falls back to a visible persistent managed Chrome profile (`~/.bb-browser/browser/user-data`) where you sign in once.
 
 ```bash
 bb-browser site twitter/search "AI agent"       # search tweets
@@ -51,9 +51,9 @@ bb-browser flips this: **instead of forcing websites to provide machine interfac
 
 | | Playwright / Selenium | Scraping libs | bb-browser |
 |---|---|---|---|
-| Browser | Headless, isolated | No browser | Your real Chrome |
-| Login state | None, must re-login | Cookie extraction | Already there |
-| Anti-bot | Detected easily | Cat-and-mouse | Invisible — it IS the user |
+| Browser | Headless, isolated | No browser | Your personal Chrome (when remote debugging is on) or a visible persistent managed Chrome |
+| Login state | None, must re-login | Cookie extraction | Reuses personal Chrome sessions automatically, or persists sign-in in `~/.bb-browser/browser/user-data` |
+| Anti-bot | Detected easily | Cat-and-mouse | Real browser — no stealth patches |
 | Complex auth | Can't replicate | Reverse engineer | Page handles it itself |
 
 ## Quick Start
@@ -120,7 +120,7 @@ bb-browser site zhihu/hot     # go
 
 ### OpenClaw
 
-If you use [OpenClaw](https://openclaw.ai), adapter JS runs directly through OpenClaw's built-in browser — no separate browser setup required (the CLI still auto-starts the local daemon to read adapter metadata via `site_info`):
+If you use [OpenClaw](https://openclaw.ai), catalog lookups (`site list`, `site search`, `site info`) read local adapter files directly and `--openclaw` runs adapter JS directly through OpenClaw's built-in browser — no local daemon or separate browser setup required. `--tab <id>` targets a specific OpenClaw tab and newly opened tabs poll page readiness automatically:
 
 ```bash
 bb-browser site reddit/hot --openclaw

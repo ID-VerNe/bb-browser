@@ -73,8 +73,8 @@ export async function clickCommand(
     console.log(JSON.stringify(response, null, 2));
   } else {
     {
-      const role = (result as any)?.role ?? "element";
-      const name = (result as any)?.name;
+      const role = result.role ?? "element";
+      const name = result.name;
       if (name) {
         console.log(`已点击: ${role} "${name}"`);
       } else {

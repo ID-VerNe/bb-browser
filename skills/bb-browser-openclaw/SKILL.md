@@ -10,7 +10,7 @@ allowed-tools: Bash(bb-browser:*)
 
 50 platforms (2026-12-23 实测 `bb-browser site list --json`：50 个平台 / 146 条记录，含 `twitter/_helper`、`xueqiu/_helper` 两个内部 helper；以 `bb-browser site list` 为准). One-liner structured data from any website using your login state.
 
-**Use `--openclaw` to run site adapters through OpenClaw's browser** (via `npx openclaw browser ...`, see `packages/cli/src/openclaw-bridge.ts`). With `--openclaw`, CDP discovery also prefers OpenClaw's browser before launching a managed local browser, so no separate browser setup is needed. Note: the CLI still ensures the local daemon is running (auto-started if needed) to read adapter metadata (`site_info`), but the adapter JS itself executes in OpenClaw's browser tabs.
+**Use `--openclaw` to run site adapters through OpenClaw's browser** (via `npx openclaw browser ...`, see `packages/cli/src/openclaw-bridge.ts`). Adapter metadata (`site list`, `site search`, `site info`, and `--openclaw` execution) is read directly from local adapter files without starting the local daemon or launching a separate browser.
 
 ## Quick Start
 
@@ -45,8 +45,8 @@ bb-browser site twitter/search "AI agent"
 ```
 
 > 说明：
-> - `site list` / `site search` / `site info` / `site recommend` / `site update` 管理元信息与本地库，不需要 `--openclaw`（若 daemon 尚未启动、且希望避免拉起本地浏览器，也可加 `--openclaw` 让 CDP 发现优先复用 OpenClaw）。
-> - 在 `--openclaw` 执行路径下，adapter 会优先复用 OpenClaw 浏览器里域名匹配的已有 tab；没有时新开 `https://<domain><startPath>` 并固定等待 3 秒（`packages/cli/src/commands/site.ts:937-1026`，等待在 L983），且不会使用 `--tab` 参数。
+> - `site list` / `site search` / `site info` / `site recommend` / `site update` 直接读取本地 adapter 文件，不启动本地 daemon 或浏览器，不需要 `--openclaw`。
+> - 在 `--openclaw` 执行路径下，若指定了 `--tab <id>`，会优先在 OpenClaw 已打开的标签页中匹配该 tab（未找到时明确报错）；未指定时复用域名匹配的已有 tab，没有时新开 `https://<domain><startPath>` 并通过 `ocWaitForTabReady` 轮询页面就绪状态（无需固定等待 3 秒）。
 > - 已知限制：`--openclaw` 路径当前不会自动前置注入同目录的 `_helper.js`（对比 daemon 路径 `packages/daemon/src/site-adapter.ts:470-478`）。依赖 `twitter/_helper.js` 的 7 个 adapter（`twitter/bookmarks`、`twitter/following`、`twitter/for_you`、`twitter/notifications`、`twitter/thread`、`twitter/tweets`、`twitter/user`）和依赖 `xueqiu/_helper.js` 的 3 个 adapter（`xueqiu/feed`、`xueqiu/hot`、`xueqiu/search`）在 `--openclaw` 下会因缺少 helper 函数而失败，请改用本地 daemon 模式运行。
 
 ## Data Extraction (most common use)

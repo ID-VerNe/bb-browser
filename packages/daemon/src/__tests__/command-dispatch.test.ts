@@ -2823,4 +2823,63 @@ describe("clipboard, get attr/count/box, and scroll targeting dispatch", () => {
     assert.ok(missingRes.error);
     assert.match(missingRes.error!.message, /Element not found for selector: \.missing-pane/);
   });
+
+  it("populates role and name from refInfo on click and hover responses", async () => {
+    const fake = new FakeCdp();
+    const tab = fake.tabManager.getTab(fake.target.id)!;
+    tab.refs["1"] = { backendDOMNodeId: 101, role: "button", name: "Sign In" };
+    tab.refs["2"] = { backendDOMNodeId: 102, role: "link", name: "Pricing" };
+
+    const hoverRes = await dispatchRequest(fake as unknown as CdpConnection, {
+      method: "hover",
+      ref: "2",
+      tabId: tab.shortId,
+    });
+    assert.ifError(hoverRes.error);
+    assert.equal(hoverRes.result?.role, "link");
+    assert.equal(hoverRes.result?.name, "Pricing");
+
+    const clickRes = await dispatchRequest(fake as unknown as CdpConnection, {
+      method: "click",
+      ref: "1",
+      tabId: tab.shortId,
+    });
+    assert.ifError(clickRes.error);
+    assert.equal(clickRes.result?.role, "button");
+    assert.equal(clickRes.result?.name, "Sign In");
+  });
+
+  it("exposes startPath, source, and filePath on daemon site_info responses", async () => {
+    const tmpHome = mkdtempSync(path.join(tmpdir(), "bb-site-info-"));
+    const prevHome = process.env.BB_BROWSER_HOME;
+    process.env.BB_BROWSER_HOME = tmpHome;
+    try {
+      const { mkdirSync, writeFileSync } = await import("node:fs");
+      const siteDir = path.join(tmpHome, "sites", "demo");
+      mkdirSync(siteDir, { recursive: true });
+      const filePath = path.join(siteDir, "info.js");
+      writeFileSync(
+        filePath,
+        `/* @meta\n{\n  "name": "demo/info",\n  "description": "Demo info",\n  "domain": "demo.example.com",\n  "startPath": "/start"\n}\n*/\nasync function() { return {}; }\n`,
+        "utf8",
+      );
+
+      const fake = new FakeCdp();
+      const res = await dispatchRequest(fake as unknown as CdpConnection, {
+        method: "site_info",
+        siteName: "demo/info",
+      });
+      assert.ifError(res.error);
+      const info = res.result as Record<string, unknown> | undefined;
+      assert.ok(info, "site_info result should be present");
+      assert.equal(info.name, "demo/info");
+      assert.equal(info.startPath, "/start");
+      assert.equal(info.source, "local");
+      assert.equal(info.filePath, filePath);
+    } finally {
+      if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevHome;
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
 });

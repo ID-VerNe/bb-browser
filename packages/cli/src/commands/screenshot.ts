@@ -5,10 +5,11 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import type { Request, Response } from "@bb-browser/shared";
+import type { Request, Response, ResponseData } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { CliCommandError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemonRunning } from "../daemon-manager.js";
+import { emitJsonResponse } from "../json-output.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate, waitForNetworkIdle } from "../wait-for.js";
 
@@ -109,26 +110,25 @@ export async function screenshotCommand(
     );
   }
 
-  if (!result.dataUrl && !result.path) {
+  if (!result.dataUrl) {
     throw new CliCommandError("Screenshot returned no image data");
   }
 
-  const dataUrl = result.dataUrl as string | undefined;
-
-  if (dataUrl) {
-    saveBase64Image(dataUrl, filePath);
-  }
+  saveBase64Image(result.dataUrl, filePath);
 
   if (options.json) {
-    const payload: Record<string, unknown> = {
-      path: filePath,
-      pinixPath: result.path,
+    const sanitizedResult: ResponseData = {
+      screenshotPath: filePath,
+      ...(result.tab !== undefined ? { tab: result.tab } : {}),
+      ...(result.fullPage !== undefined ? { fullPage: result.fullPage } : {}),
+      ...(options.annotate
+        ? {
+            annotated: result.annotated,
+            snapshotData: result.snapshotData,
+          }
+        : {}),
     };
-    if (options.annotate) {
-      payload.refs = result.snapshotData?.refs ?? {};
-      payload.snapshot = result.snapshotData?.snapshot ?? "";
-    }
-    console.log(JSON.stringify(payload, null, 2));
+    emitJsonResponse({ result: sanitizedResult }, { pretty: true });
   } else {
     console.log(`截图已保存: ${filePath}`);
     if (options.annotate && result.snapshotData?.snapshot) {

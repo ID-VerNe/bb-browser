@@ -123,6 +123,20 @@ describe("parseDevToolsActivePort", () => {
     assert.equal(parseDevToolsActivePort("9222\n", "127.0.0.1", 9222), null);
     assert.equal(parseDevToolsActivePort("", "127.0.0.1", 9222), null);
   });
+
+  it("accepts any valid port when port is omitted", () => {
+    assert.deepEqual(
+      parseDevToolsActivePort("19321\n/devtools/browser/personal-guid\n", "127.0.0.1"),
+      {
+        host: "127.0.0.1",
+        port: 19321,
+        browserWebSocketUrl: "ws://127.0.0.1:19321/devtools/browser/personal-guid",
+      },
+    );
+    assert.equal(parseDevToolsActivePort("0\n/devtools/browser/bad", "127.0.0.1"), null);
+    assert.equal(parseDevToolsActivePort("70000\n/devtools/browser/bad", "127.0.0.1"), null);
+    assert.equal(parseDevToolsActivePort("9222abc\n/devtools/browser/bad", "127.0.0.1"), null);
+  });
 });
 
 describe("tryDevToolsActivePortSync & tryDevToolsActivePort", () => {
