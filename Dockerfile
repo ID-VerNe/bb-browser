@@ -1,15 +1,43 @@
+FROM node:22-bookworm-slim AS builder
+
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+ENV COREPACK_NPM_REGISTRY="${NPM_REGISTRY}"
+
+WORKDIR /src
+
+RUN corepack enable && corepack prepare pnpm@12.29.0 --activate
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json tsconfig.base.json tsup.config.ts ./
+COPY packages/cli/package.json packages/cli/
+COPY packages/daemon/package.json packages/daemon/
+COPY packages/shared/package.json packages/shared/
+
+RUN pnpm install --frozen-lockfile --registry="${NPM_REGISTRY}"
+
+COPY packages/ packages/
+COPY web/ web/
+
+RUN pnpm build && \
+    rm -rf node_modules && \
+    pnpm install --prod --frozen-lockfile --ignore-scripts --offline --registry="${NPM_REGISTRY}"
+
 FROM node:22-bookworm-slim
 
-# Use China mirrors for apt
-RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null; \
-    sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null; \
-    true
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ARG APT_MIRROR=deb.debian.org
 
 # Chrome + bb-viewer + Xvfb runtime dependencies
 # Xvfb provides a virtual framebuffer so Chrome runs in headed mode.
 # Headed Chrome is required because --headless=new on Linux lacks full
 # GUI APIs (WebGL, plugins, screen info) that anti-bot systems detect.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# hadolint ignore=DL3008
+RUN if [ "${APT_MIRROR}" != "deb.debian.org" ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list 2>/dev/null || true; \
+    fi && \
+    apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl unzip fonts-noto-cjk fonts-noto-color-emoji \
     libnss3 libxss1 libasound2 libatk-bridge2.0-0 libgtk-3-0 libdrm2 \
     libgbm1 libx11-xcb1 libxcomposite1 libxdamage1 libxrandr2 \
@@ -22,15 +50,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+ARG BB_VIEWER_BASE_URL=https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/bb-viewer
 ARG BB_VIEWER_VERSION=2026.0526
+ARG BB_VIEWER_FALLBACK_REF=latest
 ARG BB_VIEWER_LINUX_AMD64_SHA256=c2934ea3cd4280008fc0381e9dfd528864128227728024d503777f8f21ef6f51
 ARG CHROME_VERSION=149.0.7827.22
 ARG CHROME_LINUX64_SHA256=69d3de016c1e6e0483fe0d78954b66f46fd4404cb5900978a28df22657071194
 
-# Pre-install bb-viewer (pre-compiled binary from COS, version-pinned and SHA-256 verified)
+# Pre-install bb-viewer (pre-compiled binary from COS, version-pinned and SHA-256 verified).
+# Prefer the versioned path and fall back to BB_VIEWER_FALLBACK_REF only if the versioned
+# path is absent on COS; bytes are always verified against BB_VIEWER_LINUX_AMD64_SHA256.
 RUN mkdir -p /data/bin && \
-    curl -fsSL -o /tmp/bb-viewer \
-      "https://pinix-blobs-1251447449.cos.ap-beijing.myqcloud.com/releases/bb-viewer/${BB_VIEWER_VERSION}/bb-viewer-linux-amd64" && \
+    (curl -fsSL -o /tmp/bb-viewer \
+      "${BB_VIEWER_BASE_URL}/${BB_VIEWER_VERSION}/bb-viewer-linux-amd64" || \
+     curl -fsSL -o /tmp/bb-viewer \
+      "${BB_VIEWER_BASE_URL}/${BB_VIEWER_FALLBACK_REF}/bb-viewer-linux-amd64") && \
     (echo "${BB_VIEWER_LINUX_AMD64_SHA256}  /tmp/bb-viewer" | sha256sum -c - || { rm -f /tmp/bb-viewer; exit 1; }) && \
     mv /tmp/bb-viewer /data/bin/bb-viewer && \
     chmod 755 /data/bin/bb-viewer && \
@@ -50,13 +84,12 @@ RUN mkdir -p /data/browser && \
     echo "${CHROME_VERSION}" > /data/browser/version && \
     rm /tmp/chrome.zip
 
-# Copy built daemon and install runtime deps
-COPY dist/ ./dist/
-COPY web/ ./web/
-COPY package.json ./
-RUN (npm install --omit=dev --ignore-scripts --registry=https://registry.npmmirror.com || \
-     npm install --omit=dev --ignore-scripts) && \
-    chown -R node:node /app /data
+# Copy built daemon and lockfile-pinned production dependencies
+COPY --from=builder /src/dist ./dist
+COPY --from=builder /src/web ./web
+COPY --from=builder /src/package.json ./package.json
+COPY --from=builder /src/node_modules ./node_modules
+RUN chown -R node:node /app /data
 
 ENV NODE_ENV=production
 ENV BB_BROWSER_HOME=/data
@@ -101,6 +134,7 @@ exec node dist/daemon.js --port 19824 "$@"
 ENTRYPOINT
 RUN chmod +x /entrypoint.sh
 
+# hadolint ignore=DL3066
 USER node
 
 ENTRYPOINT ["/entrypoint.sh"]
