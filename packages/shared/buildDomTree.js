@@ -206,8 +206,14 @@ window.buildDomTree = (
     highlightOverlays: true,
   },
 ) => {
-  const { showHighlightElements, focusHighlightIndex, viewportExpansion, startHighlightIndex, startId } =
-    args;
+  const {
+    showHighlightElements,
+    focusHighlightIndex,
+    viewportExpansion,
+    startHighlightIndex,
+    startId,
+    debugMode = false,
+  } = args;
   // Highlight overlays are a *visual* aid only: they draw boxes on the page but
   // contribute nothing to the snapshot (tag/attrs/xpath/highlightIndex are all
   // assigned before/independently of the overlay DOM writes). Each overlay
