@@ -10,8 +10,9 @@ import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import { isRef, parseRef } from "../ref-utils.js";
 
 export interface DownloadOptions {
   json?: boolean;
@@ -21,10 +22,6 @@ export interface DownloadOptions {
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request, options?: SendCommandOptions) => Promise<Response>;
   ensure?: () => Promise<void>;
-}
-
-function isRef(target: string): boolean {
-  return target.startsWith("@") || /^\d+$/.test(target);
 }
 
 function parseSince(raw?: string): Request["since"] {
@@ -40,7 +37,7 @@ export async function downloadCommand(
 ): Promise<void> {
   if (!source) throw new Error("缺少图片 URL 或元素 ref");
 
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   const send = options.send ?? sendCommand;
   const transportOptions: SendCommandOptions | undefined =
     options.timeoutMs !== undefined
@@ -114,7 +111,7 @@ export async function downloadCommand(
     path: absolutePath,
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(isRef(source)
-      ? { ref: source.startsWith("@") ? source.slice(1) : source }
+      ? { ref: parseRef(source) }
       : { url: source }),
   };
 

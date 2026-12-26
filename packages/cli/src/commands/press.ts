@@ -12,7 +12,7 @@ import {
 } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate } from "../wait-for.js";
@@ -92,7 +92,7 @@ export async function pressCommand(
   // Every argument is validated before this point: a request that can never
   // run must not spawn a daemon (and, on first use, a managed Chrome).
   const send = options.send ?? sendCommand;
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   if (options.waitFor) {

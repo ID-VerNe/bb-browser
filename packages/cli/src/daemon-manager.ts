@@ -666,9 +666,3 @@ export async function tryDaemonCommand(
     return null;
   }
 }
-
-/**
- * Legacy alias for backward compatibility.
- * Commands that import ensureDaemonRunning will continue to work.
- */
-export const ensureDaemonRunning = ensureDaemon;

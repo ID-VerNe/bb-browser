@@ -1,16 +1,17 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { COMMAND_TIMEOUT, type Request } from "@bb-browser/shared";
 import {
   convertBuildDomTreeResult,
   dispatchRequest,
+  parseRef,
   resolveRequestTimeoutMs,
   shiftedPrintableKey,
 } from "../command-dispatch.js";
-import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
+import { CdpConnection, type CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
 
 type RecordedCommand = {
@@ -254,7 +255,7 @@ class FakeCdp {
     return this.frameContexts.get(frameId);
   }
 
-  /** Mirrors CdpConnection.pageCommand (frameId injection is not modelled). */
+  /** Mirrors CdpConnection.pageCommand: forwards exact CDP params without frameId injection. */
   async pageCommand<T = unknown>(
     targetId: string,
     method: string,
@@ -2822,5 +2823,613 @@ describe("clipboard, get attr/count/box, and scroll targeting dispatch", () => {
     });
     assert.ok(missingRes.error);
     assert.match(missingRes.error!.message, /Element not found for selector: \.missing-pane/);
+  });
+});
+
+describe("frame lifecycle resets and same-origin context routing", () => {
+  it("resets activeFrameId and refs on open, goto, back, forward, and reload without injecting frameId", async () => {
+    const navRequests: Array<{ label: string; request: Request }> = [
+      { label: "open", request: { method: "open", url: "https://example.com/next" } },
+      { label: "goto", request: { method: "goto", url: "https://example.com/next" } },
+      { label: "back", request: { method: "back" } },
+      { label: "forward", request: { method: "forward" } },
+      { label: "reload", request: { method: "reload" } },
+    ];
+
+    for (const { label, request } of navRequests) {
+      const cdp = fakeConnection();
+      const tab = cdp.tabManager.getTab(cdp.target.id)!;
+      const framed = await dispatchRequest(cdp, { method: "frame", selector: "#content" } satisfies Request);
+      assert.equal(framed.error, undefined, `${label}: setup frame switch should succeed`);
+      assert.equal(tab.activeFrameId, "frame-1");
+      tab.refs["9"] = { backendDOMNodeId: 99, role: "button", name: "Inside", tagName: "button" };
+
+      const res = await dispatchRequest(cdp, { ...request, tabId: tab.shortId } satisfies Request);
+      assert.equal(res.error, undefined, `${label}: navigation should succeed`);
+      assert.equal(tab.activeFrameId, null, `${label}: must reset activeFrameId`);
+      assert.deepEqual(tab.refs, {}, `${label}: must clear stale refs`);
+
+      if (label === "open" || label === "goto") {
+        const navCmd = cdp.commands.find((c) => c.method === "Page.navigate");
+        assert.deepEqual(
+          navCmd?.params,
+          { url: "https://example.com/next" },
+          `${label}: Page.navigate must receive exact params without frameId`,
+        );
+      }
+    }
+  });
+
+  it("rejects cross-origin iframes (no execution context) without mutating activeFrameId or refs", async () => {
+    // Top-level cross-origin iframe
+    const cdp = fakeConnection();
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    cdp.frameIdForSelector = "frame-cross-origin";
+    // Do NOT register frame-cross-origin in frameContexts
+    tab.refs["5"] = { backendDOMNodeId: 55, role: "link", name: "Keep", tagName: "a" };
+
+    const topRes = await dispatchRequest(cdp, {
+      method: "frame",
+      selector: "#oopif",
+      tabId: tab.shortId,
+    } satisfies Request);
+
+    assert.ok(topRes.error, "top-level cross-origin frame switch must fail");
+    assert.match(topRes.error!.message, /no execution context/);
+    assert.match(topRes.error!.message, /frame main/);
+    assert.equal(tab.activeFrameId, null, "activeFrameId must remain null on failed switch");
+    assert.ok(tab.refs["5"], "refs must remain unchanged on failed switch");
+
+    // Nested cross-origin iframe while already inside frame-1
+    const origSession = cdp.sessionCommand.bind(cdp);
+    cdp.sessionCommand = async <T = unknown>(
+      targetId: string,
+      method: string,
+      params: Record<string, unknown> = {},
+    ): Promise<T> => {
+      if (method === "Runtime.evaluate" && params.returnByValue === false) {
+        cdp.commands.push({ scope: "session", targetId, method, params });
+        return { result: { objectId: "oopif-obj" } } as T;
+      }
+      return origSession(targetId, method, params);
+    };
+    tab.activeFrameId = "frame-1";
+    const nestedRes = await dispatchRequest(cdp, {
+      method: "frame",
+      selector: "#nested-oopif",
+      tabId: tab.shortId,
+    } satisfies Request);
+
+    assert.ok(nestedRes.error, "nested cross-origin frame switch must fail");
+    assert.match(nestedRes.error!.message, /no execution context/);
+    assert.match(nestedRes.error!.message, /frame main/);
+    assert.equal(tab.activeFrameId, "frame-1", "activeFrameId must remain unchanged on failed nested switch");
+    assert.ok(tab.refs["5"], "refs must remain unchanged on failed nested switch");
+  });
+
+  it("clears refs on successful frame and frame_main transitions", async () => {
+    const cdp = fakeConnection();
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    assert.ok(tab.refs["1"]);
+
+    const framed = await dispatchRequest(cdp, { method: "frame", selector: "#content" } satisfies Request);
+    assert.equal(framed.error, undefined);
+    assert.equal(tab.activeFrameId, "frame-1");
+    assert.deepEqual(tab.refs, {}, "frame switch must clear prior document refs");
+
+    tab.refs["2"] = { backendDOMNodeId: 22, role: "button", name: "In frame", tagName: "button" };
+    const main = await dispatchRequest(cdp, { method: "frame_main" } satisfies Request);
+    assert.equal(main.error, undefined);
+    assert.equal(tab.activeFrameId, null);
+    assert.deepEqual(tab.refs, {}, "frame_main must clear iframe refs");
+  });
+
+  it("routes snap, get url/title, scroll, upload selector, nested frame, and parseRef through active frame contextId", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "bb-frame-upload-"));
+    const filePath = path.join(tmpDir, "doc.txt");
+    writeFileSync(filePath, "hello");
+    try {
+      const cdp = fakeConnection();
+      const tab = cdp.tabManager.getTab(cdp.target.id)!;
+      cdp.frameContexts.set("frame-nested", 202);
+
+      // Switch into outer same-origin iframe (contextId = 101)
+      const switched = await dispatchRequest(cdp, { method: "frame", selector: "#outer" } satisfies Request);
+      assert.equal(switched.error, undefined);
+
+      // 1. snap (buildSnapshot) passes contextId = 101
+      const snapRes = await dispatchRequest(cdp, { method: "snap", tabId: tab.shortId } satisfies Request);
+      assert.equal(snapRes.error, undefined);
+      const snapEval = cdp.commands.find(
+        (c) => c.method === "Runtime.evaluate" && String(c.params.expression).includes("__bbBuildDomTree"),
+      );
+      assert.equal(snapEval?.params.contextId, 101, "buildSnapshot must run in active frame contextId");
+
+      // 2. get url & get title pass contextId = 101
+      await dispatchRequest(cdp, { method: "get", attribute: "url", tabId: tab.shortId } satisfies Request);
+      await dispatchRequest(cdp, { method: "get", attribute: "title", tabId: tab.shortId } satisfies Request);
+      const urlEval = cdp.commands.find(
+        (c) => c.method === "Runtime.evaluate" && c.params.expression === "location.href",
+      );
+      const titleEval = cdp.commands.find(
+        (c) => c.method === "Runtime.evaluate" && c.params.expression === "document.title",
+      );
+      assert.equal(urlEval?.params.contextId, 101, "get url must run in active frame contextId");
+      assert.equal(titleEval?.params.contextId, 101, "get title must run in active frame contextId");
+
+      // 3. scroll passes contextId = 101
+      const scrollRes = await dispatchRequest(cdp, {
+        method: "scroll",
+        direction: "down",
+        pixels: 120,
+        tabId: tab.shortId,
+      } satisfies Request);
+      assert.equal(scrollRes.error, undefined);
+      const scrollEval = cdp.commands.find(
+        (c) => c.method === "Runtime.evaluate" && String(c.params.expression).includes("scrollBy"),
+      );
+      assert.equal(scrollEval?.params.contextId, 101, "scroll must run in active frame contextId");
+
+      // 4. parseRef resolves plain xpath ref inside active frame via contextId = 101 (never DOM.performSearch)
+      const origSessionCommand = cdp.sessionCommand.bind(cdp);
+      const origEvaluate = cdp.evaluate.bind(cdp);
+      cdp.evaluate = async <T = unknown>(
+        targetId: string,
+        expression: string,
+        returnByValue = true,
+        contextId?: number,
+      ): Promise<T> => {
+        if (expression.includes("querySelectorAll") && expression.endsWith(".length")) {
+          cdp.commands.push({
+            scope: "session",
+            targetId,
+            method: "Runtime.evaluate",
+            params: { expression, returnByValue, ...(contextId !== undefined ? { contextId } : {}) },
+          });
+          return 1 as T;
+        }
+        return origEvaluate(targetId, expression, returnByValue, contextId);
+      };
+      cdp.sessionCommand = async <T = unknown>(
+        targetId: string,
+        method: string,
+        params: Record<string, unknown> = {},
+      ): Promise<T> => {
+        if (method === "Runtime.evaluate" && params.returnByValue === false) {
+          cdp.commands.push({ scope: "session", targetId, method, params });
+          return { result: { objectId: "frame-obj-1" } } as T;
+        }
+        if (method === "DOM.describeNode" && params.objectId === "frame-obj-1") {
+          cdp.commands.push({ scope: "session", targetId, method, params });
+          return {
+            node: {
+              backendNodeId: 777,
+              frameId: "frame-nested",
+              nodeName: "IFRAME",
+              attributes: ["id", "inner", "src", "https://example.com/inner.html"],
+            },
+          } as T;
+        }
+        return origSessionCommand(targetId, method, params);
+      };
+
+      tab.refs["8"] = { xpath: "html/body/button[1]", role: "button", tagName: "button" };
+      const resolvedBackendId = await parseRef(cdp, cdp.target.id, tab, "8");
+      assert.equal(resolvedBackendId, 777);
+      const refEval = cdp.commands.find(
+        (c) =>
+          c.method === "Runtime.evaluate" &&
+          c.params.returnByValue === false &&
+          String(c.params.expression).includes("html/body/button[1]"),
+      );
+      assert.equal(refEval?.params.contextId, 101, "parseRef must evaluate in active frame contextId");
+      assert.equal(
+        cdp.commands.filter((c) => c.method === "DOM.performSearch").length,
+        0,
+        "parseRef in active frame must not fall back to top-document DOM.performSearch",
+      );
+
+      // 5. upload <selector> resolves in active frame contextId = 101 instead of top-level DOM.getDocument
+      const docCallsBeforeUpload = cdp.commands.filter((c) => c.method === "DOM.getDocument").length;
+      const uploadRes = await dispatchRequest(cdp, {
+        method: "upload",
+        selector: 'input[type="file"]',
+        files: [filePath],
+        tabId: tab.shortId,
+      } satisfies Request);
+      assert.equal(uploadRes.error, undefined);
+      assert.equal(
+        cdp.commands.filter((c) => c.method === "DOM.getDocument").length,
+        docCallsBeforeUpload,
+        "upload selector inside active frame must not query top-level DOM.getDocument",
+      );
+      const uploadEval = cdp.commands.find(
+        (c) =>
+          c.method === "Runtime.evaluate" &&
+          String(c.params.expression).includes('input[type=\\"file\\"]') &&
+          c.params.contextId === 101,
+      );
+      assert.ok(uploadEval, "upload selector must evaluate in active frame contextId");
+
+      // 6. nested frame <selector> resolves in active frame contextId = 101
+      const nestedRes = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: "#inner",
+        tabId: tab.shortId,
+      } satisfies Request);
+      assert.equal(nestedRes.error, undefined);
+      assert.equal(nestedRes.result?.frameInfo?.frameId, "frame-nested");
+      assert.equal(tab.activeFrameId, "frame-nested");
+      const nestedEval = cdp.commands.find(
+        (c) =>
+          c.method === "Runtime.evaluate" &&
+          c.params.expression === 'document.querySelector("#inner")' &&
+          c.params.contextId === 101,
+      );
+      assert.ok(nestedEval, "nested frame selector must query inside active frame contextId");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("CdpConnection clears activeFrameId/refs on navigation, context clear, and matching frameDetached, and never injects frameId in pageCommand", async () => {
+    const tabManager = new TabStateManager();
+    const tab = tabManager.addTab("target-frame-lifecycle");
+    const conn = new CdpConnection("127.0.0.1", 9222, tabManager, undefined, { autoReconnect: false });
+    const fire = (event: Record<string, unknown>): Promise<void> =>
+      (conn as unknown as { handleSessionEvent(t: string, e: Record<string, unknown>): Promise<void> })
+        .handleSessionEvent("target-frame-lifecycle", event);
+
+    // Register frame-1 context and verify pageCommand does NOT inject frameId
+    await fire({
+      method: "Runtime.executionContextCreated",
+      params: { context: { id: 501, auxData: { isDefault: true, frameId: "frame-1" } } },
+    });
+    tab.activeFrameId = "frame-1";
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    (conn as unknown as { sessionCommand: (t: string, m: string, p?: Record<string, unknown>) => Promise<unknown> }).sessionCommand =
+      async (_t, method, params = {}) => {
+        sent.push({ method, params });
+        return { result: { value: "ok" } };
+      };
+
+    await conn.pageCommand("target-frame-lifecycle", "Page.navigate", { url: "https://example.com" });
+    assert.deepEqual(sent[0], {
+      method: "Page.navigate",
+      params: { url: "https://example.com" },
+    });
+
+    await conn.evaluate("target-frame-lifecycle", "location.href", true, 501);
+    assert.equal(sent[1].method, "Runtime.evaluate");
+    assert.equal(sent[1].params.contextId, 501);
+
+    // Subframe navigation does NOT clear activeFrameId
+    tab.refs["1"] = { backendDOMNodeId: 1, role: "button", tagName: "button" };
+    await fire({
+      method: "Page.frameNavigated",
+      params: { frame: { id: "other-frame", parentId: "main-frame" } },
+    });
+    assert.equal(tab.activeFrameId, "frame-1");
+    assert.ok(tab.refs["1"]);
+
+    // Main-frame navigation clears activeFrameId and refs
+    await fire({
+      method: "Page.frameNavigated",
+      params: { frame: { id: "main-frame" } },
+    });
+    assert.equal(tab.activeFrameId, null);
+    assert.deepEqual(tab.refs, {});
+
+    // Runtime.executionContextsCleared clears activeFrameId and refs
+    tab.activeFrameId = "frame-1";
+    tab.refs["2"] = { backendDOMNodeId: 2, role: "button", tagName: "button" };
+    await fire({ method: "Runtime.executionContextsCleared", params: {} });
+    assert.equal(tab.activeFrameId, null);
+    assert.deepEqual(tab.refs, {});
+
+    // Non-matching Page.frameDetached preserves activeFrameId; matching Page.frameDetached clears it
+    await fire({
+      method: "Runtime.executionContextCreated",
+      params: { context: { id: 502, auxData: { isDefault: true, frameId: "frame-2" } } },
+    });
+    tab.activeFrameId = "frame-2";
+    tab.refs["3"] = { backendDOMNodeId: 3, role: "button", tagName: "button" };
+    await fire({ method: "Page.frameDetached", params: { frameId: "unrelated-frame" } });
+    assert.equal(tab.activeFrameId, "frame-2");
+    assert.ok(tab.refs["3"]);
+
+    await fire({ method: "Page.frameDetached", params: { frameId: "frame-2" } });
+    assert.equal(tab.activeFrameId, null);
+    assert.deepEqual(tab.refs, {});
+    assert.equal(conn.getFrameExecutionContextId("target-frame-lifecycle", "frame-2"), undefined);
+  });
+});
+
+describe("hardened fill, type, and select controls", () => {
+  function createRealFunctionCdp(hostObject: unknown, opts?: { exceptionText?: string }) {
+    const tabManager = new TabStateManager();
+    const target: CdpTargetInfo = {
+      id: "target-forms",
+      type: "page",
+      title: "Forms",
+      url: "https://example.com/forms",
+    };
+    const tab = tabManager.addTab(target.id);
+    tab.refs["1"] = { backendDOMNodeId: 100, role: "textbox", tagName: "input" };
+    const commands: Array<{ method: string; params: Record<string, unknown> }> = [];
+
+    const cdp = {
+      tabManager,
+      ensurePageTarget: async () => target,
+      sessionCommand: async <T = unknown>(
+        _targetId: string,
+        method: string,
+        params: Record<string, unknown> = {},
+      ): Promise<T> => {
+        commands.push({ method, params });
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "obj-form" } } as T;
+        }
+        if (method === "Runtime.callFunctionOn") {
+          if (opts?.exceptionText) {
+            return {
+              exceptionDetails: {
+                text: "Uncaught",
+                exception: { description: opts.exceptionText },
+              },
+            } as T;
+          }
+          const fn = new Function(`return (${String(params.functionDeclaration)});`)() as (
+            this: unknown,
+            ...args: unknown[]
+          ) => unknown;
+          const args = Array.isArray(params.arguments)
+            ? (params.arguments as Array<{ value?: unknown }>).map((a) => a.value)
+            : [];
+          return { result: { value: fn.apply(hostObject, args) } } as T;
+        }
+        return {} as T;
+      },
+      evaluate: async () => undefined,
+    } as unknown as CdpConnection;
+
+    return { cdp, tab, commands };
+  }
+
+  it("surfaces focusCall exceptionDetails instead of throwing a misleading unfocusable error", async () => {
+    const { cdp, tab } = createRealFunctionCdp({}, { exceptionText: "TypeError: Boom in page" });
+
+    await assert.rejects(
+      () => dispatchRequest(cdp, { method: "fill", ref: "1", text: "abc", tabId: tab.shortId }),
+      /TypeError: Boom in page/,
+    );
+  });
+
+  it("handles email and number inputs whose setSelectionRange throws InvalidStateError", async () => {
+    for (const inputType of ["email", "number"]) {
+      const dispatchedEvents: string[] = [];
+      const fakeInput: Record<string, unknown> = {
+        tagName: "INPUT",
+        type: inputType,
+        value: "old",
+        focus() {
+          fakeRoot.activeElement = fakeInput;
+        },
+        getRootNode() {
+          return fakeRoot;
+        },
+        dispatchEvent(ev: Event) {
+          dispatchedEvents.push(`${ev.type}:${ev.bubbles}`);
+        },
+        setSelectionRange() {
+          const err = new Error("Failed to execute 'setSelectionRange' on 'HTMLInputElement'");
+          err.name = "InvalidStateError";
+          throw err;
+        },
+      };
+      const fakeRoot: { activeElement: unknown } = { activeElement: null };
+      const { cdp, tab, commands } = createRealFunctionCdp(fakeInput);
+
+      const res = await dispatchRequest(cdp, {
+        method: "fill",
+        ref: "1",
+        text: inputType === "email" ? "user@example.com" : "42",
+        tabId: tab.shortId,
+      });
+
+      assert.equal(res.error, undefined, `fill on input[type=${inputType}] should succeed`);
+      const insertCalls = commands.filter((c) => c.method === "Input.insertText");
+      assert.equal(insertCalls.length, 1);
+      assert.deepEqual(insertCalls[0].params, {
+        text: inputType === "email" ? "user@example.com" : "42",
+      });
+      assert.ok(dispatchedEvents.includes("input:true"));
+    }
+  });
+
+  it("assigns structured HTML5 input types via native value setter and dispatches input/change without Input.insertText", async () => {
+    const cases: Array<[string, string]> = [
+      ["date", "2026-12-26"],
+      ["time", "14:30"],
+      ["month", "2026-12"],
+      ["week", "2026-W52"],
+      ["datetime-local", "2026-12-26T14:30"],
+      ["range", "75"],
+      ["color", "#ff00aa"],
+    ];
+
+    for (const [inputType, nextVal] of cases) {
+      let protoSetterCalled = false;
+      class FakeHTMLInputElement {
+        _value = "";
+        get value() {
+          return this._value;
+        }
+        set value(v: string) {
+          protoSetterCalled = true;
+          this._value = v;
+        }
+      }
+      const events: string[] = [];
+      const fakeRoot: { activeElement: unknown } = { activeElement: null };
+      const el = Object.assign(new FakeHTMLInputElement(), {
+        tagName: "INPUT",
+        type: inputType,
+        ownerDocument: { defaultView: { HTMLInputElement: FakeHTMLInputElement } },
+        focus() {
+          fakeRoot.activeElement = el;
+        },
+        getRootNode() {
+          return fakeRoot;
+        },
+        dispatchEvent(ev: Event) {
+          events.push(`${ev.type}:${ev.bubbles}`);
+        },
+      });
+
+      const { cdp, tab, commands } = createRealFunctionCdp(el);
+      const res = await dispatchRequest(cdp, {
+        method: "fill",
+        ref: "1",
+        text: nextVal,
+        tabId: tab.shortId,
+      });
+
+      assert.equal(res.error, undefined, `fill on input[type=${inputType}] should succeed`);
+      assert.equal(protoSetterCalled, true, `input[type=${inputType}] should use HTMLInputElement.prototype setter`);
+      assert.equal(el.value, nextVal);
+      assert.deepEqual(events, ["input:true", "change:true"]);
+      assert.equal(
+        commands.filter((c) => c.method === "Input.insertText").length,
+        0,
+        `input[type=${inputType}] must not call Input.insertText`,
+      );
+    }
+  });
+
+  it("select validates target tag, disabled state, options, and value readback", async () => {
+    // 1. Valid <select>
+    const events: string[] = [];
+    const validSelect = {
+      tagName: "SELECT",
+      disabled: false,
+      value: "us",
+      options: [
+        { value: "us", disabled: false },
+        { value: "ca", disabled: false },
+      ],
+      dispatchEvent(ev: Event) {
+        events.push(`${ev.type}:${ev.bubbles}`);
+      },
+    };
+    const validHarness = createRealFunctionCdp(validSelect);
+    const validRes = await dispatchRequest(validHarness.cdp, {
+      method: "select",
+      ref: "1",
+      value: "ca",
+      tabId: validHarness.tab.shortId,
+    });
+    assert.equal(validRes.error, undefined);
+    assert.equal(validRes.result?.value, "ca");
+    assert.equal(validSelect.value, "ca");
+    assert.deepEqual(events, ["input:true", "change:true"]);
+
+    // 2. Non-<select> element
+    const nonSelect = createRealFunctionCdp({ tagName: "DIV" });
+    const nonSelectRes = await dispatchRequest(nonSelect.cdp, {
+      method: "select",
+      ref: "1",
+      value: "ca",
+      tabId: nonSelect.tab.shortId,
+    });
+    assert.ok(nonSelectRes.error);
+    assert.match(nonSelectRes.error!.message, /not a <select>.*tag=div/i);
+    assert.match(nonSelectRes.error!.message, /click/);
+
+    // 3. Disabled <select>
+    const disabledSelect = createRealFunctionCdp({
+      tagName: "SELECT",
+      disabled: true,
+      options: [{ value: "ca", disabled: false }],
+    });
+    const disabledRes = await dispatchRequest(disabledSelect.cdp, {
+      method: "select",
+      ref: "1",
+      value: "ca",
+      tabId: disabledSelect.tab.shortId,
+    });
+    assert.ok(disabledRes.error);
+    assert.match(disabledRes.error!.message, /disabled/i);
+
+    // 4. Disabled <option> (including disabled parent <optgroup>)
+    const disabledOpt = createRealFunctionCdp({
+      tagName: "SELECT",
+      disabled: false,
+      options: [
+        { value: "ca", disabled: false, parentElement: { tagName: "OPTGROUP", disabled: true } },
+      ],
+    });
+    const disabledOptRes = await dispatchRequest(disabledOpt.cdp, {
+      method: "select",
+      ref: "1",
+      value: "ca",
+      tabId: disabledOpt.tab.shortId,
+    });
+    assert.ok(disabledOptRes.error);
+    assert.match(disabledOptRes.error!.message, /<option> is disabled/);
+
+    // 5. Missing option returns bounded list of available option values
+    const missingOpt = createRealFunctionCdp({
+      tagName: "SELECT",
+      disabled: false,
+      options: Array.from({ length: 12 }, (_, i) => ({ value: `opt-${i}`, disabled: false })),
+    });
+    const missingOptRes = await dispatchRequest(missingOpt.cdp, {
+      method: "select",
+      ref: "1",
+      value: "nope",
+      tabId: missingOpt.tab.shortId,
+    });
+    assert.ok(missingOptRes.error);
+    assert.match(missingOptRes.error!.message, /Option value "nope" not found/);
+    assert.match(missingOptRes.error!.message, /"opt-0"/);
+    assert.match(missingOptRes.error!.message, /\+2 more/);
+
+    // 6. Readback mismatch (e.g. page rejected change)
+    const stuckSelect = {
+      tagName: "SELECT",
+      disabled: false,
+      get value() {
+        return "us";
+      },
+      set value(_v: string) {
+        // controlled component reverts immediately
+      },
+      options: [
+        { value: "us", disabled: false },
+        { value: "ca", disabled: false },
+      ],
+      dispatchEvent() {},
+    };
+    const stuckHarness = createRealFunctionCdp(stuckSelect);
+    const stuckRes = await dispatchRequest(stuckHarness.cdp, {
+      method: "select",
+      ref: "1",
+      value: "ca",
+      tabId: stuckHarness.tab.shortId,
+    });
+    assert.ok(stuckRes.error);
+    assert.match(stuckRes.error!.message, /read back "us"/);
+
+    // 7. exceptionDetails surfaced cleanly
+    const throwingSelect = createRealFunctionCdp({}, { exceptionText: "Error: select crashed" });
+    const throwingRes = await dispatchRequest(throwingSelect.cdp, {
+      method: "select",
+      ref: "1",
+      value: "ca",
+      tabId: throwingSelect.tab.shortId,
+    });
+    assert.ok(throwingRes.error);
+    assert.match(throwingRes.error!.message, /select crashed/);
   });
 });

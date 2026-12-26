@@ -271,7 +271,7 @@ describe("press --wait-for", () => {
       }),
       /--timeout must be at most 2147483647ms/,
     );
-    // ensureDaemonRunning() spawns the daemon and, on first use, a managed
+    // ensureDaemon() spawns the daemon and, on first use, a managed
     // Chrome. Rejecting after it would leave that process behind for a request
     // that is already known to be invalid.
     assert.equal(ensured, 0, "an invalid timeout must be rejected before the daemon is ensured");

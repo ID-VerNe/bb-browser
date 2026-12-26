@@ -541,8 +541,3 @@ export function commandToJsonSchema(cmd: CommandDef): string {
 export function getCommand(method: string): CommandDef | undefined {
   return COMMANDS.find((c) => c.method === method);
 }
-
-/** Get all commands in a given group. */
-export function getCommandsByGroup(group: CommandDef["group"]): CommandDef[] {
-  return COMMANDS.filter((c) => c.group === group);
-}

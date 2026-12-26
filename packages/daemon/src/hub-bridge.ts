@@ -1016,8 +1016,6 @@ export interface HubBridgeOptions {
   hubUrl: string;
   hubToken?: string;
   cdp: CdpConnection;
-  /** @deprecated No longer used by streamer; kept for backward compat. */
-  cdpPort?: number;
   /** Disable automatic download of the `bb-viewer` streamer binary. */
   noStreamerDownload?: boolean;
 }

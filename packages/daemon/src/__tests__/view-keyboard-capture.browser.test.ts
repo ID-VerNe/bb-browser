@@ -1032,4 +1032,161 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
       await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
     }
   });
+
+  it("handles non-ASCII keys, dead-key pass-through, pointer drag release, touch-action: none, and wheel scaling in real browser", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    await loadFreshView();
+
+    await evalPage(`document.getElementById("btn-connect").click()`);
+    await waitUntil(
+      () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Disconnect"`),
+      "connected",
+    );
+
+    const touchAction = await evalPage<string>(`getComputedStyle(document.getElementById("input-overlay")).touchAction`);
+    assert.equal(touchAction, "none", "#input-overlay must set touch-action: none");
+
+    // Capture keyboard and test Dead key pass-through + direct non-ASCII key
+    await evalPage(`document.getElementById("btn-keyboard-capture").click()`);
+    const keyResult = await evalPage<{ deadDefaultPrevented: boolean; packets: Array<{ opcode: number; text?: string }> }>(`(() => {
+      window.__sentPackets.length = 0;
+      const deadEv = new KeyboardEvent("keydown", { key: "Dead", code: "Quote", bubbles: true, cancelable: true });
+      document.dispatchEvent(deadEv);
+      const nonAsciiEv = new KeyboardEvent("keydown", { key: "é", code: "Digit2", bubbles: true, cancelable: true });
+      document.dispatchEvent(nonAsciiEv);
+      const euroEv = new KeyboardEvent("keydown", { key: "€", code: "KeyE", altKey: true, bubbles: true, cancelable: true });
+      document.dispatchEvent(euroEv);
+      return { deadDefaultPrevented: deadEv.defaultPrevented, packets: window.__sentPackets.slice() };
+    })()`);
+    assert.equal(keyResult.deadDefaultPrevented, false, "Dead key must not be prevented");
+    assert.deepEqual(
+      keyResult.packets.filter((p) => p.opcode === 0x07).map((p) => p.text),
+      ["é", "€"],
+    );
+
+    // Pointer down on overlay followed by window blur must emit button-up (opcode 0x06)
+    const pointerResult = await evalPage<Array<{ opcode: number }>>(`(() => {
+      window.__sentPackets.length = 0;
+      const ov = document.getElementById("input-overlay");
+      ov.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: 120, clientY: 120, button: 0, pointerId: 1, pointerType: "mouse" }));
+      window.dispatchEvent(new Event("blur"));
+      return window.__sentPackets.slice();
+    })()`);
+    assert.ok(pointerResult.some((p) => p.opcode === 0x05), "pointerdown must send buttonDown");
+    assert.ok(pointerResult.some((p) => p.opcode === 0x06), "window blur must release held button via buttonUp");
+
+    // Wheel sub-pixel accumulation skips (0,0) and line-mode scales
+    const wheelOpcodes = await evalPage<number[]>(`(() => {
+      window.__sentPackets.length = 0;
+      const ov = document.getElementById("input-overlay");
+      ov.dispatchEvent(new WheelEvent("wheel", { deltaX: 0, deltaY: 0.3, deltaMode: 0, cancelable: true }));
+      const afterSmall = window.__sentPackets.filter((p) => p.opcode === 0x02).length;
+      ov.dispatchEvent(new WheelEvent("wheel", { deltaX: 0, deltaY: 2, deltaMode: 1, cancelable: true }));
+      const afterLine = window.__sentPackets.filter((p) => p.opcode === 0x02).length;
+      return [afterSmall, afterLine];
+    })()`);
+    assert.deepEqual(wheelOpcodes, [0, 1]);
+  });
+
+  it("pins #new-tab-btn with 20 tabs at 480px, uses sans-serif fallback, sets tab tooltips, and supports sticky debug log & copy feedback", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    assert.ok(cdp, "cdp connected");
+    resetMockServerState();
+    mockTabs = Array.from({ length: 20 }, (_, i) => ({
+      tab: `t${i + 1}`,
+      title: `Long Tab Title Number ${i + 1} for Overflow Verification`,
+      url: `https://example.com/tab/${i + 1}`,
+      active: i === 0,
+    }));
+
+    try {
+      await cdp.sessionCommand(targetId, "Emulation.setDeviceMetricsOverride", {
+        width: 480,
+        height: 720,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await loadFreshView({ preserveMockState: true });
+      await waitUntil(
+        () => evalPage<boolean>(`document.querySelectorAll("#tab-list .tab").length === 20`),
+        "20 tabs rendered",
+      );
+
+      const layoutMetrics = await evalPage<{
+        fontFamily: string;
+        tabBarOverflowX: string;
+        tabListOverflowX: string;
+        tabListScrolls: boolean;
+        newTabRight: number;
+        newTabLeft: number;
+        firstTabTitle: string;
+        docOverflow: boolean;
+        captureHintTitle: string;
+      }>(`(() => {
+        const bodyStyle = getComputedStyle(document.body);
+        const tabBar = document.getElementById("tab-bar");
+        const tabList = document.getElementById("tab-list");
+        const newTab = document.getElementById("new-tab-btn");
+        const newTabRect = newTab.getBoundingClientRect();
+        const firstTabBtn = tabList.querySelector(".tab-btn");
+        return {
+          fontFamily: bodyStyle.fontFamily,
+          tabBarOverflowX: getComputedStyle(tabBar).overflowX,
+          tabListOverflowX: getComputedStyle(tabList).overflowX,
+          tabListScrolls: tabList.scrollWidth > tabList.clientWidth,
+          newTabRight: newTabRect.right,
+          newTabLeft: newTabRect.left,
+          firstTabTitle: firstTabBtn?.getAttribute("title") || "",
+          docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+          captureHintTitle: document.getElementById("capture-hint").getAttribute("title") || "",
+        };
+      })()`);
+
+      assert.match(layoutMetrics.fontFamily, /sans-serif/i, "body font-family must fall back to sans-serif");
+      assert.doesNotMatch(layoutMetrics.fontFamily, /monospace/i, "body font-family must not fall back to monospace");
+      assert.notEqual(layoutMetrics.tabBarOverflowX, "auto", "#tab-bar must not scroll horizontally");
+      assert.equal(layoutMetrics.tabListOverflowX, "auto", "#tab-list must scroll horizontally");
+      assert.equal(layoutMetrics.tabListScrolls, true, "#tab-list must overflow with 20 tabs");
+      assert.ok(layoutMetrics.newTabRight <= 480.5 && layoutMetrics.newTabLeft >= 0, `#new-tab-btn must remain pinned within 480px (${layoutMetrics.newTabLeft}..${layoutMetrics.newTabRight})`);
+      assert.match(layoutMetrics.firstTabTitle, /Long Tab Title Number 1/);
+      assert.match(layoutMetrics.firstTabTitle, /https:\/\/example\.com\/tab\/1/);
+      assert.equal(layoutMetrics.docOverflow, false, "document must not overflow horizontally at 480px");
+      assert.match(layoutMetrics.captureHintTitle, /Shift\+Escape/, "#capture-hint title must include full shortcut hint");
+
+      // Open debug panel, generate enough lines to scroll, scroll up to pause, then Jump to latest
+      await evalPage(`document.getElementById("debug-toggle").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`!document.getElementById("debug-panel").hidden`),
+        "debug panel visible",
+      );
+      await evalPage(`(() => {
+        for (let i = 0; i < 40; i++) {
+          document.getElementById("btn-reload").click();
+        }
+      })()`);
+      await waitUntil(
+        () => evalPage<boolean>(`(() => { const el = document.getElementById("debug-log"); return el.scrollHeight > el.clientHeight + 40; })()`),
+        "debug log scrollable",
+      );
+
+      const pausedState = await evalPage<{ jumpHidden: boolean; countText: string }>(`(() => {
+        const el = document.getElementById("debug-log");
+        el.scrollTop = 0;
+        el.dispatchEvent(new Event("scroll"));
+        return {
+          jumpHidden: document.getElementById("debug-jump").hidden,
+          countText: document.getElementById("debug-count").textContent || "",
+        };
+      })()`);
+      assert.equal(pausedState.jumpHidden, false, "Jump to latest button must show when scrolled up");
+      assert.match(pausedState.countText, /\(paused\)/);
+
+      await evalPage(`document.getElementById("debug-jump").click()`);
+      const resumedJumpHidden = await evalPage<boolean>(`document.getElementById("debug-jump").hidden`);
+      assert.equal(resumedJumpHidden, true, "Jump to latest must hide after resuming");
+      await evalPage(`localStorage.removeItem("bb-view-debug")`);
+    } finally {
+      await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
+    }
+  });
 });
