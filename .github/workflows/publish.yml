@@ -43,18 +43,36 @@ on:
 permissions:
   contents: read
 
-# Serialised, never cancelled: two near-simultaneous runs would otherwise both
-# stamp a version from the wall clock and race on the same dist-tag. Queued runs
-# are still useful (unlike a cancelled one), so cancel-in-progress stays false.
-concurrency:
-  group: publish-main
-  cancel-in-progress: false
+# Per-job concurrency instead of a single workflow-wide lock (#306):
+#   - `prepare-and-build` (`publish-prepare`), `publish-npm` (`publish-npm`),
+#     and `github-release` (`publish-github-release`) each use a distinct group
+#     with `cancel-in-progress: false` so the fast critical release path (~1m)
+#     is serialized per stage without a newer build evicting an earlier run's
+#     pending publish or release job.
+#   - `promote-latest` (`publish-promote-latest`) uses `cancel-in-progress: true`
+#     so its 20-45m npm registry indexing poll does not block subsequent releases
+#     and newer runs supersede stale polls. A monotonic version guard before
+#     `npm dist-tag add` ensures `latest` never moves backward.
 
 jobs:
   prepare-and-build:
     runs-on: ubuntu-latest
-    # `workflow_run` fires for failures too; only a green CI may ship.
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    concurrency:
+      group: publish-prepare
+      cancel-in-progress: false
+    timeout-minutes: 15
+    # `workflow_run` fires for failures and fork pull_request CI runs too; only
+    # a green `push` CI run on the base repository's `main` branch may ship.
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository
+        )
+      }}
     permissions:
       contents: read
       id-token: write
@@ -76,6 +94,19 @@ jobs:
           # Tags are the baseline for the "what changed" check below.
           fetch-depth: 0
           fetch-tags: true
+
+      - name: Verify commit is on base repository main
+        if: ${{ github.event_name == 'workflow_run' }}
+        run: |
+          set -euo pipefail
+          # actions/checkout with a detached SHA ref may not populate
+          # refs/remotes/origin/main; fetch it explicitly so ancestry checks
+          # run against the base repository's current main tip.
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Checked-out commit $(git rev-parse HEAD) is not an ancestor of refs/remotes/origin/main"
+            exit 1
+          fi
 
       - name: Prepare release mode
         id: prepare
@@ -293,6 +324,10 @@ jobs:
   publish-npm:
     needs: prepare-and-build
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-npm
+      cancel-in-progress: false
+    timeout-minutes: 10
     if: ${{ needs.prepare-and-build.outputs.mode == 'normal' && needs.prepare-and-build.outputs.skip != 'true' && inputs.dry_run != true }}
     permissions:
       contents: read
@@ -330,10 +365,15 @@ jobs:
     # OIDC `npm publish` records the version but does not move `latest` on its
     # own: changing a dist-tag is a separate registry operation, authorised by
     # the trusted publisher's "Allow npm dist-tag" permission (npm >= 11.21).
-    # Kept as its own job so a tag-permission failure does not hide the npm
-    # version or the GitHub Release that already went out.
+    # Kept as its own job with `cancel-in-progress: true` so a tag-permission
+    # failure does not hide the npm version or the GitHub Release that already
+    # went out, and newer releases supersede stale registry polling loops.
     needs: [prepare-and-build, publish-npm]
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-promote-latest
+      cancel-in-progress: true
+    timeout-minutes: 55
     if: ${{ needs.publish-npm.result == 'success' }}
     permissions:
       contents: read
@@ -353,6 +393,23 @@ jobs:
           npm --version
           PKG="@id-verne/bb-browser"
           SPEC="${PKG}@${VERSION}"
+
+          # Compare YYYY.MMDD.HHmmss versions numerically by major/minor/patch
+          # integers (10# avoids octal interpretation of any leading zeros).
+          version_gte() {
+            local a="$1" b="$2"
+            local a_maj a_min a_pat b_maj b_min b_pat
+            IFS='.' read -r a_maj a_min a_pat <<< "$a"
+            IFS='.' read -r b_maj b_min b_pat <<< "$b"
+            if (( 10#$a_maj != 10#$b_maj )); then
+              if (( 10#$a_maj > 10#$b_maj )); then return 0; else return 1; fi
+            fi
+            if (( 10#$a_min != 10#$b_min )); then
+              if (( 10#$a_min > 10#$b_min )); then return 0; else return 1; fi
+            fi
+            if (( 10#$a_pat >= 10#$b_pat )); then return 0; else return 1; fi
+          }
+
           # A freshly published version can take a while to appear in the
           # registry document (npm processes provenance publishes async; lag
           # was 20-35 min on 2026-12-25), and `dist-tag add` 404s until it
@@ -369,6 +426,16 @@ jobs:
             echo "Attempt $attempt/$MAX_ATTEMPTS: $SPEC not visible on the registry yet; retrying in 20s"
             sleep 20
           done
+
+          # Monotonic guard: never downgrade `latest` if a newer (or equal)
+          # version has already been promoted by a subsequent release run.
+          CURRENT_LATEST="$(npm view "$PKG" dist-tags.latest 2>/dev/null | tr -d '[:space:]' || true)"
+          if [[ "$CURRENT_LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_gte "$CURRENT_LATEST" "$VERSION"; then
+            echo "dist-tags.latest is already $CURRENT_LATEST (>= $VERSION); skipping dist-tag add."
+            npm dist-tag ls "$PKG"
+            exit 0
+          fi
+
           # Don't let a transient registry error skip the tag update; a real
           # permission error fails all three attempts and is printed.
           for attempt in 1 2 3; do
@@ -386,6 +453,10 @@ jobs:
   github-release:
     needs: [prepare-and-build, publish-npm]
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-github-release
+      cancel-in-progress: false
+    timeout-minutes: 10
     if: >-
       ${{
         always() &&
