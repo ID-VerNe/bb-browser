@@ -33,8 +33,8 @@ export async function getCommand(
   ref: string | undefined,
   options: GetOptions = {}
 ): Promise<void> {
-  if (attribute === "text" && !ref) {
-    throw new Error("get text 需要 ref 参数，如: get text @5");
+  if ((attribute === "text" || attribute === "value" || attribute === "html") && !ref) {
+    throw new Error(`get ${attribute} 需要 ref 参数，如: get ${attribute} @5`);
   }
   if (attribute === "count") {
     const selector = options.selector ?? ref;
