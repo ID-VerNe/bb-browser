@@ -4,10 +4,10 @@
 
 所有命令均以当前 CLI 为准（`node dist/cli.js <command> --help` / `packages/cli/src/command-help.ts`）：
 统一使用 `--tab <id>` 指定标签页、位置参数传参。多数 daemon 命令在 `--json` 下输出 `{"result": {...}}` 或 `{"error": {"message": "..."}}`（没有旧版的 `success`/`data` 包装），但有若干例外：
-- `tab list --json`、`daemon status --json`、`status --json` 输出顶层 JSON 对象（`tab list` 为 `{"result": {"tabs": [...], "activeIndex": 0}}`，`daemon status`/`status` 直接是状态对象，如 `{"running": true, ...}`）；`daemon stop --json` 为 `{"stopped": bool}`。
-- `site list --json` / `site search --json` 直接输出顶层数组；`site info --json` / `site recommend --json` 输出顶层对象；`site update --json` 输出 `{"success": true, "updateMode": ..., "communityRepo": ..., "communityDir": ..., "siteCount": ...}`；`site <name> --json` / `site run <name> --json` 输出 `{"result": <adapter 结果>}`（adapter 报错时为 `{"error": ..., "hint": ..., ...}`）。
+- `batch --json` 直接输出 `BatchResponse`（`{"ok", "total", "succeeded", "failed", "stoppedEarly", "results", "error"?}`）；`tab list --json` 为 `{"result": {"tabs": [...], "activeIndex": 0}}`；`daemon status --json` / `status --json` 直接是顶层状态对象（如 `{"running": true, ...}`）；`daemon stop --json` 为 `{"stopped": bool}`。
+- `site list --json` / `site search --json` 直接输出顶层数组；`site info --json` / `site recommend --json` 输出顶层对象；`site update --json` 输出 `{"success": true, "updateMode": ..., "communityRepo": ..., "communityDir": ..., "siteCount": ...}`；`site <name> --json` / `site run <name> --json` 输出 `{"result": <adapter 结果>}`（默认解包 `__pinix_site_result` carrier 信封，`--raw-envelope` 保留原始元数据；adapter 报错时为 `{"error": ..., "hint": ..., ...}`）。
 - `guide --json` 与 `star --json` 忽略 `--json`，仍输出纯文本（`packages/cli/src/index.ts` 的 `guide`/`star` 分支未读取 `parsed.flags.json`）。
-- `--jq <expr>` 仅 `site` 命令支持，逐条按行打印匹配值（不包成 JSON 数组）。
+- `--jq <expr>` 仅 `site` 命令支持，对所有 `site` 子命令均生效（`list`/`search`/`info`/`recommend`/`update`/`<name>`/`run`），逐条按行打印匹配值（不包成 JSON 数组）。
 
 > **Windows PowerShell（`pwsh`）注意**：`@` 是 splatting/数组语法，所有带 `@ref` 的参数必须用单引号包裹，如 `bb-browser fill '@3' "text" --tab <id>`；否则 CLI 收到空参数并报「缺少 ref 参数」。bash/zsh/cmd 可直接写 `@3`。
 
@@ -204,6 +204,53 @@ Agent 的反馈即 harness 改进方向。常见改进信号：
 - PID 不存活时自动清理并重启
 - 新 daemon 写入新的 `daemon.json`
 - 不依赖硬编码地址，使用 `daemon.json` 中的 host:port
+
+## 场景 8: 批处理与空白页预置 (`POST /batch` + URL-less `open`)
+
+验证在单次 CLI 调用与单次 `POST /batch` 请求中先建空白页、挂路由再导航并快照。
+
+**步骤：**
+1. `bb-browser batch "open" "network route *analytics* --abort" "goto https://example.com" "snap -i" --json`
+2. 验证 `open` 省略 URL 与 `--tab` 时创建 `about:blank` 并把 `result.tab` 自动传递给后续步骤
+3. 使用 `--stdin` 传入 JSONL 或逐行命令并测试 `--continue-on-error`
+
+**验证点：**
+- 响应为 `BatchResponse`（`ok`、`total`、`succeeded`、`failed`、`stoppedEarly`、`results`）
+- 单次批处理上限为 `MAX_BATCH_STEPS = 100`，禁用 `batch`/`daemon`/`shutdown`
+
+## 场景 9: 隔离会话、安全边界与加密凭证库
+
+验证多 Agent 并行隔离与安全边界控制。
+
+**步骤：**
+1. `bb-browser --session agent-a open "https://example.com" --json` 与 `bb-browser --session agent-b open "https://example.com" --json`
+2. `bb-browser session list --json` 确认两个独立命名会话存在
+3. `bb-browser session close agent-a` 与 `bb-browser session close-all` 清理会话上下文
+4. 以 `--allowed-domains "example.com,*.example.com" --content-boundaries` 启动 daemon，验证非白名单域名被拒绝，且 `snap` / `get` / `eval` 输出包含 `<<<BB_BROWSER_UNTRUSTED_CONTENT nonce="..." ...>>>` 边界标记
+5. `bb-browser auth save demo --url "https://example.com/login" --username alice --password secret` → `bb-browser auth list`（确认不回显密码）→ `bb-browser auth delete demo`
+
+**验证点：**
+- 命名会话使用独立 CDP `BrowserContext`，Cookie/存储互不泄漏
+- `--allowed-domains` 同时限制导航与子资源请求（`about:blank` 放行）
+- `vault.enc` 权限为 `0600`（AES-256-GCM + scrypt），`auth login` 在填充前校验当前页面 origin
+
+## 场景 10: OOPIF / Frame 路由、对话框守卫、查询与导出
+
+验证跨域 iframe、自动对话框守卫、扩展观察/交互命令及 trace 导出 / 录屏。
+
+**步骤：**
+1. `bb-browser frame list --tab <id> --json` 列出同源与跨域 OOPIF frame；`bb-browser frame <target> --tab <id>` 切换并在 frame 内执行 `snap` / `eval` / `get box`；`bb-browser frame main --tab <id>` 切回主文档
+2. `bb-browser dialog status --tab <id> --json` 查看自动接受状态与已装配处理器；`bb-browser dialog disarm --tab <id>` 解除处理器
+3. `bb-browser screenshot annotated.png --annotate --tab <id>` 验证编号叠加与 ref 图例
+4. `bb-browser get attr href '@0' --tab <id>`、`bb-browser get count "a" --tab <id>`、`bb-browser scroll into-view '@0' --tab <id>`、`bb-browser clipboard read --tab <id>`
+5. `bb-browser network route "*/api/*" --body '{"ok":true}' --status 200 --header "X-Mock: 1" --resource-type Fetch --tab <id>`、`bb-browser network routes --tab <id>`、`bb-browser network offline on --tab <id>` / `off`
+6. `bb-browser trace start --screenshots --snapshots --tab <id>` → 操作 → `bb-browser trace stop /tmp/trace.zip`（或 `trace export`）
+7. 若宿主机安装了 `ffmpeg`：`bb-browser record start /tmp/demo.webm --cursor --tab <id>` → `bb-browser record status` → `bb-browser record stop --tab <id>`
+
+**验证点：**
+- OOPIF 子会话通过 `Target.setAutoAttach` 路由，主 frame 导航或子 frame 销毁时自动重置
+- 未装配处理器时 `alert` / `beforeunload` 默认自动接受（`--no-auto-dialog` 可关闭）
+- `trace export` 与 `record` 拒绝写入 `$BB_BROWSER_HOME` 内路径
 
 ## 自动化执行建议
 
