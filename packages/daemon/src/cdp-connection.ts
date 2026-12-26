@@ -183,6 +183,8 @@ export interface CdpUnavailableDescription {
 export interface CdpConnectionOptions {
   /** Reconnect automatically after an unexpected socket close. Default true. */
   autoReconnect?: boolean;
+  /** Automatically accept unarmed alert and beforeunload dialogs. Default true. */
+  autoDialog?: boolean;
   /** Backoff schedule; injectable so tests do not sleep for 5s. */
   reconnectDelaysMs?: readonly number[];
   /**
@@ -245,6 +247,7 @@ export class CdpConnection {
   readonly port: number;
   readonly browserWebSocketUrl: string | undefined;
   readonly tabManager: TabStateManager;
+  readonly autoDialog: boolean;
 
   /** Current (most recently selected) target ID. */
   currentTargetId: string | undefined;
@@ -302,6 +305,7 @@ export class CdpConnection {
     this.port = port;
     this.browserWebSocketUrl = browserWebSocketUrl;
     this.tabManager = tabManager;
+    this.autoDialog = options.autoDialog ?? true;
     this.autoReconnect = options.autoReconnect ?? true;
     this.reconnectDelays = options.reconnectDelaysMs ?? CDP_RECONNECT_DELAYS_MS;
     this.connectAttemptTimeoutMs = options.connectAttemptTimeoutMs ?? CONNECT_ATTEMPT_TIMEOUT_MS;
@@ -1180,6 +1184,20 @@ export class CdpConnection {
             : {}),
         });
         tab.pendingDialog = null;
+      } else if (
+        this.autoDialog &&
+        (tab.pendingDialog?.type === "alert" || tab.pendingDialog?.type === "beforeunload")
+      ) {
+        const dialog = tab.pendingDialog;
+        try {
+          await this.sessionCommand(targetId, "Page.handleJavaScriptDialog", {
+            accept: true,
+          });
+          tab.pendingDialog = null;
+          tab.recordAutoHandledDialog(dialog.type, dialog.message);
+        } catch {
+          // Keep tab.pendingDialog intact so fail-fast guard and `dialog` command can recover.
+        }
       }
       return;
     }

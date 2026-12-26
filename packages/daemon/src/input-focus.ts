@@ -560,8 +560,28 @@ export async function scrollByOffset(
   targetId: string,
   deltaX: number,
   deltaY: number,
+  selector?: string,
 ): Promise<{ scrolled: boolean; x: number; y: number }> {
+  const selectorLiteral = selector !== undefined ? JSON.stringify(selector) : "null";
   const script = `(() => {
+    const selector = ${selectorLiteral};
+    if (selector !== null) {
+      const target = document.querySelector(selector);
+      if (!target) {
+        return { notFound: true, scrolled: false, x: 0, y: 0 };
+      }
+      const beforeX = target.scrollLeft ?? 0;
+      const beforeY = target.scrollTop ?? 0;
+      target.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: "instant" });
+      const afterX = target.scrollLeft ?? 0;
+      const afterY = target.scrollTop ?? 0;
+      return {
+        notFound: false,
+        scrolled: Math.abs(afterX - beforeX) > 0.5 || Math.abs(afterY - beforeY) > 0.5,
+        x: Math.round(afterX),
+        y: Math.round(afterY),
+      };
+    }
     const hasOverflow = (el) =>
       !!el && (el.scrollHeight - el.clientHeight > 1 || el.scrollWidth - el.clientWidth > 1);
     const canScrollBox = (el) => {
@@ -604,5 +624,16 @@ export async function scrollByOffset(
       y: Math.round(afterY),
     };
   })()`;
-  return cdp.evaluate<{ scrolled: boolean; x: number; y: number }>(targetId, script);
+  const result = await cdp.evaluate<{ notFound?: boolean; scrolled: boolean; x: number; y: number }>(
+    targetId,
+    script,
+  );
+  if (result && result.notFound) {
+    throw new Error(`Element not found for selector: ${selector}`);
+  }
+  return {
+    scrolled: Boolean(result?.scrolled),
+    x: Number(result?.x ?? 0),
+    y: Number(result?.y ?? 0),
+  };
 }

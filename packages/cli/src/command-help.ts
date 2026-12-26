@@ -156,11 +156,31 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
   },
   get: {
-    usage: ["bb-browser get <text|url|title|value|html> [ref] --tab <tabId>"],
-    summary: "获取元素文本/属性或页面级信息（url、title）。",
+    usage: [
+      "bb-browser get <text|url|title|value|html> [ref] --tab <tabId>",
+      "bb-browser get attr <name> <ref> --tab <tabId>",
+      "bb-browser get count <selector> --tab <tabId>",
+      "bb-browser get box <ref|selector> --tab <tabId>",
+    ],
+    summary: "获取元素文本/任意属性/数量/边界框或页面级信息（url、title）。",
     args: [
-      ["attribute", "text | url | title | value | html"],
-      ["ref", "元素 ref（url/title 可省略）"],
+      ["attribute", "text | url | title | value | html | attr | count | box"],
+      ["args", "对应 ref、属性名或 CSS 选择器（url/title 可省略）"],
+    ],
+    options: [
+      ["-s, --selector <sel>", "用于 get count / get box 的 CSS 选择器"],
+      TAB_OPTION,
+    ],
+  },
+  clipboard: {
+    usage: [
+      "bb-browser clipboard read --tab <tabId>",
+      "bb-browser clipboard write <text> --tab <tabId>",
+    ],
+    summary: "通过页面 Clipboard API 读取或写入剪贴板文本（需要安全上下文 https:// 或 http://localhost）。",
+    args: [
+      ["action", "read | write"],
+      ["text", "要写入剪贴板的文本（仅 write 必需）"],
     ],
     options: [TAB_OPTION],
   },
@@ -192,13 +212,19 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
   },
   scroll: {
-    usage: ["bb-browser scroll <up|down|left|right> [pixels] --tab <tabId>"],
-    summary: "滚动页面或可滚动容器。",
-    args: [
-      ["direction", "滚动方向：up | down | left | right"],
-      ["pixels", "滚动像素数（可选）"],
+    usage: [
+      "bb-browser scroll <up|down|left|right> [pixels] [--selector <sel>] --tab <tabId>",
+      "bb-browser scroll into-view <ref|selector> --tab <tabId>",
     ],
-    options: [TAB_OPTION],
+    summary: "滚动页面、指定 CSS 选择器容器，或将元素滚动到视口中央。",
+    args: [
+      ["direction", "滚动方向：up | down | left | right | into-view"],
+      ["pixels|target", "滚动像素数（方向滚动）或目标元素 ref/selector（into-view）"],
+    ],
+    options: [
+      ["-s, --selector <sel>", "指定要滚动的容器 CSS 选择器（或 into-view 的目标选择器）"],
+      TAB_OPTION,
+    ],
   },
   back: {
     usage: ["bb-browser back --tab <tabId>"],
@@ -239,10 +265,14 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     options: [TAB_OPTION],
   },
   dialog: {
-    usage: ["bb-browser dialog <accept|dismiss> [text] --tab <tabId>"],
-    summary: "先 arm 再触发：处理下一个（或当前待处理的）原生对话框。",
+    usage: [
+      "bb-browser dialog <accept|dismiss> [text] --tab <tabId>",
+      "bb-browser dialog status --tab <tabId>",
+      "bb-browser dialog disarm --tab <tabId>",
+    ],
+    summary: "处理、检查或解除浏览器原生对话框处理器（默认自动接受未装配的 alert/beforeunload）。",
     args: [
-      ["accept|dismiss", "接受或取消对话框"],
+      ["action", "accept | dismiss | status | disarm"],
       ["text", "prompt 对话框的输入文本（可选，仅 accept）"],
     ],
     options: [TAB_OPTION],

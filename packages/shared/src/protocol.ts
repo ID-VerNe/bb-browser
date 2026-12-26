@@ -40,7 +40,8 @@ export type ActionType =
   | "cookies"
   | "source"
   | "upload"
-  | "download";
+  | "download"
+  | "clipboard";
 
 /** 请求类型 */
 export interface Request {
@@ -81,7 +82,7 @@ export interface Request {
   /** CSS 选择器（frame 命令使用，定位 iframe） */
   selector?: string;
   /** dialog 响应类型（dialog 命令使用） */
-  dialogResponse?: "accept" | "dismiss";
+  dialogResponse?: "accept" | "dismiss" | "status" | "disarm";
   /** prompt 对话框的输入文本（dialog accept 时可选） */
   promptText?: string;
   /** Sub-command action (used by network, console, errors, trace, source) */
@@ -350,6 +351,15 @@ export interface ResponseData {
   snapshotData?: SnapshotData;
   /** 获取的文本或属性值（get 操作返回） */
   value?: string;
+  /** 匹配元素数量（get count 操作返回） */
+  count?: number;
+  /** 元素边界框（get box 操作返回） */
+  box?: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
   /** 回读确认后的目标状态（check / uncheck 操作返回） */
   checked?: boolean;
   /** 截图路径（screenshot 操作返回） */
@@ -408,12 +418,20 @@ export interface ResponseData {
   };
   /** dialog 信息（dialog 命令返回） */
   dialogInfo?: {
-    /** 对话框类型：alert, confirm, prompt, beforeunload */
+    /** 对话框类型：alert, confirm, prompt, beforeunload, armed, none, disarmed */
     type: string;
     /** 对话框消息 */
     message: string;
     /** 是否成功处理 */
     handled: boolean;
+    /** 当前待处理的对话框（dialog status 返回） */
+    pendingDialog?: { type: string; message: string } | null;
+    /** 当前已装配的对话框处理器（dialog status 返回） */
+    dialogHandler?: { accept: boolean; promptText?: string } | null;
+    /** 是否启用自动接受安全对话框（dialog status 返回） */
+    autoDialog?: boolean;
+    /** disarm 前是否已有装配的处理器（dialog disarm 返回） */
+    wasArmed?: boolean;
   };
   /** 网络请求列表（network requests 命令返回） */
   networkRequests?: NetworkRequestInfo[];

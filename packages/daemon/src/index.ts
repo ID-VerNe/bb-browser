@@ -63,6 +63,7 @@ export interface DaemonOptions {
   hubToken?: string;
   noChrome: boolean;
   noStreamerDownload: boolean;
+  noAutoDialog: boolean;
 }
 
 export function parseOptions(
@@ -116,6 +117,10 @@ export function parseOptions(
         type: "boolean",
         default: false,
       },
+      "no-auto-dialog": {
+        type: "boolean",
+        default: false,
+      },
       help: {
         type: "boolean",
         short: "h",
@@ -147,6 +152,8 @@ Options:
                              cannot pass flags — e.g. the CLI's ensureDaemon)
       --no-streamer-download Disable automatic download of the bb-viewer binary
                              (also honours BB_NO_STREAMER_DOWNLOAD=1)
+      --no-auto-dialog       Disable auto-accepting unarmed alert/beforeunload dialogs
+                             (also honours BB_BROWSER_NO_AUTO_DIALOG=1)
   -h, --help                 Show this help message
 
 Endpoints:
@@ -201,9 +208,11 @@ Hub mode:
     // starts a real browser now that discovery works on win32 (#81).
     // The flag has `default: false`, so `??` would never reach the env: it has
     // to be an explicit OR.
-noChrome: values["no-chrome"] === true || env.BB_BROWSER_NO_CHROME === "1",
+    noChrome: values["no-chrome"] === true || env.BB_BROWSER_NO_CHROME === "1",
     noStreamerDownload:
       values["no-streamer-download"] === true || env.BB_NO_STREAMER_DOWNLOAD === "1",
+    noAutoDialog:
+      values["no-auto-dialog"] === true || env.BB_BROWSER_NO_AUTO_DIALOG === "1",
   };
 }
 
@@ -408,6 +417,7 @@ async function main(): Promise<void> {
   }
 
   const cdp = new CdpConnection(cdpEndpoint.host, cdpEndpoint.port, tabManager, cdpEndpoint.browserWebSocketUrl, {
+    autoDialog: !options.noAutoDialog,
     chromeStatus: () => chromeSupervisor.status,
     onConnectionSuccess: () => chromeSupervisor.noteCdpReady(),
     onConnectionFailure: (error, everConnected) => {

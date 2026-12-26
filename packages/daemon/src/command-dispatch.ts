@@ -17,6 +17,7 @@ import {
   formatEvalTimeoutMessage,
   formatModifierTypoError,
   parseKeyCombo,
+  type ActionType,
   type ModifierName,
   type Request,
   type Response,
@@ -162,6 +163,94 @@ function ok(data?: ExtResponseData): Response {
 
 function fail(error: unknown): Response {
   return { error: { message: buildRequestError(error).message } };
+}
+
+/**
+ * Commands that remain safe to execute while a JavaScript dialog is open and
+ * blocking the tab's renderer thread.
+ */
+const NON_BLOCKING_DIALOG_METHODS = new Set<ActionType>([
+  "dialog",
+  "tab_list",
+  "tab_new",
+  "tab_select",
+  "close",
+  "network",
+  "console",
+  "errors",
+  "trace",
+  "site_list",
+  "site_info",
+  "site_search",
+]);
+
+function buildPendingDialogError(tab: TabState): Response {
+  const pending = tab.pendingDialog!;
+  const tabFlag = `--tab ${tab.shortId}`;
+  return {
+    error: {
+      message: `Tab ${tab.shortId} is blocked by an open ${pending.type} dialog: "${pending.message}"`,
+      hint: `Handle the open ${pending.type} dialog before running renderer-blocking commands.`,
+      action: `bb-browser dialog accept ${tabFlag}  # or: bb-browser dialog dismiss ${tabFlag}`,
+    },
+  };
+}
+
+function attachAutoDialogWarning(tab: TabState, response: Response, skip = false): Response {
+  if (skip || response.error || !response.result) return response;
+  const warning = tab.consumeAutoHandledDialogWarning();
+  if (!warning) return response;
+  const existing = response.result.warning;
+  return {
+    ...response,
+    result: {
+      ...response.result,
+      warning: existing ? `${warning}\n${existing}` : warning,
+    },
+  };
+}
+
+async function resolveRefOrSelector(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  rawRef?: string,
+  rawSelector?: string,
+): Promise<number> {
+  let selector = rawSelector;
+  if (rawRef) {
+    const cleanRef = rawRef.startsWith("@") ? rawRef.slice(1) : rawRef;
+    if (tab.refs[cleanRef] || /^\d+$/.test(cleanRef)) {
+      return parseRef(cdp, targetId, tab, cleanRef);
+    }
+    if (!selector) {
+      selector = rawRef;
+    }
+  }
+  if (!selector) {
+    throw new Error("Missing ref or selector parameter");
+  }
+  const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
+    targetId,
+    "DOM.getDocument",
+    {},
+  );
+  const { nodeIds } = await cdp.pageCommand<{ nodeIds: number[] }>(
+    targetId,
+    "DOM.querySelectorAll",
+    { nodeId: document.root.nodeId, selector },
+  );
+  const matches = Array.isArray(nodeIds) ? nodeIds : [];
+  if (matches.length === 0) {
+    throw new Error(`Element not found for selector: ${selector}`);
+  }
+  const described = await cdp.pageCommand<{
+    node: { backendNodeId?: number };
+  }>(targetId, "DOM.describeNode", { nodeId: matches[0] });
+  if (!described?.node?.backendNodeId) {
+    throw new Error(`Element not found for selector: ${selector}`);
+  }
+  return described.node.backendNodeId;
 }
 
 /**
@@ -1974,10 +2063,16 @@ export async function dispatchRequest(
     if (!request.script) return fail("Missing script parameter");
     try {
       const resolved = await resolveTabByDomain(cdp, request.domain, source);
+      if (resolved.tab.pendingDialog) {
+        return buildPendingDialogError(resolved.tab);
+      }
       const seq = resolved.tab.recordAction({ action: 'eval', url: request.domain });
 
       const result = await runEvalScript(cdp, resolved.targetId, resolved.tab, request);
-      return ok(await withChallengeWarning(cdp, resolved.targetId, { result, tab: resolved.shortId, seq }));
+      return attachAutoDialogWarning(
+        resolved.tab,
+        ok(await withChallengeWarning(cdp, resolved.targetId, { result, tab: resolved.shortId, seq })),
+      );
     } catch (error) {
       return fail(error);
     }
@@ -1989,8 +2084,13 @@ export async function dispatchRequest(
   const tab = cdp.tabManager.getTab(target.id);
   if (!tab) throw new Error("Internal error: tab state not found");
 
+  if (tab.pendingDialog && !NON_BLOCKING_DIALOG_METHODS.has(request.method)) {
+    return buildPendingDialogError(tab);
+  }
+
   const shortId = tab.shortId;
 
+  const response = await (async (): Promise<Response> => {
   switch (request.method) {
     // -----------------------------------------------------------------------
     // Navigation
@@ -2687,6 +2787,55 @@ export async function dispatchRequest(
           tab: shortId,
         }));
       }
+      if (request.attribute === "count") {
+        const selector = request.selector ?? request.ref;
+        if (!selector) return fail("Missing selector parameter");
+        try {
+          const count = await cdp.evaluate<number>(
+            target.id,
+            `document.querySelectorAll(${JSON.stringify(selector)}).length`,
+            true,
+          );
+          return ok(await withChallengeWarning(cdp, target.id, {
+            count: Number(count) || 0,
+            tab: shortId,
+          }));
+        } catch (error) {
+          return fail(error);
+        }
+      }
+      if (request.attribute === "box") {
+        try {
+          const backendNodeId = await resolveRefOrSelector(
+            cdp,
+            target.id,
+            tab,
+            request.ref,
+            request.selector,
+          );
+          const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+            target.id,
+            "DOM.resolveNode",
+            { backendNodeId },
+          );
+          const call = await cdp.sessionCommand<{
+            result: { value?: { x: number; y: number; width: number; height: number } | null };
+          }>(target.id, "Runtime.callFunctionOn", {
+            objectId: resolved.object.objectId,
+            functionDeclaration: `function() {
+              if (typeof this.getBoundingClientRect !== 'function') return null;
+              const r = this.getBoundingClientRect();
+              return { x: r.x, y: r.y, width: r.width, height: r.height };
+            }`,
+            returnByValue: true,
+          });
+          const box = call.result?.value;
+          if (!box) return fail("Element has no bounding box");
+          return ok(await withChallengeWarning(cdp, target.id, { box, tab: shortId }));
+        } catch (error) {
+          return fail(error);
+        }
+      }
       if (!request.ref) return fail("Missing ref parameter");
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
       let value: string;
@@ -2808,6 +2957,52 @@ export async function dispatchRequest(
     }
 
     case "scroll": {
+      if (request.direction === "into-view") {
+        try {
+          const backendNodeId = await resolveRefOrSelector(
+            cdp,
+            target.id,
+            tab,
+            request.ref,
+            request.selector,
+          );
+          const seq = tab.recordAction({
+            action: "scroll",
+            direction: "into-view",
+            selector: request.selector,
+          });
+          await ensureSoftFocus(cdp, target.id);
+          const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+            target.id,
+            "DOM.resolveNode",
+            { backendNodeId },
+          );
+          const call = await cdp.sessionCommand<{
+            result: { value?: { ok: boolean; x: number; y: number } };
+          }>(target.id, "Runtime.callFunctionOn", {
+            objectId: resolved.object.objectId,
+            functionDeclaration: `function() {
+              if (typeof this.scrollIntoView !== 'function') {
+                return { ok: false, x: Math.round(window.scrollX), y: Math.round(window.scrollY) };
+              }
+              this.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+              return { ok: true, x: Math.round(window.scrollX), y: Math.round(window.scrollY) };
+            }`,
+            returnByValue: true,
+          });
+          const info = call.result?.value;
+          if (!info?.ok) {
+            return fail("Element does not support scrollIntoView");
+          }
+          return ok({
+            tab: shortId,
+            seq,
+            scrollOffset: { scrolled: true, x: info.x, y: info.y },
+          });
+        } catch (error) {
+          return fail(error);
+        }
+      }
       // `pixels` is interpolated into the scroll script below, and Hub invoke is
       // an untrusted source, so coerce before it ever reaches an expression.
       const rawPixels = Number(request.pixels ?? 300);
@@ -2815,7 +3010,11 @@ export async function dispatchRequest(
         return fail("Invalid pixels parameter");
       }
       const pixels = Math.trunc(rawPixels);
-      const seq = tab.recordAction({ action: 'scroll', direction: request.direction });
+      const seq = tab.recordAction({
+        action: 'scroll',
+        direction: request.direction,
+        selector: request.selector,
+      });
       let deltaX = 0;
       let deltaY = 0;
       switch (request.direction) {
@@ -2823,6 +3022,10 @@ export async function dispatchRequest(
         case "down": deltaY = pixels; break;
         case "left": deltaX = -pixels; break;
         case "right": deltaX = pixels; break;
+        default:
+          return fail(
+            `Invalid scroll direction: ${JSON.stringify(request.direction)}. Use "up", "down", "left", "right", or "into-view".`,
+          );
       }
       // Pure JS scroll: no CDP input event is dispatched, so no activation is
       // needed and the window stays off-screen. Note: the script runs in the
@@ -2831,8 +3034,70 @@ export async function dispatchRequest(
       // `Target.activateTarget` call. Lifecycle is still pinned to "active" so a
       // frozen/discarded renderer wakes up for the script.
       await ensureSoftFocus(cdp, target.id);
-      const scrollOffset = await scrollByOffset(cdp, target.id, deltaX, deltaY);
-      return ok({ tab: shortId, seq, scrollOffset });
+      try {
+        const scrollOffset = await scrollByOffset(cdp, target.id, deltaX, deltaY, request.selector);
+        return ok({ tab: shortId, seq, scrollOffset });
+      } catch (error) {
+        return fail(error);
+      }
+    }
+
+    case "clipboard": {
+      const action = request.action;
+      if (action !== "read" && action !== "write") {
+        return fail(
+          `Invalid clipboard action: ${JSON.stringify(action)}. Use "read" or "write".`,
+        );
+      }
+      if (action === "write" && typeof request.text !== "string") {
+        return fail("Missing text parameter for clipboard write");
+      }
+      let originInfo: { origin: string; href: string; isSecureContext: boolean };
+      try {
+        originInfo = await cdp.evaluate<{ origin: string; href: string; isSecureContext: boolean }>(
+          target.id,
+          "({ origin: location.origin, href: location.href, isSecureContext: window.isSecureContext })",
+          true,
+        );
+      } catch (error) {
+        return fail(error);
+      }
+      if (!originInfo?.isSecureContext || !originInfo.origin || originInfo.origin === "null") {
+        return fail(
+          `Clipboard API requires a secure origin (https:// or http://localhost), got "${originInfo?.href || target.url || "about:blank"}".`,
+        );
+      }
+      const permission = action === "read" ? "clipboardReadWrite" : "clipboardSanitizedWrite";
+      try {
+        await cdp.browserCommand("Browser.grantPermissions", {
+          origin: originInfo.origin,
+          permissions: [permission],
+        });
+      } catch (error) {
+        return fail(
+          `Failed to grant clipboard permission (${permission}) for ${originInfo.origin}: ${buildRequestError(error).message}`,
+        );
+      }
+      await ensureSoftFocus(cdp, target.id);
+      const seq = tab.recordAction({ action: "clipboard" });
+      try {
+        if (action === "read") {
+          const value = await cdp.evaluate<string>(
+            target.id,
+            "(async () => String(await navigator.clipboard.readText()))()",
+            true,
+          );
+          return ok({ value: String(value ?? ""), tab: shortId, seq });
+        }
+        await cdp.evaluate<boolean>(
+          target.id,
+          `(async () => { await navigator.clipboard.writeText(${JSON.stringify(request.text)}); return true; })()`,
+          true,
+        );
+        return ok({ tab: shortId, seq });
+      } catch (error) {
+        return fail(`Clipboard ${action} failed: ${buildRequestError(error).message}`);
+      }
     }
 
     case "eval": {
@@ -2967,11 +3232,52 @@ export async function dispatchRequest(
     case "dialog": {
       // 严格校验：未知值/拼写错误绝不能落到 accept（armed 会静默接管下一次弹窗）。
       const dialogAction = request.dialogResponse;
-      if (dialogAction !== "accept" && dialogAction !== "dismiss") {
+      if (
+        dialogAction !== "accept" &&
+        dialogAction !== "dismiss" &&
+        dialogAction !== "status" &&
+        dialogAction !== "disarm"
+      ) {
         return fail(
-          `Invalid dialog action: ${JSON.stringify(dialogAction)}. Use "accept" or "dismiss".`,
+          `Invalid dialog action: ${JSON.stringify(dialogAction)}. Use "accept", "dismiss", "status", or "disarm".`,
         );
       }
+
+      if (dialogAction === "status") {
+        // Read-only inspection: never mutate tab state or call Page.enable.
+        const pendingDialog = tab.pendingDialog ? { ...tab.pendingDialog } : null;
+        const dialogHandler = tab.dialogHandler ? { ...tab.dialogHandler } : null;
+        const autoDialog = cdp.autoDialog ?? true;
+        return ok({
+          dialogInfo: {
+            type: pendingDialog ? pendingDialog.type : "none",
+            message: pendingDialog ? pendingDialog.message : "",
+            handled: false,
+            pendingDialog,
+            dialogHandler,
+            autoDialog,
+          },
+          tab: shortId,
+        });
+      }
+
+      if (dialogAction === "disarm") {
+        // Clear armed handler without touching any open dialog or calling Page.enable.
+        const wasArmed = tab.dialogHandler !== null;
+        tab.dialogHandler = null;
+        const seq = tab.recordAction({ action: "dialog" });
+        return ok({
+          dialogInfo: {
+            type: "disarmed",
+            message: wasArmed ? "Dialog handler disarmed" : "No dialog handler was armed",
+            handled: false,
+            wasArmed,
+          },
+          tab: shortId,
+          seq,
+        });
+      }
+
       const seq = tab.recordAction({ action: 'dialog' });
       const accept = dialogAction === "accept";
       tab.dialogHandler = {
@@ -3559,4 +3865,10 @@ export async function dispatchRequest(
     default:
       return fail(`Unknown method: ${request.method}`);
   }
+  })();
+
+  const skipDialogWarning =
+    (request.method === "dialog" && request.dialogResponse === "status") ||
+    (request.method === "open" && tabRef === undefined);
+  return attachAutoDialogWarning(tab, response, skipDialogWarning);
 }

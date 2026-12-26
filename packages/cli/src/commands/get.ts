@@ -18,16 +18,21 @@ import { emitJsonResponse } from "../json-output.js";
 export interface GetOptions {
   json?: boolean;
   tabId?: string | number;
+  selector?: string;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
 }
 
-/** 支持的 get 属性类型 */
-export type GetAttribute = "text" | "url" | "title" | "value" | "html";
+/** 支持的 get 属性类型（内置属性或任意 HTML 属性名） */
+export type GetAttribute = "text" | "url" | "title" | "value" | "html" | "count" | "box" | (string & {});
 
 function parseRef(ref: string): string {
   return ref.startsWith("@") ? ref.slice(1) : ref;
+}
+
+function isLikelyRef(target: string): boolean {
+  return target.startsWith("@") || /^\d+$/.test(target);
 }
 
 export async function getCommand(
@@ -37,6 +42,69 @@ export async function getCommand(
 ): Promise<void> {
   if (attribute === "text" && !ref) {
     throw new Error("get text 需要 ref 参数，如: get text @5");
+  }
+  if (attribute === "count") {
+    const selector = options.selector ?? ref;
+    if (!selector) {
+      throw new Error("get count 需要 selector 参数，如: get count \".item\"");
+    }
+    const ensure = options.ensure ?? ensureDaemonRunning;
+    await ensure();
+
+    const request: Request = {
+      method: "get",
+      attribute: "count",
+      selector,
+      tabId: options.tabId,
+    };
+
+    const send = options.send ?? sendCommand;
+    const response: Response = await send(request);
+    const result = unwrapCommandResponse(response, "get failed");
+
+    if (options.json) {
+      emitJsonResponse(response, { pretty: true });
+    } else {
+      console.log(String(result.count ?? 0));
+      printResultWarning(response);
+    }
+    return;
+  }
+
+  if (attribute === "box") {
+    const target = ref ?? options.selector;
+    if (!target) {
+      throw new Error("get box 需要 ref 或 selector 参数，如: get box @5 或 get box \"#submit\"");
+    }
+    const ensure = options.ensure ?? ensureDaemonRunning;
+    await ensure();
+
+    const useSelector = options.selector !== undefined && ref === undefined
+      ? true
+      : !isLikelyRef(target);
+    const request: Request = {
+      method: "get",
+      attribute: "box",
+      ...(useSelector ? { selector: target } : { ref: parseRef(target) }),
+      tabId: options.tabId,
+    };
+
+    const send = options.send ?? sendCommand;
+    const response: Response = await send(request);
+    const result = unwrapCommandResponse(response, "get failed");
+
+    if (options.json) {
+      emitJsonResponse(response, { pretty: true });
+    } else {
+      const box = result.box;
+      if (box) {
+        console.log(`x=${box.x} y=${box.y} width=${box.width} height=${box.height}`);
+      } else {
+        console.log("");
+      }
+      printResultWarning(response);
+    }
+    return;
   }
 
   const ensure = options.ensure ?? ensureDaemonRunning;
