@@ -230,6 +230,76 @@ function attachAutoDialogWarning(tab: TabState, response: Response, skip = false
   };
 }
 
+/**
+ * Resolve the active frame's default execution context id when `tab.activeFrameId`
+ * is set, or return `undefined` when operating on the top-level document.
+ *
+ * Throws an actionable error if an active frame is selected but has no live
+ * execution context (e.g. cross-origin OOPIF, detached frame, or navigated away)
+ * so commands never silently fall back to the top document.
+ */
+function resolveActiveFrameContextId(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+): number | undefined {
+  if (!tab.activeFrameId) return undefined;
+  const contextId = cdp.getFrameExecutionContextId(targetId, tab.activeFrameId);
+  if (contextId === undefined) {
+    throw new Error(
+      `Active frame (${tab.activeFrameId}) has no execution context — it may have navigated or been removed ` +
+        "(cross-origin iframes have no execution context in the page session). " +
+        "Run 'frame <selector>' again, or 'frame main' to return to the top document.",
+    );
+  }
+  return contextId;
+}
+
+async function resolveSelectorInContext(
+  cdp: CdpConnection,
+  targetId: string,
+  contextId: number,
+  selector: string,
+  index = 0,
+): Promise<{ objectId: string; matchCount: number }> {
+  const count = await cdp.evaluate<number>(
+    targetId,
+    `document.querySelectorAll(${JSON.stringify(selector)}).length`,
+    true,
+    contextId,
+  );
+  const matchCount = Number(count) || 0;
+  if (matchCount === 0) {
+    throw new Error(`Element not found for selector: ${selector}`);
+  }
+  if (index >= matchCount) {
+    throw new Error(
+      `--nth ${index} is out of range: selector "${selector}" matched ` +
+        `${matchCount} element(s) (valid: 0-${matchCount - 1})`,
+    );
+  }
+  const evaluated = await cdp.sessionCommand<{
+    result?: { objectId?: string; subtype?: string };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  }>(targetId, "Runtime.evaluate", {
+    expression: `document.querySelectorAll(${JSON.stringify(selector)})[${index}] ?? null`,
+    returnByValue: false,
+    contextId,
+  });
+  if (evaluated.exceptionDetails) {
+    throw new Error(
+      evaluated.exceptionDetails.exception?.description ||
+        evaluated.exceptionDetails.text ||
+        `Failed to query selector: ${selector}`,
+    );
+  }
+  const objectId = evaluated.result?.objectId;
+  if (!objectId || evaluated.result?.subtype === "null") {
+    throw new Error(`Element not found for selector: ${selector}`);
+  }
+  return { objectId, matchCount };
+}
+
 async function resolveRefOrSelector(
   cdp: CdpConnection,
   targetId: string,
@@ -249,6 +319,17 @@ async function resolveRefOrSelector(
   }
   if (!selector) {
     throw new Error("Missing ref or selector parameter");
+  }
+  const contextId = resolveActiveFrameContextId(cdp, targetId, tab);
+  if (contextId !== undefined) {
+    const { objectId } = await resolveSelectorInContext(cdp, targetId, contextId, selector, 0);
+    const described = await cdp.sessionCommand<{
+      node?: { backendNodeId?: number };
+    }>(targetId, "DOM.describeNode", { objectId });
+    if (!described?.node?.backendNodeId) {
+      throw new Error(`Element not found for selector: ${selector}`);
+    }
+    return described.node.backendNodeId;
   }
   const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
     targetId,
@@ -887,18 +968,19 @@ async function buildSnapshot(
   // Scope is resolved in the page with querySelectorAll: only CSS semantics can
   // tell which subtree belongs to the selector (#116).
   if (rootSelector) buildArgs.rootSelector = rootSelector;
+  const contextId = resolveActiveFrameContextId(cdp, targetId, tab);
   const serializedArgs = JSON.stringify(buildArgs);
   const serializedVersion = JSON.stringify(version);
   const cachedExpression = `(() => { const cached = globalThis.__bbBuildDomTree; if (cached && cached.version === ${serializedVersion} && typeof cached.fn === 'function') { return { hit: true, value: cached.fn(${serializedArgs}) }; } return { hit: false }; })()`;
   const cachedProbe = await cdp.evaluate<
     { hit: true; value: BuildDomTreeResult | null } | { hit: false } | null | undefined
-  >(targetId, cachedExpression, true);
+  >(targetId, cachedExpression, true, contextId);
   let value: BuildDomTreeResult | null;
   if (cachedProbe && cachedProbe.hit) {
     value = cachedProbe.value;
   } else {
     const injectExpression = `(() => { ${script}; const fn = globalThis.buildDomTree ?? (typeof window !== 'undefined' ? window.buildDomTree : undefined); if (typeof fn !== 'function') { throw new Error('buildDomTree is not available after script injection'); } globalThis.__bbBuildDomTree = { version: ${serializedVersion}, fn }; return fn(${serializedArgs}); })()`;
-    value = await cdp.evaluate<BuildDomTreeResult | null>(targetId, injectExpression, true);
+    value = await cdp.evaluate<BuildDomTreeResult | null>(targetId, injectExpression, true, contextId);
   }
 
   const rootIds = value?.rootIds?.length ? value.rootIds : value?.rootId ? [value.rootId] : [];
@@ -914,8 +996,8 @@ async function buildSnapshot(
       tab.refs = {};
       return { snapshot: "", refs: {} };
     }
-    const title = await cdp.evaluate<string>(targetId, "document.title", true);
-    const pageUrl = await cdp.evaluate<string>(targetId, "location.href", true);
+    const title = await cdp.evaluate<string>(targetId, "document.title", true, contextId);
+    const pageUrl = await cdp.evaluate<string>(targetId, "location.href", true, contextId);
     tab.refs = {};
     return { snapshot: title || pageUrl, refs: {} };
   }
@@ -990,6 +1072,7 @@ export async function resolveBackendNodeIdByRootChain(
   targetId: string,
   ref: string,
   steps: RootChainStep[],
+  contextId?: number,
 ): Promise<number> {
   const script = `(() => {
     const steps = ${JSON.stringify(steps)};
@@ -1047,7 +1130,11 @@ export async function resolveBackendNodeIdByRootChain(
   const evaluated = await cdp.sessionCommand<{
     result?: { objectId?: string };
     exceptionDetails?: { text?: string; exception?: { description?: string } };
-  }>(targetId, "Runtime.evaluate", { expression: script, returnByValue: false });
+  }>(targetId, "Runtime.evaluate", {
+    expression: script,
+    returnByValue: false,
+    ...(contextId !== undefined ? { contextId } : {}),
+  });
   // A throwing expression still yields a `result` — the thrown value, with an
   // objectId of its own. Feeding that to DOM.describeNode fails with the opaque
   // "Object id doesn't reference a Node", so surface the page-side error (e.g. a
@@ -1088,18 +1175,29 @@ export async function parseRef(cdp: CdpConnection, targetId: string, tab: TabSta
   if (found.backendDOMNodeId) {
     return found.backendDOMNodeId;
   }
+  const contextId = resolveActiveFrameContextId(cdp, targetId, tab);
   if (found.rootChain && found.rootChain.length > 0) {
     const backendDOMNodeId = await resolveBackendNodeIdByRootChain(
       cdp,
       targetId,
       ref,
       found.rootChain,
+      contextId,
     );
     found.backendDOMNodeId = backendDOMNodeId;
     return backendDOMNodeId;
   }
   if (found.xpath) {
-    const backendDOMNodeId = await resolveBackendNodeIdByXPath(cdp, targetId, found.xpath);
+    const backendDOMNodeId =
+      contextId !== undefined
+        ? await resolveBackendNodeIdByRootChain(
+            cdp,
+            targetId,
+            ref,
+            [{ path: found.xpath }],
+            contextId,
+          )
+        : await resolveBackendNodeIdByXPath(cdp, targetId, found.xpath);
     found.backendDOMNodeId = backendDOMNodeId;
     return backendDOMNodeId;
   }
@@ -1354,10 +1452,11 @@ async function insertTextIntoNode(
   );
 
   const focusCall = await cdp.sessionCommand<{
-    result: { value?: { focused?: boolean; tag?: string } };
+    result?: { value?: { focused?: boolean; tag?: string; handled?: boolean } };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
   }>(targetId, "Runtime.callFunctionOn", {
     objectId: resolved.object.objectId,
-    functionDeclaration: `function(clearFirst) {
+    functionDeclaration: `function(clearFirst, text) {
       const describe = (el) => {
         if (!el) return 'unknown';
         const tag = String(el.tagName || el.nodeName || 'unknown').toUpperCase();
@@ -1421,14 +1520,48 @@ async function insertTextIntoNode(
       const active = (rootNode && rootNode.activeElement) || document.activeElement;
       if (active !== target) return { focused: false, tag: describe(this) };
 
+      const directValueInputTypes = new Set([
+        'date',
+        'time',
+        'month',
+        'week',
+        'datetime-local',
+        'range',
+        'color',
+      ]);
+      const inputType = tagName(target) === 'input'
+        ? String(target.type || '').toLowerCase()
+        : '';
+      if (tagName(target) === 'input' && directValueInputTypes.has(inputType)) {
+        if (clearFirst || text !== '') {
+          const win = target.ownerDocument && target.ownerDocument.defaultView;
+          const proto =
+            (win && win.HTMLInputElement && win.HTMLInputElement.prototype) ||
+            (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null);
+          const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+          if (descriptor && typeof descriptor.set === 'function') {
+            descriptor.set.call(target, text);
+          } else {
+            target.value = text;
+          }
+          target.dispatchEvent(new Event('input', { bubbles: true }));
+          target.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        return { focused: true, handled: true };
+      }
+
       if (isTextInput(target) || tagName(target) === 'textarea') {
         if (clearFirst) {
           target.value = '';
           target.dispatchEvent(new Event('input', { bubbles: true }));
         }
         if (typeof target.setSelectionRange === 'function') {
-          const end = target.value.length;
-          target.setSelectionRange(end, end);
+          try {
+            const end = target.value.length;
+            target.setSelectionRange(end, end);
+          } catch {
+            // HTML5 input types such as email/number throw InvalidStateError on setSelectionRange.
+          }
         }
       } else if (target.isContentEditable === true) {
         if (clearFirst) {
@@ -1444,11 +1577,19 @@ async function insertTextIntoNode(
           selection.addRange(range);
         }
       }
-      return { focused: true };
+      return { focused: true, handled: false };
     }`,
-    arguments: [{ value: clearFirst }],
+    arguments: [{ value: clearFirst }, { value: text }],
     returnByValue: true,
   });
+
+  if (focusCall.exceptionDetails) {
+    throw new Error(
+      focusCall.exceptionDetails.exception?.description ||
+        focusCall.exceptionDetails.text ||
+        "Failed to focus or edit element",
+    );
+  }
 
   const focusResult = focusCall.result?.value;
   if (!focusResult?.focused) {
@@ -1458,7 +1599,7 @@ async function insertTextIntoNode(
     );
   }
 
-  if (text) {
+  if (text && !focusResult.handled) {
     await cdp.sessionCommand(targetId, "Input.insertText", { text });
   }
 }
@@ -1641,6 +1782,42 @@ export async function getAttributeValue(
       },
     );
     return String(call.result.value ?? "");
+  }
+  if (attribute === "value") {
+    const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+      targetId,
+      "DOM.resolveNode",
+      { backendNodeId },
+    );
+    const call = await cdp.sessionCommand<{
+      result?: { value?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(targetId, "Runtime.callFunctionOn", {
+      objectId: resolved.object.objectId,
+      functionDeclaration: `function() {
+        const tag = String(this.tagName || this.nodeName || '').toLowerCase();
+        if (
+          tag === 'input' ||
+          tag === 'textarea' ||
+          tag === 'select' ||
+          tag === 'option' ||
+          tag === 'progress' ||
+          tag === 'meter'
+        ) {
+          return this.value != null ? String(this.value) : '';
+        }
+        return (typeof this.getAttribute === 'function' ? this.getAttribute('value') : null) || '';
+      }`,
+      returnByValue: true,
+    });
+    if (call.exceptionDetails) {
+      throw new Error(
+        call.exceptionDetails.exception?.description ||
+          call.exceptionDetails.text ||
+          "Failed to read element value",
+      );
+    }
+    return String(call.result?.value ?? "");
   }
   const result = await cdp.sessionCommand<{ object: { objectId: string } }>(
     targetId,
@@ -1891,17 +2068,7 @@ async function runEvalScript(
     // eval returns the script's completion value unlike a plain IIFE wrapper.
     script = `(() => eval(${JSON.stringify(script)}))()`;
   }
-  let contextId: number | undefined;
-  if (tab.activeFrameId) {
-    contextId = cdp.getFrameExecutionContextId(targetId, tab.activeFrameId);
-    if (contextId === undefined) {
-      throw new Error(
-        `Active frame (${tab.activeFrameId}) has no execution context — it may have navigated or been removed ` +
-          "(cross-origin iframes have no execution context in the page session). " +
-          "Run 'frame <selector>' again, or 'frame main' to return to the top document.",
-      );
-    }
-  }
+  const contextId = resolveActiveFrameContextId(cdp, targetId, tab);
   try {
     return await cdp.evaluateJsonSafe(targetId, script, contextId, timeoutMs);
   } catch (error) {
@@ -2241,8 +2408,9 @@ export async function dispatchRequest(
         return fail(error);
       }
       const seq = tab.recordAction({ action: 'open', url });
-      await cdp.pageCommand(target.id, "Page.navigate", { url });
+      tab.activeFrameId = null;
       tab.refs = {};
+      await cdp.pageCommand(target.id, "Page.navigate", { url });
       tab.invalidateChallengeCache();
       return ok(await withChallengeWarning(cdp, target.id, {
         url,
@@ -2262,16 +2430,19 @@ export async function dispatchRequest(
         return fail(error);
       }
       const seq = tab.recordAction({ action: "goto", url });
+      tab.activeFrameId = null;
+      tab.refs = {};
       await cdp.pageCommand(target.id, "Page.navigate", { url });
       // Wait briefly for navigation
       await new Promise(r => setTimeout(r, 500));
-      tab.refs = {};
       tab.invalidateChallengeCache();
       return ok(await withChallengeWarning(cdp, target.id, { tab: shortId, seq, url }));
     }
 
     case "back": {
       const seq = tab.recordAction({ action: 'back' });
+      tab.activeFrameId = null;
+      tab.refs = {};
       await cdp.evaluate(target.id, "history.back(); undefined");
       tab.invalidateChallengeCache();
       return ok({ tab: shortId, seq });
@@ -2279,6 +2450,8 @@ export async function dispatchRequest(
 
     case "forward": {
       const seq = tab.recordAction({ action: 'forward' });
+      tab.activeFrameId = null;
+      tab.refs = {};
       await cdp.evaluate(target.id, "history.forward(); undefined");
       tab.invalidateChallengeCache();
       return ok({ tab: shortId, seq });
@@ -2286,6 +2459,8 @@ export async function dispatchRequest(
 
     case "reload": {
       const seq = tab.recordAction({ action: 'reload' });
+      tab.activeFrameId = null;
+      tab.refs = {};
       await cdp.sessionCommand(target.id, "Page.reload", { ignoreCache: false });
       tab.invalidateChallengeCache();
       return ok({ tab: shortId, seq });
@@ -2696,12 +2871,126 @@ export async function dispatchRequest(
         "DOM.resolveNode",
         { backendNodeId },
       );
-      await cdp.sessionCommand(target.id, "Runtime.callFunctionOn", {
+      const selectCall = await cdp.sessionCommand<{
+        result?: {
+          value?: {
+            ok: boolean;
+            reason?: "not_select" | "select_disabled" | "option_not_found" | "option_disabled" | "mismatch";
+            tag?: string;
+            value?: string;
+            available?: string[];
+            totalOptions?: number;
+          };
+        };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>(target.id, "Runtime.callFunctionOn", {
         objectId: resolved.object.objectId,
-        functionDeclaration: `function() { this.value = ${JSON.stringify(request.value)}; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); }`,
+        functionDeclaration: `function(wanted) {
+          // __bbSelectApply
+          const tag = String(this.tagName || this.nodeName || 'unknown').toLowerCase();
+          if (tag !== 'select') {
+            return { ok: false, reason: 'not_select', tag };
+          }
+          if (this.disabled) {
+            return { ok: false, reason: 'select_disabled', tag };
+          }
+          const options = Array.from(this.options || []);
+          const isOptionDisabled = (opt) =>
+            !!opt.disabled ||
+            !!(
+              opt.parentElement &&
+              String(opt.parentElement.tagName || '').toLowerCase() === 'optgroup' &&
+              opt.parentElement.disabled
+            );
+          const matching = options.filter((opt) => String(opt.value) === wanted);
+          if (matching.length === 0) {
+            const maxListed = 10;
+            const available = options
+              .filter((opt) => !isOptionDisabled(opt))
+              .slice(0, maxListed)
+              .map((opt) => String(opt.value));
+            return {
+              ok: false,
+              reason: 'option_not_found',
+              tag,
+              available,
+              totalOptions: options.filter((opt) => !isOptionDisabled(opt)).length,
+            };
+          }
+          const enabledMatch = matching.find((opt) => !isOptionDisabled(opt));
+          if (!enabledMatch) {
+            return { ok: false, reason: 'option_disabled', tag };
+          }
+          const win = this.ownerDocument && this.ownerDocument.defaultView;
+          const proto =
+            (win && win.HTMLSelectElement && win.HTMLSelectElement.prototype) ||
+            (typeof HTMLSelectElement !== 'undefined' ? HTMLSelectElement.prototype : null);
+          const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+          if (descriptor && typeof descriptor.set === 'function') {
+            descriptor.set.call(this, wanted);
+          } else {
+            this.value = wanted;
+          }
+          this.dispatchEvent(new Event('input', { bubbles: true }));
+          this.dispatchEvent(new Event('change', { bubbles: true }));
+          const actual = String(this.value ?? '');
+          if (actual !== wanted) {
+            return { ok: false, reason: 'mismatch', tag, value: actual };
+          }
+          return { ok: true, value: actual };
+        }`,
+        arguments: [{ value: request.value }],
+        returnByValue: true,
       });
+
+      if (selectCall.exceptionDetails) {
+        return fail(
+          selectCall.exceptionDetails.exception?.description ||
+            selectCall.exceptionDetails.text ||
+            `Failed to select option on ref @${request.ref}`,
+        );
+      }
+
+      const outcome = selectCall.result?.value;
+      if (!outcome?.ok) {
+        if (outcome?.reason === "not_select") {
+          return fail(
+            `Element is not a <select> (tag=${outcome.tag ?? "unknown"}). ` +
+              "For custom dropdown widgets, use 'click' instead.",
+          );
+        }
+        if (outcome?.reason === "select_disabled") {
+          return fail(`Cannot select option on ref @${request.ref}: <select> element is disabled.`);
+        }
+        if (outcome?.reason === "option_disabled") {
+          return fail(
+            `Cannot select value ${JSON.stringify(request.value)} on ref @${request.ref}: matching <option> is disabled.`,
+          );
+        }
+        if (outcome?.reason === "option_not_found") {
+          const available = outcome.available ?? [];
+          const total = outcome.totalOptions ?? available.length;
+          const listed = available.map((v) => JSON.stringify(v)).join(", ");
+          const extra = total > available.length ? `, ... (+${total - available.length} more)` : "";
+          const suffix =
+            available.length > 0
+              ? ` Available option values: [${listed}${extra}].`
+              : " No enabled <option> elements found.";
+          return fail(
+            `Option value ${JSON.stringify(request.value)} not found in <select> ref @${request.ref}.${suffix}`,
+          );
+        }
+        if (outcome?.reason === "mismatch") {
+          return fail(
+            `Failed to select ${JSON.stringify(request.value)} on ref @${request.ref}: ` +
+              `read back ${JSON.stringify(outcome.value ?? "")}. The page may have rejected the change.`,
+          );
+        }
+        return fail(`Failed to select option ${JSON.stringify(request.value)} on ref @${request.ref}`);
+      }
+
       return ok({
-        value: request.value,
+        value: outcome.value ?? request.value,
         tab: shortId,
         seq,
       });
@@ -2816,33 +3105,50 @@ export async function dispatchRequest(
         }
 
         if (!backendNodeId && request.selector) {
-          const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
-            target.id,
-            "DOM.getDocument",
-            {},
-          );
-          const { nodeIds } = await cdp.pageCommand<{ nodeIds: number[] }>(
-            target.id,
-            "DOM.querySelectorAll",
-            { nodeId: document.root.nodeId, selector: request.selector },
-          );
-          const matches = Array.isArray(nodeIds) ? nodeIds : [];
-          if (matches.length === 0) {
-            return fail(`Element not found for selector: ${request.selector}`);
-          }
           const index = nth ?? 0;
-          if (index >= matches.length) {
-            return fail(
-              `--nth ${index} is out of range: selector "${request.selector}" matched ` +
-                `${matches.length} element(s) (valid: 0-${matches.length - 1})`,
+          const contextId = resolveActiveFrameContextId(cdp, target.id, tab);
+          if (contextId !== undefined) {
+            const { objectId, matchCount } = await resolveSelectorInContext(
+              cdp,
+              target.id,
+              contextId,
+              request.selector,
+              index,
             );
+            selectorMatches = matchCount;
+            selectorIndex = index;
+            const described = await cdp.sessionCommand<{
+              node?: { backendNodeId?: number };
+            }>(target.id, "DOM.describeNode", { objectId });
+            backendNodeId = described.node?.backendNodeId;
+          } else {
+            const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
+              target.id,
+              "DOM.getDocument",
+              {},
+            );
+            const { nodeIds } = await cdp.pageCommand<{ nodeIds: number[] }>(
+              target.id,
+              "DOM.querySelectorAll",
+              { nodeId: document.root.nodeId, selector: request.selector },
+            );
+            const matches = Array.isArray(nodeIds) ? nodeIds : [];
+            if (matches.length === 0) {
+              return fail(`Element not found for selector: ${request.selector}`);
+            }
+            if (index >= matches.length) {
+              return fail(
+                `--nth ${index} is out of range: selector "${request.selector}" matched ` +
+                  `${matches.length} element(s) (valid: 0-${matches.length - 1})`,
+              );
+            }
+            selectorMatches = matches.length;
+            selectorIndex = index;
+            const described = await cdp.pageCommand<{
+              node: { backendNodeId?: number };
+            }>(target.id, "DOM.describeNode", { nodeId: matches[index] });
+            backendNodeId = described.node.backendNodeId;
           }
-          selectorMatches = matches.length;
-          selectorIndex = index;
-          const described = await cdp.pageCommand<{
-            node: { backendNodeId?: number };
-          }>(target.id, "DOM.describeNode", { nodeId: matches[index] });
-          backendNodeId = described.node.backendNodeId;
         }
 
         if (!backendNodeId) {
@@ -2930,25 +3236,37 @@ export async function dispatchRequest(
     case "get": {
       if (!request.attribute) return fail("Missing attribute parameter");
       if (request.attribute === "url" && !request.ref) {
-        return ok(await withChallengeWarning(cdp, target.id, {
-          value: await cdp.evaluate<string>(target.id, "location.href", true),
-          tab: shortId,
-        }));
+        try {
+          const contextId = resolveActiveFrameContextId(cdp, target.id, tab);
+          return ok(await withChallengeWarning(cdp, target.id, {
+            value: await cdp.evaluate<string>(target.id, "location.href", true, contextId),
+            tab: shortId,
+          }));
+        } catch (error) {
+          return fail(error);
+        }
       }
       if (request.attribute === "title" && !request.ref) {
-        return ok(await withChallengeWarning(cdp, target.id, {
-          value: await cdp.evaluate<string>(target.id, "document.title", true),
-          tab: shortId,
-        }));
+        try {
+          const contextId = resolveActiveFrameContextId(cdp, target.id, tab);
+          return ok(await withChallengeWarning(cdp, target.id, {
+            value: await cdp.evaluate<string>(target.id, "document.title", true, contextId),
+            tab: shortId,
+          }));
+        } catch (error) {
+          return fail(error);
+        }
       }
       if (request.attribute === "count") {
         const selector = request.selector ?? request.ref;
         if (!selector) return fail("Missing selector parameter");
         try {
+          const contextId = resolveActiveFrameContextId(cdp, target.id, tab);
           const count = await cdp.evaluate<number>(
             target.id,
             `document.querySelectorAll(${JSON.stringify(selector)}).length`,
             true,
+            contextId,
           );
           return ok(await withChallengeWarning(cdp, target.id, {
             count: Number(count) || 0,
@@ -3182,14 +3500,16 @@ export async function dispatchRequest(
           );
       }
       // Pure JS scroll: no CDP input event is dispatched, so no activation is
-      // needed and the window stays off-screen. Note: the script runs in the
-      // main frame, so `frame` + `scroll` scrolls the page, not the iframe. Synthetic `mouseWheel` on a
-      // hidden renderer is dropped, which is what forced the old
+      // needed and the window stays off-screen. When frame mode is active, the
+      // script runs in the active iframe's execution context so `frame` + `scroll`
+      // scrolls the iframe rather than silently scrolling the top page. Synthetic
+      // `mouseWheel` on a hidden renderer is dropped, which is what forced the old
       // `Target.activateTarget` call. Lifecycle is still pinned to "active" so a
       // frozen/discarded renderer wakes up for the script.
       await ensureSoftFocus(cdp, target.id);
       try {
-        const scrollOffset = await scrollByOffset(cdp, target.id, deltaX, deltaY, request.selector);
+        const contextId = resolveActiveFrameContextId(cdp, target.id, tab);
+        const scrollOffset = await scrollByOffset(cdp, target.id, deltaX, deltaY, request.selector, contextId);
         return ok({ tab: shortId, seq, scrollOffset });
       } catch (error) {
         return fail(error);
@@ -3313,27 +3633,69 @@ export async function dispatchRequest(
     case "frame": {
       if (!request.selector) return fail("Missing selector parameter");
       const seq = tab.recordAction({ action: 'frame' });
-      const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
-        target.id,
-        "DOM.getDocument",
-        {},
-      );
-      const node = await cdp.pageCommand<{ nodeId: number }>(
-        target.id,
-        "DOM.querySelector",
-        { nodeId: document.root.nodeId, selector: request.selector },
-      );
-      if (!node.nodeId) return fail(`iframe not found: ${request.selector}`);
-      const described = await cdp.pageCommand<{
+      let described: {
         node: { frameId?: string; nodeName?: string; attributes?: string[] };
-      }>(target.id, "DOM.describeNode", { nodeId: node.nodeId });
+      };
+      try {
+        const activeContextId = resolveActiveFrameContextId(cdp, target.id, tab);
+        if (activeContextId !== undefined) {
+          const evaluated = await cdp.sessionCommand<{
+            result?: { objectId?: string; subtype?: string };
+            exceptionDetails?: { text?: string; exception?: { description?: string } };
+          }>(target.id, "Runtime.evaluate", {
+            expression: `document.querySelector(${JSON.stringify(request.selector)})`,
+            returnByValue: false,
+            contextId: activeContextId,
+          });
+          if (evaluated.exceptionDetails) {
+            return fail(
+              evaluated.exceptionDetails.exception?.description ||
+                evaluated.exceptionDetails.text ||
+                `Failed to query iframe selector: ${request.selector}`,
+            );
+          }
+          const objectId = evaluated.result?.objectId;
+          if (!objectId || evaluated.result?.subtype === "null") {
+            return fail(`iframe not found: ${request.selector}`);
+          }
+          described = await cdp.sessionCommand<{
+            node: { frameId?: string; nodeName?: string; attributes?: string[] };
+          }>(target.id, "DOM.describeNode", { objectId });
+        } else {
+          const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
+            target.id,
+            "DOM.getDocument",
+            {},
+          );
+          const node = await cdp.pageCommand<{ nodeId: number }>(
+            target.id,
+            "DOM.querySelector",
+            { nodeId: document.root.nodeId, selector: request.selector },
+          );
+          if (!node.nodeId) return fail(`iframe not found: ${request.selector}`);
+          described = await cdp.pageCommand<{
+            node: { frameId?: string; nodeName?: string; attributes?: string[] };
+          }>(target.id, "DOM.describeNode", { nodeId: node.nodeId });
+        }
+      } catch (error) {
+        return fail(error);
+      }
       const frameId = described.node.frameId;
       const nodeName = String(described.node.nodeName ?? "").toLowerCase();
       if (!frameId) return fail(`Cannot get iframe frameId: ${request.selector}`);
       if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
         return fail(`Element is not an iframe: ${nodeName}`);
       }
+      const frameContextId = cdp.getFrameExecutionContextId(target.id, frameId);
+      if (frameContextId === undefined) {
+        return fail(
+          `Cannot switch to frame ${request.selector} (${frameId}): frame has no execution context in the page session ` +
+            "(cross-origin iframes run in a separate process and are not supported). " +
+            "Run 'frame main' to stay in or return to the top document.",
+        );
+      }
       tab.activeFrameId = frameId;
+      tab.refs = {};
       const attributes = described.node.attributes ?? [];
       const attrMap: Record<string, string> = {};
       for (let i = 0; i < attributes.length; i += 2) {
@@ -3354,6 +3716,7 @@ export async function dispatchRequest(
     case "frame_main": {
       const seq = tab.recordAction({ action: 'frame_main' });
       tab.activeFrameId = null;
+      tab.refs = {};
       return ok({
         frameInfo: { frameId: 0 },
         tab: shortId,

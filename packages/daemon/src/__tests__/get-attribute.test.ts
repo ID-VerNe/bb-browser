@@ -105,6 +105,56 @@ describe("getAttributeValue", () => {
 
     assert.equal(value, "side link");
   });
+
+  it("reads live .value on form controls instead of static HTML attribute", async () => {
+    const input = Object.assign(new FakeHTMLElement('<input value="initial">', "", { value: "initial" }), {
+      tagName: "INPUT",
+      value: "edited-live",
+    });
+    assert.equal(await getAttributeValue(createMockCdp(input), "target-1", 20, "value"), "edited-live");
+
+    const textarea = Object.assign(new FakeHTMLElement("<textarea></textarea>", "", {}), {
+      tagName: "TEXTAREA",
+      value: "multiline\ntext",
+    });
+    assert.equal(await getAttributeValue(createMockCdp(textarea), "target-1", 21, "value"), "multiline\ntext");
+
+    const select = Object.assign(new FakeHTMLElement("<select></select>", "", {}), {
+      tagName: "SELECT",
+      value: "us",
+    });
+    assert.equal(await getAttributeValue(createMockCdp(select), "target-1", 22, "value"), "us");
+
+    const option = Object.assign(new FakeHTMLElement("<option></option>", "", {}), {
+      tagName: "OPTION",
+      value: "opt-1",
+    });
+    assert.equal(await getAttributeValue(createMockCdp(option), "target-1", 23, "value"), "opt-1");
+
+    const progress = Object.assign(new FakeHTMLElement("<progress></progress>", "", {}), {
+      tagName: "PROGRESS",
+      value: 0.75,
+    });
+    assert.equal(await getAttributeValue(createMockCdp(progress), "target-1", 24, "value"), "0.75");
+
+    const meter = Object.assign(new FakeHTMLElement("<meter></meter>", "", {}), {
+      tagName: "METER",
+      value: 42,
+    });
+    assert.equal(await getAttributeValue(createMockCdp(meter), "target-1", 25, "value"), "42");
+  });
+
+  it("falls back to getAttribute('value') for non-form elements", async () => {
+    const li = Object.assign(new FakeHTMLElement('<li value="3">item</li>', "item", { value: "3" }), {
+      tagName: "LI",
+    });
+    assert.equal(await getAttributeValue(createMockCdp(li), "target-1", 26, "value"), "3");
+
+    const div = Object.assign(new FakeHTMLElement("<div>plain</div>", "plain", {}), {
+      tagName: "DIV",
+    });
+    assert.equal(await getAttributeValue(createMockCdp(div), "target-1", 27, "value"), "");
+  });
 });
 
 describe("dispatchRequest get html", () => {
