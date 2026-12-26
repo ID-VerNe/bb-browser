@@ -7,8 +7,9 @@ import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import { isRef, parseRef } from "../ref-utils.js";
 
 export interface DownloadOptions {
   json?: boolean;
@@ -16,10 +17,6 @@ export interface DownloadOptions {
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
-}
-
-function isRef(target: string): boolean {
-  return target.startsWith("@") || /^\d+$/.test(target);
 }
 
 export async function downloadCommand(
@@ -32,7 +29,7 @@ export async function downloadCommand(
 
   const absolutePath = path.resolve(process.cwd(), outputPath);
 
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = {
@@ -40,7 +37,7 @@ export async function downloadCommand(
     tabId: options.tabId,
     path: absolutePath,
     ...(isRef(source)
-      ? { ref: source.startsWith("@") ? source.slice(1) : source }
+      ? { ref: parseRef(source) }
       : { url: source }),
   };
 

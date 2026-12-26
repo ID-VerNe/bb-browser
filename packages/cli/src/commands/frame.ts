@@ -5,7 +5,7 @@
 import type { FrameListEntry, Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemonRunning } from "../daemon-manager.js";
+import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 
 export interface FrameOptions {
@@ -18,7 +18,7 @@ export interface FrameOptions {
 
 export async function frameCommand(selector: string, options: FrameOptions = {}): Promise<void> {
   if (!selector) throw new Error("缺少 selector 参数");
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = { method: "frame", selector, tabId: options.tabId };
@@ -40,7 +40,7 @@ export async function frameCommand(selector: string, options: FrameOptions = {})
 }
 
 export async function frameMainCommand(options: FrameOptions = {}): Promise<void> {
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = { method: "frame_main", tabId: options.tabId };
@@ -65,7 +65,7 @@ function formatFrameLine(frame: FrameListEntry): string {
 }
 
 export async function frameListCommand(options: FrameOptions = {}): Promise<void> {
-  const ensure = options.ensure ?? ensureDaemonRunning;
+  const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const request: Request = { method: "frame_list", tabId: options.tabId };

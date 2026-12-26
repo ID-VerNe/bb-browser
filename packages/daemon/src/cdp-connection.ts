@@ -1440,7 +1440,13 @@ export class CdpConnection {
     }
     if (method === "Runtime.executionContextsCleared") {
       this.sessionFrameContexts.delete(resolvedSessionId);
-      this.tabManager.getTab(targetId)?.invalidateChallengeCache();
+      const tab = this.tabManager.getTab(targetId);
+      if (tab) {
+        tab.activeFrameId = null;
+        tab.detachedFrameId = null;
+        tab.refs = {};
+        tab.invalidateChallengeCache();
+      }
       return;
     }
 
@@ -1460,7 +1466,7 @@ export class CdpConnection {
     const tab = this.tabManager.getTab(targetId);
     if (!tab) return;
 
-    // Navigation events invalidate per-tab challenge cache
+    // Navigation events invalidate per-tab challenge cache and reset active frame state
     if (method === "Page.frameNavigated") {
       const frame = params.frame as JsonObject | undefined;
       if (typeof frame?.id === "string" && !tab.getFrameSession(frame.id)?.isOopif) {
@@ -1475,18 +1481,31 @@ export class CdpConnection {
         });
       }
       if (!frame?.parentId) {
+        tab.activeFrameId = null;
+        tab.detachedFrameId = null;
+        tab.refs = {};
         tab.invalidateChallengeCache();
       }
       return;
     }
 
     if (method === "Page.frameDetached") {
-      const frameId = params.frameId;
-      if (params.reason !== "swap" && typeof frameId === "string") {
-        this.sessionFrameContexts.get(resolvedSessionId)?.delete(frameId);
+      const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+      if (params.reason !== "swap" && frameId) {
+        const byFrame = this.sessionFrameContexts.get(resolvedSessionId);
+        if (byFrame) {
+          byFrame.delete(frameId);
+          if (byFrame.size === 0) this.sessionFrameContexts.delete(resolvedSessionId);
+        }
         const existing = tab.getFrameSession(frameId);
+        const wasActive = tab.activeFrameId === frameId;
         if (!existing || existing.sessionId === resolvedSessionId) {
           tab.removeFrameSession(frameId);
+        }
+        if (wasActive) {
+          tab.detachedFrameId = frameId;
+          tab.activeFrameId = null;
+          tab.refs = {};
         }
       }
       return;
@@ -1802,7 +1821,10 @@ export class CdpConnection {
     const tab = this.tabManager.addTab(targetId);
     if (hadTab) {
       // Re-attaching after a same-tab navigation detach: old-session requests
-      // can no longer finish on this session.
+      // and frame bindings can no longer finish on this session.
+      tab.activeFrameId = null;
+      tab.detachedFrameId = null;
+      tab.refs = {};
       tab.clearPendingNetworkRequests();
       tab.invalidateChallengeCache();
     }
@@ -2093,21 +2115,14 @@ export class CdpConnection {
   }
 
   /**
-   * Send a page-scoped command. If the tab has an active iframe,
-   * the frameId is injected into the params.
+   * Send a page-scoped command on the target's CDP session.
    */
   async pageCommand<T = unknown>(
     targetId: string,
     method: string,
     params: JsonObject = {},
   ): Promise<T> {
-    const tab = this.tabManager.getTab(targetId);
-    const frameId = tab?.activeFrameId;
-    return this.sessionCommand<T>(
-      targetId,
-      method,
-      frameId ? { ...params, frameId } : params,
-    );
+    return this.sessionCommand<T>(targetId, method, params);
   }
 
   /**
@@ -2187,7 +2202,10 @@ export class CdpConnection {
   }
 
   /**
-   * Evaluate JavaScript expression on a target (optionally in a specific execution context).
+   * Evaluate JavaScript expression on a target.
+   *
+   * `contextId` targets a specific execution context (e.g. the active iframe);
+   * when omitted, evaluation runs in the page's default main-frame context.
    */
   async evaluate<T>(
     targetId: string,

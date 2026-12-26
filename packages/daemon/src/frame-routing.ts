@@ -515,6 +515,81 @@ export async function resolveFrameTarget(
 
   let nonIframeTag: string | undefined;
 
+  // 2a-0. If a frame is currently active, check CSS selector inside the active frame first
+  // so nested `frame <selector>` resolves relative to the active iframe.
+  if (tab.activeFrameId) {
+    try {
+      const activeTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
+      if (activeTarget.active) {
+        if (activeTarget.isOopif && activeTarget.sessionId) {
+          const doc = await sendOnFrameSession<{ root?: { nodeId?: number } }>(
+            cdp,
+            targetId,
+            activeTarget.sessionId,
+            "DOM.getDocument",
+            {},
+          );
+          if (doc?.root?.nodeId) {
+            const match = await sendOnFrameSession<{ nodeId?: number }>(
+              cdp,
+              targetId,
+              activeTarget.sessionId,
+              "DOM.querySelector",
+              { nodeId: doc.root.nodeId, selector: target },
+            );
+            if (match?.nodeId) {
+              const described = await sendOnFrameSession<{
+                node?: { frameId?: string; nodeName?: string; attributes?: string[] };
+              }>(cdp, targetId, activeTarget.sessionId, "DOM.describeNode", {
+                nodeId: match.nodeId,
+              });
+              const nodeName = String(described?.node?.nodeName ?? "").toLowerCase();
+              if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
+                nonIframeTag = nodeName;
+              } else if (described?.node?.frameId) {
+                const attrs = extractAttributes(described.node.attributes);
+                return enrichFrameResult(cdp, targetId, tab, {
+                  frameId: described.node.frameId,
+                  name: attrs.name ?? "",
+                  url: attrs.src ?? "",
+                });
+              }
+            }
+          }
+        } else if (activeTarget.contextId !== undefined) {
+          const evaluated = await cdp.sessionCommand<{
+            result?: { objectId?: string; subtype?: string };
+            exceptionDetails?: unknown;
+          }>(targetId, "Runtime.evaluate", {
+            expression: `document.querySelector(${JSON.stringify(target)})`,
+            contextId: activeTarget.contextId,
+            returnByValue: false,
+          });
+          const objectId =
+            evaluated?.result?.subtype === "null" ? undefined : evaluated?.result?.objectId;
+          if (objectId) {
+            const described = await cdp.sessionCommand<{
+              node?: { frameId?: string; nodeName?: string; attributes?: string[] };
+            }>(targetId, "DOM.describeNode", { objectId });
+            const nodeName = String(described?.node?.nodeName ?? "").toLowerCase();
+            if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
+              nonIframeTag = nodeName;
+            } else if (described?.node?.frameId) {
+              const attrs = extractAttributes(described.node.attributes);
+              return enrichFrameResult(cdp, targetId, tab, {
+                frameId: described.node.frameId,
+                name: attrs.name ?? "",
+                url: attrs.src ?? "",
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall through to top-level / frame-tree search if active frame query fails.
+    }
+  }
+
   // 2a. Fast path: CSS selector in the top-level document (preserves existing behavior & mocks).
   try {
     const document = await cdp.pageCommand<{ root?: { nodeId?: number } }>(

@@ -506,7 +506,6 @@ async function main(): Promise<void> {
       hubUrl: options.hubUrl,
       hubToken: options.hubToken,
       cdp,
-      cdpPort: cdpEndpoint.port,
       noStreamerDownload: options.noStreamerDownload,
     });
     console.error(`[Daemon] Starting Hub bridge to ${options.hubUrl}`);

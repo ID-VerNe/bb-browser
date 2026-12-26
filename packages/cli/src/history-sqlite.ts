@@ -3,13 +3,6 @@ import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-export interface HistorySearchResult {
-  url: string;
-  title: string;
-  visitCount: number;
-  lastVisitTime: number;
-}
-
 export interface HistoryDomainResult {
   domain: string;
   visits: number;
@@ -44,10 +37,6 @@ function findHistoryPath(): string | null {
     }
   }
   return null;
-}
-
-function sqlEscape(value: string): string {
-  return value.replace(/'/g, "''");
 }
 
 function buildTimeWhere(days?: number): string {
@@ -115,52 +104,6 @@ export function runHistoryQuery<T>(
       } catch {}
     }
   }
-}
-
-export function searchHistory(
-  query?: string,
-  days?: number,
-  deps: HistoryQueryDeps = {},
-): HistorySearchResult[] {
-  const conditions: string[] = [];
-  const trimmedQuery = query?.trim();
-
-  if (trimmedQuery) {
-    const escapedQuery = sqlEscape(trimmedQuery);
-    conditions.push(`(url LIKE '%${escapedQuery}%' OR title LIKE '%${escapedQuery}%')`);
-  }
-
-  const timeWhere = buildTimeWhere(days);
-  if (timeWhere) {
-    conditions.push(timeWhere);
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const sql = `
-    SELECT
-      url,
-      REPLACE(IFNULL(title, ''), char(9), ' '),
-      IFNULL(visit_count, 0),
-      IFNULL(last_visit_time, 0)
-    FROM urls
-    ${whereClause}
-    ORDER BY last_visit_time DESC
-    LIMIT 100;
-  `.trim();
-
-  return runHistoryQuery(sql, (row) => {
-    if (row.length < 4) {
-      return null;
-    }
-
-    const chromeTimestamp = Number(row[3]) || 0;
-    return {
-      url: row[0] || "",
-      title: row[1] || "",
-      visitCount: Number(row[2]) || 0,
-      lastVisitTime: chromeTimestamp > 0 ? chromeTimestamp / 1000000 - 11644473600 : 0,
-    };
-  }, deps);
 }
 
 export function getHistoryDomains(
