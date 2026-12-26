@@ -18,14 +18,27 @@ import { parseOpenClawJson } from "./openclaw-json.js";
 export { type CdpEndpoint, defaultDevToolsActivePortFiles, isLocalHost };
 
 const DEFAULT_CDP_PORT = 9222;
-const MANAGED_BROWSER_DIR = path.join(os.homedir(), ".bb-browser", "browser");
-const MANAGED_USER_DATA_DIR = path.join(MANAGED_BROWSER_DIR, "user-data");
-const MANAGED_PORT_FILE = path.join(MANAGED_BROWSER_DIR, "cdp-port");
 const CACHE_TTL_MS = 30000; // 缓存有效期 30 秒
 const MAX_FUTURE_CLOCK_SKEW_MS = 5000;
 
+export function getBbBrowserHome(): string {
+  return process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
+}
+
+export function getManagedBrowserDir(): string {
+  return path.join(getBbBrowserHome(), "browser");
+}
+
+export function getManagedUserDataDir(): string {
+  return path.join(getManagedBrowserDir(), "user-data");
+}
+
+export function getManagedPortFile(): string {
+  return path.join(getManagedBrowserDir(), "cdp-port");
+}
+
 export function getCdpCacheFile(): string {
-  return path.join(os.homedir(), ".bb-browser", "cdp-cache.json");
+  return path.join(getBbBrowserHome(), "cdp-cache.json");
 }
 
 /**
@@ -44,6 +57,10 @@ export interface DiscoverCdpOptions {
   warn?: (message: string) => void;
   /** Override CDP cache file path; defaults to `~/.bb-browser/cdp-cache.json`. */
   cacheFile?: string;
+  /** Test seam for probing loopback port 9222 before launching a managed browser. */
+  probeDefaultPort?: () => Promise<boolean>;
+  /** Suppress non-error fallback notices (also suppressed automatically under `--json`). */
+  quiet?: boolean;
 }
 
 /**
@@ -230,12 +247,13 @@ export async function canConnect(host: string, port: number): Promise<boolean> {
 
 // Exported for tests: the stale-file regression is only observable here, since
 // `discoverCdpPort()` would fall through to launching a real browser.
-export async function tryDevToolsActivePort(host: string, port: number): Promise<CdpEndpoint | null> {
-  // This fallback only runs after `canConnect()` already failed, so the
-  // file is the sole evidence that something is listening — and the file
-  // outlives the process that wrote it (the browser GUID changes on every
-  // launch). Handshake before returning: a stale file must not shadow the
-  // auto-launch fallback further down `discoverCdpPort()`.
+export async function tryDevToolsActivePort(
+  host: string,
+  port?: number,
+): Promise<CdpEndpoint | null> {
+  // Handshake before returning: `DevToolsActivePort` outlives the process that
+  // wrote it (the browser GUID changes on every launch), so a stale file must
+  // not shadow the auto-launch fallback further down `discoverCdpPort()`.
   return tryDevToolsActivePortShared(host, port, {
     verifyLiveness: canUpgradeWebSocket,
   });
@@ -311,7 +329,7 @@ export function findBrowserExecutable(): string | null {
 
 export async function isManagedBrowserRunning(): Promise<boolean> {
   try {
-    const rawPort = await readFile(MANAGED_PORT_FILE, "utf8");
+    const rawPort = await readFile(getManagedPortFile(), "utf8");
     const port = Number.parseInt(rawPort.trim(), 10);
     if (!Number.isInteger(port) || port <= 0) {
       return false;
@@ -328,10 +346,14 @@ export async function launchManagedBrowser(port: number = DEFAULT_CDP_PORT): Pro
     return null;
   }
 
-  await mkdir(MANAGED_USER_DATA_DIR, { recursive: true });
+  const managedBrowserDir = getManagedBrowserDir();
+  const managedUserDataDir = getManagedUserDataDir();
+  const managedPortFile = getManagedPortFile();
+
+  await mkdir(managedUserDataDir, { recursive: true });
 
   // Set profile name so the Chrome window shows "bb-browser" in the title bar
-  const defaultProfileDir = path.join(MANAGED_USER_DATA_DIR, "Default");
+  const defaultProfileDir = path.join(managedUserDataDir, "Default");
   const prefsPath = path.join(defaultProfileDir, "Preferences");
   await mkdir(defaultProfileDir, { recursive: true });
   try {
@@ -345,7 +367,7 @@ export async function launchManagedBrowser(port: number = DEFAULT_CDP_PORT): Pro
 
   const args = [
     `--remote-debugging-port=${port}`,
-    `--user-data-dir=${MANAGED_USER_DATA_DIR}`,
+    `--user-data-dir=${managedUserDataDir}`,
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-sync",
@@ -368,8 +390,8 @@ export async function launchManagedBrowser(port: number = DEFAULT_CDP_PORT): Pro
     return null;
   }
 
-  await mkdir(MANAGED_BROWSER_DIR, { recursive: true });
-  await writeFile(MANAGED_PORT_FILE, String(port), "utf8");
+  await mkdir(managedBrowserDir, { recursive: true });
+  await writeFile(managedPortFile, String(port), "utf8");
 
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
@@ -421,6 +443,8 @@ function readExplicitHost(): string | undefined {
 export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise<CdpEndpoint | null> {
   const launchBrowser = options.launchBrowser ?? launchManagedBrowser;
   const warn = options.warn ?? ((message: string) => console.error(message));
+  const probeDefaultPort =
+    options.probeDefaultPort ?? (() => canConnect("127.0.0.1", DEFAULT_CDP_PORT));
 
   // 优先级0: 命令行 --cdp-host —— 显式 host 是最硬的边界，命中即终局：
   // 不再往下走任何本地回退（env / 托管端口文件 / 缓存 / OpenClaw / 拉起浏览器），
@@ -471,8 +495,14 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
     if (viaActivePort) return viaActivePort;
   }
 
+  // 优先级2.5: 个人浏览器 DevToolsActivePort（任意活跃端口，带 WebSocket 活性验证）
+  const personalActivePort = await tryDevToolsActivePort("127.0.0.1");
+  if (personalActivePort) {
+    return personalActivePort;
+  }
+
   try {
-    const rawPort = await readFile(MANAGED_PORT_FILE, "utf8");
+    const rawPort = await readFile(getManagedPortFile(), "utf8");
     const managedPort = Number.parseInt(rawPort.trim(), 10);
     if (Number.isInteger(managedPort) && managedPort > 0 && await canConnect("127.0.0.1", managedPort)) {
       return { host: "127.0.0.1", port: managedPort };
@@ -498,9 +528,20 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
     }
   }
 
-  // 优先级5: 自动启动浏览器
+  // 优先级4.5: 本地回环默认端口 9222（例如手动以 --remote-debugging-port=9222 启动的个人 Chrome）
+  if (await probeDefaultPort()) {
+    return { host: "127.0.0.1", port: DEFAULT_CDP_PORT };
+  }
+
+  // 优先级5: 自动启动统一托管浏览器（可见窗口）
   const launched = await launchBrowser();
   if (launched) {
+    if (!options.quiet && !process.argv.includes("--json")) {
+      warn(
+        `bb-browser: 未检测到开启远程调试的个人 Chrome，已启动独立托管窗口（profile: ${getManagedUserDataDir()}）。` +
+          "如需直接复用个人 Chrome 登录态，请开启 Chrome 远程调试（chrome://inspect/#remote-debugging 或 --remote-debugging-port=9222）。",
+      );
+    }
     return launched;
   }
 

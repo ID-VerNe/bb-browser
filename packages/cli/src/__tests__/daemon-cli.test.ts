@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { resolveDaemonCli } from "../commands/daemon.js";
+import { resolveDaemonCli, statusCommand } from "../commands/daemon.js";
 
 describe("resolveDaemonCli", () => {
   it("maps lifecycle subcommands", () => {
@@ -102,6 +102,61 @@ describe("daemon CLI integration", () => {
       }
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("statusCommand browser mode and CDP output", () => {
+  async function runStatus(status: Record<string, unknown> | null): Promise<string> {
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...parts: unknown[]) => { logs.push(parts.map(String).join(" ")); };
+    try {
+      await statusCommand({
+        getStatus: async () => status as never,
+        readDaemonInfo: async () => ({ host: "127.0.0.1", port: 19824, pid: 1234, token: "t" }),
+      });
+    } finally {
+      console.log = originalLog;
+    }
+    return logs.join("\n");
+  }
+
+  it("prints CDP endpoint, external browser mode, and profile dir when connected", async () => {
+    const out = await runStatus({
+      running: true,
+      cdpConnected: true,
+      cdpHost: "127.0.0.1",
+      cdpPort: 9222,
+      chrome: {
+        managed: false,
+        ownership: "external",
+        userDataDir: "/Users/me/Library/Application Support/Google/Chrome",
+      },
+      tabs: 2,
+    });
+    assert.match(out, /CDP endpoint:\s+127\.0\.0\.1:9222/);
+    assert.match(out, /Browser mode:\s+external \(personal\/external\)/);
+    assert.match(out, /Profile dir:\s+\/Users\/me\/Library\/Application Support\/Google\/Chrome/);
+  });
+
+  it("prints detached and child managed browser modes", async () => {
+    for (const ownership of ["detached", "child"] as const) {
+      const out = await runStatus({
+        running: true,
+        cdpConnected: true,
+        cdpHost: "127.0.0.1",
+        cdpPort: 19825,
+        chrome: {
+          managed: true,
+          ownership,
+          userDataDir: "/home/u/.bb-browser/browser/user-data",
+        },
+        tabs: 1,
+      });
+      assert.match(out, /CDP endpoint:\s+127\.0\.0\.1:19825/);
+      assert.match(out, new RegExp(`Browser mode:\\s+${ownership} \\(managed profile\\)`));
+      assert.match(out, /Profile dir:\s+\/home\/u\/\.bb-browser\/browser\/user-data/);
     }
   });
 });

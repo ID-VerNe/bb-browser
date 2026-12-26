@@ -115,6 +115,9 @@ export async function networkCommand(
           console.log("");
         }
       }
+      if (data?.cursor !== undefined) {
+        console.log(`cursor: ${data.cursor}`);
+      }
       break;
     }
 

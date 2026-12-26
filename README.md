@@ -22,7 +22,7 @@
 > npm 上不带 scope 的 `bb-browser` 是无人维护的 0.14.2，**且受
 > GHSA-mj8h-j29c-jjw9 影响 — 请不要使用。**
 
-你已经登录了 Twitter、Reddit、YouTube、知乎、B站、LinkedIn、GitHub — bb-browser 让 AI Agent **直接用你的登录态**。
+你已经登录了 Twitter、Reddit、YouTube、知乎、B站、LinkedIn、GitHub — 开启 Chrome 远程调试后 bb-browser 会自动附加到你的个人 Chrome **直接复用登录态**；未开启时则自动打开一个可见的持久化托管 Chrome 窗口（`~/.bb-browser/browser/user-data`），只需登录一次即可持久复用。
 
 ```bash
 bb-browser site twitter/search "AI agent"       # 搜索推文
@@ -48,9 +48,9 @@ bb-browser 翻转了这个逻辑：**不是让网站适配机器，而是让机�
 
 | | Playwright / Selenium | 爬虫库 | bb-browser |
 |---|---|---|---|
-| 浏览器 | 无头、隔离环境 | 没有浏览器 | 你的真实 Chrome |
-| 登录态 | 没有，要重新登录 | 提取 Cookie | 已经在了 |
-| 反爬检测 | 容易被识别 | 猫鼠游戏 | 无法检测 — 它就是用户 |
+| 浏览器 | 无头、隔离环境 | 没有浏览器 | 你的个人 Chrome（开启远程调试时自动附加）或可见的持久化托管 Chrome |
+| 登录态 | 没有，要重新登录 | 提取 Cookie | 直接复用个人 Chrome 登录态，或在 `~/.bb-browser/browser/user-data` 登录一次持久保存 |
+| 反爬检测 | 容易被识别 | 猫鼠游戏 | 真实浏览器 — 无需 stealth 伪装 |
 | 复杂鉴权 | 无法复制 | 需要逆向 | 页面自己处理 |
 
 ## 快速开始

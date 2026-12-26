@@ -50,6 +50,9 @@ export async function consoleCommand(options: ConsoleOptions = {}): Promise<void
   if (messages.length === 0) {
     console.log("没有控制台消息");
     console.log("提示: console 命令会自动开始监控");
+    if (result.cursor !== undefined) {
+      console.log(`cursor: ${result.cursor}`);
+    }
     return;
   }
 
@@ -72,5 +75,8 @@ export async function consoleCommand(options: ConsoleOptions = {}): Promise<void
     } else {
       console.log(`${msg.text}${location}`);
     }
+  }
+  if (result.cursor !== undefined) {
+    console.log(`cursor: ${result.cursor}`);
   }
 }

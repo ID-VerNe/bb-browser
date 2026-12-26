@@ -347,6 +347,10 @@ export interface ResponseData {
   tab?: string;
   /** 全局操作序号 */
   seq?: number;
+  /** 交互元素的 ARIA 角色（click / hover 操作返回） */
+  role?: string;
+  /** 交互元素的可访问名称（click / hover 操作返回） */
+  name?: string;
   /** 观测查询游标（用于 since 增量查询） */
   cursor?: number;
   /** Snapshot 数据（snapshot 操作返回） */
