@@ -328,16 +328,24 @@ export const COMMANDS: CommandDef[] = [
   // ---------------------------------------------------------------------------
   {
     method: "frame", group: "frame",
-    description: "Switch context to an iframe by CSS selector",
+    description: "Switch context to an iframe by CSS selector, element ref, frame name, or frame URL",
     requiresTab: true,
     params: {
-      selector: { type: "string", required: true, position: 0, description: "CSS selector for the iframe element" },
+      selector: { type: "string", required: true, position: 0, description: "CSS selector, element ref (@3 / 3), frame name, or frame URL" },
       tab: { type: "string", required: true, description: "Tab short ID" },
     },
   },
   {
     method: "frame_main", group: "frame",
     description: "Switch context back to the main frame",
+    requiresTab: true,
+    params: {
+      tab: { type: "string", required: true, description: "Tab short ID" },
+    },
+  },
+  {
+    method: "frame_list", group: "frame",
+    description: "List all frames in the tab (including same-origin, cross-origin OOPIF, and nested iframes)",
     requiresTab: true,
     params: {
       tab: { type: "string", required: true, description: "Tab short ID" },

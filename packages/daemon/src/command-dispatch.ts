@@ -32,6 +32,15 @@ import {
 } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import type { TabState } from "./tab-state.js";
+import {
+  collectFrameTree,
+  computeFrameViewportOffset,
+  evaluateOnFrame,
+  resolveActiveFrameTarget,
+  resolveFrameTarget,
+  sendOnFrameSession,
+  type ActiveFrameTarget,
+} from "./frame-routing.js";
 import { findSite, getAllSites, executeSiteAdapter } from "./site-adapter.js";
 import {
   createRoute,
@@ -236,6 +245,7 @@ async function resolveRefOrSelector(
   tab: TabState,
   rawRef?: string,
   rawSelector?: string,
+  frameTarget?: ActiveFrameTarget,
 ): Promise<number> {
   let selector = rawSelector;
   if (rawRef) {
@@ -250,23 +260,50 @@ async function resolveRefOrSelector(
   if (!selector) {
     throw new Error("Missing ref or selector parameter");
   }
-  const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
-    targetId,
-    "DOM.getDocument",
-    {},
-  );
-  const { nodeIds } = await cdp.pageCommand<{ nodeIds: number[] }>(
-    targetId,
-    "DOM.querySelectorAll",
-    { nodeId: document.root.nodeId, selector },
-  );
+  const activeTarget = frameTarget ?? (await resolveActiveFrameTarget(cdp, targetId, tab));
+  if (activeTarget.active && !activeTarget.isOopif && activeTarget.contextId !== undefined) {
+    const evaluated = await cdp.sessionCommand<{
+      result?: { objectId?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(targetId, "Runtime.evaluate", {
+      expression: `document.querySelector(${JSON.stringify(selector)})`,
+      contextId: activeTarget.contextId,
+      returnByValue: false,
+    });
+    const objectId = evaluated?.result?.objectId;
+    if (!objectId) {
+      throw new Error(`Element not found for selector: ${selector}`);
+    }
+    const described = await cdp.sessionCommand<{ node?: { backendNodeId?: number } }>(
+      targetId,
+      "DOM.describeNode",
+      { objectId },
+    );
+    if (!described?.node?.backendNodeId) {
+      throw new Error(`Element not found for selector: ${selector}`);
+    }
+    return described.node.backendNodeId;
+  }
+
+  const sessionId = activeTarget.isOopif ? activeTarget.sessionId : undefined;
+  const send = sessionId
+    ? <T>(method: string, params: Record<string, unknown>) =>
+        sendOnFrameSession<T>(cdp, targetId, sessionId, method, params)
+    : <T>(method: string, params: Record<string, unknown>) =>
+        cdp.pageCommand<T>(targetId, method, params);
+
+  const document = await send<{ root: { nodeId: number } }>("DOM.getDocument", {});
+  const { nodeIds } = await send<{ nodeIds: number[] }>("DOM.querySelectorAll", {
+    nodeId: document.root.nodeId,
+    selector,
+  });
   const matches = Array.isArray(nodeIds) ? nodeIds : [];
   if (matches.length === 0) {
     throw new Error(`Element not found for selector: ${selector}`);
   }
-  const described = await cdp.pageCommand<{
+  const described = await send<{
     node: { backendNodeId?: number };
-  }>(targetId, "DOM.describeNode", { nodeId: matches[0] });
+  }>("DOM.describeNode", { nodeId: matches[0] });
   if (!described?.node?.backendNodeId) {
     throw new Error(`Element not found for selector: ${selector}`);
   }
@@ -869,6 +906,7 @@ async function buildSnapshot(
   request: Request,
   options?: BuildSnapshotOptions,
 ): Promise<SnapshotData> {
+  const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
   const { script, version } = loadBuildDomTreeScript();
   const rootSelector = request.selector?.trim() || undefined;
   const buildArgs: Record<string, unknown> = {
@@ -890,15 +928,21 @@ async function buildSnapshot(
   const serializedArgs = JSON.stringify(buildArgs);
   const serializedVersion = JSON.stringify(version);
   const cachedExpression = `(() => { const cached = globalThis.__bbBuildDomTree; if (cached && cached.version === ${serializedVersion} && typeof cached.fn === 'function') { return { hit: true, value: cached.fn(${serializedArgs}) }; } return { hit: false }; })()`;
-  const cachedProbe = await cdp.evaluate<
+  const cachedProbe = await evaluateOnFrame<
     { hit: true; value: BuildDomTreeResult | null } | { hit: false } | null | undefined
-  >(targetId, cachedExpression, true);
+  >(cdp, targetId, frameTarget, cachedExpression, true);
   let value: BuildDomTreeResult | null;
   if (cachedProbe && cachedProbe.hit) {
     value = cachedProbe.value;
   } else {
     const injectExpression = `(() => { ${script}; const fn = globalThis.buildDomTree ?? (typeof window !== 'undefined' ? window.buildDomTree : undefined); if (typeof fn !== 'function') { throw new Error('buildDomTree is not available after script injection'); } globalThis.__bbBuildDomTree = { version: ${serializedVersion}, fn }; return fn(${serializedArgs}); })()`;
-    value = await cdp.evaluate<BuildDomTreeResult | null>(targetId, injectExpression, true);
+    value = await evaluateOnFrame<BuildDomTreeResult | null>(
+      cdp,
+      targetId,
+      frameTarget,
+      injectExpression,
+      true,
+    );
   }
 
   const rootIds = value?.rootIds?.length ? value.rootIds : value?.rootId ? [value.rootId] : [];
@@ -914,8 +958,8 @@ async function buildSnapshot(
       tab.refs = {};
       return { snapshot: "", refs: {} };
     }
-    const title = await cdp.evaluate<string>(targetId, "document.title", true);
-    const pageUrl = await cdp.evaluate<string>(targetId, "location.href", true);
+    const title = await evaluateOnFrame<string>(cdp, targetId, frameTarget, "document.title", true);
+    const pageUrl = await evaluateOnFrame<string>(cdp, targetId, frameTarget, "location.href", true);
     tab.refs = {};
     return { snapshot: title || pageUrl, refs: {} };
   }
@@ -925,6 +969,11 @@ async function buildSnapshot(
     compact: !!request.compact,
     maxDepth: request.maxDepth,
   });
+  if (frameTarget.active && frameTarget.frameId) {
+    for (const refInfo of Object.values(snapshot.refs)) {
+      refInfo.frameId = frameTarget.frameId;
+    }
+  }
   tab.refs = snapshot.refs || {};
   return snapshot;
 }
@@ -937,10 +986,40 @@ async function resolveBackendNodeIdByXPath(
   cdp: CdpConnection,
   targetId: string,
   xpath: string,
+  frameTarget?: ActiveFrameTarget,
 ): Promise<number> {
-  await cdp.sessionCommand(targetId, "DOM.getDocument", { depth: 0 });
-  const search = await cdp.sessionCommand<{ searchId: string; resultCount: number }>(
+  // Same-origin active iframe: evaluate XPath directly in the frame's execution
+  // context so it cannot accidentally match a node in the top document.
+  if (frameTarget?.active && !frameTarget.isOopif && frameTarget.contextId !== undefined) {
+    const evaluated = await cdp.sessionCommand<{
+      result?: { objectId?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(targetId, "Runtime.evaluate", {
+      expression: `document.evaluate(${JSON.stringify(xpath)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue`,
+      contextId: frameTarget.contextId,
+      returnByValue: false,
+    });
+    const objectId = evaluated?.result?.objectId;
+    if (!objectId) {
+      throw new Error(`Unknown ref xpath: ${xpath}`);
+    }
+    const described = await cdp.sessionCommand<{ node?: { backendNodeId?: number } }>(
+      targetId,
+      "DOM.describeNode",
+      { objectId },
+    );
+    if (typeof described?.node?.backendNodeId === "number") {
+      return described.node.backendNodeId;
+    }
+    throw new Error(`XPath resolved but no backend node id found: ${xpath}`);
+  }
+
+  const sessionId = frameTarget?.isOopif ? frameTarget.sessionId : undefined;
+  await sendOnFrameSession(cdp, targetId, sessionId, "DOM.getDocument", { depth: 0 });
+  const search = await sendOnFrameSession<{ searchId: string; resultCount: number }>(
+    cdp,
     targetId,
+    sessionId,
     "DOM.performSearch",
     { query: xpath, includeUserAgentShadowDOM: true },
   );
@@ -949,23 +1028,27 @@ async function resolveBackendNodeIdByXPath(
     if (!search.resultCount) {
       throw new Error(`Unknown ref xpath: ${xpath}`);
     }
-    const { nodeIds } = await cdp.sessionCommand<{ nodeIds: number[] }>(
+    const { nodeIds } = await sendOnFrameSession<{ nodeIds: number[] }>(
+      cdp,
       targetId,
+      sessionId,
       "DOM.getSearchResults",
       { searchId: search.searchId, fromIndex: 0, toIndex: search.resultCount },
     );
 
     for (const nodeId of nodeIds) {
-      const described = await cdp.sessionCommand<{
+      const described = await sendOnFrameSession<{
         node: { backendNodeId?: number };
-      }>(targetId, "DOM.describeNode", { nodeId });
+      }>(cdp, targetId, sessionId, "DOM.describeNode", { nodeId });
       if (described.node.backendNodeId) {
         return described.node.backendNodeId;
       }
     }
     throw new Error(`XPath resolved but no backend node id found: ${xpath}`);
   } finally {
-    await cdp.sessionCommand(targetId, "DOM.discardSearchResults", { searchId: search.searchId }).catch(() => {});
+    await sendOnFrameSession(cdp, targetId, sessionId, "DOM.discardSearchResults", {
+      searchId: search.searchId,
+    }).catch(() => {});
   }
 }
 
@@ -990,6 +1073,7 @@ export async function resolveBackendNodeIdByRootChain(
   targetId: string,
   ref: string,
   steps: RootChainStep[],
+  frameTarget?: ActiveFrameTarget,
 ): Promise<number> {
   const script = `(() => {
     const steps = ${JSON.stringify(steps)};
@@ -1044,10 +1128,15 @@ export async function resolveBackendNodeIdByRootChain(
   })()`;
 
   const described = steps.map((step) => (step.kind ? step.kind + ":" : "") + step.path).join(" > ");
-  const evaluated = await cdp.sessionCommand<{
+  const sessionId = frameTarget?.isOopif ? frameTarget.sessionId : undefined;
+  const evalParams: Record<string, unknown> = { expression: script, returnByValue: false };
+  if (frameTarget?.active && frameTarget.contextId !== undefined) {
+    evalParams.contextId = frameTarget.contextId;
+  }
+  const evaluated = await sendOnFrameSession<{
     result?: { objectId?: string };
     exceptionDetails?: { text?: string; exception?: { description?: string } };
-  }>(targetId, "Runtime.evaluate", { expression: script, returnByValue: false });
+  }>(cdp, targetId, sessionId, "Runtime.evaluate", evalParams);
   // A throwing expression still yields a `result` — the thrown value, with an
   // objectId of its own. Feeding that to DOM.describeNode fails with the opaque
   // "Object id doesn't reference a Node", so surface the page-side error (e.g. a
@@ -1068,8 +1157,10 @@ export async function resolveBackendNodeIdByRootChain(
   // `DOM.describeNode` takes the remote object directly. `DOM.requestNode` would
   // first turn the objectId into a frontend node id — an extra round-trip and an
   // extra failure mode for no gain.
-  const node = await cdp.sessionCommand<{ node?: { backendNodeId?: number } }>(
+  const node = await sendOnFrameSession<{ node?: { backendNodeId?: number } }>(
+    cdp,
     targetId,
+    sessionId,
     "DOM.describeNode",
     { objectId },
   );
@@ -1085,6 +1176,10 @@ export async function parseRef(cdp: CdpConnection, targetId: string, tab: TabSta
   if (!found) {
     throw new Error(`Unknown ref: ${ref}. Run snapshot first.`);
   }
+  const refFrameId = found.frameId ?? tab.activeFrameId;
+  const frameTarget = refFrameId
+    ? await resolveActiveFrameTarget(cdp, targetId, tab, refFrameId)
+    : undefined;
   if (found.backendDOMNodeId) {
     return found.backendDOMNodeId;
   }
@@ -1094,12 +1189,18 @@ export async function parseRef(cdp: CdpConnection, targetId: string, tab: TabSta
       targetId,
       ref,
       found.rootChain,
+      frameTarget,
     );
     found.backendDOMNodeId = backendDOMNodeId;
     return backendDOMNodeId;
   }
   if (found.xpath) {
-    const backendDOMNodeId = await resolveBackendNodeIdByXPath(cdp, targetId, found.xpath);
+    const backendDOMNodeId = await resolveBackendNodeIdByXPath(
+      cdp,
+      targetId,
+      found.xpath,
+      frameTarget,
+    );
     found.backendDOMNodeId = backendDOMNodeId;
     return backendDOMNodeId;
   }
@@ -1193,16 +1294,21 @@ async function getInteractablePoint(
   targetId: string,
   backendNodeId: number,
   steps: RootChainStep[] = [],
+  tab?: TabState,
+  frameTarget?: ActiveFrameTarget,
 ): Promise<{ x: number; y: number; topFrame: boolean; hitIsContent: boolean }> {
-  const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+  const sessionId = frameTarget?.isOopif ? frameTarget.sessionId : undefined;
+  const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
+    cdp,
     targetId,
+    sessionId,
     "DOM.resolveNode",
     { backendNodeId },
   );
-  const call = await cdp.sessionCommand<{
+  const call = await sendOnFrameSession<{
     result: { value?: { x?: number; y?: number; topFrame?: boolean; hitIsContent?: boolean } };
     exceptionDetails?: { text?: string };
-  }>(targetId, "Runtime.callFunctionOn", {
+  }>(cdp, targetId, sessionId, "Runtime.callFunctionOn", {
     objectId: resolved.object.objectId,
     functionDeclaration: `function() {
       if (!(this instanceof Element)) {
@@ -1257,6 +1363,15 @@ async function getInteractablePoint(
   }
 
   const topFrame = point.topFrame === true;
+  if (frameTarget?.active && frameTarget.frameId && tab) {
+    const offset = await computeFrameViewportOffset(cdp, targetId, tab, frameTarget.frameId);
+    return {
+      x: point.x + offset.x,
+      y: point.y + offset.y,
+      topFrame,
+      hitIsContent: point.hitIsContent === true,
+    };
+  }
   // `topFrame` is authoritative: the element's own window says whether it is in
   // the top document, and a chain can say "frame" while the element ended up
   // reachable from here. Both shortcuts must be consistent with the chain walk
@@ -1346,16 +1461,19 @@ async function insertTextIntoNode(
   backendNodeId: number,
   text: string,
   clearFirst: boolean,
+  sessionId?: string,
 ): Promise<void> {
-  const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+  const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
+    cdp,
     targetId,
+    sessionId,
     "DOM.resolveNode",
     { backendNodeId },
   );
 
-  const focusCall = await cdp.sessionCommand<{
+  const focusCall = await sendOnFrameSession<{
     result: { value?: { focused?: boolean; tag?: string } };
-  }>(targetId, "Runtime.callFunctionOn", {
+  }>(cdp, targetId, sessionId, "Runtime.callFunctionOn", {
     objectId: resolved.object.objectId,
     functionDeclaration: `function(clearFirst) {
       const describe = (el) => {
@@ -1459,7 +1577,7 @@ async function insertTextIntoNode(
   }
 
   if (text) {
-    await cdp.sessionCommand(targetId, "Input.insertText", { text });
+    await sendOnFrameSession(cdp, targetId, sessionId, "Input.insertText", { text });
   }
 }
 
@@ -1602,15 +1720,20 @@ export async function getAttributeValue(
   targetId: string,
   backendNodeId: number,
   attribute: string,
+  sessionId?: string,
 ): Promise<string> {
   if (attribute === "html") {
-    const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+    const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
+      cdp,
       targetId,
+      sessionId,
       "DOM.resolveNode",
       { backendNodeId },
     );
-    const call = await cdp.sessionCommand<{ result: { value?: string | null } }>(
+    const call = await sendOnFrameSession<{ result: { value?: string | null } }>(
+      cdp,
       targetId,
+      sessionId,
       "Runtime.callFunctionOn",
       {
         objectId: resolved.object.objectId,
@@ -1626,13 +1749,17 @@ export async function getAttributeValue(
     return html;
   }
   if (attribute === "text") {
-    const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+    const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
+      cdp,
       targetId,
+      sessionId,
       "DOM.resolveNode",
       { backendNodeId },
     );
-    const call = await cdp.sessionCommand<{ result: { value: string } }>(
+    const call = await sendOnFrameSession<{ result: { value: string } }>(
+      cdp,
       targetId,
+      sessionId,
       "Runtime.callFunctionOn",
       {
         objectId: resolved.object.objectId,
@@ -1642,13 +1769,17 @@ export async function getAttributeValue(
     );
     return String(call.result.value ?? "");
   }
-  const result = await cdp.sessionCommand<{ object: { objectId: string } }>(
+  const result = await sendOnFrameSession<{ object: { objectId: string } }>(
+    cdp,
     targetId,
+    sessionId,
     "DOM.resolveNode",
     { backendNodeId },
   );
-  const call = await cdp.sessionCommand<{ result: { value: string } }>(
+  const call = await sendOnFrameSession<{ result: { value: string } }>(
+    cdp,
     targetId,
+    sessionId,
     "Runtime.callFunctionOn",
     {
       objectId: result.object.objectId,
@@ -1891,19 +2022,21 @@ async function runEvalScript(
     // eval returns the script's completion value unlike a plain IIFE wrapper.
     script = `(() => eval(${JSON.stringify(script)}))()`;
   }
-  let contextId: number | undefined;
-  if (tab.activeFrameId) {
-    contextId = cdp.getFrameExecutionContextId(targetId, tab.activeFrameId);
-    if (contextId === undefined) {
-      throw new Error(
-        `Active frame (${tab.activeFrameId}) has no execution context — it may have navigated or been removed ` +
-          "(cross-origin iframes have no execution context in the page session). " +
-          "Run 'frame <selector>' again, or 'frame main' to return to the top document.",
+  const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
+  try {
+    if (
+      frameTarget.isOopif &&
+      frameTarget.sessionId &&
+      typeof cdp.evaluateJsonSafeInSession === "function"
+    ) {
+      return await cdp.evaluateJsonSafeInSession(
+        frameTarget.sessionId,
+        script,
+        frameTarget.contextId,
+        timeoutMs,
       );
     }
-  }
-  try {
-    return await cdp.evaluateJsonSafe(targetId, script, contextId, timeoutMs);
+    return await cdp.evaluateJsonSafe(targetId, script, frameTarget.contextId, timeoutMs);
   } catch (error) {
     // Direct dispatchRequest callers (Hub provider, tests) have no HTTP
     // wrapper timeout; give them the same actionable timeout message.
@@ -2508,12 +2641,23 @@ export async function dispatchRequest(
       // The probe is armed after the point is resolved so a failure in
       // parseRef/getInteractablePoint cannot leave a listener behind.
       await ensureSoftFocus(cdp, target.id);
+      const refFrameId = refInfo?.frameId ?? tab.activeFrameId;
+      const frameTarget = refFrameId
+        ? await resolveActiveFrameTarget(cdp, target.id, tab, refFrameId)
+        : undefined;
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
       // The whole chain, not just its frame segments: a frame can sit inside a
       // shadow root, and its path means nothing outside that root. Passing the
       // tail alone made `frameViewportOffset` look the frame up in the top
       // document and click inside a decoy frame with no error.
-      const point = await getInteractablePoint(cdp, target.id, backendNodeId, refInfo?.rootChain ?? []);
+      const point = await getInteractablePoint(
+        cdp,
+        target.id,
+        backendNodeId,
+        refInfo?.rootChain ?? [],
+        tab,
+        frameTarget,
+      );
       // The probe is installed in the ref's own document window (top window,
       // or the same-origin iframe's window reached through its root chain), so
       // events dispatched inside an iframe are observed too. The hit test runs
@@ -2521,6 +2665,9 @@ export async function dispatchRequest(
       // covered by a nested frame, routes the press elsewhere, and without a
       // probe there is no replay (and no double click).
       const probeScope = refInfo?.rootChain ?? [];
+      const probeFrameTarget = frameTarget?.active
+        ? { sessionId: frameTarget.sessionId, contextId: frameTarget.contextId }
+        : undefined;
       const canProbe = request.method === "click" && point.hitIsContent;
 
       const movePointer = () =>
@@ -2540,7 +2687,7 @@ export async function dispatchRequest(
       // click is silently assumed to have landed.
       const replayStatus = await withTargetInputLock(target.id, async () => {
         const probeToken = canProbe
-          ? await armInputProbe(cdp, target.id, "mousedown", probeScope)
+          ? await armInputProbe(cdp, target.id, "mousedown", probeScope, probeFrameTarget)
           : null;
         await movePointer();
         try {
@@ -2551,20 +2698,26 @@ export async function dispatchRequest(
         } catch (err) {
           // Clear the probe even when the press failed, otherwise the guard and
           // its capture listener stay in the page until the next click.
-          if (probeToken) await readInputProbe(cdp, target.id, probeToken, probeScope);
+          if (probeToken) await readInputProbe(cdp, target.id, probeToken, probeScope, probeFrameTarget);
           throw err;
         }
-        const probe = probeToken ? await readInputProbe(cdp, target.id, probeToken, probeScope) : null;
+        const probe = probeToken
+          ? await readInputProbe(cdp, target.id, probeToken, probeScope, probeFrameTarget)
+          : null;
         if (!needsHardActivation(probe)) return undefined;
         // The window is not moved and no focus is taken: the only step that
         // actually makes a hidden renderer accept input is the scoped
         // `Emulation.setFocusEmulationEnabled` toggle, applied after the probe
         // has already answered "was this press dropped".
-        return await replayWithFocusEmulation(cdp, target.id, () =>
-          // Probe said nothing arrived in the target document, so replaying
-          // cannot click twice there.
-          mouseClick(cdp, target.id, point.x, point.y),
+        return await replayWithFocusEmulation(
+          cdp,
+          target.id,
+          () =>
+            // Probe said nothing arrived in the target document, so replaying
+            // cannot click twice there.
+            mouseClick(cdp, target.id, point.x, point.y),
           probeScope,
+          probeFrameTarget,
         );
       });
 
@@ -2589,8 +2742,19 @@ export async function dispatchRequest(
         role: fillRefInfo?.role,
         tag: fillRefInfo?.tagName,
       });
+      const fillFrameId = fillRefInfo?.frameId ?? tab.activeFrameId;
+      const fillFrameTarget = fillFrameId
+        ? await resolveActiveFrameTarget(cdp, target.id, tab, fillFrameId)
+        : undefined;
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
-      await insertTextIntoNode(cdp, target.id, backendNodeId, request.text, request.method === "fill");
+      await insertTextIntoNode(
+        cdp,
+        target.id,
+        backendNodeId,
+        request.text,
+        request.method === "fill",
+        fillFrameTarget?.isOopif ? fillFrameTarget.sessionId : undefined,
+      );
       return ok({
         value: request.text,
         tab: shortId,
@@ -2603,18 +2767,26 @@ export async function dispatchRequest(
       if (!request.ref) return fail("Missing ref parameter");
       const seq = tab.recordAction({ action: request.method, ref: Number(request.ref) });
       const desired = request.method === "check";
+      const checkRefInfo = tab.refs[request.ref];
+      const checkFrameId = checkRefInfo?.frameId ?? tab.activeFrameId;
+      const checkFrameTarget = checkFrameId
+        ? await resolveActiveFrameTarget(cdp, target.id, tab, checkFrameId)
+        : undefined;
+      const checkSessionId = checkFrameTarget?.isOopif ? checkFrameTarget.sessionId : undefined;
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
-      const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+      const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
+        cdp,
         target.id,
+        checkSessionId,
         "DOM.resolveNode",
         { backendNodeId },
       );
       const objectId = resolved.object.objectId;
       const call = (functionDeclaration: string, args?: unknown[]) =>
-        cdp.sessionCommand<{
+        sendOnFrameSession<{
           result?: { value?: unknown };
           exceptionDetails?: { text?: string; exception?: { description?: string } };
-        }>(target.id, "Runtime.callFunctionOn", {
+        }>(cdp, target.id, checkSessionId, "Runtime.callFunctionOn", {
           objectId,
           functionDeclaration,
           returnByValue: true,
@@ -2690,13 +2862,21 @@ export async function dispatchRequest(
     case "select": {
       if (!request.ref || request.value == null) return fail("Missing ref or value parameter");
       const seq = tab.recordAction({ action: 'select', ref: Number(request.ref), value: request.value });
+      const selectRefInfo = tab.refs[request.ref];
+      const selectFrameId = selectRefInfo?.frameId ?? tab.activeFrameId;
+      const selectFrameTarget = selectFrameId
+        ? await resolveActiveFrameTarget(cdp, target.id, tab, selectFrameId)
+        : undefined;
+      const selectSessionId = selectFrameTarget?.isOopif ? selectFrameTarget.sessionId : undefined;
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
-      const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+      const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
+        cdp,
         target.id,
+        selectSessionId,
         "DOM.resolveNode",
         { backendNodeId },
       );
-      await cdp.sessionCommand(target.id, "Runtime.callFunctionOn", {
+      await sendOnFrameSession(cdp, target.id, selectSessionId, "Runtime.callFunctionOn", {
         objectId: resolved.object.objectId,
         functionDeclaration: `function() { this.value = ${JSON.stringify(request.value)}; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); }`,
       });
@@ -2796,9 +2976,19 @@ export async function dispatchRequest(
       const targetRef = request.ref;
 
       try {
+        const activeUploadTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
+        let uploadSessionId = activeUploadTarget.isOopif
+          ? activeUploadTarget.sessionId
+          : undefined;
+
         if (targetRef) {
           const cleanRef = targetRef.startsWith("@") ? targetRef.slice(1) : targetRef;
           if (tab.refs[cleanRef]) {
+            const refFrameId = tab.refs[cleanRef].frameId;
+            if (refFrameId) {
+              const refFrameTarget = await resolveActiveFrameTarget(cdp, target.id, tab, refFrameId);
+              uploadSessionId = refFrameTarget.isOopif ? refFrameTarget.sessionId : undefined;
+            }
             backendNodeId = await parseRef(cdp, target.id, tab, cleanRef);
           } else if (/^\d+$/.test(cleanRef)) {
             backendNodeId = await parseRef(cdp, target.id, tab, cleanRef);
@@ -2816,33 +3006,74 @@ export async function dispatchRequest(
         }
 
         if (!backendNodeId && request.selector) {
-          const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
-            target.id,
-            "DOM.getDocument",
-            {},
-          );
-          const { nodeIds } = await cdp.pageCommand<{ nodeIds: number[] }>(
-            target.id,
-            "DOM.querySelectorAll",
-            { nodeId: document.root.nodeId, selector: request.selector },
-          );
-          const matches = Array.isArray(nodeIds) ? nodeIds : [];
-          if (matches.length === 0) {
-            return fail(`Element not found for selector: ${request.selector}`);
-          }
-          const index = nth ?? 0;
-          if (index >= matches.length) {
-            return fail(
-              `--nth ${index} is out of range: selector "${request.selector}" matched ` +
-                `${matches.length} element(s) (valid: 0-${matches.length - 1})`,
+          if (
+            activeUploadTarget.active &&
+            !activeUploadTarget.isOopif &&
+            activeUploadTarget.contextId !== undefined
+          ) {
+            const count = await cdp.evaluate<number>(
+              target.id,
+              `document.querySelectorAll(${JSON.stringify(request.selector)}).length`,
+              true,
+              activeUploadTarget.contextId,
             );
+            const matchCount = Number(count) || 0;
+            if (matchCount === 0) {
+              return fail(`Element not found for selector: ${request.selector}`);
+            }
+            const index = nth ?? 0;
+            if (index >= matchCount) {
+              return fail(
+                `--nth ${index} is out of range: selector "${request.selector}" matched ` +
+                  `${matchCount} element(s) (valid: 0-${matchCount - 1})`,
+              );
+            }
+            selectorMatches = matchCount;
+            selectorIndex = index;
+            const evaluated = await cdp.sessionCommand<{ result?: { objectId?: string } }>(
+              target.id,
+              "Runtime.evaluate",
+              {
+                expression: `document.querySelectorAll(${JSON.stringify(request.selector)})[${index}]`,
+                contextId: activeUploadTarget.contextId,
+                returnByValue: false,
+              },
+            );
+            if (evaluated?.result?.objectId) {
+              const described = await cdp.sessionCommand<{
+                node?: { backendNodeId?: number };
+              }>(target.id, "DOM.describeNode", { objectId: evaluated.result.objectId });
+              backendNodeId = described?.node?.backendNodeId;
+            }
+          } else {
+            const sendDom = uploadSessionId
+              ? <T>(method: string, params: Record<string, unknown>) =>
+                  sendOnFrameSession<T>(cdp, target.id, uploadSessionId, method, params)
+              : <T>(method: string, params: Record<string, unknown>) =>
+                  cdp.pageCommand<T>(target.id, method, params);
+            const document = await sendDom<{ root: { nodeId: number } }>("DOM.getDocument", {});
+            const { nodeIds } = await sendDom<{ nodeIds: number[] }>("DOM.querySelectorAll", {
+              nodeId: document.root.nodeId,
+              selector: request.selector,
+            });
+            const matches = Array.isArray(nodeIds) ? nodeIds : [];
+            if (matches.length === 0) {
+              return fail(`Element not found for selector: ${request.selector}`);
+            }
+            const index = nth ?? 0;
+            if (index >= matches.length) {
+              return fail(
+                `--nth ${index} is out of range: selector "${request.selector}" matched ` +
+                  `${matches.length} element(s) (valid: 0-${matches.length - 1})`,
+              );
+            }
+            selectorMatches = matches.length;
+            selectorIndex = index;
+            const described = await sendDom<{
+              node: { backendNodeId?: number };
+            }>("DOM.describeNode", { nodeId: matches[index] });
+            backendNodeId = described.node.backendNodeId;
           }
-          selectorMatches = matches.length;
-          selectorIndex = index;
-          const described = await cdp.pageCommand<{
-            node: { backendNodeId?: number };
-          }>(target.id, "DOM.describeNode", { nodeId: matches[index] });
-          backendNodeId = described.node.backendNodeId;
         }
 
         if (!backendNodeId) {
@@ -2851,15 +3082,17 @@ export async function dispatchRequest(
 
         // Auto-resolve associated or contained <input type="file"> if target is a label or container
         try {
-          const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+          const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
+            cdp,
             target.id,
+            uploadSessionId,
             "DOM.resolveNode",
             { backendNodeId },
           );
           if (resolved?.object?.objectId) {
-            const fileInputNode = await cdp.sessionCommand<{
+            const fileInputNode = await sendOnFrameSession<{
               result: { objectId?: string; subtype?: string };
-            }>(target.id, "Runtime.callFunctionOn", {
+            }>(cdp, target.id, uploadSessionId, "Runtime.callFunctionOn", {
               objectId: resolved.object.objectId,
               functionDeclaration: `function() {
                 if (this instanceof HTMLInputElement && (this.type || '').toLowerCase() === 'file') {
@@ -2884,9 +3117,9 @@ export async function dispatchRequest(
             });
 
             if (fileInputNode?.result?.objectId) {
-              const describedInput = await cdp.sessionCommand<{
+              const describedInput = await sendOnFrameSession<{
                 node: { backendNodeId?: number };
-              }>(target.id, "DOM.describeNode", {
+              }>(cdp, target.id, uploadSessionId, "DOM.describeNode", {
                 objectId: fileInputNode.result.objectId,
               });
               if (describedInput?.node?.backendNodeId) {
@@ -2898,7 +3131,7 @@ export async function dispatchRequest(
           // If auto-resolution fails, proceed with original backendNodeId
         }
 
-        await cdp.sessionCommand(target.id, "DOM.setFileInputFiles", {
+        await sendOnFrameSession(cdp, target.id, uploadSessionId, "DOM.setFileInputFiles", {
           files: resolvedFiles,
           backendNodeId,
         });
@@ -2930,14 +3163,16 @@ export async function dispatchRequest(
     case "get": {
       if (!request.attribute) return fail("Missing attribute parameter");
       if (request.attribute === "url" && !request.ref) {
+        const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
         return ok(await withChallengeWarning(cdp, target.id, {
-          value: await cdp.evaluate<string>(target.id, "location.href", true),
+          value: await evaluateOnFrame<string>(cdp, target.id, frameTarget, "location.href", true),
           tab: shortId,
         }));
       }
       if (request.attribute === "title" && !request.ref) {
+        const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
         return ok(await withChallengeWarning(cdp, target.id, {
-          value: await cdp.evaluate<string>(target.id, "document.title", true),
+          value: await evaluateOnFrame<string>(cdp, target.id, frameTarget, "document.title", true),
           tab: shortId,
         }));
       }
@@ -2945,8 +3180,11 @@ export async function dispatchRequest(
         const selector = request.selector ?? request.ref;
         if (!selector) return fail("Missing selector parameter");
         try {
-          const count = await cdp.evaluate<number>(
+          const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
+          const count = await evaluateOnFrame<number>(
+            cdp,
             target.id,
+            frameTarget,
             `document.querySelectorAll(${JSON.stringify(selector)}).length`,
             true,
           );
@@ -2960,21 +3198,26 @@ export async function dispatchRequest(
       }
       if (request.attribute === "box") {
         try {
+          const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
           const backendNodeId = await resolveRefOrSelector(
             cdp,
             target.id,
             tab,
             request.ref,
             request.selector,
+            frameTarget,
           );
-          const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+          const boxSessionId = frameTarget.isOopif ? frameTarget.sessionId : undefined;
+          const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
+            cdp,
             target.id,
+            boxSessionId,
             "DOM.resolveNode",
             { backendNodeId },
           );
-          const call = await cdp.sessionCommand<{
+          const call = await sendOnFrameSession<{
             result: { value?: { x: number; y: number; width: number; height: number } | null };
-          }>(target.id, "Runtime.callFunctionOn", {
+          }>(cdp, target.id, boxSessionId, "Runtime.callFunctionOn", {
             objectId: resolved.object.objectId,
             functionDeclaration: `function() {
               if (typeof this.getBoundingClientRect !== 'function') return null;
@@ -2991,10 +3234,21 @@ export async function dispatchRequest(
         }
       }
       if (!request.ref) return fail("Missing ref parameter");
+      const getRefInfo = tab.refs[request.ref];
+      const getFrameId = getRefInfo?.frameId ?? tab.activeFrameId;
+      const getFrameTarget = getFrameId
+        ? await resolveActiveFrameTarget(cdp, target.id, tab, getFrameId)
+        : undefined;
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
       let value: string;
       try {
-        value = await getAttributeValue(cdp, target.id, backendNodeId, request.attribute);
+        value = await getAttributeValue(
+          cdp,
+          target.id,
+          backendNodeId,
+          request.attribute,
+          getFrameTarget?.isOopif ? getFrameTarget.sessionId : undefined,
+        );
       } catch (error) {
         return fail(error);
       }
@@ -3113,12 +3367,14 @@ export async function dispatchRequest(
     case "scroll": {
       if (request.direction === "into-view") {
         try {
+          const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
           const backendNodeId = await resolveRefOrSelector(
             cdp,
             target.id,
             tab,
             request.ref,
             request.selector,
+            frameTarget,
           );
           const seq = tab.recordAction({
             action: "scroll",
@@ -3126,14 +3382,17 @@ export async function dispatchRequest(
             selector: request.selector,
           });
           await ensureSoftFocus(cdp, target.id);
-          const resolved = await cdp.sessionCommand<{ object: { objectId: string } }>(
+          const scrollSessionId = frameTarget.isOopif ? frameTarget.sessionId : undefined;
+          const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
+            cdp,
             target.id,
+            scrollSessionId,
             "DOM.resolveNode",
             { backendNodeId },
           );
-          const call = await cdp.sessionCommand<{
+          const call = await sendOnFrameSession<{
             result: { value?: { ok: boolean; x: number; y: number } };
-          }>(target.id, "Runtime.callFunctionOn", {
+          }>(cdp, target.id, scrollSessionId, "Runtime.callFunctionOn", {
             objectId: resolved.object.objectId,
             functionDeclaration: `function() {
               if (typeof this.scrollIntoView !== 'function') {
@@ -3182,14 +3441,22 @@ export async function dispatchRequest(
           );
       }
       // Pure JS scroll: no CDP input event is dispatched, so no activation is
-      // needed and the window stays off-screen. Note: the script runs in the
-      // main frame, so `frame` + `scroll` scrolls the page, not the iframe. Synthetic `mouseWheel` on a
-      // hidden renderer is dropped, which is what forced the old
-      // `Target.activateTarget` call. Lifecycle is still pinned to "active" so a
-      // frozen/discarded renderer wakes up for the script.
+      // needed and the window stays off-screen. When a frame is active, runs in
+      // that frame's session/context so both same-origin and cross-origin OOPIF
+      // iframes scroll directly.
       await ensureSoftFocus(cdp, target.id);
       try {
-        const scrollOffset = await scrollByOffset(cdp, target.id, deltaX, deltaY, request.selector);
+        const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
+        const scrollOffset = await scrollByOffset(
+          cdp,
+          target.id,
+          deltaX,
+          deltaY,
+          request.selector,
+          frameTarget.active
+            ? { sessionId: frameTarget.sessionId, contextId: frameTarget.contextId }
+            : undefined,
+        );
         return ok({ tab: shortId, seq, scrollOffset });
       } catch (error) {
         return fail(error);
@@ -3310,50 +3577,47 @@ export async function dispatchRequest(
     // -----------------------------------------------------------------------
     // Frame navigation
     // -----------------------------------------------------------------------
+    case "frame_list": {
+      const frames = await collectFrameTree(cdp, target.id, tab);
+      return ok({
+        frames,
+        tab: shortId,
+      });
+    }
+
     case "frame": {
       if (!request.selector) return fail("Missing selector parameter");
       const seq = tab.recordAction({ action: 'frame' });
-      const document = await cdp.pageCommand<{ root: { nodeId: number } }>(
-        target.id,
-        "DOM.getDocument",
-        {},
-      );
-      const node = await cdp.pageCommand<{ nodeId: number }>(
-        target.id,
-        "DOM.querySelector",
-        { nodeId: document.root.nodeId, selector: request.selector },
-      );
-      if (!node.nodeId) return fail(`iframe not found: ${request.selector}`);
-      const described = await cdp.pageCommand<{
-        node: { frameId?: string; nodeName?: string; attributes?: string[] };
-      }>(target.id, "DOM.describeNode", { nodeId: node.nodeId });
-      const frameId = described.node.frameId;
-      const nodeName = String(described.node.nodeName ?? "").toLowerCase();
-      if (!frameId) return fail(`Cannot get iframe frameId: ${request.selector}`);
-      if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
-        return fail(`Element is not an iframe: ${nodeName}`);
+      try {
+        const resolved = await resolveFrameTarget(
+          cdp,
+          target.id,
+          tab,
+          request.selector,
+          parseRef,
+        );
+        tab.detachedFrameId = null;
+        tab.activeFrameId = resolved.frameId;
+        return ok({
+          frameInfo: {
+            selector: request.selector,
+            name: resolved.name,
+            url: resolved.url,
+            frameId: resolved.frameId,
+            ...(resolved.origin ? { origin: resolved.origin } : {}),
+          },
+          tab: shortId,
+          seq,
+        });
+      } catch (error) {
+        return fail(error);
       }
-      tab.activeFrameId = frameId;
-      const attributes = described.node.attributes ?? [];
-      const attrMap: Record<string, string> = {};
-      for (let i = 0; i < attributes.length; i += 2) {
-        attrMap[String(attributes[i])] = String(attributes[i + 1] ?? "");
-      }
-      return ok({
-        frameInfo: {
-          selector: request.selector,
-          name: attrMap.name ?? "",
-          url: attrMap.src ?? "",
-          frameId,
-        },
-        tab: shortId,
-        seq,
-      });
     }
 
     case "frame_main": {
       const seq = tab.recordAction({ action: 'frame_main' });
       tab.activeFrameId = null;
+      tab.detachedFrameId = null;
       return ok({
         frameInfo: { frameId: 0 },
         tab: shortId,

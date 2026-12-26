@@ -27,6 +27,7 @@ export type ActionType =
   | "tab_select"
   | "frame"
   | "frame_main"
+  | "frame_list"
   | "dialog"
   | "network"
   | "console"
@@ -181,6 +182,30 @@ export interface RefInfo {
   name?: string;
   /** 标签名 */
   tagName?: string;
+  /** 所属 frame ID（在激活 iframe 中执行 snap 时记录） */
+  frameId?: string;
+}
+
+/** Frame 列表项（frame_list 命令返回） */
+export interface FrameListEntry {
+  /** CDP frame ID */
+  frameId: string;
+  /** 父 frame ID（主 frame 省略） */
+  parentFrameId?: string;
+  /** frame 的 name 属性 */
+  name: string;
+  /** frame 当前 URL */
+  url: string;
+  /** 与主 frame 的同源状态 */
+  origin: "same-origin" | "cross-origin";
+  /** 是否为主 frame */
+  isMain: boolean;
+  /** 是否为当前激活的 frame */
+  isActive: boolean;
+  /** 嵌套深度（主 frame 为 0） */
+  depth: number;
+  /** 所属 CDP session ID（OOPIF 子 session 时返回） */
+  sessionId?: string;
 }
 
 /** 标签页信息 */
@@ -411,15 +436,19 @@ export interface ResponseData {
   replay?: "delivered" | "unverified" | "dropped" | "unknown" | "skipped";
   /** Frame 信息（frame 命令返回） */
   frameInfo?: {
-    /** iframe 的 CSS 选择器 */
+    /** iframe 的 CSS 选择器 / 目标标识 */
     selector?: string;
     /** iframe 的 name 属性 */
     name?: string;
     /** iframe 的 URL */
     url?: string;
     /** frame ID */
-    frameId?: number;
+    frameId?: string | number;
+    /** 与主 frame 的同源状态 */
+    origin?: "same-origin" | "cross-origin";
   };
+  /** Frame 树列表（frame_list 命令返回） */
+  frames?: FrameListEntry[];
   /** dialog 信息（dialog 命令返回） */
   dialogInfo?: {
     /** 对话框类型：alert, confirm, prompt, beforeunload, armed, none, disarmed */

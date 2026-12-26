@@ -51,6 +51,20 @@ export interface CdpTargetInfo {
   url: string;
 }
 
+/** Tracked out-of-process iframe (OOPIF) child session attached under a page tab. */
+export interface ChildSessionInfo {
+  sessionId: string;
+  targetId: string;
+  parentTabTargetId: string;
+  parentSessionId?: string;
+  url: string;
+  title: string;
+  /** Root frameId owned by this OOPIF session (initially targetId). */
+  rootFrameId: string;
+  /** All frameIds known to live in this OOPIF session. */
+  frameIds: Set<string>;
+}
+
 // ---------------------------------------------------------------------------
 // CDP helpers
 // ---------------------------------------------------------------------------
@@ -224,10 +238,16 @@ export class CdpConnection {
   private sessionPending = new Map<number, PendingSessionCommand>();
   private nextId = 1;
 
-  /** targetId -> sessionId (flat-mode) */
+  /** targetId -> sessionId (flat-mode, top-level page targets only) */
   private sessions = new Map<string, string>();
-  /** sessionId -> targetId */
+  /** sessionId -> targetId (top-level page targets only) */
   private attachedTargets = new Map<string, string>();
+  /** childSessionId -> ChildSessionInfo (attached OOPIF iframe targets) */
+  private childSessions = new Map<string, ChildSessionInfo>();
+  /** childTargetId -> childSessionId */
+  private childSessionByTarget = new Map<string, string>();
+  /** childSessionId -> in-flight bounded domain enable promise */
+  private childSessionEnabling = new Map<string, Promise<void>>();
   /**
    * targetId -> in-flight attach+enable. `sessions` is populated as soon as the
    * attach response (or Target.attachedToTarget event) arrives, before the
@@ -236,12 +256,25 @@ export class CdpConnection {
    */
   private attaching = new Map<string, Promise<string>>();
   /**
-   * targetId -> frameId -> default execution context id (from
-   * `Runtime.executionContextCreated`). `Runtime.evaluate` takes a `contextId`,
-   * not a `frameId`, so `eval` after `frame <selector>` reads it from here.
-   * Cleared/rebuilt with each attach session and on execution-context events.
+   * sessionId -> frameId -> default execution context id (from
+   * `Runtime.executionContextCreated`). Keyed by sessionId so a child OOPIF
+   * session's `Runtime.executionContextsCleared` never wipes parent or sibling
+   * frame contexts.
    */
-  private frameExecutionContexts = new Map<string, Map<string, number>>();
+  private sessionFrameContexts = new Map<string, Map<string, number>>();
+
+  /**
+   * targetId -> frameId -> default execution context id view for top-level
+   * page sessions (preserves compatibility with internal diagnostics/tests).
+   */
+  private get frameExecutionContexts(): Map<string, Map<string, number>> {
+    const view = new Map<string, Map<string, number>>();
+    for (const [targetId, sessionId] of this.sessions) {
+      const byFrame = this.sessionFrameContexts.get(sessionId);
+      if (byFrame) view.set(targetId, byFrame);
+    }
+    return view;
+  }
 
   readonly host: string;
   readonly port: number;
@@ -415,6 +448,11 @@ export class CdpConnection {
     return this.attachedTargets.size;
   }
 
+  /** Attached OOPIF child sessions held by this connection. Diagnostics/tests only. */
+  get childSessionCount(): number {
+    return this.childSessions.size;
+  }
+
   // ---------------------------------------------------------------------------
   // Connection lifecycle
   // ---------------------------------------------------------------------------
@@ -488,8 +526,11 @@ export class CdpConnection {
     // connection's bookkeeping.
     this.sessions.clear();
     this.attachedTargets.clear();
+    this.childSessions.clear();
+    this.childSessionByTarget.clear();
+    this.childSessionEnabling.clear();
     this.attaching.clear();
-    this.frameExecutionContexts.clear();
+    this.sessionFrameContexts.clear();
     this.currentTargetId = undefined;
 
     try {
@@ -857,6 +898,25 @@ export class CdpConnection {
         const targetInfo = params.targetInfo as JsonObject;
         if (typeof sessionId === "string" && typeof targetInfo?.targetId === "string") {
           const targetId = targetInfo.targetId;
+          const targetType = typeof targetInfo.type === "string" ? targetInfo.type : "page";
+          const parentSessionId =
+            typeof message.sessionId === "string" ? message.sessionId : undefined;
+
+          if (targetType === "iframe") {
+            this.handleChildSessionAttached(sessionId, targetInfo, parentSessionId);
+            return;
+          }
+
+          // Ignore non-page targets (workers, service_workers, etc.) so they
+          // never leak into tabManager or `tab list`.
+          if (targetType !== "page") {
+            return;
+          }
+
+          const previousSessionId = this.sessions.get(targetId);
+          if (previousSessionId && previousSessionId !== sessionId) {
+            this.sessionFrameContexts.delete(previousSessionId);
+          }
           this.sessions.set(targetId, sessionId);
           this.attachedTargets.set(sessionId, targetId);
 
@@ -867,7 +927,7 @@ export class CdpConnection {
           if (existingTab) {
             // A new session replaces the old one; context ids from the old
             // session are dead and will be re-emitted by Runtime.enable below.
-            this.frameExecutionContexts.delete(targetId);
+            this.sessionFrameContexts.delete(sessionId);
             // A new session replaces the old one; requests still marked
             // in-flight from it will never emit loadingFinished here.
             existingTab.clearPendingNetworkRequests();
@@ -875,6 +935,11 @@ export class CdpConnection {
             this.sessionCommand(targetId, "Runtime.enable").catch(() => {});
             this.sessionCommand(targetId, "Network.enable").catch(() => {});
             this.sessionCommand(targetId, "DOM.enable").catch(() => {});
+            this.sendSessionCommand(sessionId, "Target.setAutoAttach", {
+              autoAttach: true,
+              waitForDebuggerOnStart: false,
+              flatten: true,
+            }).catch(() => {});
 
             // Fetch rules do not survive the session, so re-install them
             this.reapplyNetworkRoutes(targetId);
@@ -895,12 +960,18 @@ export class CdpConnection {
         const params = message.params as JsonObject;
         const sessionId = params.sessionId;
         if (typeof sessionId === "string") {
+          const child = this.childSessions.get(sessionId);
+          if (child) {
+            this.cleanupChildSession(sessionId, `Session closed: ${sessionId}`);
+            return;
+          }
+
           const targetId = this.attachedTargets.get(sessionId);
           if (targetId) {
             this.attachedTargets.delete(sessionId);
+            this.sessionFrameContexts.delete(sessionId);
             if (this.sessions.get(targetId) === sessionId) {
               this.sessions.delete(targetId);
-              this.frameExecutionContexts.delete(targetId);
             }
           }
           // Do NOT call tabManager.removeTab() here — detach can happen
@@ -943,13 +1014,25 @@ export class CdpConnection {
         const params = message.params as JsonObject;
         const targetId = params.targetId;
         if (typeof targetId === "string") {
+          const childSessionId = this.childSessionByTarget.get(targetId);
+          if (childSessionId) {
+            this.cleanupChildSession(childSessionId, `Target closed: ${targetId}`);
+            return;
+          }
+
           const sessionId = this.sessions.get(targetId);
           if (sessionId) {
             this.sessions.delete(targetId);
             this.attachedTargets.delete(sessionId);
-            this.frameExecutionContexts.delete(targetId);
+            this.sessionFrameContexts.delete(sessionId);
             // No reply will ever arrive for commands sent to the closed tab.
             this.rejectSessionCommandsForSession(sessionId, `Target closed: ${targetId}`);
+          }
+          // Clean up any child OOPIF sessions owned by the destroyed page tab.
+          for (const [childSid, childInfo] of [...this.childSessions.entries()]) {
+            if (childInfo.parentTabTargetId === targetId) {
+              this.cleanupChildSession(childSid, `Parent target closed: ${targetId}`);
+            }
           }
           this.tabManager.removeTab(targetId);
           if (this.currentTargetId === targetId) {
@@ -961,9 +1044,14 @@ export class CdpConnection {
 
       // Flat protocol: session events carry sessionId directly
       if (typeof message.sessionId === "string" && typeof message.method === "string") {
-        const targetId = this.attachedTargets.get(message.sessionId as string);
+        const child = this.childSessions.get(message.sessionId);
+        if (child) {
+          this.handleChildSessionEvent(child, message).catch(() => {});
+          return;
+        }
+        const targetId = this.attachedTargets.get(message.sessionId);
         if (targetId) {
-          this.handleSessionEvent(targetId, message).catch(() => {});
+          this.handleSessionEvent(targetId, message, message.sessionId).catch(() => {});
         }
       }
     });
@@ -1097,7 +1185,213 @@ export class CdpConnection {
     });
   }
 
-  private async handleSessionEvent(targetId: string, event: JsonObject): Promise<void> {
+  // ---------------------------------------------------------------------------
+  // OOPIF child session management
+  // ---------------------------------------------------------------------------
+
+  private handleChildSessionAttached(
+    sessionId: string,
+    targetInfo: JsonObject,
+    parentSessionId?: string,
+  ): void {
+    const targetId = String(targetInfo.targetId);
+    let parentTabTargetId: string | undefined;
+    if (parentSessionId) {
+      parentTabTargetId =
+        this.attachedTargets.get(parentSessionId) ??
+        this.childSessions.get(parentSessionId)?.parentTabTargetId;
+    }
+    if (!parentTabTargetId) {
+      // Fallback: if Chrome emitted without a parent sessionId, avoid creating
+      // a bogus tab and drop unowned iframe targets.
+      return;
+    }
+
+    const url = typeof targetInfo.url === "string" ? targetInfo.url : "";
+    const title = typeof targetInfo.title === "string" ? targetInfo.title : "";
+    const info: ChildSessionInfo = {
+      sessionId,
+      targetId,
+      parentTabTargetId,
+      parentSessionId,
+      url,
+      title,
+      rootFrameId: targetId,
+      frameIds: new Set([targetId]),
+    };
+
+    this.childSessions.set(sessionId, info);
+    this.childSessionByTarget.set(targetId, sessionId);
+
+    const parentTab = this.tabManager.getTab(parentTabTargetId);
+    parentTab?.setFrameSession({
+      frameId: targetId,
+      sessionId,
+      targetId,
+      isOopif: true,
+      url,
+      name: "",
+    });
+
+    // Enable required domains on the OOPIF session with bounded timeouts so a
+    // slow or hung third-party iframe never blocks page attachment.
+    const enablePromise = Promise.allSettled([
+      this.enableSessionDomain(sessionId, "Page.enable"),
+      this.enableSessionDomain(sessionId, "Runtime.enable"),
+      this.enableSessionDomain(sessionId, "DOM.enable"),
+      this.enableSessionDomain(sessionId, "Accessibility.enable"),
+      this.enableSessionDomain(sessionId, "Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      }),
+    ])
+      .then(() => {})
+      .finally(() => {
+        if (this.childSessionEnabling.get(sessionId) === enablePromise) {
+          this.childSessionEnabling.delete(sessionId);
+        }
+      });
+    this.childSessionEnabling.set(sessionId, enablePromise);
+  }
+
+  private cleanupChildSession(sessionId: string, reason: string): void {
+    const child = this.childSessions.get(sessionId);
+    if (child) {
+      this.childSessions.delete(sessionId);
+      if (this.childSessionByTarget.get(child.targetId) === sessionId) {
+        this.childSessionByTarget.delete(child.targetId);
+      }
+      const parentTab = this.tabManager.getTab(child.parentTabTargetId);
+      if (parentTab) {
+        parentTab.removeSessionsBySessionId(sessionId);
+        if (
+          parentTab.activeFrameId &&
+          (parentTab.activeFrameId === child.rootFrameId ||
+            parentTab.activeFrameId === child.targetId ||
+            child.frameIds.has(parentTab.activeFrameId))
+        ) {
+          parentTab.detachedFrameId = parentTab.activeFrameId;
+          parentTab.activeFrameId = null;
+        }
+      }
+    }
+    this.childSessionEnabling.delete(sessionId);
+    this.sessionFrameContexts.delete(sessionId);
+    this.rejectSessionCommandsForSession(sessionId, reason);
+  }
+
+  private async handleChildSessionEvent(
+    child: ChildSessionInfo,
+    event: JsonObject,
+  ): Promise<void> {
+    const method = event.method;
+    const params = (event.params ?? {}) as JsonObject;
+    if (typeof method !== "string") return;
+
+    const parentTab = this.tabManager.getTab(child.parentTabTargetId);
+
+    if (method === "Runtime.executionContextCreated") {
+      const context = params.context as JsonObject | undefined;
+      const auxData = context?.auxData as JsonObject | undefined;
+      const contextId = context?.id;
+      const frameId = auxData?.frameId;
+      if (
+        typeof contextId === "number" &&
+        auxData?.isDefault === true &&
+        typeof frameId === "string"
+      ) {
+        let byFrame = this.sessionFrameContexts.get(child.sessionId);
+        if (!byFrame) {
+          byFrame = new Map();
+          this.sessionFrameContexts.set(child.sessionId, byFrame);
+        }
+        byFrame.set(frameId, contextId);
+        child.frameIds.add(frameId);
+        parentTab?.setFrameSession({
+          frameId,
+          sessionId: child.sessionId,
+          targetId: child.targetId,
+          isOopif: true,
+        });
+      }
+      return;
+    }
+
+    if (method === "Runtime.executionContextDestroyed") {
+      const contextId = params.executionContextId;
+      const byFrame = this.sessionFrameContexts.get(child.sessionId);
+      if (byFrame && typeof contextId === "number") {
+        for (const [frameId, id] of byFrame) {
+          if (id === contextId) byFrame.delete(frameId);
+        }
+        if (byFrame.size === 0) this.sessionFrameContexts.delete(child.sessionId);
+      }
+      return;
+    }
+
+    if (method === "Runtime.executionContextsCleared") {
+      this.sessionFrameContexts.delete(child.sessionId);
+      return;
+    }
+
+    if (method === "Page.frameNavigated") {
+      const frame = params.frame as JsonObject | undefined;
+      if (typeof frame?.id === "string") {
+        child.frameIds.add(frame.id);
+        if (!frame.parentId) {
+          child.rootFrameId = frame.id;
+          if (typeof frame.url === "string") child.url = frame.url;
+        }
+        parentTab?.setFrameSession({
+          frameId: frame.id,
+          sessionId: child.sessionId,
+          targetId: child.targetId,
+          isOopif: true,
+          parentFrameId: typeof frame.parentId === "string" ? frame.parentId : undefined,
+          url: typeof frame.url === "string" ? frame.url : undefined,
+          name: typeof frame.name === "string" ? frame.name : undefined,
+        });
+      }
+      return;
+    }
+
+    if (method === "Page.frameAttached") {
+      const frameId = params.frameId;
+      if (typeof frameId === "string") {
+        child.frameIds.add(frameId);
+        parentTab?.setFrameSession({
+          frameId,
+          sessionId: child.sessionId,
+          targetId: child.targetId,
+          isOopif: true,
+          parentFrameId:
+            typeof params.parentFrameId === "string" ? params.parentFrameId : undefined,
+        });
+      }
+      return;
+    }
+
+    if (method === "Page.frameDetached") {
+      const frameId = params.frameId;
+      if (params.reason !== "swap" && typeof frameId === "string") {
+        child.frameIds.delete(frameId);
+        this.sessionFrameContexts.get(child.sessionId)?.delete(frameId);
+        const existing = parentTab?.getFrameSession(frameId);
+        if (!existing || existing.sessionId === child.sessionId) {
+          parentTab?.removeFrameSession(frameId);
+        }
+      }
+      return;
+    }
+  }
+
+  private async handleSessionEvent(
+    targetId: string,
+    event: JsonObject,
+    sessionId?: string,
+  ): Promise<void> {
+    const resolvedSessionId = sessionId ?? this.sessions.get(targetId) ?? targetId;
     const method = event.method;
     const params = (event.params ?? {}) as JsonObject;
     if (typeof method !== "string") return;
@@ -1115,28 +1409,37 @@ export class CdpConnection {
         auxData?.isDefault === true &&
         typeof frameId === "string"
       ) {
-        let byFrame = this.frameExecutionContexts.get(targetId);
+        let byFrame = this.sessionFrameContexts.get(resolvedSessionId);
         if (!byFrame) {
           byFrame = new Map();
-          this.frameExecutionContexts.set(targetId, byFrame);
+          this.sessionFrameContexts.set(resolvedSessionId, byFrame);
         }
         byFrame.set(frameId, contextId);
+        const tab = this.tabManager.getTab(targetId);
+        if (tab && !tab.getFrameSession(frameId)?.isOopif) {
+          tab.setFrameSession({
+            frameId,
+            sessionId: resolvedSessionId,
+            targetId,
+            isOopif: false,
+          });
+        }
       }
       return;
     }
     if (method === "Runtime.executionContextDestroyed") {
       const contextId = params.executionContextId;
-      const byFrame = this.frameExecutionContexts.get(targetId);
+      const byFrame = this.sessionFrameContexts.get(resolvedSessionId);
       if (byFrame && typeof contextId === "number") {
         for (const [frameId, id] of byFrame) {
           if (id === contextId) byFrame.delete(frameId);
         }
-        if (byFrame.size === 0) this.frameExecutionContexts.delete(targetId);
+        if (byFrame.size === 0) this.sessionFrameContexts.delete(resolvedSessionId);
       }
       return;
     }
     if (method === "Runtime.executionContextsCleared") {
-      this.frameExecutionContexts.delete(targetId);
+      this.sessionFrameContexts.delete(resolvedSessionId);
       this.tabManager.getTab(targetId)?.invalidateChallengeCache();
       return;
     }
@@ -1160,8 +1463,31 @@ export class CdpConnection {
     // Navigation events invalidate per-tab challenge cache
     if (method === "Page.frameNavigated") {
       const frame = params.frame as JsonObject | undefined;
+      if (typeof frame?.id === "string" && !tab.getFrameSession(frame.id)?.isOopif) {
+        tab.setFrameSession({
+          frameId: frame.id,
+          sessionId: resolvedSessionId,
+          targetId,
+          isOopif: false,
+          parentFrameId: typeof frame.parentId === "string" ? frame.parentId : undefined,
+          url: typeof frame.url === "string" ? frame.url : undefined,
+          name: typeof frame.name === "string" ? frame.name : undefined,
+        });
+      }
       if (!frame?.parentId) {
         tab.invalidateChallengeCache();
+      }
+      return;
+    }
+
+    if (method === "Page.frameDetached") {
+      const frameId = params.frameId;
+      if (params.reason !== "swap" && typeof frameId === "string") {
+        this.sessionFrameContexts.get(resolvedSessionId)?.delete(frameId);
+        const existing = tab.getFrameSession(frameId);
+        if (!existing || existing.sessionId === resolvedSessionId) {
+          tab.removeFrameSession(frameId);
+        }
       }
       return;
     }
@@ -1428,8 +1754,12 @@ export class CdpConnection {
    * settles the abandoned command promise; it never touches the session maps or
    * event state, and `isCurrent()` is still checked after these enables.
    */
-  private async enableSessionDomain(sessionId: string, method: string): Promise<void> {
-    const command = this.sendSessionCommand(sessionId, method);
+  private async enableSessionDomain(
+    sessionId: string,
+    method: string,
+    params: JsonObject = {},
+  ): Promise<void> {
+    const command = this.sendSessionCommand(sessionId, method, params);
     command.catch(() => {});
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -1458,11 +1788,15 @@ export class CdpConnection {
     );
     const hadTab = this.tabManager.getTab(targetId) !== undefined;
     const sessionId = result.sessionId;
+    const previousSessionId = this.sessions.get(targetId);
+    if (previousSessionId && previousSessionId !== sessionId) {
+      this.sessionFrameContexts.delete(previousSessionId);
+    }
     this.attachedTargets.set(sessionId, targetId);
     // A new session re-emits every existing execution context once Runtime is
     // enabled below; drop ids from the old session so a stale frame entry
     // cannot resolve to a dead context.
-    this.frameExecutionContexts.delete(targetId);
+    this.sessionFrameContexts.delete(sessionId);
 
     // Register in tab state manager
     const tab = this.tabManager.addTab(targetId);
@@ -1482,13 +1816,18 @@ export class CdpConnection {
     };
 
     // Enable on the explicit session id: if a detach clears
-// `attachedTargets[sessionId]` during these awaits, sessionCommand() would
+    // `attachedTargets[sessionId]` during these awaits, sessionCommand() would
     // wait on this very in-flight promise.
     await Promise.allSettled([
       this.enableSessionDomain(sessionId, "Page.enable"),
       this.enableSessionDomain(sessionId, "Runtime.enable"),
       this.enableSessionDomain(sessionId, "Network.enable"),
       this.enableSessionDomain(sessionId, "DOM.enable"),
+      this.enableSessionDomain(sessionId, "Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      }),
     ]);
     if (!isCurrent()) {
       throw new Error(`Session detached while attaching: ${sessionId}`);
@@ -1772,21 +2111,130 @@ export class CdpConnection {
   }
 
   /**
-   * Evaluate JavaScript expression on a target.
+   * Return all live child OOPIF sessions attached under `targetId`.
+   */
+  getChildSessionsForTab(targetId: string): ChildSessionInfo[] {
+    const result: ChildSessionInfo[] = [];
+    for (const child of this.childSessions.values()) {
+      if (child.parentTabTargetId === targetId) {
+        result.push(child);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Resolve which CDP session owns `frameId` in `targetId`.
+   * Returns `{ sessionId, targetId, isOopif }` or `null` if the frame's OOPIF
+   * session is no longer attached.
+   */
+  resolveFrameSession(
+    targetId: string,
+    frameId?: string | null,
+  ): { sessionId: string; targetId: string; isOopif: boolean } | null {
+    if (frameId) {
+      const tab = this.tabManager.getTab(targetId);
+      const mapped = tab?.getFrameSession(frameId);
+      if (mapped?.isOopif) {
+        const liveChild = this.childSessions.get(mapped.sessionId);
+        if (!liveChild) return null;
+        return {
+          sessionId: liveChild.sessionId,
+          targetId: liveChild.targetId,
+          isOopif: true,
+        };
+      }
+      // Also search live child sessions directly in case frameSessions was not yet refreshed.
+      for (const child of this.childSessions.values()) {
+        if (
+          child.parentTabTargetId === targetId &&
+          (child.rootFrameId === frameId ||
+            child.targetId === frameId ||
+            child.frameIds.has(frameId))
+        ) {
+          return {
+            sessionId: child.sessionId,
+            targetId: child.targetId,
+            isOopif: true,
+          };
+        }
+      }
+    }
+    const pageSessionId = this.sessions.get(targetId);
+    if (!pageSessionId) return null;
+    return { sessionId: pageSessionId, targetId, isOopif: false };
+  }
+
+  /** Wait for an OOPIF child session's bounded domain-enable batch to settle. */
+  async waitForSessionReady(sessionId: string): Promise<void> {
+    const enabling = this.childSessionEnabling.get(sessionId);
+    if (enabling) {
+      await enabling;
+    }
+  }
+
+  /**
+   * Send a CDP command directly to a specific flat sessionId (page or OOPIF).
+   */
+  async sendToSession<T = unknown>(
+    sessionId: string,
+    method: string,
+    params: JsonObject = {},
+    timeoutMs?: number,
+  ): Promise<T> {
+    await this.waitForSessionReady(sessionId);
+    return this.sendSessionCommand<T>(sessionId, method, params, timeoutMs);
+  }
+
+  /**
+   * Evaluate JavaScript expression on a target (optionally in a specific execution context).
    */
   async evaluate<T>(
     targetId: string,
     expression: string,
     returnByValue = true,
+    contextId?: number,
   ): Promise<T> {
-    const result = await this.sessionCommand<{
-      result: { type?: string; value?: T; objectId?: string };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(targetId, "Runtime.evaluate", {
+    const params: JsonObject = {
       expression,
       awaitPromise: true,
       returnByValue,
-    });
+    };
+    if (contextId !== undefined) params.contextId = contextId;
+    const result = await this.sessionCommand<{
+      result: { type?: string; value?: T; objectId?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(targetId, "Runtime.evaluate", params);
+    if (result.exceptionDetails) {
+      throw new Error(
+        result.exceptionDetails.exception?.description ||
+          result.exceptionDetails.text ||
+          "Runtime.evaluate failed",
+      );
+    }
+    return (result.result.value ?? result.result) as T;
+  }
+
+  /**
+   * Evaluate JavaScript expression on a specific CDP session (page or OOPIF).
+   */
+  async evaluateInSession<T>(
+    sessionId: string,
+    expression: string,
+    returnByValue = true,
+    contextId?: number,
+    timeoutMs?: number,
+  ): Promise<T> {
+    const params: JsonObject = {
+      expression,
+      awaitPromise: true,
+      returnByValue,
+    };
+    if (contextId !== undefined) params.contextId = contextId;
+    const result = await this.sendToSession<{
+      result: { type?: string; value?: T; objectId?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(sessionId, "Runtime.evaluate", params, timeoutMs);
     if (result.exceptionDetails) {
       throw new Error(
         result.exceptionDetails.exception?.description ||
@@ -1800,9 +2248,25 @@ export class CdpConnection {
   /**
    * Default execution context id of `frameId` in `targetId`, or undefined when
    * the frame is not (or no longer) backed by a live default context.
+   * Checks both the page session and any attached OOPIF child session.
    */
   getFrameExecutionContextId(targetId: string, frameId: string): number | undefined {
-    return this.frameExecutionContexts.get(targetId)?.get(frameId);
+    const resolved = this.resolveFrameSession(targetId, frameId);
+    if (resolved) {
+      const ctx = this.sessionFrameContexts.get(resolved.sessionId)?.get(frameId);
+      if (ctx !== undefined) return ctx;
+    }
+    const pageSessionId = this.sessions.get(targetId);
+    if (pageSessionId) {
+      const ctx = this.sessionFrameContexts.get(pageSessionId)?.get(frameId);
+      if (ctx !== undefined) return ctx;
+    }
+    for (const child of this.childSessions.values()) {
+      if (child.parentTabTargetId !== targetId) continue;
+      const ctx = this.sessionFrameContexts.get(child.sessionId)?.get(frameId);
+      if (ctx !== undefined) return ctx;
+    }
+    return undefined;
   }
 
   /**
@@ -1829,6 +2293,36 @@ export class CdpConnection {
       result: RawRemoteObject;
       exceptionDetails?: { text?: string; exception?: { description?: string } };
     }>(targetId, "Runtime.evaluate", params, timeoutMs);
+    if (result.exceptionDetails) {
+      throw new Error(
+        result.exceptionDetails.exception?.description ||
+          result.exceptionDetails.text ||
+          "Runtime.evaluate failed",
+      );
+    }
+    return serializeRemoteObject(result.result);
+  }
+
+  /**
+   * Evaluate an expression on an explicit CDP session (e.g. an OOPIF child
+   * session) and return a JSON-safe serialized result for `eval`.
+   */
+  async evaluateJsonSafeInSession(
+    sessionId: string,
+    expression: string,
+    contextId?: number,
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    const params: JsonObject = {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    };
+    if (contextId !== undefined) params.contextId = contextId;
+    const result = await this.sendToSession<{
+      result: RawRemoteObject;
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(sessionId, "Runtime.evaluate", params, timeoutMs);
     if (result.exceptionDetails) {
       throw new Error(
         result.exceptionDetails.exception?.description ||

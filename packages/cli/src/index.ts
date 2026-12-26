@@ -23,7 +23,7 @@ import { downloadCommand } from "./commands/download.js";
 import { clipboardCommand } from "./commands/clipboard.js";
 import { evalCommand } from "./commands/eval.js";
 import { tabCommand } from "./commands/tab.js";
-import { frameCommand, frameMainCommand } from "./commands/frame.js";
+import { frameCommand, frameListCommand, frameMainCommand } from "./commands/frame.js";
 import { dialogCommand } from "./commands/dialog.js";
 import { networkCommand } from "./commands/network.js";
 import { consoleCommand } from "./commands/console.js";
@@ -129,7 +129,8 @@ bb-browser - AI Agent 浏览器自动化工具
   back / forward / reload      后退 / 前进 / 刷新 (--tab required)
 
 Frame / 对话框：
-  frame <selector>             切换到 iframe (--tab required)
+  frame list                   列出页面所有 frame（含同源、跨域 OOPIF 与嵌套）(--tab required)
+  frame <target>               切换到 iframe（支持 CSS 选择器、ref、name 或 URL）(--tab required)
   frame main                   回到主 frame (--tab required)
   dialog accept [text]         先 arm 再触发；已有待处理对话框时直接接受它 (--tab required)
   dialog dismiss               先 arm 再触发；已有待处理对话框时直接取消它 (--tab required)
@@ -678,17 +679,19 @@ async function main(): Promise<void> {
       }
 
       case "frame": {
-        const selectorOrMain = parsed.args[0];
-        if (!selectorOrMain) {
+        const selectorOrSub = parsed.args[0];
+        if (!selectorOrSub) {
           throw new CliUsageError(
-            "用法：bb-browser frame <selector> --tab <tabId>",
-            "      bb-browser frame main --tab <tabId>",
+            "用法：bb-browser frame list --tab <tabId>",
+            "      bb-browser frame <target> --tab <tabId>\n      bb-browser frame main --tab <tabId>",
           );
         }
-        if (selectorOrMain === "main") {
+        if (selectorOrSub === "list") {
+          await frameListCommand({ json: parsed.flags.json, tabId: globalTabId });
+        } else if (selectorOrSub === "main") {
           await frameMainCommand({ json: parsed.flags.json, tabId: globalTabId });
         } else {
-          await frameCommand(selectorOrMain, { json: parsed.flags.json, tabId: globalTabId });
+          await frameCommand(selectorOrSub, { json: parsed.flags.json, tabId: globalTabId });
         }
         break;
       }

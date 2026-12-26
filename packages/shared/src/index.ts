@@ -7,6 +7,7 @@ export {
   type ActionType,
   type ConsoleMessageInfo,
   type DaemonStatus,
+  type FrameListEntry,
   type JSErrorInfo,
   type NetworkRequestInfo,
   type RefInfo,
