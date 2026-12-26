@@ -141,6 +141,7 @@ export const COMMANDS: CommandDef[] = [
     params: {
       tab: { type: "string", required: true, description: "Tab short ID" },
       fullPage: { type: "boolean", required: false, description: "Capture the full scrollable page instead of just the viewport" },
+      annotate: { type: "boolean", required: false, description: "Overlay numbered labels on interactive elements and return interactive refs" },
     },
   },
   {

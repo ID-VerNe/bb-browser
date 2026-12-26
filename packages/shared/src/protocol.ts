@@ -137,6 +137,8 @@ export interface Request {
   includeBase64?: boolean;
   /** 是否截取整页（screenshot 命令使用） */
   fullPage?: boolean;
+  /** 是否在截图上叠加交互元素编号标注并返回 ref 列表（screenshot 命令使用） */
+  annotate?: boolean;
   /** 排除静态资源（trace events / network requests 使用） */
   excludeStatic?: boolean;
   /** 本地文件物理绝对路径列表（upload 操作时使用，支持数组、逗号分隔字符串或单个路径） */
@@ -360,6 +362,8 @@ export interface ResponseData {
   dataUrl?: string;
   /** 是否为整页截图（screenshot 操作返回；供 --full 检测旧 daemon） */
   fullPage?: boolean;
+  /** 是否已绘制交互元素编号标注（screenshot 操作返回；供 --annotate 检测旧 daemon） */
+  annotated?: boolean;
   /** eval 执行结果 */
   result?: unknown;
   /** 标签页列表（tab_list 命令返回） */

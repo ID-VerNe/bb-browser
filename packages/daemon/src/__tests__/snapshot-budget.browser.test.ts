@@ -158,7 +158,7 @@ describe("snapshot budget (#79 / upstream #182)", { skip: CHROME ? false : "no C
   }
 
   /** Open a page and run buildDomTree with the given overlay flag; return map + timing. */
-  async function build(route: string, highlightOverlays: boolean): Promise<{
+  async function build(route: string, highlightOverlays: boolean, debugMode = false): Promise<{
     map: Record<string, unknown>;
     rootId: string;
     ms: number;
@@ -194,7 +194,7 @@ describe("snapshot budget (#79 / upstream #182)", { skip: CHROME ? false : "no C
       const fn = globalThis.buildDomTree ?? window.buildDomTree;
       const t0 = performance.now();
       const r = fn({ showHighlightElements:true, focusHighlightIndex:-1,
-        viewportExpansion:-1, debugMode:false, startId:0, startHighlightIndex:0,
+        viewportExpansion:-1, debugMode:${debugMode}, startId:0, startHighlightIndex:0,
         highlightOverlays:${highlightOverlays} });
       return { map: r.map, rootId: r.rootId, ms: performance.now() - t0 };
     })()`;
@@ -252,7 +252,8 @@ describe("snapshot budget (#79 / upstream #182)", { skip: CHROME ? false : "no C
 
   it("same-tag siblings keep their 1-based xpath index", async (t) => {
     if (skipIfUnavailable(t)) return;
-    const built = await build("/small", false);
+    // Default mode computes xpath only for highlighted nodes; debugMode retains it for all elements.
+    const built = await build("/small", false, true);
     const paths = Object.values(built.map)
       .filter((n): n is { xpath: string } => !!n && typeof (n as { xpath?: unknown }).xpath === "string")
       .map((n) => n.xpath);

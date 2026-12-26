@@ -170,6 +170,7 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     args: [["path", "输出文件路径（默认写入系统临时目录）"]],
     options: [
       ["--full", "截取整页（包含视口外内容）"],
+      ["--annotate", "在截图上叠加可交互元素编号并输出 ref 图例"],
       ["--wait-for <js>", "截图前轮询布尔 JS 表达式，直到为真"],
       ["--wait-network-idle", "截图前等待网络空闲（连续 500ms 无在途请求）"],
       ["--timeout <ms>", "--wait-for / --wait-network-idle 的总超时，默认 5000，最大 2147483647"],
