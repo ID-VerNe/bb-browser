@@ -6,7 +6,9 @@ import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
-import { TabStateManager } from "../tab-state.js";
+import { TabStateManager, type NamedSession } from "../tab-state.js";
+import { dispatchRequest } from "../command-dispatch.js";
+import { generateContentBoundaryNonce, parseAllowedDomains } from "../security.js";
 import {
   SiteCatalogCache,
   buildSiteStartUrl,
@@ -18,7 +20,7 @@ import {
   waitForSiteReady,
   type SiteMeta,
 } from "../site-adapter.js";
-import { parseSiteMeta } from "@bb-browser/shared";
+import { parseSiteMeta, type Request } from "@bb-browser/shared";
 
 interface PageProbe {
   href: string;
@@ -34,23 +36,67 @@ class FakeSiteCdp {
   readonly probeQueues = new Map<string, Array<PageProbe | Error>>();
   readonly evaluatedScripts: Array<{ targetId: string; expression: string }> = [];
   readonly browserCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  readonly pageCalls: Array<{ targetId: string; method: string; params: Record<string, unknown> }> = [];
+  readonly callOrder: string[] = [];
   readonly attached: string[] = [];
+  readonly ensureCalls: Array<{ tabRef?: string | number; sessionName?: string }> = [];
+  allowedDomains: readonly string[] = [];
   createdProbeQueue: Array<PageProbe | Error> = [];
   createdStuck = false;
   adapterFailures: Error[] = [];
   private createdCount = 0;
+  private contextCount = 0;
 
-  addPage(id: string, url: string, state: PageProbe, probeQueue: Array<PageProbe | Error> = []): void {
-    this.targets.push({ id, type: "page", title: "Example", url });
+  addPage(
+    id: string,
+    url: string,
+    state: PageProbe,
+    probeQueue: Array<PageProbe | Error> = [],
+    options?: { sessionName?: string; browserContextId?: string },
+  ): void {
+    const browserContextId = options?.browserContextId;
+    this.targets.push({ id, type: "page", title: "Example", url, ...(browserContextId ? { browserContextId } : {}) });
     this.pageStates.set(id, state);
     if (probeQueue.length > 0) this.probeQueues.set(id, [...probeQueue]);
+    if (options?.sessionName) {
+      let session = this.tabManager.getSession(options.sessionName);
+      if (!session) {
+        const ctxId = browserContextId ?? `ctx-${++this.contextCount}`;
+        session = this.tabManager.registerSession(options.sessionName, ctxId);
+        this.targets[this.targets.length - 1].browserContextId = ctxId;
+      }
+      this.tabManager.addTab(id);
+      this.tabManager.assignTargetToSession(id, options.sessionName);
+    }
   }
 
   async getTargets(): Promise<CdpTargetInfo[]> {
     return this.targets;
   }
 
+  resolveTargetSession(target: CdpTargetInfo): string | undefined {
+    const mapped = this.tabManager.getSessionForTarget(target.id);
+    if (mapped) return mapped;
+    if (target.browserContextId) {
+      const byCtx = this.tabManager.getSessionByContextId(target.browserContextId);
+      if (byCtx) {
+        this.tabManager.assignTargetToSession(target.id, byCtx.name);
+        return byCtx.name;
+      }
+    }
+    return undefined;
+  }
+
+  async ensureSessionContext(sessionName: string): Promise<NamedSession> {
+    const existing = this.tabManager.getSession(sessionName);
+    if (existing) return existing;
+    const browserContextId = `ctx-${sessionName}-${++this.contextCount}`;
+    this.browserCalls.push({ method: "Target.createBrowserContext", params: { disposeOnDetach: true } });
+    return this.tabManager.registerSession(sessionName, browserContextId);
+  }
+
   async attachAndEnable(targetId: string): Promise<string> {
+    this.callOrder.push(`attachAndEnable:${targetId}`);
     this.attached.push(targetId);
     this.tabManager.addTab(targetId);
     return `session-${targetId}`;
@@ -61,13 +107,34 @@ class FakeSiteCdp {
     if (method === "Target.createTarget") {
       this.createdCount += 1;
       const id = `created-${this.createdCount}`;
+      this.callOrder.push(`Target.createTarget:${String(params.url ?? "")}`);
       const url = String(params.url ?? "");
-      this.targets.push({ id, type: "page", title: "", url });
+      const browserContextId =
+        typeof params.browserContextId === "string" ? params.browserContextId : undefined;
+      this.targets.push({ id, type: "page", title: "", url, ...(browserContextId ? { browserContextId } : {}) });
       this.pageStates.set(id, { href: url, ready: this.createdStuck ? "loading" : "complete" });
       if (this.createdProbeQueue.length > 0) {
         this.probeQueues.set(id, [...this.createdProbeQueue]);
       }
       return { targetId: id } as T;
+    }
+    return {} as T;
+  }
+
+  async pageCommand<T = unknown>(
+    targetId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<T> {
+    this.pageCalls.push({ targetId, method, params });
+    this.callOrder.push(`${method}:${targetId}:${String(params.url ?? "")}`);
+    if (method === "Page.navigate" && typeof params.url === "string") {
+      const target = this.targets.find((t) => t.id === targetId);
+      if (target) target.url = params.url;
+      this.pageStates.set(targetId, {
+        href: params.url,
+        ready: this.createdStuck ? "loading" : "complete",
+      });
     }
     return {} as T;
   }
@@ -91,12 +158,36 @@ class FakeSiteCdp {
     return (await fn()) as T;
   }
 
-  async ensurePageTarget(tabRef?: string | number): Promise<CdpTargetInfo> {
+  async ensurePageTarget(tabRef?: string | number, sessionName?: string): Promise<CdpTargetInfo> {
+    this.ensureCalls.push({ tabRef, sessionName });
     const needle = tabRef === undefined ? undefined : String(tabRef);
+    if (needle !== undefined) {
+      const matchedGlobal = this.targets.find(
+        (t) => t.id === needle || this.tabManager.resolveShortId(needle) === t.id,
+      );
+      if (matchedGlobal) {
+        const owner = this.resolveTargetSession(matchedGlobal);
+        if (sessionName && owner !== sessionName) {
+          throw new Error(
+            `Tab "${needle}" belongs to ${owner ? `session "${owner}"` : "the default session"}, ` +
+              `not session "${sessionName}". Cross-session tab access is not allowed.`,
+          );
+        }
+        if (!sessionName && owner) {
+          throw new Error(
+            `Tab "${needle}" belongs to session "${owner}", not the default session. ` +
+              `Pass --session ${owner} to operate on it.`,
+          );
+        }
+      }
+    }
+    const scoped = sessionName
+      ? this.targets.filter((t) => this.resolveTargetSession(t) === sessionName)
+      : this.targets.filter((t) => this.resolveTargetSession(t) === undefined);
     const target =
       needle === undefined
-        ? this.targets[0]
-        : this.targets.find((t) => t.id === needle || this.tabManager.resolveShortId(needle) === t.id);
+        ? scoped[0]
+        : scoped.find((t) => t.id === needle || this.tabManager.resolveShortId(needle) === t.id);
     if (!target) throw new Error(`Tab not found: ${needle}`);
     await this.attachAndEnable(target.id);
     return target;
@@ -193,9 +284,21 @@ describe("executeSiteAdapter", () => {
       const createCalls = fake.browserCalls.filter((c) => c.method === "Target.createTarget");
       assert.equal(createCalls.length, 1);
       assert.deepEqual(createCalls[0].params, {
-        url: "https://demo.example/search",
+        url: "about:blank",
         background: true,
       });
+      assert.deepEqual(fake.pageCalls, [
+        {
+          targetId: "created-1",
+          method: "Page.navigate",
+          params: { url: "https://demo.example/search" },
+        },
+      ]);
+      assert.deepEqual(fake.callOrder, [
+        "Target.createTarget:about:blank",
+        "attachAndEnable:created-1",
+        "Page.navigate:created-1:https://demo.example/search",
+      ]);
       assert.deepEqual(result.result, { ok: true, q: "hi" });
       assert.equal(result.tab, fake.tabManager.getTab("created-1")?.shortId);
       assert.equal(fake.evaluatedScripts.length, 1);
@@ -416,6 +519,337 @@ describe("executeSiteAdapter", () => {
       assert.equal(fake.evaluatedScripts.length, 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects cross-session explicit tabId and scopes fallback ensurePageTarget to sessionName", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/no-domain","args":{}}\n*/\nasync function() { return { ok: true }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("tab-default", "https://demo.example/", { href: "https://demo.example/", ready: "complete" });
+      fake.addPage(
+        "tab-b",
+        "https://demo.example/",
+        { href: "https://demo.example/", ready: "complete" },
+        [],
+        { sessionName: "b" },
+      );
+      fake.addPage(
+        "tab-a",
+        "https://demo.example/",
+        { href: "https://demo.example/", ready: "complete" },
+        [],
+        { sessionName: "a" },
+      );
+
+      // Session "a" cannot access session "b" tab
+      await assert.rejects(
+        executeSiteAdapter(fake as unknown as CdpConnection, "demo/no-domain", {}, "tab-b", {
+          sites: [demoMeta(filePath, { name: "demo/no-domain", domain: "" })],
+          sessionName: "a",
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        }),
+        /belongs to session "b", not session "a"/,
+      );
+
+      // Session "a" cannot access default session tab
+      await assert.rejects(
+        executeSiteAdapter(fake as unknown as CdpConnection, "demo/no-domain", {}, "tab-default", {
+          sites: [demoMeta(filePath, { name: "demo/no-domain", domain: "" })],
+          sessionName: "a",
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        }),
+        /belongs to the default session, not session "a"/,
+      );
+
+      // Fallback (no tabId, no site.domain) scopes ensurePageTarget to session "a"
+      const okRes = await executeSiteAdapter(fake as unknown as CdpConnection, "demo/no-domain", {}, undefined, {
+        sites: [demoMeta(filePath, { name: "demo/no-domain", domain: "" })],
+        sessionName: "a",
+        readyTimeoutMs: 100,
+        pollMs: 5,
+      });
+      assert.deepEqual(okRes.result, { ok: true });
+      assert.equal(fake.evaluatedScripts.length, 1);
+      assert.equal(fake.evaluatedScripts[0].targetId, "tab-a");
+      assert.equal(fake.ensureCalls.at(-1)?.sessionName, "a");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores matching tabs in other sessions and creates new adapter tabs in the named session context", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","startPath":"/search","args":{}}\n*/\nasync function() { return { isolated: true }; }`,
+    );
+    try {
+      const fake = new FakeSiteCdp();
+      fake.addPage("default-demo", "https://demo.example/search", {
+        href: "https://demo.example/search",
+        ready: "complete",
+      });
+      fake.addPage(
+        "session-b-demo",
+        "https://demo.example/search",
+        { href: "https://demo.example/search", ready: "complete" },
+        [],
+        { sessionName: "b" },
+      );
+
+      const res = await executeSiteAdapter(fake as unknown as CdpConnection, "demo/x", {}, undefined, {
+        sites: [demoMeta(filePath)],
+        sessionName: "a",
+        readyTimeoutMs: 100,
+        pollMs: 5,
+      });
+
+      assert.deepEqual(res.result, { isolated: true });
+      const sessionA = fake.tabManager.getSession("a");
+      assert.ok(sessionA, "session 'a' should be created");
+      const createCalls = fake.browserCalls.filter((c) => c.method === "Target.createTarget");
+      assert.equal(createCalls.length, 1);
+      assert.deepEqual(createCalls[0].params, {
+        url: "about:blank",
+        background: true,
+        browserContextId: sessionA.browserContextId,
+      });
+      assert.equal(fake.tabManager.getSessionForTarget("created-1"), "a");
+      assert.equal(sessionA.currentTargetId, "created-1");
+      assert.equal(fake.evaluatedScripts.length, 1);
+      assert.equal(fake.evaluatedScripts[0].targetId, "created-1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces --allowed-domains before tab creation, on explicit tabId, and on post-redirect URLs (closing created tab)", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","startPath":"/search","args":{}}\n*/\nasync function() { return { ok: true }; }`,
+    );
+    try {
+      const allowed = parseAllowedDomains("allowed.example");
+
+      // 1. Disallowed adapter domain fails before tab creation and before evaluate
+      const fake1 = new FakeSiteCdp();
+      await assert.rejects(
+        executeSiteAdapter(fake1 as unknown as CdpConnection, "demo/x", {}, undefined, {
+          sites: [demoMeta(filePath)],
+          allowedDomains: allowed,
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        }),
+        /blocked by --allowed-domains/,
+      );
+      assert.equal(fake1.browserCalls.filter((c) => c.method === "Target.createTarget").length, 0);
+      assert.equal(fake1.evaluatedScripts.length, 0);
+
+      // 2. Explicit tabId on disallowed domain fails before evaluate and does not close user tab
+      const fake2 = new FakeSiteCdp();
+      fake2.addPage("user-tab", "https://evil.example/page", {
+        href: "https://evil.example/page",
+        ready: "complete",
+      });
+      await assert.rejects(
+        executeSiteAdapter(fake2 as unknown as CdpConnection, "demo/x", {}, "user-tab", {
+          sites: [demoMeta(filePath)],
+          allowedDomains: allowed,
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        }),
+        /blocked by --allowed-domains/,
+      );
+      assert.equal(fake2.evaluatedScripts.length, 0);
+      assert.equal(fake2.browserCalls.filter((c) => c.method === "Target.closeTarget").length, 0);
+
+      // 3. Allowed startUrl that redirects to disallowed host fails before evaluate AND closes created tab
+      const fake3 = new FakeSiteCdp();
+      fake3.createdProbeQueue = [{ href: "https://evil.example/hijack", ready: "complete" }];
+      await assert.rejects(
+        executeSiteAdapter(fake3 as unknown as CdpConnection, "demo/x", {}, undefined, {
+          sites: [demoMeta(filePath, { domain: "allowed.example" })],
+          allowedDomains: allowed,
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        }),
+        /blocked by --allowed-domains/,
+      );
+      assert.equal(fake3.evaluatedScripts.length, 0);
+      const closes = fake3.browserCalls.filter((c) => c.method === "Target.closeTarget");
+      assert.equal(closes.length, 1);
+      assert.equal(closes[0].params.targetId, "created-1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces remote Hub SSRF checks before tab creation and after redirect, while allowing public hosts", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { publicOk: true }; }`,
+    );
+    try {
+      // 1. Literal private IP / localhost blocked for source: "hub"
+      const fakeLocal = new FakeSiteCdp();
+      await assert.rejects(
+        executeSiteAdapter(fakeLocal as unknown as CdpConnection, "demo/x", {}, undefined, {
+          sites: [demoMeta(filePath, { domain: "127.0.0.1:8080" })],
+          source: "hub",
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        }),
+        /Host not allowed for remote callers: 127\.0\.0\.1/,
+      );
+      assert.equal(fakeLocal.browserCalls.filter((c) => c.method === "Target.createTarget").length, 0);
+
+      // 2. Hostname resolving to private IP blocked for source: "hub"
+      const fakeDns = new FakeSiteCdp();
+      await assert.rejects(
+        executeSiteAdapter(fakeDns as unknown as CdpConnection, "demo/x", {}, undefined, {
+          sites: [demoMeta(filePath, { domain: "internal.corp" })],
+          source: "hub",
+          resolveAddresses: async () => ["10.0.0.5"],
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        }),
+        /Host not allowed for remote callers: internal\.corp \(10\.0\.0\.5\)/,
+      );
+      assert.equal(fakeDns.browserCalls.filter((c) => c.method === "Target.createTarget").length, 0);
+
+      // 3. Post-redirect to private IP blocked for source: "hub" and closes created tab
+      const fakeRedirect = new FakeSiteCdp();
+      fakeRedirect.createdProbeQueue = [{ href: "http://169.254.169.254/latest/meta-data/", ready: "complete" }];
+      await assert.rejects(
+        executeSiteAdapter(fakeRedirect as unknown as CdpConnection, "demo/x", {}, undefined, {
+          sites: [demoMeta(filePath, { domain: "public.example" })],
+          source: "hub",
+          resolveAddresses: async () => ["93.184.216.34"],
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        }),
+        /Host not allowed for remote callers: 169\.254\.169\.254/,
+      );
+      assert.equal(fakeRedirect.evaluatedScripts.length, 0);
+      assert.equal(fakeRedirect.browserCalls.filter((c) => c.method === "Target.closeTarget").length, 1);
+
+      // 4. Public host succeeds for source: "hub" without BB_ALLOW_SENSITIVE_REMOTE=1
+      const fakePublic = new FakeSiteCdp();
+      const okRes = await executeSiteAdapter(fakePublic as unknown as CdpConnection, "demo/x", {}, undefined, {
+        sites: [demoMeta(filePath, { domain: "public.example" })],
+        source: "hub",
+        resolveAddresses: async () => ["93.184.216.34"],
+        readyTimeoutMs: 100,
+        pollMs: 5,
+      });
+      assert.deepEqual(okRes.result, { publicOk: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wraps site_run output with content boundary markers unless rawEnvelope is true", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { __pinix_site_result: true, data: { title: "hello" } }; }`,
+    );
+    try {
+      const nonce = generateContentBoundaryNonce();
+      const fake = new FakeSiteCdp();
+      fake.addPage("ready-tab", "https://demo.example/items", {
+        href: "https://demo.example/items",
+        ready: "complete",
+      });
+
+      const wrapped = await executeSiteAdapter(fake as unknown as CdpConnection, "demo/x", {}, undefined, {
+        sites: [demoMeta(filePath)],
+        contentBoundaryNonce: nonce,
+        readyTimeoutMs: 100,
+        pollMs: 5,
+      });
+      assert.equal(typeof wrapped.result, "string");
+      assert.ok(
+        String(wrapped.result).includes(
+          `<<<BB_BROWSER_UNTRUSTED_CONTENT nonce="${nonce}" type="site_run" origin="https://demo.example">>>`,
+        ),
+      );
+      assert.ok(String(wrapped.result).includes('{"title":"hello"}'));
+      assert.ok(String(wrapped.result).includes(`<<<END_BB_BROWSER_UNTRUSTED_CONTENT nonce="${nonce}">>>`));
+
+      // rawEnvelope: true preserves raw carrier without content boundary wrapping
+      const raw = await executeSiteAdapter(fake as unknown as CdpConnection, "demo/x", {}, undefined, {
+        sites: [demoMeta(filePath)],
+        contentBoundaryNonce: nonce,
+        rawEnvelope: true,
+        readyTimeoutMs: 100,
+        pollMs: 5,
+      });
+      assert.deepEqual(raw.result, { __pinix_site_result: true, data: { title: "hello" } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("threads sessionName, source, allowedDomains, resolveAddresses, and contentBoundaryNonce through dispatchRequest(site_run)", async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "bb-site-dispatch-"));
+    const localSitesDir = join(fakeHome, "sites", "demo");
+    const prevHome = process.env.BB_BROWSER_HOME;
+    try {
+      await mkdir(localSitesDir, { recursive: true });
+      await writeFile(
+        join(localSitesDir, "x.js"),
+        `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { fromDispatch: true }; }\n`,
+        "utf-8",
+      );
+      process.env.BB_BROWSER_HOME = fakeHome;
+      resetSiteCatalogCache();
+
+      const fake = new FakeSiteCdp();
+      const nonce = generateContentBoundaryNonce();
+
+      // Blocked by --allowed-domains via dispatchRequest
+      const blocked = await dispatchRequest(
+        fake as unknown as CdpConnection,
+        { method: "site_run", siteName: "demo/x", session: "s1" } satisfies Request,
+        { source: "cli", allowedDomains: parseAllowedDomains("other.example") },
+      );
+      assert.match(blocked.error?.message ?? "", /blocked by --allowed-domains/);
+
+      // Blocked by remote SSRF via resolveAddresses
+      const ssrfBlocked = await dispatchRequest(
+        fake as unknown as CdpConnection,
+        { method: "site_run", siteName: "demo/x", session: "s1" } satisfies Request,
+        {
+          source: "hub",
+          allowedDomains: parseAllowedDomains("demo.example"),
+          resolveAddresses: async () => ["192.168.1.10"],
+        },
+      );
+      assert.match(ssrfBlocked.error?.message ?? "", /Host not allowed for remote callers: demo\.example \(192\.168\.1\.10\)/);
+
+      // Allowed remote Hub call in named session s1 with content boundaries
+      const okRes = await dispatchRequest(
+        fake as unknown as CdpConnection,
+        { method: "site_run", siteName: "demo/x", session: "s1" } satisfies Request,
+        {
+          source: "hub",
+          allowedDomains: parseAllowedDomains("demo.example"),
+          resolveAddresses: async () => ["93.184.216.34"],
+          contentBoundaryNonce: nonce,
+        },
+      );
+      assert.equal(okRes.error, undefined, okRes.error?.message);
+      assert.ok(fake.tabManager.getSession("s1"), "session s1 should be created");
+      assert.ok(
+        String(okRes.result?.result).includes(
+          `<<<BB_BROWSER_UNTRUSTED_CONTENT nonce="${nonce}" type="site_run" origin="https://demo.example">>>`,
+        ),
+      );
+    } finally {
+      if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevHome;
+      resetSiteCatalogCache();
+      rmSync(fakeHome, { recursive: true, force: true });
     }
   });
 

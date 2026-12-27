@@ -271,8 +271,9 @@ export function matchRoute(
 export function toFetchPatterns(
   routes: NetworkRoute[],
   allowedDomains?: readonly string[],
+  options?: { browserFetchActive?: boolean },
 ): FetchPattern[] {
-  if (allowedDomains && allowedDomains.length > 0) {
+  if (!options?.browserFetchActive && allowedDomains && allowedDomains.length > 0) {
     return [{ urlPattern: "*", requestStage: "Request" as const }];
   }
   return routes
@@ -394,8 +395,9 @@ export async function syncFetchInterception(
   send: CdpSender,
   tab: InterceptionState,
   allowedDomains?: readonly string[],
+  options?: { browserFetchActive?: boolean },
 ): Promise<{ error?: string }> {
-  const patterns = toFetchPatterns(tab.networkRoutes, allowedDomains);
+  const patterns = toFetchPatterns(tab.networkRoutes, allowedDomains, options);
   try {
     if (patterns.length === 0) {
       if (!tab.fetchEnabled) return {};

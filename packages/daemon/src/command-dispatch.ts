@@ -2205,7 +2205,7 @@ async function resolveTabByDomain(
   const created = await cdp.browserCommand<{ targetId: string }>(
     "Target.createTarget",
     {
-      url,
+      url: "about:blank",
       background: true,
       ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
     },
@@ -2215,6 +2215,7 @@ async function resolveTabByDomain(
     cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
   }
   await cdp.attachAndEnable(created.targetId);
+  await cdp.pageCommand(created.targetId, "Page.navigate", { url });
 
   // Wait for the page to reach a loadable state (DOMContentLoaded or timeout)
   const LOAD_TIMEOUT = 10_000;
@@ -2852,7 +2853,7 @@ export async function dispatchRequest(
     const created = await cdp.browserCommand<{ targetId: string }>(
       "Target.createTarget",
       {
-        url,
+        url: "about:blank",
         background: true,
         ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
       },
@@ -2862,6 +2863,9 @@ export async function dispatchRequest(
       cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
     }
     await cdp.attachAndEnable(created.targetId);
+    if (url && !/^about:blank([?#].*)?$/i.test(url)) {
+      await cdp.pageCommand(created.targetId, "Page.navigate", { url });
+    }
     const newTab = cdp.tabManager.getTab(created.targetId);
     return ok({
       tabId: created.targetId,
@@ -3036,6 +3040,11 @@ export async function dispatchRequest(
     try {
       const result = await executeSiteAdapter(cdp, name, args, request.tabId, {
         rawEnvelope: request.rawEnvelope,
+        sessionName,
+        source,
+        allowedDomains: effectiveAllowedDomains,
+        resolveAddresses: options.resolveAddresses,
+        contentBoundaryNonce,
       });
       return ok({
         tab: result.tab,
@@ -3416,6 +3425,7 @@ export async function dispatchRequest(
         if (scheme !== "http:" && scheme !== "https:") {
           throw new Error("Only http/https image URLs are allowed");
         }
+        assertDomainAllowed(imageUrl!, effectiveAllowedDomains);
         if (source === "hub") {
           await assertRemoteUrlPublic(imageUrl!, process.env, options.resolveAddresses);
         }
@@ -4762,7 +4772,9 @@ export async function dispatchRequest(
           return withRouteLock(tab, async () => {
             const previous = tab.networkRoutes;
             tab.networkRoutes = upsertRoute(previous, route);
-            const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains);
+            const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains, {
+              browserFetchActive: Boolean(cdp.browserFetchEnabled),
+            });
             if (applied.error) {
               // Restore the exact previous set (not just drop the pattern — the
               // new rule may have replaced an older one).
@@ -4784,7 +4796,9 @@ export async function dispatchRequest(
           return withRouteLock(tab, async () => {
             const previous = tab.networkRoutes;
             tab.networkRoutes = removeRoute(previous, request.url, resourceType);
-            const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains);
+            const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains, {
+              browserFetchActive: Boolean(cdp.browserFetchEnabled),
+            });
             if (applied.error) {
               tab.networkRoutes = previous;
               return fail(`Failed to remove route: ${applied.error}`);

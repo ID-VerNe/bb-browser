@@ -96,6 +96,7 @@ describe(
     let tempDir = "";
     let profileDir = "";
     let unavailable = "";
+    let iframeSubresourceHits = 0;
 
     before(async () => {
       if (!CHROME) return;
@@ -113,6 +114,24 @@ describe(
             "Access-Control-Allow-Origin": "*",
           });
           res.end(JSON.stringify({ ok: true }));
+        } else if (route === "/redirect-to-localhost") {
+          res.writeHead(302, { Location: `${originLocalhost}/data.json` });
+          res.end();
+        } else if (route === "/embed-disallowed-iframe") {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(
+            `<!doctype html><html><body><iframe id="child" src="${originLocalhost}/iframe-page"></iframe></body></html>`,
+          );
+        } else if (route === "/iframe-page") {
+          iframeSubresourceHits += 1;
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(
+            `<!doctype html><html><body><script>fetch(${JSON.stringify(`${originLocalhost}/iframe-sub`)}).catch(()=>{})</script>iframe</body></html>`,
+          );
+        } else if (route === "/iframe-sub") {
+          iframeSubresourceHits += 1;
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("sub");
         } else {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
           res.end(MAIN_PAGE);
@@ -426,6 +445,88 @@ describe(
       assert.equal(statusRes.result?.result, `submitted:agent-user:${secretPassword.length}`);
 
       await dispatchRequest(cdp, { method: "session_close_all" } satisfies Request);
+    });
+
+    it("enforces --allowed-domains via browser-level Fetch on OOPIF iframes, initial tab_new redirects, and alongside network routes", async (t) => {
+      if (skipIfUnavailable(t) || !cdp) return;
+
+      const allowed = parseAllowedDomains("127.0.0.1");
+      const strictCdp = new CdpConnection("127.0.0.1", cdp.port, new TabStateManager(), undefined, {
+        allowedDomains: allowed,
+        connectAttemptTimeoutMs: browserConnectTimeoutMs(),
+      });
+      await strictCdp.connect();
+      try {
+        assert.equal(strictCdp.browserFetchEnabled, true);
+
+        // 1. Cross-origin iframe on disallowed host (localhost) is aborted by browser-level Fetch
+        iframeSubresourceHits = 0;
+        const embedRes = await dispatchRequest(
+          strictCdp,
+          { method: "open", url: `${origin127}/embed-disallowed-iframe`, session: "bfetch" } satisfies Request,
+          { source: "cli", allowedDomains: allowed },
+        );
+        assert.equal(embedRes.error, undefined, embedRes.error?.message);
+        const embedTab = String(embedRes.result?.tab);
+        await waitForEvalTruthy(strictCdp, embedTab, "document.readyState === 'complete'", "bfetch");
+        await new Promise((r) => setTimeout(r, 300));
+        assert.equal(iframeSubresourceHits, 0, "disallowed cross-origin iframe and its sub-resources must be aborted");
+
+        // 2. Per-tab `network route` mock rule still works on allowed domain when browser-level Fetch is active
+        const routeRes = await dispatchRequest(
+          strictCdp,
+          {
+            method: "network",
+            action: "route",
+            tabId: embedTab,
+            session: "bfetch",
+            url: "*/data.json",
+            routeOptions: { body: JSON.stringify({ mocked: true }) },
+          } satisfies Request,
+          { source: "cli", allowedDomains: allowed },
+        );
+        assert.equal(routeRes.error, undefined, routeRes.error?.message);
+
+        const mockedFetch = await dispatchRequest(
+          strictCdp,
+          {
+            method: "eval",
+            tabId: embedTab,
+            session: "bfetch",
+            script: `fetch(${JSON.stringify(`${origin127}/data.json`)}).then(r => r.json()).then(d => d.mocked)`,
+          } satisfies Request,
+          { source: "cli", allowedDomains: allowed },
+        );
+        assert.equal(mockedFetch.result?.result, true);
+
+        // 3. tab_new navigating to an allowed URL that 302-redirects to disallowed localhost is blocked on first load
+        const redirectTabRes = await dispatchRequest(
+          strictCdp,
+          { method: "tab_new", url: `${origin127}/redirect-to-localhost`, session: "bfetch" } satisfies Request,
+          { source: "cli", allowedDomains: allowed },
+        );
+        assert.equal(redirectTabRes.error, undefined, redirectTabRes.error?.message);
+        const redirectTab = String(redirectTabRes.result?.tab);
+        await new Promise((r) => setTimeout(r, 400));
+        const locRes = await dispatchRequest(
+          strictCdp,
+          {
+            method: "eval",
+            tabId: redirectTab,
+            session: "bfetch",
+            script: "location.href",
+          } satisfies Request,
+          { source: "cli", allowedDomains: allowed },
+        );
+        assert.equal(
+          String(locRes.result?.result ?? "").startsWith(originLocalhost),
+          false,
+          `expected redirect to ${originLocalhost} to be blocked, got ${String(locRes.result?.result)}`,
+        );
+      } finally {
+        await dispatchRequest(strictCdp, { method: "session_close_all" } satisfies Request);
+        strictCdp.disconnect();
+      }
     });
   },
 );
