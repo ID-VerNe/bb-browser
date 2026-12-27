@@ -10,6 +10,13 @@ import { sendCommand } from "../client.js";
 import { CliCommandError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  rejectBatchOnlyFlags,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate, waitForNetworkIdle } from "../wait-for.js";
 
@@ -30,6 +37,22 @@ export interface ScreenshotOptions {
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
+}
+
+/** Pure request builder for `screenshot [path] [--full] [--annotate]`. */
+export function buildScreenshotRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  rejectBatchOnlyFlags("screenshot", parsed, defaults);
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "screenshot",
+    includeBase64: true,
+    ...(parsed.flags.full ? { fullPage: true } : {}),
+    ...(parsed.flags.annotate ? { annotate: true } : {}),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
 }
 
 function getDefaultPath(): string {
@@ -81,13 +104,13 @@ export async function screenshotCommand(
 
   const filePath = outputPath ? path.resolve(outputPath) : getDefaultPath();
 
-  const request: Request = {
-    method: "screenshot",
-    tabId: options.tabId,
-    includeBase64: true,
-    ...(options.full ? { fullPage: true } : {}),
-    ...(options.annotate ? { annotate: true } : {}),
-  };
+  const request = buildScreenshotRequest(
+    createParsedArgs("screenshot", outputPath ? [outputPath] : [], {
+      full: options.full,
+      annotate: options.annotate,
+    }),
+    { defaultTabId: options.tabId },
+  );
 
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "screenshot failed");

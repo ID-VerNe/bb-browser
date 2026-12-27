@@ -4,9 +4,15 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface DialogOptions {
   json?: boolean;
@@ -18,24 +24,46 @@ export interface DialogOptions {
 
 export type DialogSubCommand = "accept" | "dismiss" | "status" | "disarm";
 
+const VALID_DIALOG_SUBCOMMANDS = new Set<DialogSubCommand>([
+  "accept",
+  "dismiss",
+  "status",
+  "disarm",
+]);
+
+/** Pure request builder for `dialog <accept|dismiss|status|disarm> [text]`. */
+export function buildDialogRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const subCommand = parsed.args[0];
+  if (!subCommand || !VALID_DIALOG_SUBCOMMANDS.has(subCommand as DialogSubCommand)) {
+    throw new CliUsageError(
+      "请使用 'dialog accept [text]'、'dialog dismiss'、'dialog status' 或 'dialog disarm'",
+    );
+  }
+  const promptText = subCommand === "accept" ? parsed.args[1] : undefined;
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "dialog",
+    dialogResponse: subCommand as DialogSubCommand,
+    ...(promptText !== undefined ? { promptText } : {}),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function dialogCommand(
   subCommand: string,
   promptText?: string,
   options: DialogOptions = {}
 ): Promise<void> {
-  if (!subCommand || !["accept", "dismiss", "status", "disarm"].includes(subCommand)) {
-    throw new Error("请使用 'dialog accept [text]'、'dialog dismiss'、'dialog status' 或 'dialog disarm'");
-  }
+  const args = promptText !== undefined ? [subCommand, promptText] : [subCommand];
+  const request = buildDialogRequest(createParsedArgs("dialog", args), {
+    defaultTabId: options.tabId,
+  });
 
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "dialog",
-    dialogResponse: subCommand as DialogSubCommand,
-    promptText: subCommand === "accept" ? promptText : undefined,
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);

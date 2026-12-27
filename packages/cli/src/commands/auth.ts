@@ -19,6 +19,67 @@ import { sendCommand } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
+
+const LOCAL_ONLY_AUTH_SUBCOMMANDS = new Set(["save", "list", "delete"]);
+
+/**
+ * Pure request builder for daemon-backed `auth login`.
+ * Explicitly rejects local-only vault subcommands (`save`, `list`, `delete`).
+ */
+export function buildAuthRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const subcommand = parsed.args[0];
+  if (!subcommand) {
+    throw new CliUsageError(
+      "缺少 auth 子命令",
+      "用法：bb-browser auth <save|login|list|delete> ...",
+    );
+  }
+
+  if (LOCAL_ONLY_AUTH_SUBCOMMANDS.has(subcommand)) {
+    throw new CliUsageError(
+      `批处理不支持本地凭证库子命令 "auth ${subcommand}"，请单独运行 bb-browser auth ${subcommand}`,
+    );
+  }
+
+  if (subcommand !== "login") {
+    throw new CliUsageError(
+      `未知的 auth 子命令: ${subcommand}`,
+      "用法：bb-browser auth <save|login|list|delete> ...",
+    );
+  }
+
+  const profile = parsed.args[1];
+  if (!profile) {
+    throw new CliUsageError(
+      "缺少 profile 名称",
+      "用法：bb-browser auth login <profile> --tab <tabId> [--no-submit]",
+    );
+  }
+
+  const tabId = resolveTabId(parsed, defaults);
+  if (defaults.mode !== "batch" && !tabId) {
+    throw new CliUsageError(
+      "Missing --tab. Run 'bb-browser tab list' to see open tabs.",
+    );
+  }
+
+  return {
+    method: "auth",
+    action: "login",
+    profile,
+    ...(tabId !== undefined ? { tabId } : {}),
+    ...(parsed.flags.noSubmit ? { noSubmit: true } : {}),
+  };
+}
 
 export interface AuthCommandOptions {
   json?: boolean;
@@ -179,30 +240,20 @@ export async function authCommand(
     }
 
     case "login": {
-      const profile = args[1];
-      if (!profile) {
-        throw new CliUsageError(
-          "缺少 profile 名称",
-          "用法：bb-browser auth login <profile> --tab <tabId> [--no-submit]",
-        );
-      }
-      if (!options.tabId) {
-        throw new CliUsageError(
-          "Missing --tab. Run 'bb-browser tab list' to see open tabs.",
-        );
-      }
+      const request = buildAuthRequest(
+        createParsedArgs("auth", args, {
+          tab: options.tabId,
+          noSubmit: options.noSubmit,
+        }),
+        { mode: "standalone" },
+      );
+      const profile = request.profile!;
 
       const ensure = options.ensure ?? ensureDaemon;
       await ensure();
 
       const send = options.send ?? sendCommand;
-      const response = await send({
-        method: "auth",
-        action: "login",
-        profile,
-        tabId: options.tabId,
-        noSubmit: options.noSubmit,
-      });
+      const response = await send(request);
       const result = unwrapCommandResponse(response, "auth login failed");
 
       if (options.json) {

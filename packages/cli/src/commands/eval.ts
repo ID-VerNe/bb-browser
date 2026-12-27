@@ -14,10 +14,16 @@ import {
   type Response,
 } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemon } from "../daemon-manager.js";
-import { MAX_TIMEOUT_MS } from "../timeout.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
+import { MAX_TIMEOUT_MS, parseTimeoutMs } from "../timeout.js";
 
 /** Extra HTTP wait beyond the eval budget so the daemon's timeout error wins. */
 const EVAL_TRANSPORT_GRACE_MS = 2000;
@@ -35,11 +41,47 @@ export interface EvalOptions {
   ensure?: () => Promise<void>;
 }
 
+/** Pure request builder for `eval <script> [--tab] [--domain] [--args] [--timeout] [--scoped]`. */
+export function buildEvalRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const script = parsed.args[0];
+  if (!script) throw new CliUsageError("缺少 script 参数");
+
+  let evalTimeoutMs: number | undefined;
+  if (parsed.flags.timeoutRaw !== undefined) {
+    evalTimeoutMs = parseTimeoutMs(parsed.flags.timeoutRaw);
+  }
+
+  let evalArgs: Record<string, unknown> | undefined;
+  if (parsed.flags.args !== undefined) {
+    try {
+      evalArgs = JSON.parse(parsed.flags.args) as Record<string, unknown>;
+    } catch {
+      throw new CliUsageError(`--args must be valid JSON: ${parsed.flags.args}`);
+    }
+  }
+
+  const resolvedTab = resolveTabId(parsed, defaults);
+  const evalTab = parsed.flags.domain && !parsed.flags.tab ? undefined : resolvedTab;
+
+  return {
+    method: "eval",
+    script,
+    ...(evalTab !== undefined ? { tabId: evalTab } : {}),
+    ...(parsed.flags.domain ? { domain: parsed.flags.domain } : {}),
+    ...(evalArgs !== undefined ? { args: evalArgs } : {}),
+    ...(evalTimeoutMs !== undefined ? { timeoutMs: evalTimeoutMs } : {}),
+    ...(parsed.flags.scoped ? { scoped: true } : {}),
+  };
+}
+
 export async function evalCommand(
   script: string,
   options: EvalOptions = {}
 ): Promise<void> {
-  if (!script) throw new Error("缺少 script 参数");
+  if (!script) throw new CliUsageError("缺少 script 参数");
 
   if (
     options.timeoutMs !== undefined &&
@@ -47,33 +89,26 @@ export async function evalCommand(
       options.timeoutMs < 0 ||
       options.timeoutMs > MAX_TIMEOUT_MS)
   ) {
-    throw new Error(
+    throw new CliUsageError(
       `--timeout must be a safe integer between 0 and ${MAX_TIMEOUT_MS}ms, got ${JSON.stringify(options.timeoutMs)}`,
     );
   }
 
-  // Parse --args as JSON
-  let args: Record<string, unknown> | undefined;
-  if (options.args) {
-    try {
-      args = JSON.parse(options.args);
-    } catch {
-      throw new Error(`--args must be valid JSON: ${options.args}`);
-    }
+  const request = buildEvalRequest(
+    createParsedArgs("eval", [script], {
+      domain: options.domain,
+      args: options.args,
+      timeoutRaw: options.timeoutMs !== undefined ? String(options.timeoutMs) : undefined,
+      scoped: options.scoped,
+    }),
+    { defaultTabId: options.tabId },
+  );
+  if (options.tabId !== undefined && options.domain !== undefined) {
+    request.tabId = options.tabId;
   }
 
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "eval",
-    script,
-    ...(options.tabId !== undefined ? { tabId: options.tabId } : {}),
-    ...(options.domain ? { domain: options.domain } : {}),
-    ...(args !== undefined ? { args } : {}),
-    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-    ...(options.scoped ? { scoped: true } : {}),
-  };
 
   const send = options.send ?? sendCommand;
   const effectiveTimeoutMs = options.timeoutMs ?? COMMAND_TIMEOUT;

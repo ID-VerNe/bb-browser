@@ -6,6 +6,13 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  parseSinceValue,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface ErrorsOptions {
   json?: boolean;
@@ -16,21 +23,29 @@ export interface ErrorsOptions {
   send?: (request: Request) => Promise<Response>;
 }
 
-export async function errorsCommand(options: ErrorsOptions = {}): Promise<void> {
-  let since: Request["since"];
-  if (options.since) {
-    const num = parseInt(options.since, 10);
-    since = (!isNaN(num) && String(num) === options.since)
-      ? num
-      : (options.since as Request["since"]);
-  }
-
-  const request: Request = {
+/** Pure request builder for `errors [--clear] [--since <seq>]`. */
+export function buildErrorsRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const since = parseSinceValue(parsed.flags.since);
+  const tabId = resolveTabId(parsed, defaults);
+  return {
     method: "errors",
-    action: options.clear ? "clear" : "get",
-    tabId: options.tabId,
-    since,
+    action: parsed.flags.clear ? "clear" : "get",
+    ...(since !== undefined ? { since } : {}),
+    ...(tabId !== undefined ? { tabId } : {}),
   };
+}
+
+export async function errorsCommand(options: ErrorsOptions = {}): Promise<void> {
+  const request = buildErrorsRequest(
+    createParsedArgs("errors", [], {
+      clear: options.clear,
+      since: options.since,
+    }),
+    { defaultTabId: options.tabId },
+  );
   const send = options.send ?? sendCommand;
   const response = await send(request);
   const result = unwrapCommandResponse(response, "Errors command failed");

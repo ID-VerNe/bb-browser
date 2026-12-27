@@ -9,10 +9,18 @@
 import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
+import {
+  createParsedArgs,
+  parseSinceValue,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
+import { parseTimeoutMs } from "../timeout.js";
 
 export interface DownloadOptions {
   json?: boolean;
@@ -24,10 +32,67 @@ export interface DownloadOptions {
   ensure?: () => Promise<void>;
 }
 
-function parseSince(raw?: string): Request["since"] {
-  if (!raw) return undefined;
-  const num = parseInt(raw, 10);
-  return !isNaN(num) && String(num) === raw ? num : (raw as Request["since"]);
+/** Pure request builder for `download <list|wait|url|ref>` shared by standalone CLI and batch. */
+export function buildDownloadRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const source = parsed.args[0];
+  const outputPath = parsed.args[1];
+  if (!source) {
+    throw new CliUsageError(
+      "缺少图片 URL 或元素 ref",
+      "用法：bb-browser download <url|ref> <path> [--timeout <ms>] --tab <tabId>",
+    );
+  }
+
+  const tabId = resolveTabId(parsed, defaults);
+  const since = parseSinceValue(parsed.flags.since);
+  const timeoutMs =
+    parsed.flags.timeoutRaw !== undefined
+      ? parseTimeoutMs(parsed.flags.timeoutRaw)
+      : undefined;
+
+  if (source === "list") {
+    return {
+      method: "download",
+      action: "list",
+      ...(since !== undefined ? { since } : {}),
+      ...(tabId !== undefined ? { tabId } : {}),
+    };
+  }
+
+  if (source === "wait") {
+    if (!outputPath) {
+      throw new CliUsageError(
+        "缺少输出路径",
+        "用法：bb-browser download wait <path> [--timeout <ms>] [--since <seq>] --tab <tabId>",
+      );
+    }
+    return {
+      method: "download",
+      action: "wait",
+      path: path.resolve(process.cwd(), outputPath),
+      ...(since !== undefined ? { since } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(tabId !== undefined ? { tabId } : {}),
+    };
+  }
+
+  if (!outputPath) {
+    throw new CliUsageError(
+      "缺少输出路径",
+      "用法：bb-browser download <url|ref> <path> [--timeout <ms>] --tab <tabId>",
+    );
+  }
+
+  return {
+    method: "download",
+    ...(isRef(source) ? { ref: parseRef(source) } : { url: source }),
+    path: path.resolve(process.cwd(), outputPath),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
 }
 
 export async function downloadCommand(
@@ -35,23 +100,24 @@ export async function downloadCommand(
   outputPath?: string,
   options: DownloadOptions = {}
 ): Promise<void> {
-  if (!source) throw new Error("缺少图片 URL 或元素 ref");
+  const args = outputPath !== undefined ? [source, outputPath] : [source];
+  const request = buildDownloadRequest(
+    createParsedArgs("download", args, {
+      since: options.since,
+      timeoutRaw: options.timeoutMs !== undefined ? String(options.timeoutMs) : undefined,
+    }),
+    { defaultTabId: options.tabId },
+  );
 
   const ensure = options.ensure ?? ensureDaemon;
   const send = options.send ?? sendCommand;
   const transportOptions: SendCommandOptions | undefined =
-    options.timeoutMs !== undefined
-      ? { timeoutMs: options.timeoutMs + 5_000 }
+    request.timeoutMs !== undefined
+      ? { timeoutMs: request.timeoutMs + 5_000 }
       : undefined;
 
-  if (source === "list") {
+  if (request.action === "list") {
     await ensure();
-    const request: Request = {
-      method: "download",
-      action: "list",
-      tabId: options.tabId,
-      since: parseSince(options.since),
-    };
     const response = await send(request);
     const result = unwrapCommandResponse(response, "download list failed");
     if (options.json) {
@@ -75,18 +141,8 @@ export async function downloadCommand(
     return;
   }
 
-  if (source === "wait") {
-    if (!outputPath) throw new Error("缺少输出路径");
-    const absolutePath = path.resolve(process.cwd(), outputPath);
+  if (request.action === "wait") {
     await ensure();
-    const request: Request = {
-      method: "download",
-      action: "wait",
-      tabId: options.tabId,
-      path: absolutePath,
-      since: parseSince(options.since),
-      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-    };
     const response = transportOptions ? await send(request, transportOptions) : await send(request);
     const result = unwrapCommandResponse(response, "download wait failed");
     if (options.json) {
@@ -94,26 +150,13 @@ export async function downloadCommand(
     } else {
       const info = result.downloadedFile;
       console.log(
-        `已下载文件至: ${info?.path ?? absolutePath} (${info?.bytes ?? "?"} bytes${info?.suggestedFilename ? `, ${info.suggestedFilename}` : ""})`,
+        `已下载文件至: ${info?.path ?? request.path} (${info?.bytes ?? "?"} bytes${info?.suggestedFilename ? `, ${info.suggestedFilename}` : ""})`,
       );
     }
     return;
   }
 
-  if (!outputPath) throw new Error("缺少输出路径");
-
-  const absolutePath = path.resolve(process.cwd(), outputPath);
   await ensure();
-
-  const request: Request = {
-    method: "download",
-    tabId: options.tabId,
-    path: absolutePath,
-    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-    ...(isRef(source)
-      ? { ref: parseRef(source) }
-      : { url: source }),
-  };
 
   const response: Response = transportOptions
     ? await send(request, transportOptions)
@@ -129,6 +172,6 @@ export async function downloadCommand(
     );
   } else {
     const info = result.downloadedImage;
-    console.log(`已下载图片至: ${info?.path ?? absolutePath} (${info?.bytes ?? "?"} bytes)`);
+    console.log(`已下载图片至: ${info?.path ?? request.path} (${info?.bytes ?? "?"} bytes)`);
   }
 }

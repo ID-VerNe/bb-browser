@@ -81,7 +81,6 @@ describe("networkCommand extensions", () => {
       send,
     });
     assert.deepEqual(sent[0].routeOptions, {
-      abort: undefined,
       body: '{"ok":true}',
       headers: { "X-A": "1" },
       resourceType: "fetch",

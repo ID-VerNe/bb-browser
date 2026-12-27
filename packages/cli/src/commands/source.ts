@@ -8,7 +8,13 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface SourceOptions {
   json?: boolean;
@@ -17,17 +23,33 @@ export interface SourceOptions {
   send?: (request: Request) => Promise<Response>;
 }
 
+/** Pure request builder for `source grep <pattern>`. */
+export function buildSourceRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const action = parsed.args[0];
+  const pattern = parsed.args[1];
+  if (!action || !pattern) {
+    throw new CliUsageError("用法：bb-browser source grep <pattern> --tab <tabId>");
+  }
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "source",
+    action,
+    pattern,
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function sourceCommand(
   subCommand: string,
   pattern: string,
   options: SourceOptions = {}
 ): Promise<void> {
-  const request: Request = {
-    method: "source",
-    action: subCommand,
-    pattern: pattern,
-    tabId: options.tabId,
-  };
+  const request = buildSourceRequest(createParsedArgs("source", [subCommand, pattern]), {
+    defaultTabId: options.tabId,
+  });
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);

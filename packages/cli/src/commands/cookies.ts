@@ -10,6 +10,12 @@ import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface CookiesOptions {
   json?: boolean;
@@ -19,14 +25,26 @@ export interface CookiesOptions {
   send?: (request: Request) => Promise<Response>;
 }
 
+/** Pure request builder for `cookies [--filter <str>]`. */
+export function buildCookiesRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "cookies",
+    ...(parsed.flags.filter !== undefined ? { filter: parsed.flags.filter } : {}),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function cookiesCommand(
   options: CookiesOptions = {}
 ): Promise<void> {
-  const request: Request = {
-    method: "cookies",
-    tabId: options.tabId,
-    filter: options.filter,
-  };
+  const request = buildCookiesRequest(
+    createParsedArgs("cookies", [], { filter: options.filter }),
+    { defaultTabId: options.tabId },
+  );
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);

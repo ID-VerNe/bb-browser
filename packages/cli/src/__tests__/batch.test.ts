@@ -1,15 +1,33 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import type { BatchRequest, BatchResponse, Request } from "@bb-browser/shared";
+import path from "node:path";
 import {
+  COMMANDS,
+  type BatchRequest,
+  type BatchResponse,
+  type Request,
+  type Response,
+} from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  DISALLOWED_BATCH_COMMANDS,
   batchCommand,
   formatBatchSummary,
   parseBatchInput,
   splitCommandLine,
   tokensToBatchRequest,
 } from "../commands/batch.js";
+import { authCommand } from "../commands/auth.js";
+import { downloadCommand } from "../commands/download.js";
+import { frameListCommand } from "../commands/frame.js";
+import { networkCommand } from "../commands/network.js";
 import { openCommand } from "../commands/open.js";
+import { recordCommand } from "../commands/record.js";
+import { sessionCommand } from "../commands/session.js";
+import { tabCommand } from "../commands/tab.js";
+import { traceCommand } from "../commands/trace.js";
 import { parseArgs } from "../parse-args.js";
+import { COMMAND_REQUEST_BUILDERS, buildCommandRequest } from "../request-builders.js";
 
 describe("splitCommandLine", () => {
   it("splits quoted and escaped tokens cleanly", () => {
@@ -234,5 +252,305 @@ describe("URL-less openCommand & parseArgs batch flags", () => {
       () => openCommand(undefined, { tab: "abcd", ensure: async () => {} }),
       /缺少 URL 参数/,
     );
+  });
+});
+
+describe("shared CLI/batch request builder parity contract", () => {
+  /**
+   * Canonical CLI token invocation for every non-disallowed method in shared `COMMANDS`.
+   * If a new daemon command is added to `packages/shared/src/commands.ts`, this test
+   * fails until a shared builder is registered in `COMMAND_REQUEST_BUILDERS`.
+   */
+  const METHOD_SAMPLE_TOKENS: Record<string, string[]> = {
+    open: ["open", "https://example.com"],
+    goto: ["goto", "https://example.com"],
+    back: ["back"],
+    forward: ["forward"],
+    reload: ["reload"],
+    close: ["close"],
+    snap: ["snap", "-i", "-c", "-d", "3", "-s", "#main"],
+    screenshot: ["screenshot", "./shot.png", "--full", "--annotate"],
+    get: ["get", "attr", "href", "@5"],
+    eval: ["eval", "document.title", "--scoped", "--args", '{"x":1}'],
+    click: ["click", "@1"],
+    hover: ["hover", "@2"],
+    fill: ["fill", "@3", "hello world"],
+    type: ["type", "@3", "abc"],
+    check: ["check", "@4"],
+    uncheck: ["uncheck", "@4"],
+    select: ["select", "@5", "opt1"],
+    press: ["press", "Control+Enter"],
+    scroll: ["scroll", "down", "500", "-s", "#list"],
+    clipboard: ["clipboard", "write", "hello", "world"],
+    upload: ["upload", "@6", "./file.txt"],
+    download: ["download", "wait", "./file.bin"],
+    tab_list: ["tab", "list"],
+    tab_new: ["tab", "new", "https://example.com", "--isolated-context", "work"],
+    tab_select: ["tab", "select", "abcd"],
+    session_list: ["session", "list"],
+    session_close: ["session", "close", "work"],
+    session_close_all: ["session", "close-all"],
+    frame: ["frame", "iframe#login"],
+    frame_main: ["frame", "main"],
+    frame_list: ["frame", "list"],
+    dialog: ["dialog", "accept", "ok"],
+    network: ["network", "route", "*api*", "--header", "X-Test: 1", "--resource-type", "Fetch"],
+    console: ["console", "--since", "last_action"],
+    errors: ["errors", "--clear"],
+    trace: ["trace", "start", "--screenshots", "--snapshots"],
+    record: ["record", "start", "./out.mp4", "--cursor"],
+    cookies: ["cookies", "--filter", "session"],
+    source: ["source", "grep", "token"],
+    auth: ["auth", "login", "demo", "--tab", "abcd"],
+  };
+
+  it("covers every non-disallowed method in shared COMMANDS with a registered builder", () => {
+    for (const def of COMMANDS) {
+      if (DISALLOWED_BATCH_COMMANDS.has(def.method)) {
+        assert.throws(
+          () => parseBatchInput([], `${JSON.stringify({ method: def.method })}\n`),
+          CliUsageError,
+          `disallowed method ${def.method} should be rejected in JSONL batch input`,
+        );
+        continue;
+      }
+
+      const tokens = METHOD_SAMPLE_TOKENS[def.method];
+      assert.ok(
+        tokens,
+        `Missing parity sample tokens for COMMANDS method "${def.method}" — register a shared builder and add a parity sample`,
+      );
+
+      const cmdName = tokens[0];
+      assert.ok(
+        COMMAND_REQUEST_BUILDERS[cmdName],
+        `CLI command "${cmdName}" for method "${def.method}" must be registered in COMMAND_REQUEST_BUILDERS`,
+      );
+
+      const parsed = parseArgs(["node", "bb-browser", ...tokens]);
+      const standaloneReq = buildCommandRequest(parsed, { mode: "standalone" });
+      const batchReq = tokensToBatchRequest(tokens);
+
+      assert.equal(batchReq.method, def.method);
+      assert.deepEqual(batchReq, standaloneReq);
+    }
+  });
+
+  it("produces identical Request payloads between standalone command handlers and tokensToBatchRequest", async () => {
+    const captureStandalone = async (
+      invoke: (send: (req: Request) => Promise<Response>) => Promise<void>,
+    ): Promise<Request> => {
+      const sent: Request[] = [];
+      const origLog = console.log;
+      console.log = () => {};
+      try {
+        await invoke(async (req) => {
+          sent.push(req);
+          return {
+            result: {
+              tab: "abcd",
+              tabs: [],
+              frames: [],
+              downloads: [],
+              sessions: [],
+              closed: 1,
+              routeCount: 1,
+              offline: true,
+              recording: true,
+              traceStatus: { recording: true, eventCount: 0 },
+              exported: true,
+              path: "/tmp/out",
+            },
+          };
+        });
+      } finally {
+        console.log = origLog;
+      }
+      assert.equal(sent.length, 1);
+      return sent[0];
+    };
+
+    const cases: Array<{
+      name: string;
+      tokens: string[];
+      invoke: (send: (req: Request) => Promise<Response>) => Promise<void>;
+      expected: Request;
+    }> = [
+      {
+        name: "tab new --isolated-context work",
+        tokens: ["tab", "new", "--isolated-context", "work"],
+        invoke: (send) =>
+          tabCommand(["new"], { isolatedContext: "work", ensure: async () => {}, send }),
+        expected: { method: "tab_new", isolatedContext: "work", session: "work" },
+      },
+      {
+        name: "frame list",
+        tokens: ["frame", "list"],
+        invoke: (send) => frameListCommand({ ensure: async () => {}, send }),
+        expected: { method: "frame_list" },
+      },
+      {
+        name: "download list",
+        tokens: ["download", "list"],
+        invoke: (send) => downloadCommand("list", undefined, { ensure: async () => {}, send }),
+        expected: { method: "download", action: "list" },
+      },
+      {
+        name: "download wait ./file.bin",
+        tokens: ["download", "wait", "./file.bin"],
+        invoke: (send) => downloadCommand("wait", "./file.bin", { ensure: async () => {}, send }),
+        expected: { method: "download", action: "wait", path: path.resolve("./file.bin") },
+      },
+      {
+        name: "network offline on",
+        tokens: ["network", "offline", "on"],
+        invoke: (send) => networkCommand("offline", "on", { send }),
+        expected: { method: "network", action: "offline", offline: true },
+      },
+      {
+        name: 'network route *api* --header "X-Test: 1" --resource-type Fetch',
+        tokens: ["network", "route", "*api*", "--header", "X-Test: 1", "--resource-type", "Fetch"],
+        invoke: (send) =>
+          networkCommand("route", "*api*", {
+            headers: ["X-Test: 1"],
+            resourceType: "Fetch",
+            send,
+          }),
+        expected: {
+          method: "network",
+          action: "route",
+          url: "*api*",
+          routeOptions: {
+            headers: { "X-Test": "1" },
+            resourceType: "Fetch",
+          },
+        },
+      },
+      {
+        name: "trace start --screenshots --snapshots",
+        tokens: ["trace", "start", "--screenshots", "--snapshots"],
+        invoke: (send) =>
+          traceCommand("start", { screenshots: true, snapshots: true, send }),
+        expected: {
+          method: "trace",
+          action: "start",
+          screenshots: true,
+          snapshots: true,
+        },
+      },
+      {
+        name: "trace export ./out.zip",
+        tokens: ["trace", "export", "./out.zip"],
+        invoke: (send) =>
+          traceCommand("export", { path: "./out.zip", send }),
+        expected: {
+          method: "trace",
+          action: "export",
+          path: path.resolve("./out.zip"),
+        },
+      },
+      {
+        name: "record start ./out.mp4 --cursor",
+        tokens: ["record", "start", "./out.mp4", "--cursor"],
+        invoke: (send) =>
+          recordCommand("start", "./out.mp4", { cursor: true, send }),
+        expected: {
+          method: "record",
+          action: "start",
+          path: path.resolve("./out.mp4"),
+          cursor: true,
+        },
+      },
+      {
+        name: "session list",
+        tokens: ["session", "list"],
+        invoke: (send) => sessionCommand(["list"], { ensure: async () => {}, send }),
+        expected: { method: "session_list" },
+      },
+      {
+        name: "session close work",
+        tokens: ["session", "close", "work"],
+        invoke: (send) => sessionCommand(["close", "work"], { ensure: async () => {}, send }),
+        expected: { method: "session_close", session: "work" },
+      },
+      {
+        name: "auth login demo --tab abcd",
+        tokens: ["auth", "login", "demo", "--tab", "abcd"],
+        invoke: (send) => authCommand(["login", "demo"], { tabId: "abcd", ensure: async () => {}, send }),
+        expected: { method: "auth", action: "login", profile: "demo", tabId: "abcd" },
+      },
+    ];
+
+    for (const tc of cases) {
+      const standaloneReq = await captureStandalone(tc.invoke);
+      const batchReq = tokensToBatchRequest(tc.tokens);
+      assert.deepEqual(batchReq, tc.expected, `batch request mismatch for ${tc.name}`);
+      assert.deepEqual(standaloneReq, batchReq, `standalone/batch parity mismatch for ${tc.name}`);
+    }
+  });
+
+  it("shares command-specific validation & path normalization in batch mode", () => {
+    assert.throws(
+      () => tokensToBatchRequest(["tab", "new", "--isolated-context", "../bad"]),
+      /session name/i,
+    );
+    assert.throws(
+      () => tokensToBatchRequest(["network", "offline", "maybe"]),
+      /Invalid offline state/,
+    );
+    assert.throws(
+      () => tokensToBatchRequest(["network", "route", "*api*", "--header", "MalformedHeader"]),
+      /Invalid --header/,
+    );
+    assert.throws(
+      () => tokensToBatchRequest(["upload", "@5", "./file.txt", "--nth", "0"]),
+      /--nth/,
+    );
+    assert.deepEqual(tokensToBatchRequest(["upload", "@5", "./file.txt"]), {
+      method: "upload",
+      ref: "5",
+      files: [path.resolve("./file.txt")],
+    });
+  });
+
+  it("rejects local-only subcommands and commands in batch mode with CliUsageError", () => {
+    for (const tokens of [
+      ["auth", "save", "demo"],
+      ["auth", "list"],
+      ["auth", "delete", "demo"],
+      ["site", "list"],
+      ["site", "update"],
+      ["site", "recommend"],
+      ["site", "reddit/thread"],
+      ["config", "get"],
+      ["guide"],
+      ["star"],
+      ["status"],
+    ]) {
+      assert.throws(
+        () => tokensToBatchRequest(tokens),
+        CliUsageError,
+        `expected CliUsageError for local-only command: ${tokens.join(" ")}`,
+      );
+    }
+  });
+
+  it("rejects CLI-only polling, wait, and output flags in batch mode with CliUsageError", () => {
+    for (const tokens of [
+      ["open", "https://example.com", "--wait-for", ".ready"],
+      ["open", "https://example.com", "--wait-network-idle"],
+      ["snap", "-i", "--wait-for", "#app"],
+      ["click", "@1", "--wait-network-idle"],
+      ["press", "Enter", "--wait-for", ".done"],
+      ["screenshot", "./shot.png", "--wait-network-idle"],
+      ["snap", "--jq", ".data"],
+      ["snap", "--openclaw"],
+    ]) {
+      assert.throws(
+        () => tokensToBatchRequest(tokens),
+        CliUsageError,
+        `expected CliUsageError for CLI-only flag: ${tokens.join(" ")}`,
+      );
+    }
   });
 });

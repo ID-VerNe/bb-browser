@@ -4,10 +4,16 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface SelectOptions {
   json?: boolean;
@@ -17,23 +23,36 @@ export interface SelectOptions {
   ensure?: () => Promise<void>;
 }
 
+/** Pure request builder for `select <ref> <value>`. */
+export function buildSelectRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const ref = parsed.args[0];
+  const value = parsed.args[1];
+  if (!ref) throw new CliUsageError("缺少 ref 参数");
+  if (value === undefined || value === null) throw new CliUsageError("缺少 value 参数");
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "select",
+    ref: parseRef(ref),
+    value,
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function selectCommand(
   ref: string,
   value: string,
   options: SelectOptions = {}
 ): Promise<void> {
-  if (!ref) throw new Error("缺少 ref 参数");
-  if (value === undefined || value === null) throw new Error("缺少 value 参数");
+  const args = value !== undefined && value !== null ? [ref, value] : ref ? [ref] : [];
+  const request = buildSelectRequest(createParsedArgs("select", args), {
+    defaultTabId: options.tabId,
+  });
 
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "select",
-    ref: parseRef(ref),
-    value,
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);

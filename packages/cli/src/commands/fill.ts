@@ -5,10 +5,16 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface FillOptions {
   json?: boolean;
@@ -18,23 +24,36 @@ export interface FillOptions {
   ensure?: () => Promise<void>;
 }
 
+/** Pure request builder for `fill <ref> <text>`. */
+export function buildFillRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const ref = parsed.args[0];
+  const text = parsed.args[1];
+  if (!ref) throw new CliUsageError("缺少 ref 参数");
+  if (text === undefined || text === null) throw new CliUsageError("缺少 text 参数");
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "fill",
+    ref: parseRef(ref),
+    text,
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function fillCommand(
   ref: string,
   text: string,
   options: FillOptions = {}
 ): Promise<void> {
-  if (!ref) throw new Error("缺少 ref 参数");
-  if (text === undefined || text === null) throw new Error("缺少 text 参数");
+  const args = text !== undefined && text !== null ? [ref, text] : ref ? [ref] : [];
+  const request = buildFillRequest(createParsedArgs("fill", args), {
+    defaultTabId: options.tabId,
+  });
 
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "fill",
-    ref: parseRef(ref),
-    text,
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
