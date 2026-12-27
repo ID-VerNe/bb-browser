@@ -163,6 +163,12 @@ jobs:
           fi
           cat "$STATUS_FILE"
 
+          if ! docker exec "$CONTAINER_NAME" test -r /app/packages/shared/buildDomTree.js \
+            || ! docker exec "$CONTAINER_NAME" test -s /app/packages/shared/buildDomTree.js; then
+            echo "::error::/app/packages/shared/buildDomTree.js is missing, empty, or not readable by container user"
+            exit 1
+          fi
+
   check:
     runs-on: ubuntu-latest
     needs: [static, build-smoke, test-unit, test-browser, docker]
