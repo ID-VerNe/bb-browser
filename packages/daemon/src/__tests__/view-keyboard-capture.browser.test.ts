@@ -1189,4 +1189,186 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
       await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
     }
   });
+
+  it("makes #debug-log focusable with an inset focus ring and preserves focus order across debug panel transitions (WCAG 2.1.1, 2.4.3, 2.4.7)", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    assert.ok(cdp, "cdp connected");
+    await cdp.sessionCommand(targetId, "Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 720,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    try {
+      resetMockServerState();
+      await loadFreshView();
+      await evalPage(`localStorage.removeItem("bb-view-debug")`);
+
+      // 1. Verify #debug-log attributes (tabindex="0" and accessible name)
+      const logAttrs = await evalPage<{ tabIndex: number; tabIndexAttr: string | null; accessibleName: string }>(`(() => {
+        const el = document.getElementById("debug-log");
+        const labelledBy = el.getAttribute("aria-labelledby");
+        const labelFromId = labelledBy ? (document.getElementById(labelledBy)?.textContent || "").trim() : "";
+        const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+        return {
+          tabIndex: el.tabIndex,
+          tabIndexAttr: el.getAttribute("tabindex"),
+          accessibleName: ariaLabel || labelFromId,
+        };
+      })()`);
+      assert.equal(logAttrs.tabIndex, 0, "#debug-log must have tabIndex 0");
+      assert.equal(logAttrs.tabIndexAttr, "0", '#debug-log must have tabindex="0" attribute');
+      assert.ok(logAttrs.accessibleName.length > 0, "#debug-log must have an accessible name");
+
+      // 2. Non-interactive console trigger must not steal focus
+      await evalPage(`document.getElementById("url-input").focus()`);
+      await evalPage(`window.__bbViewDebug.enable()`);
+      const afterConsoleOpen = await evalPage<{ hidden: boolean; activeId: string }>(`({
+        hidden: document.getElementById("debug-panel").hidden,
+        activeId: document.activeElement?.id || "",
+      })`);
+      assert.equal(afterConsoleOpen.hidden, false, "console enable must open #debug-panel");
+      assert.equal(afterConsoleOpen.activeId, "url-input", "non-interactive console trigger must not steal focus");
+      await evalPage(`window.__bbViewDebug.disable()`);
+
+      // 3. Open via #debug-toggle (keyboard Enter) moves focus into #debug-panel with inset :focus-visible outline
+      await evalPage(`document.getElementById("debug-toggle").focus()`);
+      await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      const afterToggleOpen = await evalPage<{
+        hidden: boolean;
+        activeId: string;
+        inPanel: boolean;
+        focusVisible: boolean;
+        outlineStyle: string;
+        outlineWidth: string;
+        outlineOffset: string;
+      }>(`(() => {
+        const panel = document.getElementById("debug-panel");
+        const log = document.getElementById("debug-log");
+        const style = getComputedStyle(log);
+        return {
+          hidden: panel.hidden,
+          activeId: document.activeElement?.id || "",
+          inPanel: panel.contains(document.activeElement),
+          focusVisible: log.matches(":focus-visible"),
+          outlineStyle: style.outlineStyle,
+          outlineWidth: style.outlineWidth,
+          outlineOffset: style.outlineOffset,
+        };
+      })()`);
+      assert.equal(afterToggleOpen.hidden, false, "#debug-toggle must open #debug-panel");
+      assert.equal(afterToggleOpen.inPanel, true, "opening via #debug-toggle must move focus into #debug-panel");
+      assert.equal(afterToggleOpen.activeId, "debug-log", "opening via #debug-toggle must focus #debug-log");
+      assert.equal(afterToggleOpen.focusVisible, true, "#debug-log must match :focus-visible on keyboard open");
+      assert.equal(afterToggleOpen.outlineStyle, "solid", "#debug-log:focus-visible must render solid outline");
+      assert.equal(afterToggleOpen.outlineWidth, "2px", "#debug-log:focus-visible must render 2px outline");
+      assert.equal(afterToggleOpen.outlineOffset, "-2px", "#debug-log:focus-visible must use inset -2px outline-offset");
+
+      // Close via #debug-close returns focus to #debug-toggle
+      await evalPage(`document.getElementById("debug-close").focus()`);
+      await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      const afterCloseFromToggle = await evalPage<{ hidden: boolean; activeId: string }>(`({
+        hidden: document.getElementById("debug-panel").hidden,
+        activeId: document.activeElement?.id || "",
+      })`);
+      assert.equal(afterCloseFromToggle.hidden, true, "#debug-close must close #debug-panel");
+      assert.equal(afterCloseFromToggle.activeId, "debug-toggle", "#debug-close must return focus to #debug-toggle");
+
+      // 4. Open via Ctrl+Shift+D from #url-input moves focus into #debug-panel; Escape returns focus to #url-input
+      await evalPage(`document.getElementById("url-input").focus()`);
+      await dispatchKey({ key: "D", code: "KeyD", windowsVirtualKeyCode: 68, modifiers: 2 | 8 });
+      const afterShortcutOpen = await evalPage<{ hidden: boolean; activeId: string; inPanel: boolean }>(`({
+        hidden: document.getElementById("debug-panel").hidden,
+        activeId: document.activeElement?.id || "",
+        inPanel: document.getElementById("debug-panel").contains(document.activeElement),
+      })`);
+      assert.equal(afterShortcutOpen.hidden, false, "Ctrl+Shift+D must open #debug-panel");
+      assert.equal(afterShortcutOpen.inPanel, true, "Ctrl+Shift+D must move focus into #debug-panel");
+      assert.equal(afterShortcutOpen.activeId, "debug-log", "Ctrl+Shift+D must focus #debug-log");
+
+      await dispatchKey({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      const afterShortcutEscape = await evalPage<{ hidden: boolean; activeId: string }>(`({
+        hidden: document.getElementById("debug-panel").hidden,
+        activeId: document.activeElement?.id || "",
+      })`);
+      assert.equal(afterShortcutEscape.hidden, true, "Escape must close #debug-panel");
+      assert.equal(afterShortcutEscape.activeId, "url-input", "Escape must return focus to saved opener #url-input");
+
+      // 5. Activating focused #debug-jump transfers focus to #debug-log instead of document.body
+      await evalPage(`document.getElementById("debug-toggle").click()`);
+      await evalPage(`(() => {
+        for (let i = 0; i < 40; i++) {
+          document.getElementById("btn-reload").click();
+        }
+      })()`);
+      await waitUntil(
+        () => evalPage<boolean>(`(() => { const el = document.getElementById("debug-log"); return el.scrollHeight > el.clientHeight + 40; })()`),
+        "debug log scrollable for jump focus test",
+      );
+      await evalPage(`(() => {
+        const el = document.getElementById("debug-log");
+        el.scrollTop = 0;
+        el.dispatchEvent(new Event("scroll"));
+      })()`);
+      await waitUntil(
+        () => evalPage<boolean>(`!document.getElementById("debug-jump").hidden`),
+        "#debug-jump visible",
+      );
+      await evalPage(`document.getElementById("debug-jump").focus()`);
+      await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      const afterJump = await evalPage<{ jumpHidden: boolean; activeId: string; activeTag: string }>(`({
+        jumpHidden: document.getElementById("debug-jump").hidden,
+        activeId: document.activeElement?.id || "",
+        activeTag: document.activeElement?.tagName || "",
+      })`);
+      assert.equal(afterJump.jumpHidden, true, "#debug-jump must hide after activation");
+      assert.equal(afterJump.activeId, "debug-log", "activating focused #debug-jump must transfer focus to #debug-log");
+      assert.notEqual(afterJump.activeTag, "BODY", "focus must never drop to document.body when #debug-jump hides");
+      await dispatchKey({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+
+      // 6. Opener fallback: open via #overlay-debug-btn, connect (hides opener), then close via Escape falls back to #debug-toggle
+      failStreamStart = true;
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("video-overlay").classList.contains("error") && !document.getElementById("overlay-debug-btn").hidden`),
+        "error overlay visible for opener fallback test",
+      );
+      await evalPage(`document.getElementById("overlay-debug-btn").click()`);
+      assert.equal(await evalPage<string>(`document.activeElement?.id || ""`), "debug-log", "opening via #overlay-debug-btn must focus #debug-log");
+
+      // While #overlay-debug-btn is still visible, closing returns focus to #overlay-debug-btn
+      await dispatchKey({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      assert.equal(
+        await evalPage<string>(`document.activeElement?.id || ""`),
+        "overlay-debug-btn",
+        "closing while #overlay-debug-btn is visible must return focus to #overlay-debug-btn",
+      );
+
+      // Open again via #overlay-debug-btn, then connect so #overlay-debug-btn becomes hidden
+      await evalPage(`document.getElementById("overlay-debug-btn").click()`);
+      assert.equal(await evalPage<string>(`document.activeElement?.id || ""`), "debug-log");
+      failStreamStart = false;
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Disconnect"`),
+        "connected for opener fallback test",
+      );
+      await evalPage(`document.getElementById("debug-log").focus()`);
+      await dispatchKey({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      const afterFallbackClose = await evalPage<{ hidden: boolean; activeId: string }>(`({
+        hidden: document.getElementById("debug-panel").hidden,
+        activeId: document.activeElement?.id || "",
+      })`);
+      assert.equal(afterFallbackClose.hidden, true, "Escape must close #debug-panel after connecting");
+      assert.equal(
+        afterFallbackClose.activeId,
+        "debug-toggle",
+        "closing when saved opener #overlay-debug-btn is hidden must fall back to #debug-toggle",
+      );
+
+      await evalPage(`localStorage.removeItem("bb-view-debug")`);
+    } finally {
+      await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
+    }
+  });
 });
