@@ -87,6 +87,7 @@ RUN mkdir -p /data/browser && \
 # Copy built daemon and lockfile-pinned production dependencies
 COPY --from=builder /src/dist ./dist
 COPY --from=builder /src/web ./web
+COPY --from=builder /src/packages/shared/buildDomTree.js ./packages/shared/buildDomTree.js
 COPY --from=builder /src/package.json ./package.json
 COPY --from=builder /src/node_modules ./node_modules
 RUN chown -R node:node /app /data

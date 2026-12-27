@@ -352,4 +352,60 @@ describe("getHistoryDomains title omission and payload size", () => {
     assert.equal(new Set(results[0].titles).size, 10);
     assert.equal(results[0].titles[0], "Alpha");
   });
+
+  it("preserves titles containing tabs, newlines, quotes, backslashes, and char(31)", { skip }, () => {
+    const dbPath = join(workDir, "special-char-titles.db");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const recentTs = toChromeTimestamp(nowSec - 60);
+
+    createSqliteDb(
+      dbPath,
+      `
+      CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+      INSERT INTO urls (url, title, visit_count, last_visit_time) VALUES
+        ('https://special.example.com/1', 'Tab' || char(9) || 'Separated', 2, ${recentTs}),
+        ('https://special.example.com/2', 'Line1' || char(10) || 'Line2', 3, ${recentTs}),
+        ('https://special.example.com/3', 'Quoted "double" and ''single''', 4, ${recentTs}),
+        ('https://special.example.com/4', 'Path\\to\\file', 5, ${recentTs}),
+        ('https://special.example.com/5', 'Unit' || char(31) || 'Separator', 6, ${recentTs});
+      `,
+    );
+
+    const results = getHistoryDomains(30, { findHistoryPath: () => dbPath, includeTitles: true });
+    assert.equal(results.length, 1);
+    assert.equal(results[0].domain, "special.example.com");
+    assert.equal(results[0].visits, 20);
+    assert.deepEqual(results[0].titles, [
+      "Tab\tSeparated",
+      "Line1\nLine2",
+      'Quoted "double" and \'single\'',
+      "Path\\to\\file",
+      "Unit\x1fSeparator",
+    ]);
+  });
+
+  it("falls back to empty titles on malformed or non-array JSON", () => {
+    const fakeHistoryPath = join(workDir, "fake-malformed-history.db");
+    writeFileSync(fakeHistoryPath, "fake");
+
+    const results = getHistoryDomains(30, {
+      findHistoryPath: () => fakeHistoryPath,
+      baseTmpDir: workDir,
+      includeTitles: true,
+      execFile: () =>
+        [
+          "broken-json.example.com\t5\t{not-valid-json",
+          'non-array.example.com\t4\t{"title":"nope"}',
+          "empty-col.example.com\t3\t",
+          'mixed-array.example.com\t2\t[null, 42, "  Kept  ", "Kept", ""]',
+        ].join("\n") + "\n",
+    });
+
+    assert.deepEqual(results, [
+      { domain: "broken-json.example.com", visits: 5, titles: [] },
+      { domain: "non-array.example.com", visits: 4, titles: [] },
+      { domain: "empty-col.example.com", visits: 3, titles: [] },
+      { domain: "mixed-array.example.com", visits: 2, titles: ["Kept"] },
+    ]);
+  });
 });

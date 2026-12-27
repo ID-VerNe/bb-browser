@@ -106,6 +106,32 @@ export function runHistoryQuery<T>(
   }
 }
 
+function parseTitlesJson(raw: string | undefined): string[] {
+  if (!raw) {
+    return [];
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+
+  return Array.from(
+    new Set(
+      parsed
+        .filter((item): item is string => typeof item === "string")
+        .map((title) => title.trim())
+        .filter(Boolean),
+    ),
+  ).slice(0, 10);
+}
+
 export function getHistoryDomains(
   days?: number,
   options: GetHistoryDomainsOptions = {},
@@ -113,8 +139,8 @@ export function getHistoryDomains(
   const includeTitles = options.includeTitles ?? false;
   const timeWhere = buildTimeWhere(days);
   const whereClause = timeWhere ? `WHERE ${timeWhere}` : "";
-  const selectTitles = includeTitles ? ",\n      GROUP_CONCAT(title, char(31)) AS titles" : "";
-  const innerTitle = includeTitles ? ",\n        REPLACE(IFNULL(title, ''), char(31), ' ') AS title" : "";
+  const selectTitles = includeTitles ? ",\n      json_group_array(title) AS titles" : "";
+  const innerTitle = includeTitles ? ",\n        IFNULL(title, '') AS title" : "";
   const sql = `
     SELECT
       domain,
@@ -161,9 +187,7 @@ export function getHistoryDomains(
       return null;
     }
 
-    const titles = row[2]
-      ? Array.from(new Set(row[2].split(String.fromCharCode(31)).map((title) => title.trim()).filter(Boolean))).slice(0, 10)
-      : [];
+    const titles = parseTitlesJson(row[2]);
 
     return {
       domain: row[0] || "",
