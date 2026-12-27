@@ -7,6 +7,12 @@ import { sendCommand } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface NavOptions {
   json?: boolean;
@@ -16,14 +22,34 @@ export interface NavOptions {
   ensure?: () => Promise<void>;
 }
 
+function buildNavRequest(
+  method: "back" | "forward" | "reload",
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method,
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
+export function buildBackRequest(parsed: ParsedArgs, defaults?: RequestBuildDefaults): Request {
+  return buildNavRequest("back", parsed, defaults);
+}
+
+export function buildForwardRequest(parsed: ParsedArgs, defaults?: RequestBuildDefaults): Request {
+  return buildNavRequest("forward", parsed, defaults);
+}
+
+export function buildReloadRequest(parsed: ParsedArgs, defaults?: RequestBuildDefaults): Request {
+  return buildNavRequest("reload", parsed, defaults);
+}
+
 export async function backCommand(options: NavOptions = {}): Promise<void> {
+  const request = buildBackRequest(createParsedArgs("back"), { defaultTabId: options.tabId });
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "back",
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
@@ -42,13 +68,9 @@ export async function backCommand(options: NavOptions = {}): Promise<void> {
 }
 
 export async function forwardCommand(options: NavOptions = {}): Promise<void> {
+  const request = buildForwardRequest(createParsedArgs("forward"), { defaultTabId: options.tabId });
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "forward",
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
@@ -67,13 +89,9 @@ export async function forwardCommand(options: NavOptions = {}): Promise<void> {
 }
 
 export async function reloadCommand(options: NavOptions = {}): Promise<void> {
+  const request = buildReloadRequest(createParsedArgs("reload"), { defaultTabId: options.tabId });
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "reload",
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);

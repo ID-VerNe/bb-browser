@@ -16,12 +16,54 @@ import { sendCommand } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface SessionCommandOptions {
   json?: boolean;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
+}
+
+/** Pure request builder for `session <list|close <name>|close-all>`. */
+export function buildSessionRequest(
+  parsed: ParsedArgs,
+  _defaults: RequestBuildDefaults = {},
+): Request {
+  const subcommand = parsed.args[0] ?? "list";
+
+  if (subcommand === "list") {
+    return { method: "session_list" };
+  }
+  if (subcommand === "close") {
+    const name = parsed.args[1];
+    if (!name) {
+      throw new CliUsageError(
+        "缺少会话名称",
+        "用法：bb-browser session close <name>",
+      );
+    }
+    let validatedName: string;
+    try {
+      validatedName = validateSessionName(name);
+    } catch (error) {
+      throw new CliUsageError(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    return { method: "session_close", session: validatedName };
+  }
+  if (subcommand === "close-all") {
+    return { method: "session_close_all" };
+  }
+  throw new CliUsageError(
+    `未知的 session 子命令: ${subcommand}`,
+    "用法：bb-browser session <list|close <name>|close-all>",
+  );
 }
 
 function formatSessionList(sessions: SessionInfo[]): string {
@@ -43,35 +85,7 @@ export async function sessionCommand(
   options: SessionCommandOptions = {},
 ): Promise<void> {
   const subcommand = args[0] ?? "list";
-
-  let request: Request;
-  if (subcommand === "list") {
-    request = { method: "session_list" };
-  } else if (subcommand === "close") {
-    const name = args[1];
-    if (!name) {
-      throw new CliUsageError(
-        "缺少会话名称",
-        "用法：bb-browser session close <name>",
-      );
-    }
-    let validatedName: string;
-    try {
-      validatedName = validateSessionName(name);
-    } catch (error) {
-      throw new CliUsageError(
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    request = { method: "session_close", session: validatedName };
-  } else if (subcommand === "close-all") {
-    request = { method: "session_close_all" };
-  } else {
-    throw new CliUsageError(
-      `未知的 session 子命令: ${subcommand}`,
-      "用法：bb-browser session <list|close <name>|close-all>",
-    );
-  }
+  const request = buildSessionRequest(createParsedArgs("session", args));
 
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();

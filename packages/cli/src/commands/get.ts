@@ -10,11 +10,17 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface GetOptions {
   json?: boolean;
@@ -28,87 +34,109 @@ export interface GetOptions {
 /** 支持的 get 属性类型（内置属性或任意 HTML 属性名） */
 export type GetAttribute = "text" | "url" | "title" | "value" | "html" | "count" | "box" | (string & {});
 
+const BUILTIN_GET_ATTRIBUTES = new Set(["text", "url", "title", "value", "html"]);
+
+/** Pure request builder for `get <text|url|title|value|html|attr|count|box> [args...]`. */
+export function buildGetRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const subCommand = parsed.args[0];
+  if (!subCommand) {
+    throw new CliUsageError(
+      "用法：bb-browser get <text|url|title|value|html|attr|count|box> [args...] --tab <tabId>",
+    );
+  }
+
+  const tabId = resolveTabId(parsed, defaults);
+
+  if (subCommand === "attr") {
+    const attrName = parsed.args[1];
+    const ref = parsed.args[2];
+    if (!attrName || !ref) {
+      throw new CliUsageError("用法：bb-browser get attr <name> <ref> --tab <tabId>");
+    }
+    return {
+      method: "get",
+      attribute: attrName,
+      ref: parseRef(ref),
+      ...(tabId !== undefined ? { tabId } : {}),
+    };
+  }
+
+  if (subCommand === "count") {
+    const selector = parsed.flags.selector ?? parsed.args[1];
+    if (!selector) {
+      throw new CliUsageError("get count 需要 selector 参数，如: get count \".item\"");
+    }
+    return {
+      method: "get",
+      attribute: "count",
+      selector,
+      ...(tabId !== undefined ? { tabId } : {}),
+    };
+  }
+
+  if (subCommand === "box") {
+    const refArg = parsed.args[1];
+    const target = refArg ?? parsed.flags.selector;
+    if (!target) {
+      throw new CliUsageError("get box 需要 ref 或 selector 参数，如: get box @5 或 get box \"#submit\"");
+    }
+    const useSelector =
+      parsed.flags.selector !== undefined && refArg === undefined
+        ? true
+        : !isRef(target);
+    return {
+      method: "get",
+      attribute: "box",
+      ...(useSelector ? { selector: target } : { ref: parseRef(target) }),
+      ...(tabId !== undefined ? { tabId } : {}),
+    };
+  }
+
+  if (!BUILTIN_GET_ATTRIBUTES.has(subCommand)) {
+    throw new CliUsageError(
+      `错误：未知属性 "${subCommand}"`,
+      "支持的属性：text, url, title, value, html, attr, count, box",
+    );
+  }
+
+  const ref = parsed.args[1];
+  if ((subCommand === "text" || subCommand === "value" || subCommand === "html") && !ref) {
+    throw new CliUsageError(`get ${subCommand} 需要 ref 参数，如: get ${subCommand} @5`);
+  }
+
+  return {
+    method: "get",
+    attribute: subCommand,
+    ...(ref !== undefined ? { ref: parseRef(ref) } : {}),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function getCommand(
   attribute: GetAttribute,
   ref: string | undefined,
   options: GetOptions = {}
 ): Promise<void> {
-  if ((attribute === "text" || attribute === "value" || attribute === "html") && !ref) {
-    throw new Error(`get ${attribute} 需要 ref 参数，如: get ${attribute} @5`);
-  }
-  if (attribute === "count") {
-    const selector = options.selector ?? ref;
-    if (!selector) {
-      throw new Error("get count 需要 selector 参数，如: get count \".item\"");
-    }
-    const ensure = options.ensure ?? ensureDaemon;
-    await ensure();
+  const isCustomAttr =
+    !BUILTIN_GET_ATTRIBUTES.has(attribute) && attribute !== "count" && attribute !== "box";
+  const args = isCustomAttr
+    ? ref !== undefined
+      ? ["attr", attribute, ref]
+      : ["attr", attribute]
+    : ref !== undefined
+      ? [attribute, ref]
+      : [attribute];
 
-    const request: Request = {
-      method: "get",
-      attribute: "count",
-      selector,
-      tabId: options.tabId,
-    };
-
-    const send = options.send ?? sendCommand;
-    const response: Response = await send(request);
-    const result = unwrapCommandResponse(response, "get failed");
-
-    if (options.json) {
-      emitJsonResponse(response, { pretty: true });
-    } else {
-      console.log(String(result.count ?? 0));
-      printResultWarning(response);
-    }
-    return;
-  }
-
-  if (attribute === "box") {
-    const target = ref ?? options.selector;
-    if (!target) {
-      throw new Error("get box 需要 ref 或 selector 参数，如: get box @5 或 get box \"#submit\"");
-    }
-    const ensure = options.ensure ?? ensureDaemon;
-    await ensure();
-
-    const useSelector = options.selector !== undefined && ref === undefined
-      ? true
-      : !isRef(target);
-    const request: Request = {
-      method: "get",
-      attribute: "box",
-      ...(useSelector ? { selector: target } : { ref: parseRef(target) }),
-      tabId: options.tabId,
-    };
-
-    const send = options.send ?? sendCommand;
-    const response: Response = await send(request);
-    const result = unwrapCommandResponse(response, "get failed");
-
-    if (options.json) {
-      emitJsonResponse(response, { pretty: true });
-    } else {
-      const box = result.box;
-      if (box) {
-        console.log(`x=${box.x} y=${box.y} width=${box.width} height=${box.height}`);
-      } else {
-        console.log("");
-      }
-      printResultWarning(response);
-    }
-    return;
-  }
+  const request = buildGetRequest(
+    createParsedArgs("get", args, { selector: options.selector }),
+    { defaultTabId: options.tabId },
+  );
 
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "get",
-    attribute,
-    ref: ref ? parseRef(ref) : undefined,
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
@@ -116,6 +144,20 @@ export async function getCommand(
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
+    return;
+  }
+
+  if (request.attribute === "count") {
+    console.log(String(result.count ?? 0));
+    printResultWarning(response);
+  } else if (request.attribute === "box") {
+    const box = result.box;
+    if (box) {
+      console.log(`x=${box.x} y=${box.y} width=${box.width} height=${box.height}`);
+    } else {
+      console.log("");
+    }
+    printResultWarning(response);
   } else {
     const value = result.value ?? "";
     console.log(value);

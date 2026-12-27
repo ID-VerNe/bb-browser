@@ -4,9 +4,15 @@
 
 import type { FrameListEntry, Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface FrameOptions {
   json?: boolean;
@@ -16,12 +22,46 @@ export interface FrameOptions {
   ensure?: () => Promise<void>;
 }
 
+/** Pure request builder for `frame <list|main|target>` shared by standalone CLI and batch. */
+export function buildFrameRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const selectorOrSub = parsed.args[0];
+  if (!selectorOrSub) {
+    throw new CliUsageError(
+      "缺少 selector 参数",
+      "用法：bb-browser frame <list|main|target> --tab <tabId>",
+    );
+  }
+  const tabId = resolveTabId(parsed, defaults);
+  if (selectorOrSub === "list") {
+    return {
+      method: "frame_list",
+      ...(tabId !== undefined ? { tabId } : {}),
+    };
+  }
+  if (selectorOrSub === "main") {
+    return {
+      method: "frame_main",
+      ...(tabId !== undefined ? { tabId } : {}),
+    };
+  }
+  return {
+    method: "frame",
+    selector: selectorOrSub,
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function frameCommand(selector: string, options: FrameOptions = {}): Promise<void> {
-  if (!selector) throw new Error("缺少 selector 参数");
+  if (!selector) throw new CliUsageError("缺少 selector 参数");
+  const request = buildFrameRequest(createParsedArgs("frame", [selector]), {
+    defaultTabId: options.tabId,
+  });
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
-  const request: Request = { method: "frame", selector, tabId: options.tabId };
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "frame failed");
@@ -40,10 +80,12 @@ export async function frameCommand(selector: string, options: FrameOptions = {})
 }
 
 export async function frameMainCommand(options: FrameOptions = {}): Promise<void> {
+  const request = buildFrameRequest(createParsedArgs("frame", ["main"]), {
+    defaultTabId: options.tabId,
+  });
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
-  const request: Request = { method: "frame_main", tabId: options.tabId };
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
   unwrapCommandResponse(response, "frame main failed");
@@ -65,10 +107,12 @@ function formatFrameLine(frame: FrameListEntry): string {
 }
 
 export async function frameListCommand(options: FrameOptions = {}): Promise<void> {
+  const request = buildFrameRequest(createParsedArgs("frame", ["list"]), {
+    defaultTabId: options.tabId,
+  });
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
-  const request: Request = { method: "frame_list", tabId: options.tabId };
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "frame list failed");

@@ -5,9 +5,16 @@
 
 import type { Request, Response, ResponseData } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
+import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
+import {
+  createParsedArgs,
+  rejectBatchOnlyFlags,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
 export interface ClickOptions {
@@ -23,6 +30,27 @@ export interface ClickOptions {
   ensure?: () => Promise<void>;
 }
 
+/** Pure request builder for `click <ref>`. */
+export function buildClickRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  rejectBatchOnlyFlags("click", parsed, defaults);
+  const ref = parsed.args[0];
+  if (!ref) {
+    throw new CliUsageError(
+      "缺少 ref 参数",
+      "用法：bb-browser click <ref> --tab <tabId>",
+    );
+  }
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "click",
+    ref: parseRef(ref),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 /** Printed to stderr when a hidden-tab replay could not be confirmed (#36). */
 const REPLAY_WARNINGS: Partial<Record<NonNullable<ResponseData["replay"]>, string>> = {
   unverified:
@@ -36,19 +64,17 @@ export async function clickCommand(
   ref: string,
   options: ClickOptions = {}
 ): Promise<void> {
-  if (!ref) {
-    throw new Error("缺少 ref 参数");
-  }
+  const request = buildClickRequest(
+    createParsedArgs("click", ref ? [ref] : [], {
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+    }),
+    { defaultTabId: options.tabId },
+  );
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "click",
-    ref: parseRef(ref),
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);

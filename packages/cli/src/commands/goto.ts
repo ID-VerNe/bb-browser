@@ -5,12 +5,18 @@
  *   bb-browser goto <url> --tab <tabId>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
+import { normalizeNavigationUrl, type Request, type Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface GotoOptions {
   json?: boolean;
@@ -20,22 +26,36 @@ export interface GotoOptions {
   ensure?: () => Promise<void>;
 }
 
+/** Pure request builder for `goto <url> [--tab <tabId>]`. */
+export function buildGotoRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const url = parsed.args[0];
+  if (!url) {
+    throw new CliUsageError(
+      "Missing URL parameter",
+      "用法：bb-browser goto <url> --tab <tabId>",
+    );
+  }
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "goto",
+    url: normalizeNavigationUrl(url),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function gotoCommand(
   url: string,
   options: GotoOptions = {}
 ): Promise<void> {
-  if (!url) {
-    throw new Error("Missing URL parameter");
-  }
+  const request = buildGotoRequest(createParsedArgs("goto", url ? [url] : []), {
+    defaultTabId: options.tabId,
+  });
 
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "goto",
-    url,
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);

@@ -5,10 +5,16 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface HoverOptions {
   json?: boolean;
@@ -18,22 +24,33 @@ export interface HoverOptions {
   ensure?: () => Promise<void>;
 }
 
+/** Pure request builder for `hover <ref>`. */
+export function buildHoverRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const ref = parsed.args[0];
+  if (!ref) {
+    throw new CliUsageError("缺少 ref 参数");
+  }
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "hover",
+    ref: parseRef(ref),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function hoverCommand(
   ref: string,
   options: HoverOptions = {}
 ): Promise<void> {
-  if (!ref) {
-    throw new Error("缺少 ref 参数");
-  }
+  const request = buildHoverRequest(createParsedArgs("hover", ref ? [ref] : []), {
+    defaultTabId: options.tabId,
+  });
 
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
-
-  const request: Request = {
-    method: "hover",
-    ref: parseRef(ref),
-    tabId: options.tabId,
-  };
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);

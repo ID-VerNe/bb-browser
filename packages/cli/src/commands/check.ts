@@ -4,21 +4,56 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
+import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 
 export interface CheckOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Test seams — production uses the real daemon client and discovery. */
+  send?: (request: Request) => Promise<Response>;
+  ensure?: () => Promise<void>;
+}
+
+function buildToggleCheckRequest(
+  method: "check" | "uncheck",
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const ref = parsed.args[0];
+  if (!ref) throw new CliUsageError("缺少 ref 参数");
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method,
+    ref: parseRef(ref),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
+export function buildCheckRequest(parsed: ParsedArgs, defaults?: RequestBuildDefaults): Request {
+  return buildToggleCheckRequest("check", parsed, defaults);
+}
+
+export function buildUncheckRequest(parsed: ParsedArgs, defaults?: RequestBuildDefaults): Request {
+  return buildToggleCheckRequest("uncheck", parsed, defaults);
 }
 
 export async function checkCommand(ref: string, options: CheckOptions = {}): Promise<void> {
-  if (!ref) throw new Error("缺少 ref 参数");
-  await ensureDaemon();
+  const request = buildCheckRequest(createParsedArgs("check", ref ? [ref] : []), {
+    defaultTabId: options.tabId,
+  });
+  const ensure = options.ensure ?? ensureDaemon;
+  await ensure();
 
-  const request: Request = { method: "check", ref: parseRef(ref), tabId: options.tabId };
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
   unwrapCommandResponse(response, "check failed");
 
   if (options.json) {
@@ -29,11 +64,14 @@ export async function checkCommand(ref: string, options: CheckOptions = {}): Pro
 }
 
 export async function uncheckCommand(ref: string, options: CheckOptions = {}): Promise<void> {
-  if (!ref) throw new Error("缺少 ref 参数");
-  await ensureDaemon();
+  const request = buildUncheckRequest(createParsedArgs("uncheck", ref ? [ref] : []), {
+    defaultTabId: options.tabId,
+  });
+  const ensure = options.ensure ?? ensureDaemon;
+  await ensure();
 
-  const request: Request = { method: "uncheck", ref: parseRef(ref), tabId: options.tabId };
-  const response: Response = await sendCommand(request);
+  const send = options.send ?? sendCommand;
+  const response: Response = await send(request);
   unwrapCommandResponse(response, "uncheck failed");
 
   if (options.json) {

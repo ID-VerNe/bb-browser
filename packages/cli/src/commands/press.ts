@@ -11,9 +11,16 @@ import {
   type Response,
 } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  rejectBatchOnlyFlags,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 import { MAX_TIMEOUT_MS } from "../timeout.js";
 import { waitForPredicate } from "../wait-for.js";
 import { printResultWarning } from "../result-warning.js";
@@ -59,11 +66,14 @@ function parseKey(keyString: string): {
   };
 }
 
-export async function pressCommand(
-  keyString: string,
-  options: PressOptions = {}
-): Promise<void> {
-  if (!keyString) throw new Error("缺少 key 参数");
+/** Pure request builder for `press <key>`. */
+export function buildPressRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  rejectBatchOnlyFlags("press", parsed, defaults);
+  const keyString = parsed.args[0];
+  if (!keyString) throw new CliUsageError("缺少 key 参数");
 
   const { key, modifiers, modifierTypos } = parseKey(keyString);
 
@@ -71,12 +81,34 @@ export async function pressCommand(
   // key/modifiers before sending. Reject typos locally so a misspelled modifier
   // cannot be lost and become a literal main-key press (#207).
   if (modifierTypos.length > 0) {
-    throw new Error(formatModifierTypoError(modifierTypos));
+    throw new CliUsageError(formatModifierTypoError(modifierTypos));
   }
 
   // A modifier-only chord (e.g. "Control+Shift") has no main key but is valid;
   // only a completely empty parse is rejected.
-  if (!key && modifiers.length === 0) throw new Error("无效的按键格式");
+  if (!key && modifiers.length === 0) throw new CliUsageError("无效的按键格式");
+
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "press",
+    key,
+    ...(modifiers.length > 0 ? { modifiers } : {}),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
+export async function pressCommand(
+  keyString: string,
+  options: PressOptions = {}
+): Promise<void> {
+  const request = buildPressRequest(
+    createParsedArgs("press", keyString ? [keyString] : [], {
+      waitFor: options.waitFor,
+    }),
+    { defaultTabId: options.tabId },
+  );
+  const key = request.key ?? "";
+  const modifiers = request.modifiers ?? [];
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -98,13 +130,6 @@ export async function pressCommand(
   if (options.waitFor) {
     await waitForPredicate(options.waitFor, timeoutMs, options.tabId, send);
   }
-
-  const request: Request = {
-    method: "press",
-    key,
-    modifiers,
-    tabId: options.tabId,
-  };
 
   const response: Response = await send(request);
   unwrapCommandResponse(response, "press failed");

@@ -111,13 +111,11 @@ describe("CLI clipboard, dialog status/disarm, get attr/count/box, scroll target
     assert.deepEqual(sent[0], {
       method: "dialog",
       dialogResponse: "status",
-      promptText: undefined,
       tabId: "t1",
     });
     assert.deepEqual(sent[1], {
       method: "dialog",
       dialogResponse: "disarm",
-      promptText: undefined,
       tabId: "t1",
     });
     assert.ok(cap.lines.some((l) => l.includes("confirm") && l.includes("Proceed?")));

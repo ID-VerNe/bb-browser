@@ -10,9 +10,20 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { normalizeNavigationUrl } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
-import { CliCommandError, unwrapCommandResponse, type CliErrorContext } from "../cli-errors.js";
+import {
+  CliCommandError,
+  CliUsageError,
+  unwrapCommandResponse,
+  type CliErrorContext,
+} from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemon } from "../daemon-manager.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  rejectBatchOnlyFlags,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 import { getSiteHintForDomain } from "./site.js";
 
@@ -44,42 +55,55 @@ export function normalizeOpenUrl(url: string): string {
   return normalizeNavigationUrl(url);
 }
 
+/** Pure request builder for `open [url] [--tab current|<tabId>]`. */
+export function buildOpenRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  rejectBatchOnlyFlags("open", parsed, defaults);
+  const rawUrl = parsed.args[0];
+  const hasUrl = typeof rawUrl === "string" && rawUrl.trim().length > 0;
+  // `open` intentionally does NOT inherit batch `defaultTabId`; only explicit `--tab` targets an existing tab.
+  const openTab = parsed.flags.tab;
+  if (!hasUrl && openTab !== undefined) {
+    throw new CliUsageError(
+      "缺少 URL 参数",
+      "用法：bb-browser open [url] [--tab current|<tabId>]",
+    );
+  }
+
+  const normalizedUrl = hasUrl ? normalizeOpenUrl(rawUrl) : undefined;
+  const request: Request = {
+    method: "open",
+    ...(normalizedUrl !== undefined ? { url: normalizedUrl } : {}),
+  };
+
+  if (openTab !== undefined) {
+    request.tabId = openTab === "current" ? "current" : resolveOpenTabOption(openTab);
+  }
+
+  return request;
+}
+
 export async function openCommand(
   url?: string,
   options: OpenOptions = {}
 ): Promise<void> {
-  const hasUrl = typeof url === "string" && url.trim().length > 0;
-  // 指定 --tab 时必须提供 URL；省略 --tab 且省略 URL 时创建 about:blank 标签页
-  if (!hasUrl && options.tab !== undefined) {
-    throw new Error("缺少 URL 参数");
-  }
+  const args = url !== undefined ? [url] : [];
+  const request = buildOpenRequest(
+    createParsedArgs("open", args, {
+      tab: options.tab,
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+    }),
+  );
+  const normalizedUrl = request.url;
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
   const ensure = options.ensure ?? ensureDaemon;
 
   // 确保 Daemon 运行
   await ensure();
-
-  // 补全 URL 协议（未提供 URL 时省略 request.url，由 daemon 创建 about:blank）
-  const normalizedUrl = hasUrl ? normalizeOpenUrl(url!) : undefined;
-
-  // 构造请求
-  const request: Request = {
-    method: "open",
-    ...(normalizedUrl !== undefined ? { url: normalizedUrl } : {}),
-  };
-
-  // 处理 --tab 参数
-  if (options.tab !== undefined) {
-    if (options.tab === "current") {
-      // 使用当前活动 tab
-      request.tabId = "current";
-    } else {
-      // 使用指定 tabId
-      request.tabId = resolveOpenTabOption(options.tab);
-    }
-  }
-  // 不指定 --tab 时，tabId 为 undefined，扩展会创建新 tab
 
   // 发送请求
   const send = options.send ?? sendCommand;

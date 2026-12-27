@@ -9,6 +9,13 @@ import { unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  rejectBatchOnlyFlags,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
 export interface SnapshotOptions {
@@ -32,9 +39,38 @@ export interface SnapshotOptions {
   ensure?: () => Promise<void>;
 }
 
+/** Pure request builder for `snap [-i] [-c] [-d <n>] [-s <sel>]`. */
+export function buildSnapshotRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  rejectBatchOnlyFlags("snap", parsed, defaults);
+  const tabId = resolveTabId(parsed, defaults);
+  return {
+    method: "snap",
+    ...(parsed.flags.interactive ? { interactive: true } : {}),
+    ...(parsed.flags.compact ? { compact: true } : {}),
+    ...(parsed.flags.depth !== undefined ? { maxDepth: parsed.flags.depth } : {}),
+    ...(parsed.flags.selector !== undefined ? { selector: parsed.flags.selector } : {}),
+    ...(tabId !== undefined ? { tabId } : {}),
+  };
+}
+
 export async function snapshotCommand(
   options: SnapshotOptions = {}
 ): Promise<void> {
+  const request = buildSnapshotRequest(
+    createParsedArgs("snap", [], {
+      interactive: options.interactive,
+      compact: options.compact,
+      depth: options.maxDepth,
+      selector: options.selector,
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+    }),
+    { defaultTabId: options.tabId },
+  );
+
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
   const ensure = options.ensure ?? ensureDaemon;
 
@@ -54,16 +90,6 @@ export async function snapshotCommand(
       retryTransientErrors: true,
     });
   }
-
-  // 构造请求
-  const request: Request = {
-    method: "snap",
-    interactive: options.interactive,
-    compact: options.compact,
-    maxDepth: options.maxDepth,
-    selector: options.selector,
-    tabId: options.tabId,
-  };
 
   // 发送请求
   const response: Response = await send(request);

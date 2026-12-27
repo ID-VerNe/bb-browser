@@ -6,7 +6,24 @@ import path from "node:path";
 import type { Request, Response, TraceEntry } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { ParsedArgs } from "../parse-args.js";
+import {
+  createParsedArgs,
+  resolveTabId,
+  type RequestBuildDefaults,
+} from "../request-builder-utils.js";
+
+export type TraceSubCommand = "start" | "stop" | "status" | "events" | "body" | "export";
+
+const VALID_TRACE_SUBCOMMANDS = new Set<TraceSubCommand>([
+  "start",
+  "stop",
+  "status",
+  "events",
+  "body",
+  "export",
+]);
 
 export interface TraceOptions {
   json?: boolean;
@@ -24,41 +41,80 @@ export interface TraceOptions {
   send?: (request: Request) => Promise<Response>;
 }
 
-export async function traceCommand(
-  subCommand: 'start' | 'stop' | 'status' | 'events' | 'body' | 'export',
-  options: TraceOptions = {}
-): Promise<void> {
-  const request: Record<string, unknown> = {
+/** Pure request builder for `trace <start|stop|export|status|events|body>`. */
+export function buildTraceRequest(
+  parsed: ParsedArgs,
+  defaults: RequestBuildDefaults = {},
+): Request {
+  const subCommand = parsed.args[0] as TraceSubCommand | undefined;
+  if (!subCommand || !VALID_TRACE_SUBCOMMANDS.has(subCommand)) {
+    throw new CliUsageError(
+      "用法：bb-browser trace <start|stop|export|status|events|body> [path|requestId] [--tab <tabId>]",
+    );
+  }
+
+  const tabId = resolveTabId(parsed, defaults);
+  const request: Request = {
     method: "trace",
     action: subCommand,
-    tabId: options.tabId,
+    ...(tabId !== undefined ? { tabId } : {}),
   };
 
   if (subCommand === "start") {
-    if (options.screenshots) request.screenshots = true;
-    if (options.snapshots) request.snapshots = true;
+    if (parsed.flags.screenshots) request.screenshots = true;
+    if (parsed.flags.snapshots) request.snapshots = true;
   }
 
-  if ((subCommand === "stop" || subCommand === "export") && options.path) {
-    request.path = path.resolve(process.cwd(), options.path);
+  if (subCommand === "stop" || subCommand === "export") {
+    const outputPath = parsed.args[1];
+    if (outputPath) {
+      request.path = path.resolve(process.cwd(), outputPath);
+    }
   }
 
-  // events-specific params
-  if (subCommand === 'events') {
-    if (options.since !== undefined) request.since = Number(options.since);
-    if (options.type) request.traceType = options.type;
-    if (options.filter) request.filter = options.filter;
-    if (options.limit) request.limit = Number(options.limit);
-    if (options.excludeStatic) request.excludeStatic = true;
+  if (subCommand === "events") {
+    if (parsed.flags.since !== undefined) request.since = Number(parsed.flags.since);
+    if (parsed.flags.type) request.traceType = parsed.flags.type;
+    if (parsed.flags.filter) request.filter = parsed.flags.filter;
+    if (parsed.flags.limit) request.limit = Number(parsed.flags.limit);
+    if (parsed.flags.excludeStatic) request.excludeStatic = true;
   }
 
-  // body-specific params
-  if (subCommand === 'body') {
-    request.requestId = options.requestId;
+  if (subCommand === "body") {
+    const requestId = parsed.flags["request-id"] || parsed.args[1];
+    if (requestId) request.requestId = requestId;
   }
+
+  return request;
+}
+
+export async function traceCommand(
+  subCommand: TraceSubCommand,
+  options: TraceOptions = {}
+): Promise<void> {
+  const positionalArg =
+    subCommand === "stop" || subCommand === "export"
+      ? options.path
+      : subCommand === "body"
+        ? options.requestId
+        : undefined;
+  const args = positionalArg !== undefined ? [subCommand, positionalArg] : [subCommand];
+  const request = buildTraceRequest(
+    createParsedArgs("trace", args, {
+      since: options.since !== undefined ? String(options.since) : undefined,
+      type: options.type,
+      filter: options.filter,
+      limit: options.limit,
+      "request-id": options.requestId,
+      excludeStatic: options.excludeStatic,
+      screenshots: options.screenshots,
+      snapshots: options.snapshots,
+    }),
+    { defaultTabId: options.tabId },
+  );
 
   const send = options.send ?? sendCommand;
-  const response = await send(request as unknown as Request);
+  const response = await send(request);
   const data = unwrapCommandResponse(response, "Trace command failed");
 
   if (options.json) {

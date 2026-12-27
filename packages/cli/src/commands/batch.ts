@@ -10,9 +10,6 @@
 import {
   COMMAND_TIMEOUT,
   MAX_TIMEOUT_MS,
-  formatModifierTypoError,
-  normalizeNavigationUrl,
-  parseKeyCombo,
   type BatchRequest,
   type BatchResponse,
   type BatchStepResult,
@@ -21,15 +18,15 @@ import {
 import { sendBatch, type SendCommandOptions } from "../client.js";
 import { CliUsageError } from "../cli-errors.js";
 import { parseArgs } from "../parse-args.js";
-import { parseTimeoutMs } from "../timeout.js";
+import { buildCommandRequest } from "../request-builders.js";
 
 /** Default upper bound (ms) matching daemon DEFAULT_BATCH_MAX_TIMEOUT_MS. */
 const DEFAULT_BATCH_MAX_TIMEOUT_MS = 300_000;
 /** Transport buffer (ms) so the daemon's own batch timeout arrives first. */
 const BATCH_TRANSPORT_BUFFER_MS = 5_000;
 
-/** Commands that cannot run inside a batch step. */
-const DISALLOWED_BATCH_COMMANDS = new Set([
+/** Commands that cannot run inside a batch step (lifecycle or local-only CLI commands). */
+export const DISALLOWED_BATCH_COMMANDS = new Set([
   "batch",
   "daemon",
   "shutdown",
@@ -37,6 +34,11 @@ const DISALLOWED_BATCH_COMMANDS = new Set([
   "guide",
   "star",
   "status",
+  "site",
+  "site_list",
+  "site_search",
+  "site_info",
+  "site_run",
 ]);
 
 export interface BatchCommandOptions {
@@ -129,31 +131,9 @@ export function splitCommandLine(input: string): string[] {
   return tokens;
 }
 
-function stripAt(ref: string): string {
-  return ref.startsWith("@") ? ref.slice(1) : ref;
-}
-
-function isLikelyRef(target: string): boolean {
-  return target.startsWith("@") || /^\d+$/.test(target);
-}
-
-function parseSinceValue(raw: string | undefined): Request["since"] {
-  if (!raw) return undefined;
-  const num = parseInt(raw, 10);
-  return !Number.isNaN(num) && String(num) === raw ? num : (raw as Request["since"]);
-}
-
-function parsePositivePixels(raw: string): number {
-  const value = Number(raw);
-  if (raw.trim() === "" || !Number.isSafeInteger(value) || value <= 0) {
-    throw new CliUsageError(`无效的滚动像素值: ${JSON.stringify(raw)}（需要正整数）`);
-  }
-  return value;
-}
-
 /**
  * Convert a tokenized CLI command (e.g. `["network", "route", "*test*", "--abort"]`)
- * into a daemon `Request` object.
+ * into a daemon `Request` object using the shared CLI request builders.
  */
 export function tokensToBatchRequest(tokens: string[], defaultTabId?: string): Request {
   if (tokens.length === 0) {
@@ -170,405 +150,7 @@ export function tokensToBatchRequest(tokens: string[], defaultTabId?: string): R
     throw new CliUsageError(`批处理不支持 "${cmd}" 命令`);
   }
 
-  const tabId = parsed.flags.tab ?? defaultTabId;
-
-  switch (cmd) {
-    case "open": {
-      const rawUrl = parsed.args[0];
-      const hasUrl = typeof rawUrl === "string" && rawUrl.trim().length > 0;
-      const openTab = parsed.flags.tab;
-      if (!hasUrl && openTab !== undefined) {
-        throw new CliUsageError("open 指定 --tab 时必须提供 URL");
-      }
-      return {
-        method: "open",
-        ...(hasUrl ? { url: normalizeNavigationUrl(rawUrl) } : {}),
-        ...(openTab !== undefined ? { tabId: openTab } : {}),
-      };
-    }
-
-    case "goto": {
-      const url = parsed.args[0];
-      if (!url) throw new CliUsageError("goto 缺少 URL 参数");
-      return {
-        method: "goto",
-        url: normalizeNavigationUrl(url),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "snap":
-      return {
-        method: "snap",
-        ...(parsed.flags.interactive ? { interactive: true } : {}),
-        ...(parsed.flags.compact ? { compact: true } : {}),
-        ...(parsed.flags.depth !== undefined ? { maxDepth: parsed.flags.depth } : {}),
-        ...(parsed.flags.selector !== undefined ? { selector: parsed.flags.selector } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-
-    case "click":
-    case "hover":
-    case "check":
-    case "uncheck": {
-      const ref = parsed.args[0];
-      if (!ref) throw new CliUsageError(`${cmd} 缺少 ref 参数`);
-      return {
-        method: cmd,
-        ref: stripAt(ref),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "fill":
-    case "type": {
-      const ref = parsed.args[0];
-      const text = parsed.args[1];
-      if (!ref || text === undefined) throw new CliUsageError(`${cmd} 需要 <ref> <text> 参数`);
-      return {
-        method: cmd,
-        ref: stripAt(ref),
-        text,
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "select": {
-      const ref = parsed.args[0];
-      const value = parsed.args[1];
-      if (!ref || value === undefined) throw new CliUsageError("select 需要 <ref> <value> 参数");
-      return {
-        method: "select",
-        ref: stripAt(ref),
-        value,
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "press": {
-      const keyString = parsed.args[0];
-      if (!keyString) throw new CliUsageError("press 缺少 key 参数");
-      const combo = parseKeyCombo(keyString);
-      if (combo.modifierTypos.length > 0) {
-        throw new CliUsageError(formatModifierTypoError(combo.modifierTypos));
-      }
-      if (!combo.key && combo.modifiers.length === 0) {
-        throw new CliUsageError(`无效的按键格式: ${keyString}`);
-      }
-      return {
-        method: "press",
-        key: combo.key,
-        ...(combo.modifiers.length > 0 ? { modifiers: combo.modifiers } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "scroll": {
-      const direction = parsed.args[0];
-      const second = parsed.args[1];
-      if (!direction) throw new CliUsageError("scroll 缺少 direction 参数");
-      if (direction === "into-view") {
-        const target = second ?? parsed.flags.selector;
-        if (!target) throw new CliUsageError("scroll into-view 需要 <ref|selector> 参数");
-        const useSelector =
-          parsed.flags.selector !== undefined && second === undefined ? true : !isLikelyRef(target);
-        return {
-          method: "scroll",
-          direction: "into-view",
-          ...(useSelector ? { selector: target } : { ref: stripAt(target) }),
-          ...(tabId !== undefined ? { tabId } : {}),
-        };
-      }
-      return {
-        method: "scroll",
-        direction,
-        pixels: second !== undefined ? parsePositivePixels(second) : 300,
-        ...(parsed.flags.selector !== undefined ? { selector: parsed.flags.selector } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "back":
-    case "forward":
-    case "reload":
-    case "close":
-      return {
-        method: cmd,
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-
-    case "get": {
-      const subCommand = parsed.args[0];
-      if (!subCommand) throw new CliUsageError("get 缺少属性参数");
-      if (subCommand === "attr") {
-        const attrName = parsed.args[1];
-        const ref = parsed.args[2];
-        if (!attrName || !ref) throw new CliUsageError("get attr 需要 <name> <ref> 参数");
-        return {
-          method: "get",
-          attribute: attrName,
-          ref: stripAt(ref),
-          ...(tabId !== undefined ? { tabId } : {}),
-        };
-      }
-      if (subCommand === "count") {
-        const selector = parsed.args[1] ?? parsed.flags.selector;
-        if (!selector) throw new CliUsageError("get count 需要 <selector> 参数");
-        return {
-          method: "get",
-          attribute: "count",
-          selector,
-          ...(tabId !== undefined ? { tabId } : {}),
-        };
-      }
-      if (subCommand === "box") {
-        const target = parsed.args[1] ?? parsed.flags.selector;
-        if (!target) throw new CliUsageError("get box 需要 <ref|selector> 参数");
-        const useSelector =
-          parsed.flags.selector !== undefined && parsed.args[1] === undefined
-            ? true
-            : !isLikelyRef(target);
-        return {
-          method: "get",
-          attribute: "box",
-          ...(useSelector ? { selector: target } : { ref: stripAt(target) }),
-          ...(tabId !== undefined ? { tabId } : {}),
-        };
-      }
-      const ref = parsed.args[1];
-      return {
-        method: "get",
-        attribute: subCommand,
-        ...(ref !== undefined ? { ref: stripAt(ref) } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "screenshot":
-      return {
-        method: "screenshot",
-        ...(parsed.args[0] !== undefined ? { path: parsed.args[0] } : {}),
-        ...(parsed.flags.full ? { fullPage: true } : {}),
-        ...(parsed.flags.annotate ? { annotate: true } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-
-    case "eval": {
-      const script = parsed.args[0];
-      if (!script) throw new CliUsageError("eval 缺少 script 参数");
-      let evalArgs: Record<string, unknown> | undefined;
-      if (parsed.flags.args !== undefined) {
-        try {
-          evalArgs = JSON.parse(parsed.flags.args) as Record<string, unknown>;
-        } catch {
-          throw new CliUsageError(`eval --args 不是合法 JSON: ${parsed.flags.args}`);
-        }
-      }
-      const evalTimeoutMs =
-        parsed.flags.timeoutRaw !== undefined ? parseTimeoutMs(parsed.flags.timeoutRaw) : undefined;
-      const evalTab = parsed.flags.domain && !parsed.flags.tab ? undefined : tabId;
-      return {
-        method: "eval",
-        script,
-        ...(evalTab !== undefined ? { tabId: evalTab } : {}),
-        ...(parsed.flags.domain !== undefined ? { domain: parsed.flags.domain } : {}),
-        ...(evalArgs !== undefined ? { args: evalArgs } : {}),
-        ...(evalTimeoutMs !== undefined ? { timeoutMs: evalTimeoutMs } : {}),
-        ...(parsed.flags.scoped ? { scoped: true } : {}),
-      };
-    }
-
-    case "network": {
-      const subCommand = parsed.args[0] || "requests";
-      const urlOrFilter = parsed.args[1];
-      const routeStatus =
-        subCommand === "route" && parsed.flags.status ? parseInt(parsed.flags.status, 10) : NaN;
-      return {
-        method: "network",
-        action: subCommand,
-        ...(subCommand === "route" || subCommand === "unroute" ? { url: urlOrFilter } : {}),
-        ...(subCommand === "requests" && urlOrFilter !== undefined ? { filter: urlOrFilter } : {}),
-        ...(subCommand === "route"
-          ? {
-              routeOptions: {
-                ...(parsed.flags.abort ? { abort: true } : {}),
-                ...(parsed.flags.body !== undefined ? { body: parsed.flags.body } : {}),
-                ...(Number.isFinite(routeStatus) ? { status: routeStatus } : {}),
-              },
-            }
-          : {}),
-        ...(subCommand === "requests" && parsed.flags.withBody ? { withBody: true } : {}),
-        ...(subCommand === "requests" && parsed.flags.excludeStatic ? { excludeStatic: true } : {}),
-        ...(subCommand === "requests" && parsed.flags.since
-          ? { since: parseSinceValue(parsed.flags.since) }
-          : {}),
-        ...(subCommand === "requests" && parsed.flags.method
-          ? { httpMethod: parsed.flags.method }
-          : {}),
-        ...(subCommand === "requests" && parsed.flags.status
-          ? { status: parsed.flags.status }
-          : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "console":
-    case "errors":
-      return {
-        method: cmd,
-        action: parsed.flags.clear ? "clear" : "get",
-        ...(parsed.flags.since ? { since: parseSinceValue(parsed.flags.since) } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-
-    case "cookies":
-      return {
-        method: "cookies",
-        ...(parsed.flags.filter !== undefined ? { filter: parsed.flags.filter } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-
-    case "source": {
-      const action = parsed.args[0];
-      const pattern = parsed.args[1];
-      if (!action || !pattern) throw new CliUsageError("source 需要 grep <pattern> 参数");
-      return {
-        method: "source",
-        action,
-        pattern,
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "frame": {
-      const selectorOrMain = parsed.args[0];
-      if (!selectorOrMain) throw new CliUsageError("frame 缺少 selector 或 main 参数");
-      if (selectorOrMain === "main") {
-        return {
-          method: "frame_main",
-          ...(tabId !== undefined ? { tabId } : {}),
-        };
-      }
-      return {
-        method: "frame",
-        selector: selectorOrMain,
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "dialog": {
-      const subCommand = parsed.args[0];
-      if (!subCommand || !["accept", "dismiss", "status", "disarm"].includes(subCommand)) {
-        throw new CliUsageError("dialog 需要 accept|dismiss|status|disarm 参数");
-      }
-      return {
-        method: "dialog",
-        dialogResponse: subCommand as Request["dialogResponse"],
-        ...(subCommand === "accept" && parsed.args[1] !== undefined
-          ? { promptText: parsed.args[1] }
-          : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "tab": {
-      const subCommand = parsed.args[0] || "list";
-      if (subCommand === "list") return { method: "tab_list" };
-      if (subCommand === "new") {
-        const url = parsed.args[1];
-        return {
-          method: "tab_new",
-          ...(url ? { url: normalizeNavigationUrl(url) } : {}),
-        };
-      }
-      if (subCommand === "select") {
-        const ref = parsed.args[1];
-        if (!ref) throw new CliUsageError("tab select 缺少 tab 引用参数");
-        return { method: "tab_select", tabId: ref };
-      }
-      throw new CliUsageError(`未知的 tab 子命令: ${subCommand}`);
-    }
-
-    case "trace": {
-      const subCmd = parsed.args[0];
-      if (!subCmd || !["start", "stop", "status", "events", "body"].includes(subCmd)) {
-        throw new CliUsageError("trace 需要 start|stop|status|events|body 参数");
-      }
-      const sinceNum = parsed.flags.since !== undefined ? Number(parsed.flags.since) : undefined;
-      return {
-        method: "trace",
-        action: subCmd,
-        ...(sinceNum !== undefined ? { since: sinceNum } : {}),
-        ...(parsed.flags.type !== undefined ? { traceType: parsed.flags.type } : {}),
-        ...(parsed.flags.filter !== undefined ? { filter: parsed.flags.filter } : {}),
-        ...(parsed.flags.limit !== undefined ? { limit: parsed.flags.limit } : {}),
-        ...(parsed.flags["request-id"] || parsed.args[1]
-          ? { requestId: parsed.flags["request-id"] || parsed.args[1] }
-          : {}),
-        ...(parsed.flags.excludeStatic ? { excludeStatic: true } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "clipboard": {
-      const action = parsed.args[0];
-      if (!action) throw new CliUsageError("clipboard 需要 read|write 参数");
-      const text = parsed.args.length > 1 ? parsed.args.slice(1).join(" ") : undefined;
-      return {
-        method: "clipboard",
-        action,
-        ...(text !== undefined ? { text } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "upload": {
-      let target = parsed.args[0];
-      let filePaths = parsed.args.slice(1);
-      if (parsed.flags.selector && parsed.args.length > 0) {
-        if (parsed.args[0] === parsed.flags.selector) {
-          filePaths = parsed.args.slice(1);
-        } else {
-          filePaths = parsed.args;
-          target = "";
-        }
-      }
-      if (!target && !parsed.flags.selector) {
-        throw new CliUsageError("upload 缺少 ref 或 selector 参数");
-      }
-      if (filePaths.length === 0) {
-        throw new CliUsageError("upload 缺少待上传的文件路径");
-      }
-      return {
-        method: "upload",
-        ...(parsed.flags.selector
-          ? { selector: parsed.flags.selector }
-          : isLikelyRef(target)
-            ? { ref: stripAt(target) }
-            : { selector: target }),
-        files: filePaths,
-        ...(parsed.flags.nth !== undefined ? { nth: parsed.flags.nth } : {}),
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    case "download": {
-      const source = parsed.args[0];
-      const outputPath = parsed.args[1];
-      if (!source || !outputPath) {
-        throw new CliUsageError("download 需要 <url|ref> <path> 参数");
-      }
-      return {
-        method: "download",
-        ...(isLikelyRef(source) ? { ref: stripAt(source) } : { url: source }),
-        path: outputPath,
-        ...(tabId !== undefined ? { tabId } : {}),
-      };
-    }
-
-    default:
-      throw new CliUsageError(`批处理不支持未知命令 "${cmd}"`);
-  }
+  return buildCommandRequest(parsed, { defaultTabId, mode: "batch" });
 }
 
 function parseJsonRequestObject(obj: Record<string, unknown>, lineNumber: number): Request {
