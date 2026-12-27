@@ -516,6 +516,11 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   white-space: pre-wrap;
 }
 
+#debug-log:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 @media (max-width: 720px) {
   #toolbar {
     padding: 4px 8px;
@@ -644,7 +649,7 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
       <button class="debug-action" id="debug-clear" type="button">Clear</button>
       <button class="debug-action" id="debug-close" type="button" aria-label="Close debug panel">Close</button>
     </div>
-    <pre id="debug-log"></pre>
+    <pre id="debug-log" tabindex="0" aria-label="Debug event log"></pre>
   </aside>
   <footer id="status-bar">
     <span class="status-dot" id="status-dot" aria-hidden="true"></span>
@@ -750,6 +755,21 @@ let debugAutoScroll = true;
 let debugPaused = false;
 let debugHasPendingRender = false;
 let debugCopyFeedbackTimer = null;
+let debugPanelOpener = null;
+
+const DEBUG_INTERACTIVE_OPEN_TRIGGERS = new Set(["button", "overlay", "shortcut"]);
+const DEBUG_INTERACTIVE_CLOSE_TRIGGERS = new Set(["button", "close_button", "shortcut", "shortcut_escape"]);
+
+function isElementVisibleAndFocusable(el) {
+  if (!(el instanceof HTMLElement) || !el.isConnected || el.hidden || el.disabled) {
+    return false;
+  }
+  if (typeof el.checkVisibility === "function") {
+    return el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }) && el.getClientRects().length > 0;
+  }
+  const style = getComputedStyle(el);
+  return style.display !== "none" && style.visibility !== "hidden" && el.getClientRects().length > 0;
+}
 
 function safeDetail(detail) {
   if (!detail) return "";
@@ -824,7 +844,11 @@ function updateDebugHeaderUI() {
   debugCountEl.textContent = debugPaused
     ? debugRingCount + " events (paused)"
     : debugRingCount + " events";
-  debugJumpBtn.hidden = !debugPaused;
+  const shouldHideJump = !debugPaused;
+  if (shouldHideJump && document.activeElement === debugJumpBtn && !debugPanel.hidden) {
+    debugLogEl.focus({ preventScroll: true });
+  }
+  debugJumpBtn.hidden = shouldHideJump;
 }
 
 function flushDebugLogNow(force = false) {
@@ -875,16 +899,46 @@ function renderDebugLog(immediate = false) {
 }
 
 function setDebugEnabled(enabled, trigger) {
-  debugEnabled = enabled;
-  localStorage.setItem("bb-view-debug", enabled ? "1" : "0");
-  debugPanel.hidden = !enabled;
-  debugToggleBtn.classList.toggle("active", enabled);
-debugToggleBtn.setAttribute("aria-expanded", String(Boolean(enabled)));
-  if (!enabled) {
+  const nextEnabled = Boolean(enabled);
+  const hadFocusInside = debugPanel.contains(document.activeElement);
+  if (nextEnabled && DEBUG_INTERACTIVE_OPEN_TRIGGERS.has(trigger)) {
+    if (trigger === "button") {
+      debugPanelOpener = debugToggleBtn;
+    } else if (trigger === "overlay") {
+      debugPanelOpener = overlayDebugBtn;
+    } else {
+      const active = document.activeElement;
+      debugPanelOpener = (active instanceof HTMLElement && active !== document.body && !debugPanel.contains(active))
+        ? active
+        : debugToggleBtn;
+    }
+  }
+  debugEnabled = nextEnabled;
+  localStorage.setItem("bb-view-debug", nextEnabled ? "1" : "0");
+  debugPanel.hidden = !nextEnabled;
+  debugToggleBtn.classList.toggle("active", nextEnabled);
+  debugToggleBtn.setAttribute("aria-expanded", String(nextEnabled));
+  if (!nextEnabled) {
     cancelScheduledDebugRender();
   }
-  debugLog("debug", "toggle", { enabled, trigger });
-  renderDebugLog(enabled);
+  debugLog("debug", "toggle", { enabled: nextEnabled, trigger });
+  renderDebugLog(nextEnabled);
+  if (nextEnabled) {
+    if (DEBUG_INTERACTIVE_OPEN_TRIGGERS.has(trigger) && !keyboardCaptured) {
+      debugLogEl.focus({ preventScroll: true });
+    }
+  } else {
+    const opener = debugPanelOpener;
+    debugPanelOpener = null;
+    const shouldReturnFocus = DEBUG_INTERACTIVE_CLOSE_TRIGGERS.has(trigger) &&
+      (hadFocusInside || (trigger === "close_button" && !keyboardCaptured));
+    if (shouldReturnFocus) {
+      const returnTarget = isElementVisibleAndFocusable(opener) ? opener : debugToggleBtn;
+      if (isElementVisibleAndFocusable(returnTarget)) {
+        returnTarget.focus({ preventScroll: true });
+      }
+    }
+  }
 }
 
 function debugLog(tag, event, detail) {
@@ -985,7 +1039,6 @@ debugCopyBtn.onclick = async () => {
 };
 debugCloseBtn.onclick = () => {
   setDebugEnabled(false, "close_button");
-  debugToggleBtn.focus();
 };
 
 const MODIFIER_KEYSYMS = [0xFFE1, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB, 0xFFEC];
@@ -1066,11 +1119,7 @@ document.addEventListener("keydown", (e) => {
   if (!keyboardCaptured && debugEnabled && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "Escape" || e.code === "Escape")) {
     e.preventDefault();
     e.stopPropagation();
-    const hadFocusInside = debugPanel.contains(document.activeElement);
     setDebugEnabled(false, "shortcut_escape");
-    if (hadFocusInside) {
-      debugToggleBtn.focus();
-    }
   }
 }, true);
 
