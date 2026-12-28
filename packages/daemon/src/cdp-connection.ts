@@ -107,7 +107,11 @@ export const DEFAULT_ATTACH_CONCURRENCY = 6;
 
 function fetchJson(url: string, timeoutMs: number = CONNECT_ATTEMPT_TIMEOUT_MS): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const req = httpRequest(url, { method: "GET" }, (res) => {
+    // `agent: false` keeps this one-shot discovery request off the shared
+    // keep-alive pool: a Chrome that was just closed and relaunched on the
+    // same port would otherwise let a pooled socket from the dead process be
+    // reused and fail the new attempt with ECONNRESET.
+    const req = httpRequest(url, { method: "GET", agent: false }, (res) => {
       const chunks: Buffer[] = [];
       res.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
       res.on("end", () => {
@@ -883,6 +887,15 @@ export class CdpConnection {
       // Nothing is coming: the boot attempt already failed. Fail now instead of
       // parking the request for the budget.
       throw new Error(this.lastError);
+    }
+    if (reconnectAfterLive) {
+      // A command arriving now is a strong hint that the browser just came
+      // back (for example the CLI launched a new window after the previous one
+      // was closed). Wake the reconnect loop immediately instead of letting
+      // this request burn its short grace window waiting for a reconnect timer
+      // that may be seconds away. connect() dedupes an in-flight attempt and
+      // clears any pending timer before trying.
+      void this.connect().catch(() => {});
     }
 
     const waiter = this.enqueueWaiter();

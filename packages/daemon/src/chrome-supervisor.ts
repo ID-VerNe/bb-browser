@@ -1,13 +1,20 @@
 /**
- * Managed Chrome lifecycle supervisor (#201 item 1).
+ * Managed Chrome lifecycle supervisor (#201 item 1, #329).
  *
  * The daemon owns one dedicated Chrome process only when it launched it.
- * When that process exits, or the CDP endpoint stays unreachable after a
- * live connection, this supervisor backs off and relaunches the same
- * dedicated profile. It never kills a Chrome it did not spawn: an already
- * running CDP endpoint is treated as an external browser, and EADDRINUSE /
- * missing-binary startup failures stop the crash loop and ask for a manual
- * launch instead.
+ * When that process crashes (non-zero exit / signal), or the CDP endpoint
+ * stays unreachable after a live connection to a daemon-owned child, this
+ * supervisor backs off and relaunches the same dedicated profile.
+ *
+ * Closing the dedicated Chrome window is an intentional user action, not a
+ * crash: a clean exit (`code === 0`, no signal) stops the supervisor, and a
+ * detached CLI-launched profile that stays unreachable after a live connection
+ * is also left stopped. In both cases the daemon keeps the window closed until
+ * the next bb-browser command (or a fresh CDP connection) starts a new one.
+ *
+ * It never kills a Chrome it did not spawn: an already running CDP endpoint
+ * is treated as an external browser, and EADDRINUSE / missing-binary startup
+ * failures stop the crash loop and ask for a manual launch instead.
  */
 
 import type { ChildProcess } from "node:child_process";
@@ -163,6 +170,11 @@ export function describeChromeUnavailable(input: DescribeChromeUnavailableInput)
     hint = launchCommand
       ? `${action} If it does not recover, start it persistently with: ${launchCommand}`
       : action;
+  } else if (managed && state === "stopped") {
+    const base =
+      "The bb-browser Chrome window was closed; the daemon will not reopen it automatically. " +
+      "Run any bb-browser command (for example: bb-browser open about:blank) to launch a new window.";
+    hint = launchCommand ? `${base} To start it manually: ${launchCommand}` : base;
   } else if (state === "failed") {
     const reason = lastError ? ` Reason: ${lastError}.` : "";
     const action = everConnected
@@ -330,15 +342,22 @@ export class ManagedChromeSupervisor {
     return this.launchOnce();
   }
 
-  /** CDP connected after a launch/reconnect. */
+  /**
+   * CDP connected after a launch/reconnect.
+   *
+   * A ready CDP endpoint also revives a `stopped` supervisor (the window was
+   * closed earlier and a new bb-browser command launched a fresh one), unless
+   * the daemon itself is shutting down.
+   */
   noteCdpReady(): void {
+    if (this.stopRequested) return;
     this.consecutiveCdpFailures = 0;
-    if (this.state === "backoff" && this.timer) {
+    if ((this.state === "backoff" || this.state === "stopped") && this.timer) {
       this.clearTimeoutImpl(this.timer);
       this.timer = null;
       this.nextAttemptAt = null;
     }
-    if (this.state === "running" || this.state === "backoff") {
+    if (this.state === "running" || this.state === "backoff" || this.state === "stopped") {
       this.state = "running";
       this.lastError = null;
 
@@ -365,14 +384,26 @@ export class ManagedChromeSupervisor {
     this.consecutiveCdpFailures += 1;
     if (this.consecutiveCdpFailures < this.cdpFailureThreshold) return;
 
-    this.resetBackoffAfterStableRun();
     this.consecutiveCdpFailures = 0;
     this.lastError = formatError(error);
+
+    // A detached CLI-launched browser was spawned outside the daemon (the CLI
+    // launch path) and usually means the user closed that dedicated window.
+    // Do not relaunch it behind the user's back: stay stopped until the next
+    // bb-browser command opens a fresh window. A hung child is terminated only
+    // in child mode below.
+    if (this.ownership === "detached") {
+      this.state = "stopped";
+      this.nextAttemptAt = null;
+      this.log(
+        `[Chrome] Detached managed Chrome stayed unreachable after ${this.cdpFailureThreshold} CDP failures; not restarting (the next bb-browser command will launch a new window)`,
+      );
+      return;
+    }
+
+    this.resetBackoffAfterStableRun();
     this.log(`[Chrome] CDP remained unavailable; recovering managed Chrome after ${this.cdpFailureThreshold} failures`);
     this.state = "backoff";
-    // A detached CLI-launched browser has no daemon child handle. Do not guess
-    // a PID or kill a process we did not spawn; a dead browser leaves the port
-    // free for the relaunch. A hung child is terminated only in child mode.
     if (this.child) this.terminateChild(this.child);
     this.scheduleRestart("cdp-unreachable");
   }
@@ -519,6 +550,21 @@ export class ManagedChromeSupervisor {
     if (this.stopRequested || this.state === "stopping") {
       this.state = "stopped";
       this.nextAttemptAt = null;
+      return;
+    }
+
+    // A clean exit with no signal means the window was closed on purpose
+    // (for example the user closed the dedicated bb-browser Chrome window).
+    // Respect that choice and stay stopped: the next bb-browser command (or a
+    // fresh CDP connection) launches a new window. Crashes (non-zero exit or
+    // signal) keep the existing automatic recovery below.
+    if (code === 0 && signal === null) {
+      this.consecutiveCdpFailures = 0;
+      this.state = "stopped";
+      this.nextAttemptAt = null;
+      this.log(
+        "[Chrome] Managed Chrome exited cleanly (code=0); treating it as an intentional close and not restarting",
+      );
       return;
     }
 

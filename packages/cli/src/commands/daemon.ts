@@ -166,6 +166,9 @@ export async function statusCommand(
     const managedRecovering =
       chrome?.managed === true &&
       (chrome.state === "backoff" || chrome.state === "starting" || chrome.state === "stopping");
+    // The dedicated window was closed on purpose (clean exit) or a detached
+    // CLI-launched profile went away; the daemon deliberately stays stopped.
+    const managedClosed = chrome?.managed === true && chrome.state === "stopped";
 
     // Never advise killing the daemon while it is healing itself: it retries on
     // its own, and a restart just throws away the retry loop.
@@ -177,6 +180,10 @@ export async function statusCommand(
         everConnected
           ? `\n⚠️ Chrome 连接中断，托管 Chrome 正在自动重启（第 ${attempt} 次），稍等几秒再试，无需重启 daemon`
           : `\n⚠️ Chrome 尚未连上，daemon 正在启动专用 Chrome（第 ${attempt} 次），稍等几秒再试`,
+      );
+    } else if (managedClosed) {
+      console.log(
+        "\n⚠️ 专用 Chrome 窗口已关闭（不会自动重开）；下次执行 bb-browser 命令时会重新启动浏览器。",
       );
     } else if (chrome?.state === "failed") {
       console.log(

@@ -114,7 +114,7 @@ function createSupervisor(overrides: Partial<ChromeSupervisorDeps> = {}) {
 }
 
 describe("ManagedChromeSupervisor", () => {
-  it("restarts a daemon-owned Chrome after its exit event", async () => {
+  it("stays stopped after a daemon-owned Chrome exits cleanly (window closed)", async () => {
     const { supervisor, scheduler, fixtures } = createSupervisor();
 
     await supervisor.start();
@@ -122,8 +122,38 @@ describe("ManagedChromeSupervisor", () => {
     assert.equal(supervisor.status.state, "running");
 
     fixtures.children[0].emit("exit", 0, null);
+    assert.equal(supervisor.status.state, "stopped");
+    assert.equal(supervisor.status.restartAttempts, 0);
+    assert.equal(supervisor.status.nextAttemptAt, null);
+    assert.equal(supervisor.status.lastExit?.code, 0);
+    assert.equal(scheduler.timers.size, 0);
+    assert.equal(fixtures.launchCount, 1);
+  });
+
+  it("restarts a daemon-owned Chrome after an unclean exit (crash)", async () => {
+    const { supervisor, scheduler, fixtures } = createSupervisor();
+
+    await supervisor.start();
+    assert.equal(fixtures.launchCount, 1);
+    assert.equal(supervisor.status.state, "running");
+
+    fixtures.children[0].emit("exit", 1, null);
     assert.equal(supervisor.status.state, "backoff");
     assert.equal(supervisor.status.restartAttempts, 1);
+    assert.equal(scheduler.pendingDelay(), 10);
+
+    await scheduler.runNext();
+    assert.equal(fixtures.launchCount, 2);
+    assert.equal(supervisor.status.state, "running");
+  });
+
+  it("restarts a daemon-owned Chrome after a signal exit", async () => {
+    const { supervisor, scheduler, fixtures } = createSupervisor();
+
+    await supervisor.start();
+    fixtures.children[0].emit("exit", null, "SIGKILL");
+    assert.equal(supervisor.status.state, "backoff");
+    assert.equal(supervisor.status.lastExit?.signal, "SIGKILL");
     assert.equal(scheduler.pendingDelay(), 10);
 
     await scheduler.runNext();
@@ -168,23 +198,31 @@ describe("ManagedChromeSupervisor", () => {
     assert.equal(scheduler.pendingDelay(), 10);
   });
 
-  it("converges a stale child ownership to detached when CDP recovers", async () => {
+  it("revives a stopped supervisor to detached when a new CDP connection becomes ready", async () => {
     const { supervisor, scheduler, fixtures } = createSupervisor();
     await supervisor.start();
 
+    // User closes the dedicated window: clean exit, no restart scheduled.
     fixtures.children[0].emit("exit", 0, null);
+    assert.equal(supervisor.status.state, "stopped");
     assert.equal(supervisor.status.ownership, "child");
-    assert.equal(scheduler.timers.size, 1);
+    assert.equal(scheduler.timers.size, 0);
 
+    // The next bb-browser command launches a fresh window; the daemon connects
+    // to it and must treat the process as detached instead of a stale child.
     supervisor.noteCdpReady();
     assert.equal(scheduler.timers.size, 0);
     assert.equal(supervisor.status.ownership, "detached");
     assert.equal(supervisor.status.state, "running");
+    assert.equal(fixtures.launchCount, 1);
 
+    // That detached browser going away again is not auto-restarted either.
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    assert.equal(supervisor.status.state, "running");
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
-    assert.equal(scheduler.timers.size, 1);
+    assert.equal(supervisor.status.state, "stopped");
+    assert.equal(scheduler.timers.size, 0);
     assert.equal(fixtures.children[0].killed, false);
   });
 
@@ -202,6 +240,11 @@ describe("ManagedChromeSupervisor", () => {
     assert.equal(fixtures.launchCount, 1);
 
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    assert.equal(scheduler.timers.size, 0);
+
+    // A late CDP connection event during shutdown must not revive the supervisor.
+    supervisor.noteCdpReady();
+    assert.equal(supervisor.status.state, "stopped");
     assert.equal(scheduler.timers.size, 0);
   });
 
@@ -248,7 +291,7 @@ describe("ManagedChromeSupervisor", () => {
     assert.equal(supervisor.status.restartAttempts, 0);
   });
 
-  it("recovers a detached CLI-managed profile without killing the original child", async () => {
+  it("stops a detached CLI-managed profile after repeated CDP failures without killing or relaunching", async () => {
     const { supervisor, scheduler, fixtures } = createSupervisor({
       ownership: "detached",
     });
@@ -258,14 +301,26 @@ describe("ManagedChromeSupervisor", () => {
 
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    assert.equal(supervisor.status.state, "running");
+    assert.equal(scheduler.timers.size, 0);
+
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
-
-    assert.equal(scheduler.timers.size, 1);
+    assert.equal(supervisor.status.state, "stopped");
+    assert.equal(supervisor.status.nextAttemptAt, null);
+    assert.match(supervisor.status.lastError ?? "", /ECONNREFUSED/);
+    assert.equal(scheduler.timers.size, 0);
     assert.equal(fixtures.children.length, 0);
-    await scheduler.runNext();
+    assert.equal(fixtures.launchCount, 0);
 
-    assert.equal(fixtures.launchCount, 1);
-    assert.equal(supervisor.status.ownership, "child");
+    // More failures while stopped must not schedule anything.
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    assert.equal(scheduler.timers.size, 0);
+
+    // The next bb-browser command launches a new detached window and the
+    // daemon connects to it: the supervisor returns to running.
+    supervisor.noteCdpReady();
+    assert.equal(supervisor.status.state, "running");
+    assert.equal(supervisor.status.ownership, "detached");
   });
 
   it("never recovers or kills an external browser", async () => {
@@ -328,6 +383,24 @@ describe("ManagedChromeSupervisor", () => {
     assert.match(lost.hint, /automatically restarting/);
     assert.match(lost.hint, /restart 2/);
     assert.match(lost.launchCommand ?? "", /chrome\.exe/);
+
+    const closed = describeChromeUnavailable({
+      everConnected: true,
+      reconnecting: true,
+      chrome: {
+        ...supervisor.status,
+        state: "stopped",
+        lastExit: { code: 0, signal: null, at: "2026-01-01T00:00:00.000Z" },
+      },
+      host: "127.0.0.1",
+      port: 9222,
+    });
+    assert.equal(closed.connectionState, "lost");
+    assert.equal(closed.chromeState, "stopped");
+    assert.match(closed.hint, /window was closed; the daemon will not reopen it automatically/);
+    assert.match(closed.hint, /bb-browser open about:blank/);
+    assert.match(closed.hint, /To start it manually/);
+    assert.match(closed.launchCommand ?? "", /chrome\.exe/);
 
     const reconnectingLost = describeChromeUnavailable({
       everConnected: true,
@@ -510,12 +583,33 @@ describe("ManagedChromeSupervisor", () => {
     assert.equal(scheduler.timers.size, 0);
     assert.equal(fixtures.launchCount, 2);
 
-    // Live child 1 must still be tracked and restart normally if it later exits.
-    fixtures.children[1].emit("exit", 0, null);
+    // Live child 1 must still be tracked and restart normally if it later
+    // crashes (non-zero exit). A clean exit from the live child would instead
+    // be treated as an intentional close.
+    fixtures.children[1].emit("exit", 1, null);
     const afterLiveExit = supervisor.status;
     assert.equal(afterLiveExit.state, "backoff");
-    assert.equal(afterLiveExit.lastExit?.code, 0);
+    assert.equal(afterLiveExit.lastExit?.code, 1);
     assert.equal(scheduler.timers.size, 1);
+  });
+
+  it("ignores a late clean exit from a superseded child after the replacement is running", async () => {
+    const { supervisor, scheduler, fixtures } = createSupervisor();
+    await supervisor.start();
+
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    await scheduler.runNext();
+    assert.equal(fixtures.launchCount, 2);
+    assert.equal(supervisor.status.state, "running");
+
+    // The old child finally reporting a clean exit must not stop the new one.
+    fixtures.children[0].emit("exit", 0, null);
+    assert.equal(supervisor.status.state, "running");
+    assert.equal(supervisor.status.lastExit, null);
+    assert.equal(scheduler.timers.size, 0);
+    assert.equal(fixtures.launchCount, 2);
   });
 
   it("aborts waitForCdp when stop() is called during startup", async () => {

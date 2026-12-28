@@ -159,4 +159,22 @@ describe("statusCommand browser mode and CDP output", () => {
       assert.match(out, /Profile dir:\s+\/home\/u\/\.bb-browser\/browser\/user-data/);
     }
   });
+
+  it("explains that a closed dedicated Chrome window stays closed", async () => {
+    const out = await runStatus({
+      running: true,
+      cdpConnected: false,
+      cdpReconnecting: true,
+      cdpEverConnected: true,
+      chrome: {
+        managed: true,
+        ownership: "detached",
+        state: "stopped",
+        launchCommand: '& "C:\\chrome\\chrome.exe" --remote-debugging-port=9222',
+      },
+    });
+    assert.match(out, /专用 Chrome 窗口已关闭（不会自动重开）/);
+    assert.match(out, /下次执行 bb-browser 命令时会重新启动浏览器/);
+    assert.doesNotMatch(out, /正在自动重启/);
+  });
 });
