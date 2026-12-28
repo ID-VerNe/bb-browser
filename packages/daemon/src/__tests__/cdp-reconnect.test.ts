@@ -582,6 +582,33 @@ describe("CdpConnection auto-reconnect", () => {
     assert.equal(cdp.connected, true);
     await second.close();
   });
+
+  it("wakes a pending long reconnect immediately when a command arrives", async () => {
+    const first = track(await startFakeCdp(0, [page("target-w")]));
+    const port = first.port;
+    const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      // Long enough that the timer cannot fire within the grace window: only
+      // an explicit wake-up can serve this request in time.
+      reconnectDelaysMs: [60_000],
+    });
+    connections.push(cdp);
+    await cdp.connect();
+
+    await first.close();
+    await until(() => cdp.reconnectAttempts >= 1, "a reconnect timer to be scheduled");
+
+    // A fresh Chrome comes up while the reconnect timer still has most of its
+    // 60s delay left (for example the CLI launched a new window after the
+    // previous one was closed). A command arriving now must trigger an
+    // immediate attempt instead of waiting out the timer.
+    const second = track(await startFakeCdp(port, [page("target-w2")]));
+    const started = Date.now();
+    await cdp.waitForCommandWindow(3000);
+    const elapsed = Date.now() - started;
+    assert.equal(cdp.connected, true);
+    assert.ok(elapsed < 1000, `command window should be served immediately, took ${elapsed}ms`);
+    await second.close();
+  });
 });
 
 before(async () => {
