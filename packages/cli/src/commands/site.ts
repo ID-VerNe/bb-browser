@@ -904,7 +904,12 @@ async function siteInfo(name: string, options: SiteOptions): Promise<void> {
 
 async function siteRecommend(options: SiteOptions): Promise<void> {
   const days = options.days ?? 30;
-  const historyDomains: HistoryDomain[] = getHistoryDomains(days);
+  const historyDomains: HistoryDomain[] = getHistoryDomains(days, {
+    onError: (info) => {
+      // 未找到 History 文件时 runHistoryQuery 静默返回空数组，不会进入这里。
+      console.warn(`提示：${info.message}`);
+    },
+  });
   const sites = await getAllSites();
   const sitesByDomain = new Map<string, SiteMeta[]>();
 
