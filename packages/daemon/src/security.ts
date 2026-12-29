@@ -119,6 +119,16 @@ export const REMOTE_ALLOWED_COMMANDS = [
  *     policy currently treats the two double-click paths asymmetrically. This
  *     is deliberate; unifying the policy (moving all three here or aligning
  *     `click`) is a separate decision.
+ * - device/media emulation (#289) — `resize` and `emulate` are stateful browser
+ *   rendering and fingerprint overrides (viewport metrics, user agent, touch
+ *   emulation, CSS media features) that persist on the shared managed browser
+ *   and change the page's rendering and anti-automation surface for every
+ *   later action. A remote caller can also drive mobile/UA spoofing or switch
+ *   print media to alter page behavior. Local CLI is unaffected; Hub callers
+ *   need `BB_ALLOW_SENSITIVE_REMOTE=1`. (The original #249 prototype listed
+ *   these as remote-allowed; the classification was tightened during review
+ *   to match the current default-deny policy for newly added stateful
+ *   browser-override primitives.)
  */
 export const REMOTE_SENSITIVE_COMMANDS = [
   "eval",
@@ -136,6 +146,8 @@ export const REMOTE_SENSITIVE_COMMANDS = [
   "dblclick",
   "drag",
   "mouse",
+  "resize",
+  "emulate",
 ] as const;
 
 const REMOTE_ALLOWED = new Set<string>(REMOTE_ALLOWED_COMMANDS);

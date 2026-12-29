@@ -69,7 +69,7 @@ export interface CommandDefinition extends CommandHelpEntry {
 }
 
 /** Value type of a global parser flag. */
-export type FlagKind = "string" | "int" | "nonneg-int" | "timeout-ms" | "boolean";
+export type FlagKind = "string" | "int" | "nonneg-int" | "positive-number" | "timeout-ms" | "boolean";
 
 /**
  * One parser token. Short aliases (`-d`, `-s`, `-h`, ...) are separate specs
@@ -370,6 +370,46 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     options: [
       ["-s, --selector <sel>", "指定要滚动的容器 CSS 选择器（或 into-view 的目标选择器）"],
       TAB_OPTION,
+    ],
+  },
+  resize: {
+    usage: [
+      "bb-browser resize <width> <height> [--scale <n>] [--mobile] --tab <tabId>",
+    ],
+    summary: "通过 CDP 设备指标模拟调整当前标签页视口尺寸（CSS 像素）。",
+    args: [
+      ["width", "视口宽度（正整数，CSS 像素）"],
+      ["height", "视口高度（正整数，CSS 像素）"],
+    ],
+    options: [
+      ["--scale <n>", "设备像素比 DPR（正数，允许小数，如 2.625；默认 1）"],
+      ["--mobile", "按移动端视口行为模拟（mobile=true）"],
+      TAB_OPTION,
+    ],
+    notes: [
+      "仅在显式调用时才会发送 Emulation.setDeviceMetricsOverride；未设置过模拟的标签页在 attach/重连时不会产生任何 Emulation 调用。",
+      "重置视口与其它模拟项请使用 emulate --reset。",
+    ],
+  },
+  emulate: {
+    usage: [
+      "bb-browser emulate [--device <name>] [--color-scheme <light|dark|no-preference>] [--reduced-motion <reduce|no-preference>] [--media <screen|print>] [--mobile] [--scale <n>] [--reset] --tab <tabId>",
+    ],
+    summary: "模拟命名设备、移动端触控视口，或 CSS 媒体特性（配色方案、减弱动效、媒体类型）；--reset 清除全部模拟覆盖。",
+    args: [],
+    options: [
+      ["--device <name>", "命名设备预设（大小写不敏感）：iPhone 15、iPhone 15 Pro、iPhone 14、iPhone SE、Pixel 7、iPad Pro 11；同时设置视口、UA 与触控"],
+      ["--color-scheme <scheme>", "模拟 prefers-color-scheme：light、dark 或 no-preference"],
+      ["--reduced-motion <motion>", "模拟 prefers-reduced-motion：reduce 或 no-preference"],
+      ["--media <type>", "模拟 CSS media type：screen 或 print"],
+      ["--mobile", "启用移动端视口与触控模拟（无 --device/历史视口时使用默认移动视口 390x844@2）"],
+      ["--scale <n>", "覆盖设备像素比 DPR（正数；需配合 --device、--mobile 或此前的 resize）"],
+      ["--reset", "清除当前标签页的全部模拟覆盖（视口、UA、触控、CSS 媒体）；不能与其它选项同时使用"],
+      TAB_OPTION,
+    ],
+    notes: [
+      "多次调用的媒体特性（配色方案、减弱动效、media）按字段增量合并，未指定的项保持不变。",
+      "远程 Hub 调用默认被拒绝（敏感命令）；本地 CLI 不受影响，需显式设置 BB_ALLOW_SENSITIVE_REMOTE=1 才允许远程调用。",
     ],
   },
   back: {
@@ -682,14 +722,14 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
 
 /**
  * Commands that require `--tab` at the top-level dispatch guard. This is the
- * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (30 entries after
- * #288 added dblclick/drag/mouse).
+ * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (32 entries after
+ * #288 added dblclick/drag/mouse and #289 added resize/emulate).
  */
 const TAB_REQUIRED_NAMES = new Set([
   "snap", "screenshot", "get", "download", "clipboard",
   "click", "dblclick", "drag", "mouse", "hover", "fill", "type",
   "check", "uncheck", "select", "upload",
-  "press", "scroll", "back", "forward", "reload", "close",
+  "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
   "goto", "cookies", "source",
 ]);
@@ -810,6 +850,17 @@ export function parseNonNegativeIndex(raw: string): number {
   return value;
 }
 
+/** Positive finite number parser for `--scale` (DPR may be fractional, e.g. 2.625). */
+export function parsePositiveNumber(raw: string): number {
+  const value = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(value) || value <= 0) {
+    throw new Error(
+      `--scale must be a positive number, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return value;
+}
+
 /**
  * Flat declaration of every global parser token. Short aliases (`-d`, `-s`,
  * `-h`, ...) are separate entries sharing the same `field`. `timeout-ms`
@@ -857,6 +908,11 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--target", field: "target", kind: "string" },
   { name: "--dir", field: "dir", kind: "string" },
   { name: "--ref", field: "ref", kind: "string" },
+  { name: "--scale", field: "scale", kind: "positive-number" },
+  { name: "--device", field: "device", kind: "string" },
+  { name: "--color-scheme", field: "colorScheme", kind: "string" },
+  { name: "--reduced-motion", field: "reducedMotion", kind: "string" },
+  { name: "--media", field: "media", kind: "string" },
 
   // Boolean flags (historical `BOOLEAN_FLAGS` order).
   { name: "--json", field: "json", kind: "boolean" },
@@ -889,6 +945,8 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--force", field: "force", kind: "boolean" },
   { name: "--global", field: "global", kind: "boolean" },
   { name: "--mcp", field: "mcp", kind: "boolean" },
+  { name: "--mobile", field: "mobile", kind: "boolean" },
+  { name: "--reset", field: "reset", kind: "boolean" },
 ];
 
 export interface ValueFlagSpec {
@@ -912,6 +970,7 @@ function buildValueFlags(): Record<string, ValueFlagSpec> {
       field: spec.field,
       ...(spec.kind === "int" ? { parse: toInt } : {}),
       ...(spec.kind === "nonneg-int" ? { parse: parseNonNegativeIndex } : {}),
+      ...(spec.kind === "positive-number" ? { parse: parsePositiveNumber } : {}),
       ...(spec.alsoJson ? { alsoJson: true } : {}),
       ...(spec.repeatable ? { repeatable: true } : {}),
     };

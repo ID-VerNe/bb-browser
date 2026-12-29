@@ -19,6 +19,8 @@ import { getCommand, type GetAttribute } from "./commands/get.js";
 import { screenshotCommand } from "./commands/screenshot.js";
 import { pressCommand } from "./commands/press.js";
 import { scrollCommand } from "./commands/scroll.js";
+import { resizeCommand } from "./commands/resize.js";
+import { emulateCommand } from "./commands/emulate.js";
 import { backCommand, forwardCommand, reloadCommand } from "./commands/nav.js";
 import { checkCommand, uncheckCommand } from "./commands/check.js";
 import { selectCommand } from "./commands/select.js";
@@ -816,6 +818,31 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           tabId: globalTabId,
           selector: parsed.flags.selector,
+        });
+        break;
+      }
+
+      case "resize": {
+        await resizeCommand(parsed.args[0] ?? "", parsed.args[1] ?? "", {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          scale: parsed.flags.scale,
+          mobile: parsed.flags.mobile,
+        });
+        break;
+      }
+
+      case "emulate": {
+        await emulateCommand({
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          device: parsed.flags.device,
+          colorScheme: parsed.flags.colorScheme,
+          reducedMotion: parsed.flags.reducedMotion,
+          media: parsed.flags.media,
+          mobile: parsed.flags.mobile,
+          scale: parsed.flags.scale,
+          reset: parsed.flags.reset,
         });
         break;
       }

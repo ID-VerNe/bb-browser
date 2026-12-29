@@ -15,6 +15,7 @@ import WebSocket from "ws";
 import { COMMAND_TIMEOUT, parseUrlScheme, validateSessionName } from "@bb-browser/shared";
 import { TabStateManager, type NamedSession, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
+import { applyEmulationState } from "./emulation.js";
 import {
   assertRemoteUrlPublic,
   createCachedAddressResolver,
@@ -1099,6 +1100,7 @@ export class CdpConnection {
             // Fetch rules and offline emulation do not survive the session, so re-install them
             void this.reapplyNetworkRoutes(targetId);
             this.reapplyNetworkConditions(targetId);
+            this.reapplyEmulation(targetId);
 
             // Re-inject human capture if this tab is being traced
             if (this.tabManager.isTraced(targetId)) {
@@ -1486,6 +1488,21 @@ export class CdpConnection {
       downloadThroughput: -1,
       uploadThroughput: -1,
     }).catch(() => {});
+  }
+
+  /**
+   * Re-apply explicit device/media emulation overrides on a freshly created
+   * session when `tab.emulation` is set. Tabs that never used `resize`/
+   * `emulate` have `emulation === null` and issue zero `Emulation.*` calls, so
+   * the default browser behavior is unchanged on attach/re-attach.
+   */
+  private reapplyEmulation(targetId: string, sessionId?: string): void {
+    const tab = this.tabManager.getTab(targetId);
+    if (!tab || !tab.emulation) return;
+    const send = sessionId
+      ? (method: string, params: JsonObject) => this.sendSessionCommand(sessionId, method, params)
+      : (method: string, params: JsonObject) => this.sessionCommand(targetId, method, params);
+    void applyEmulationState(send, tab.emulation).catch(() => {});
   }
 
   /**
@@ -2321,6 +2338,7 @@ export class CdpConnection {
     // Re-attaching creates a new session — restore any `network route` rules and offline state
     await this.reapplyNetworkRoutes(targetId, sessionId);
     this.reapplyNetworkConditions(targetId, sessionId);
+    this.reapplyEmulation(targetId, sessionId);
 
     return sessionId;
   }

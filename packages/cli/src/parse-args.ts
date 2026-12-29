@@ -119,6 +119,20 @@ export interface ParsedArgs {
     ref?: string;
     /** skills install: install into the user home directory. */
     global?: boolean;
+    /** resize/emulate: device scale factor / DPR (positive number). */
+    scale?: number;
+    /** emulate: named device preset. */
+    device?: string;
+    /** emulate: prefers-color-scheme override. */
+    colorScheme?: string;
+    /** emulate: prefers-reduced-motion override. */
+    reducedMotion?: string;
+    /** emulate: CSS media type (screen/print). */
+    media?: string;
+    /** resize/emulate: mobile viewport/touch emulation. */
+    mobile?: boolean;
+    /** emulate: clear all active overrides. */
+    reset?: boolean;
   };
 }
 
