@@ -19,6 +19,35 @@ import {
   type CommandHelpEntry,
   type HelpLine,
 } from "./command-registry.js";
+import { getCliLocale, type Locale } from "./i18n.js";
+
+/**
+ * English overlay for help chrome and cross-command option descriptions.
+ *
+ * The registry keeps a single Chinese source of truth (the parser and Hub
+ * JSON schema consume it unchanged). In `en` mode the renderer replaces the
+ * section titles and any description present in this table; command-specific
+ * descriptions not yet translated fall back to the Chinese source. New
+ * shared strings should be added here; the i18n test asserts every overlay
+ * key still matches a registry string.
+ */
+const SECTION_TITLES: Record<Locale, { usage: string; args: string; options: string; notes: string; common: string }> = {
+  en: { usage: "Usage", args: "Arguments", options: "Options", notes: "Notes", common: "Common options" },
+  "zh-CN": { usage: "用法", args: "参数", options: "选项", notes: "说明", common: "通用选项" },
+};
+
+const DESCRIPTION_EN: Record<string, string> = {
+  "以 JSON 格式输出": "Output as JSON",
+  "标签页短 ID（open 输出，必需）": "Short tab ID (printed by open; required)",
+  "等待布尔 JS 表达式为真（导航/渲染完成）": "Wait until a boolean JS expression is true (navigation/render complete)",
+  "等待连续 500ms 无在途网络请求": "Wait until no network requests are in flight for 500ms",
+  "等待总超时，默认 5000，最大 2147483647": "Total wait timeout; default 5000ms, max 2147483647",
+};
+
+function translateDescription(description: string, locale: Locale): string {
+  if (locale !== "en") return description;
+  return DESCRIPTION_EN[description] ?? description;
+}
 
 /**
  * Compatibility view of the help data. New code should use
@@ -28,32 +57,46 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = Object.fromEntries
   Object.entries(COMMAND_REGISTRY).map(([name, entry]) => [name, entry]),
 );
 
-function renderSection(title: string, lines: HelpLine[]): string[] {
+function renderSection(title: string, lines: HelpLine[], locale: Locale): string[] {
   const width = Math.max(...lines.map(([flag]) => flag.length)) + 2;
   return [
     "",
     `${title}:`,
-    ...lines.map(([flag, description]) => `  ${flag.padEnd(width)}${description}`),
+    ...lines.map(
+      ([flag, description]) =>
+        `  ${flag.padEnd(width)}${translateDescription(description, locale)}`,
+    ),
   ];
 }
 
-export function renderCommandHelp(entry: CommandHelpEntry): string {
-  const lines: string[] = [entry.summary, "", "用法:"];
+export function renderCommandHelp(
+  entry: CommandHelpEntry,
+  locale: Locale = getCliLocale(),
+): string {
+  const titles = SECTION_TITLES[locale];
+  const lines: string[] = [
+    translateDescription(entry.summary, locale),
+    "",
+    `${titles.usage}:`,
+  ];
   for (const usage of entry.usage) lines.push(`  ${usage}`);
-  if (entry.args?.length) lines.push(...renderSection("参数", entry.args));
-  if (entry.options?.length) lines.push(...renderSection("选项", entry.options));
+  if (entry.args?.length) lines.push(...renderSection(titles.args, entry.args, locale));
+  if (entry.options?.length) lines.push(...renderSection(titles.options, entry.options, locale));
   if (entry.notes?.length) {
-    lines.push("", "说明:");
-    for (const note of entry.notes) lines.push(`  ${note}`);
+    lines.push("", `${titles.notes}:`);
+    for (const note of entry.notes) lines.push(`  ${translateDescription(note, locale)}`);
   }
-  lines.push(...renderSection("通用选项", COMMON_OPTIONS));
+  lines.push(...renderSection(titles.common, COMMON_OPTIONS, locale));
   return lines.join("\n");
 }
 
-export function getCommandHelp(command: string | null | undefined): string | null {
+export function getCommandHelp(
+  command: string | null | undefined,
+  locale: Locale = getCliLocale(),
+): string | null {
   if (!command) return null;
   const entry = COMMAND_REGISTRY[normalizeCommand(command)];
-  return entry ? renderCommandHelp(entry) : null;
+  return entry ? renderCommandHelp(entry, locale) : null;
 }
 
 /** Commands that have a dedicated help page (for tests / discovery). */

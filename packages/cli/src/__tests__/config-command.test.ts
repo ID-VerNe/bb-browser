@@ -37,11 +37,12 @@ function run(
 }
 
 describe("config command text output", () => {
-  it("lists the default 6h interval", () => {
+  it("lists the default 6h interval and zh-CN language", () => {
     const configPath = freshConfigPath();
     const { out, err } = run([], { configPath, env: {} });
-    assert.equal(out.length, 1);
+    assert.equal(out.length, 2);
     assert.match(out[0], /update-interval = 6h（来源：默认值，默认：6h）/);
+    assert.match(out[1], /lang = zh-CN（来源：默认值，默认：zh-CN）/);
     assert.deepEqual(err, []);
   });
 
@@ -149,5 +150,112 @@ describe("config command validation", () => {
       CliUsageError,
     );
     assert.throws(() => readFileSync(configPath, "utf8"), /ENOENT/);
+  });
+});
+
+describe("config command lang (#299)", () => {
+  it("sets, gets, lists, and unsets lang with the JSON payload shape", () => {
+    const configPath = freshConfigPath();
+
+    // Setting en switches the response locale for that same invocation.
+    const set = run(["set", "lang", "en"], { configPath, env: {} });
+    assert.match(set.out[0], /^lang = en \(source: config\.json, default: zh-CN\)/);
+    assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), { lang: "en" });
+
+    const got = run(["get", "lang"], { configPath, env: {} });
+    assert.match(got.out[0], /lang = en/);
+
+    const list = run(["list"], { configPath, env: {} });
+    assert.equal(list.out.length, 2);
+    assert.match(list.out[1], /lang = en \(source: config\.json/);
+
+    // Unset removes the file value; with no env the default zh-CN applies.
+    const unset = run(["unset", "lang"], { configPath, env: {} });
+    assert.match(unset.out[0], /lang = zh-CN（来源：默认值/);
+    assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {});
+  });
+
+  it("normalizes POSIX/BCP-47 values on set", () => {
+    const configPath = freshConfigPath();
+    run(["set", "lang", "zh_CN.UTF-8"], { configPath, env: {} });
+    assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
+      lang: "zh-CN",
+    });
+    run(["set", "lang", "en_US"], { configPath, env: {} });
+    assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
+      lang: "en",
+    });
+  });
+
+  it("emits the lang JSON object and keeps the interval list contract", () => {
+    const configPath = freshConfigPath();
+    run(["set", "lang", "en"], { configPath, json: true, env: {} });
+    const got = JSON.parse(
+      run(["get", "lang"], { configPath, json: true, env: {} }).out[0],
+    );
+    assert.deepEqual(got, {
+      key: "lang",
+      value: "en",
+      source: "config",
+      default: "zh-CN",
+      configPath,
+    });
+
+    // `config list --json` remains the historical single interval object.
+    const list = JSON.parse(
+      run(["list"], { configPath, json: true, env: {} }).out[0],
+    );
+    assert.equal(list.key, "update-interval");
+    assert.equal(list.value, "6h");
+  });
+
+  it("treats BB_BROWSER_LANG as an env source and falls back to LC_ALL/LANG", () => {
+    const configPath = freshConfigPath();
+
+    const envOverride = run(["get", "lang"], {
+      configPath,
+      env: { BB_BROWSER_LANG: "en" },
+    });
+    assert.match(envOverride.out[0], /lang = en \(source: env BB_BROWSER_LANG/);
+
+    const lcAll = run(["get", "lang"], {
+      configPath,
+      env: { LC_ALL: "zh_CN.UTF-8" },
+    });
+    assert.match(lcAll.out[0], /lang = zh-CN（来源：环境变量 LC_ALL/);
+
+    const langEnv = run(["get", "lang"], {
+      configPath,
+      env: { LANG: "en_US.UTF-8" },
+    });
+    assert.match(langEnv.out[0], /lang = en \(source: env LANG/);
+
+    // Neutral POSIX values are ignored and fall through to the default.
+    const neutral = run(["get", "lang"], {
+      configPath,
+      env: { LC_ALL: "C.UTF-8", LANG: "C" },
+    });
+    assert.match(neutral.out[0], /lang = zh-CN（来源：默认值/);
+  });
+
+  it("rejects invalid lang values without writing", () => {
+    const configPath = freshConfigPath();
+    assert.throws(
+      () => run(["set", "lang", "fr"], { configPath, env: {} }),
+      CliUsageError,
+    );
+    assert.throws(
+      () => run(["set", "lang"], { configPath, env: {} }),
+      CliUsageError,
+    );
+    assert.throws(() => readFileSync(configPath, "utf8"), /ENOENT/);
+  });
+
+  it("renders English text under en without CJK in the list lines", () => {
+    const configPath = freshConfigPath();
+    run(["set", "lang", "en"], { configPath, env: {} });
+    const { out } = run(["list"], { configPath, env: { BB_BROWSER_LANG: "en" } });
+    assert.ok(out.every((line) => !/[一-鿿]/.test(line)), out.join("\n"));
+    assert.match(out[1], /^lang = en \(source: env BB_BROWSER_LANG/);
   });
 });

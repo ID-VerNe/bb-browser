@@ -13,6 +13,7 @@ import {
   SITE_SCAN_CONCURRENCY,
   buildSiteAdapterScript,
   isValidDirectSiteName,
+  matchSiteSearch,
   mapWithConcurrency,
   parseSiteMeta,
   resolveDirectSitePath,
@@ -36,6 +37,11 @@ import {
 // ---------------------------------------------------------------------------
 
 export type { SiteMeta };
+
+// Tokenized, order-independent site search (#299). Re-exported from the
+// shared catalog so the daemon's `site_search` handler and the CLI share one
+// implementation.
+export { matchSiteSearch };
 
 export interface SiteRunResult {
   tab?: string;

@@ -14,10 +14,62 @@ import {
   whichOnPath,
 } from "@bb-browser/shared";
 import { parseOpenClawJson } from "./openclaw-json.js";
+import { getCliLocale, type Locale } from "./i18n.js";
 
 export { type CdpEndpoint, defaultDevToolsActivePortFiles, isLocalHost };
 
 export const DEFAULT_CDP_PORT = 9222;
+
+interface CdpDiscoveryMessages {
+  hostUnreachable: (host: string, port: number) => string;
+  missingCdpHost: string;
+  ignoreEnvUrl: (host: string) => string;
+  nonLocalHost: (host: string) => string;
+  launchedManaged: (userDataDir: string) => string;
+}
+
+const CDP_DISCOVERY_MESSAGES: Record<Locale, CdpDiscoveryMessages> = {
+  en: {
+    hostUnreachable: (host, port) => `bb-browser: cannot reach Chrome CDP at the explicit --cdp-host ${host}:${port}
+
+When --cdp-host is set, bb-browser does not fall back to a local browser - that would silently drive the wrong browser.
+
+Check:
+  1. Is the remote Chrome started with --remote-debugging-port=${port} (and --remote-debugging-address=0.0.0.0 for remote access)?
+  2. Is the port reachable: curl http://${host}:${port}/json/version
+  3. Are the firewall/port-forwarding rules open (WSL2 to Windows: netsh interface portproxy)?
+
+To use the local browser, remove --cdp-host.`,
+    missingCdpHost:
+      "--cdp-host is missing a host value (usage: --cdp-host <host> --port <n>)",
+    ignoreEnvUrl: (host) =>
+      `bb-browser: ignoring BB_BROWSER_CDP_URL because --cdp-host ${host} was given; the explicit flag takes precedence.`,
+    nonLocalHost: (host) =>
+      `bb-browser: --cdp-host ${host} is not a local address — any party that can reach this host can control that browser.`,
+    launchedManaged: (userDataDir) =>
+      `bb-browser: no personal Chrome with remote debugging was detected; started a dedicated managed window (profile: ${userDataDir}). ` +
+      "To reuse your personal Chrome login state, enable Chrome remote debugging " +
+      "(chrome://inspect/#remote-debugging or --remote-debugging-port=9222).",
+  },
+  "zh-CN": {
+    hostUnreachable: (host, port) =>
+      `bb-browser: 连不上 --cdp-host 指定的 Chrome CDP：${host}:${port}\n\n` +
+      "已指定 --cdp-host 时不会退回本地浏览器 —— 那会静默控制错的浏览器。\n\n" +
+      "请检查：\n" +
+      `  1. 远端 Chrome 是否带 --remote-debugging-port=${port}（远程访问还需 --remote-debugging-address=0.0.0.0）\n` +
+      `  2. 端口是否可达：curl http://${host}:${port}/json/version\n` +
+      "  3. 防火墙/端口转发是否放行（WSL2 连 Windows 侧：netsh interface portproxy）\n\n" +
+      "要用本地浏览器，请去掉 --cdp-host。",
+    missingCdpHost: "--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）",
+    ignoreEnvUrl: (host) =>
+      `bb-browser: 忽略 BB_BROWSER_CDP_URL —— 已指定 --cdp-host ${host}，显式参数优先。`,
+    nonLocalHost: (host) =>
+      `bb-browser: --cdp-host ${host} 不是本机地址 —— 任何能访问该 host 的一方都能控制这个浏览器。`,
+    launchedManaged: (userDataDir) =>
+      `bb-browser: 未检测到开启远程调试的个人 Chrome，已启动独立托管窗口（profile: ${userDataDir}）。` +
+      "如需直接复用个人 Chrome 登录态，请开启 Chrome 远程调试（chrome://inspect/#remote-debugging 或 --remote-debugging-port=9222）。",
+  },
+};
 const CACHE_TTL_MS = 30000; // 缓存有效期 30 秒
 const MAX_FUTURE_CLOCK_SKEW_MS = 5000;
 
@@ -75,16 +127,8 @@ export interface DiscoverCdpOptions {
  * back here would silently attach to a *different* (local) browser.
  */
 export class CdpHostUnreachableError extends Error {
-  constructor(host: string, port: number) {
-    super(
-      `bb-browser: 连不上 --cdp-host 指定的 Chrome CDP：${host}:${port}\n\n` +
-      "已指定 --cdp-host 时不会退回本地浏览器 —— 那会静默控制错的浏览器。\n\n" +
-      "请检查：\n" +
-      `  1. 远端 Chrome 是否带 --remote-debugging-port=${port}（远程访问还需 --remote-debugging-address=0.0.0.0）\n` +
-      `  2. 端口是否可达：curl http://${host}:${port}/json/version\n` +
-      "  3. 防火墙/端口转发是否放行（WSL2 连 Windows 侧：netsh interface portproxy）\n\n" +
-      "要用本地浏览器，请去掉 --cdp-host。",
-    );
+  constructor(host: string, port: number, locale: Locale = getCliLocale()) {
+    super(CDP_DISCOVERY_MESSAGES[locale].hostUnreachable(host, port));
     this.name = "CdpHostUnreachableError";
   }
 }
@@ -426,7 +470,9 @@ async function resolveExplicitHost(host: string, port: number | undefined): Prom
   throw new CdpHostUnreachableError(host, targetPort);
 }
 
-const MISSING_CDP_HOST = "--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）";
+function missingCdpHostMessage(locale: Locale = getCliLocale()): string {
+  return CDP_DISCOVERY_MESSAGES[locale].missingCdpHost;
+}
 
 /**
  * Whether the invocation explicitly pins a Chrome CDP endpoint.
@@ -468,7 +514,7 @@ function readExplicitHost(): string | undefined {
 
   const raw = (inlineArg ? inlineArg.slice("--cdp-host=".length) : process.argv[flagIndex + 1])?.trim();
   if (!raw || raw.startsWith("-")) {
-    throw new Error(MISSING_CDP_HOST);
+    throw new Error(missingCdpHostMessage());
   }
   return raw;
 }
@@ -549,6 +595,7 @@ export function isOpenClawInstalled(
 export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise<CdpEndpoint | null> {
   const launchBrowser = options.launchBrowser ?? launchManagedBrowser;
   const warn = options.warn ?? ((message: string) => console.error(message));
+  const messages = CDP_DISCOVERY_MESSAGES[getCliLocale()];
   const probeDefaultPort =
     options.probeDefaultPort ?? (() => canConnect("127.0.0.1", DEFAULT_CDP_PORT));
   // Automatic npx OpenClaw discovery is gated on a real PATH install (#295);
@@ -564,14 +611,10 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
   const explicitPort = options.port ?? Number.parseInt(getArgValue("--port") ?? "", 10);
   if (explicitHost) {
     if (process.env.BB_BROWSER_CDP_URL) {
-      warn(
-        `bb-browser: 忽略 BB_BROWSER_CDP_URL —— 已指定 --cdp-host ${explicitHost}，显式参数优先。`,
-      );
+      warn(messages.ignoreEnvUrl(explicitHost));
     }
     if (!isLocalHost(explicitHost)) {
-      warn(
-        `bb-browser: --cdp-host ${explicitHost} 不是本机地址 —— 任何能访问该 host 的一方都能控制这个浏览器。`,
-      );
+      warn(messages.nonLocalHost(explicitHost));
     }
     return resolveExplicitHost(explicitHost, explicitPort);
   }
@@ -646,10 +689,7 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
   const launched = await launchBrowser();
   if (launched) {
     if (!options.quiet && !process.argv.includes("--json")) {
-      warn(
-        `bb-browser: 未检测到开启远程调试的个人 Chrome，已启动独立托管窗口（profile: ${getManagedUserDataDir()}）。` +
-          "如需直接复用个人 Chrome 登录态，请开启 Chrome 远程调试（chrome://inspect/#remote-debugging 或 --remote-debugging-port=9222）。",
-      );
+      warn(messages.launchedManaged(getManagedUserDataDir()));
     }
     return launched;
   }
