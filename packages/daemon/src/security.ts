@@ -79,6 +79,7 @@ export const REMOTE_ALLOWED_COMMANDS = [
   "site_search",
   "site_run",
   // remote viewing
+  "stream.status",
   "stream.start",
   "stream.answer",
   "stream.close",

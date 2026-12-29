@@ -22,11 +22,15 @@ import {
   getExpectedStreamerSha256,
   type StreamerReleaseManifest,
 } from "../streamer-manifest.js";
+import { EventEmitter } from "node:events";
 import {
   downloadStreamerBinary,
   ensureStreamer,
   ensureStreamerBinary,
+  getStreamerStatus,
   isStreamerDownloadDisabled,
+  prepareStreamer,
+  stopStreamer,
 } from "../hub-bridge.js";
 
 function sha256Hex(data: Buffer | string): string {
@@ -56,6 +60,7 @@ const originalFetch = globalThis.fetch;
 const originalNoDownloadEnv = process.env.BB_NO_STREAMER_DOWNLOAD;
 
 afterEach(() => {
+  stopStreamer();
   globalThis.fetch = originalFetch;
   if (originalNoDownloadEnv === undefined) {
     delete process.env.BB_NO_STREAMER_DOWNLOAD;
@@ -302,5 +307,126 @@ describe("ensureStreamerBinary and ensureStreamer opt-out / fail-closed", () => 
     assert.equal(res.status, 0);
     assert.match(res.stderr, /--no-streamer-download/);
     assert.match(res.stderr, /BB_NO_STREAMER_DOWNLOAD=1/);
+  });
+});
+
+describe("streamer readiness state machine and concurrent deduplication", () => {
+  it("deduplicates concurrent downloadStreamerBinary calls for the same destination", async () => {
+    const dir = makeTempDir("bb-streamer-dedup-dl-");
+    const destPath = path.join(dir, "bin", "bb-viewer");
+    const payload = Buffer.from("#!/bin/sh\necho dedup-viewer\n");
+    const manifest = makeManifest({ "linux-amd64": sha256Hex(payload) });
+
+    let fetchCalls = 0;
+    let releaseDownload!: () => void;
+    const gate = new Promise<void>((r) => { releaseDownload = r; });
+
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      await gate;
+      return new Response(payload, { status: 200 });
+    }) as typeof fetch;
+
+    const p1 = downloadStreamerBinary(destPath, { platformKey: "linux-amd64", manifest });
+    const p2 = downloadStreamerBinary(destPath, { platformKey: "linux-amd64", manifest });
+    releaseDownload();
+    await Promise.all([p1, p2]);
+
+    assert.equal(fetchCalls, 1, "overlapping downloads for same destPath must share a single fetch");
+    assert.equal(existsSync(destPath), true);
+  });
+
+  it("tracks idle -> downloading -> starting -> ready states and deduplicates concurrent ensureStreamer calls", async () => {
+    stopStreamer();
+    assert.deepEqual(getStreamerStatus(), { state: "idle" });
+
+    const dir = makeTempDir("bb-streamer-fsm-");
+    const localPath = path.join(dir, "bin", "bb-viewer");
+    const payload = Buffer.from("#!/bin/sh\necho fsm-viewer\n");
+    const manifest = makeManifest({ "linux-amd64": sha256Hex(payload) });
+
+    let downloadFetches = 0;
+    let healthChecks = 0;
+    let spawnCalls = 0;
+    let releaseDownload!: () => void;
+    const downloadGate = new Promise<void>((r) => { releaseDownload = r; });
+    const observedStates: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/bb-viewer-")) {
+        downloadFetches += 1;
+        observedStates.push(getStreamerStatus().state);
+        await downloadGate;
+        return new Response(payload, { status: 200 });
+      }
+      if (url.endsWith("/health")) {
+        healthChecks += 1;
+        observedStates.push(getStreamerStatus().state);
+        return new Response("ok", { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const fakeSpawn = (() => {
+      spawnCalls += 1;
+      const fakeChild = Object.assign(new EventEmitter(), {
+        killed: false,
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill() {
+          this.killed = true;
+          return true;
+        },
+      });
+      return fakeChild;
+    }) as unknown as typeof import("node:child_process").spawn;
+
+    const opts = {
+      localPath,
+      findInPath: () => null,
+      downloadOptions: { platformKey: "linux-amd64" as const, manifest },
+      spawnImpl: fakeSpawn,
+    };
+
+    const p1 = ensureStreamer(opts);
+    const p2 = ensureStreamer(opts);
+    const prepStatus = prepareStreamer(opts);
+    assert.ok(
+      prepStatus.state === "downloading" || prepStatus.state === "starting",
+      `prepareStreamer during in-flight setup should report active state, got ${prepStatus.state}`,
+    );
+
+    releaseDownload();
+    await Promise.all([p1, p2]);
+
+    assert.equal(downloadFetches, 1, "concurrent ensureStreamer must download only once");
+    assert.equal(spawnCalls, 1, "concurrent ensureStreamer must spawn only once");
+    assert.ok(healthChecks >= 1);
+    assert.equal(observedStates[0], "downloading");
+    assert.ok(observedStates.includes("starting"));
+    assert.deepEqual(getStreamerStatus(), { state: "ready" });
+
+    stopStreamer();
+    assert.deepEqual(getStreamerStatus(), { state: "idle" });
+  });
+
+  it("records error state when ensureStreamer fails", async () => {
+    stopStreamer();
+    const dir = makeTempDir("bb-streamer-err-state-");
+    const localPath = path.join(dir, "bin", "bb-viewer");
+
+    await assert.rejects(
+      ensureStreamer({
+        noStreamerDownload: true,
+        localPath,
+        findInPath: () => null,
+      }),
+      /automatic download is disabled/i,
+    );
+
+    const status = getStreamerStatus();
+    assert.equal(status.state, "error");
+    assert.match(status.error ?? "", /automatic download is disabled/i);
   });
 });

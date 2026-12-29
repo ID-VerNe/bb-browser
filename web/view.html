@@ -649,7 +649,7 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
       <button class="debug-action" id="debug-clear" type="button">Clear</button>
       <button class="debug-action" id="debug-close" type="button" aria-label="Close debug panel">Close</button>
     </div>
-    <pre id="debug-log" tabindex="0" aria-label="Debug event log"></pre>
+    <pre id="debug-log" role="group" tabindex="0" aria-label="Debug event log"></pre>
   </aside>
   <footer id="status-bar">
     <span class="status-dot" id="status-dot" aria-hidden="true"></span>
@@ -664,12 +664,16 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
 <script type="module">
 // invoke() calls the Hub's clip API endpoint. Works in subdomain mode:
 //   browser.hub.pinixai.com/api/stream.start -> Hub proxies to provider invoke
-async function invoke(command, input) {
-  const resp = await fetch(`/api/${command}`, {
+async function invoke(command, input, options) {
+  const fetchOpts = {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input || {}),
-  });
+  };
+  if (options && options.signal) {
+    fetchOpts.signal = options.signal;
+  }
+  const resp = await fetch(`/api/${command}`, fetchOpts);
   if (!resp.ok) {
     const text = await resp.text();
     throw new Error(`invoke ${command} failed (${resp.status}): ${text}`);
@@ -678,7 +682,9 @@ async function invoke(command, input) {
 }
 
 // --- State ---
-const CONNECT_TIMEOUT_MS = 15000;
+const PROVISION_TIMEOUT_MS = 75000;
+const HANDSHAKE_TIMEOUT_MS = 20000;
+const PROVISION_POLL_INTERVAL_MS = 1000;
 const ICE_DISCONNECT_GRACE_MS = 5000;
 let pc = null;
 let dc = null;
@@ -687,14 +693,22 @@ let connState = "idle";
 let keyboardCaptured = false;
 let connectAttemptId = 0;
 let connectTimeoutTimer = null;
+let connectAbortController = null;
 let iceDisconnectTimer = null;
 let abortIceGathering = null;
+let overlayConnectFocusPending = false;
+let lastInputWasTouch = false;
+let cachedVideoRect = null;
 let activeTabId = null;
 let lastTabs = [];
 let tabPollTimer = null;
 let handshakeTimer = null;
 let connectAttempt = 0;
 let lastMouseTraceAt = 0;
+
+function invalidateVideoRect() {
+  cachedVideoRect = null;
+}
 
 function isConnected() {
   return connState === "connected";
@@ -714,6 +728,8 @@ let inputOverlay = document.getElementById("input-overlay");
 let isComposing = false;
 
 // UI elements
+const toolbar = document.getElementById("toolbar");
+const statusBar = document.getElementById("status-bar");
 const statusDot = document.getElementById("status-dot");
 const statusText = document.getElementById("status-text");
 const statusAlert = document.getElementById("status-alert");
@@ -915,7 +931,11 @@ function setDebugEnabled(enabled, trigger) {
   }
   debugEnabled = nextEnabled;
   localStorage.setItem("bb-view-debug", nextEnabled ? "1" : "0");
+  const prevHidden = debugPanel.hidden;
   debugPanel.hidden = !nextEnabled;
+  if (prevHidden !== debugPanel.hidden) {
+    invalidateVideoRect();
+  }
   debugToggleBtn.classList.toggle("active", nextEnabled);
   debugToggleBtn.setAttribute("aria-expanded", String(nextEnabled));
   if (!nextEnabled) {
@@ -1047,30 +1067,63 @@ function releaseAllModifiers() {
   for (const ks of MODIFIER_KEYSYMS) sendKeyUp(ks);
 }
 
+function isTouchPreferred() {
+  if (lastInputWasTouch) return true;
+  if (typeof window.matchMedia === "function") {
+    try {
+      if (window.matchMedia("(pointer: coarse)").matches) return true;
+    } catch {}
+  }
+  return false;
+}
+
 function updateCaptureUI() {
   btnKeyboardCapture.disabled = !isConnected();
   btnKeyboardCapture.setAttribute("aria-pressed", keyboardCaptured ? "true" : "false");
   btnKeyboardCapture.classList.toggle("captured", keyboardCaptured);
-  btnKeyboardCapture.textContent = keyboardCaptured ? "Release Keyboard" : "Capture Keyboard";
+  const nextBtnLabel = keyboardCaptured ? "Release Keyboard" : "Capture Keyboard";
+  let layoutChanged = false;
+  if (btnKeyboardCapture.textContent !== nextBtnLabel) {
+    btnKeyboardCapture.textContent = nextBtnLabel;
+    layoutChanged = true;
+  }
   videoContainer.classList.toggle("keyboard-captured", keyboardCaptured);
   captureHintEl.classList.toggle("captured", keyboardCaptured);
   const isNarrow = typeof window.innerWidth === "number" && window.innerWidth <= 720;
+  const touchMode = isTouchPreferred();
   let fullHint;
   let visibleHint;
-  if (!isConnected()) {
-    fullHint = "Keyboard: local (Shift+Escape releases capture)";
-    visibleHint = isNarrow ? "Keyboard: local (Shift+Escape)" : fullHint;
-  } else if (keyboardCaptured) {
-    fullHint = "Keyboard captured: press Shift+Escape to release";
-    visibleHint = isNarrow ? "Captured (Shift+Escape)" : fullHint;
+  if (touchMode) {
+    if (!isConnected()) {
+      fullHint = "Keyboard: local (tap Capture Keyboard when connected)";
+      visibleHint = isNarrow ? "Keyboard: local" : fullHint;
+    } else if (keyboardCaptured) {
+      fullHint = "Keyboard captured: tap Release Keyboard to exit";
+      visibleHint = isNarrow ? "Tap Release Keyboard" : fullHint;
+    } else {
+      fullHint = "Keyboard: local \u2014 tap Capture Keyboard to type";
+      visibleHint = isNarrow ? "Tap Capture Keyboard to type" : fullHint;
+    }
   } else {
-    fullHint = "Keyboard: local \u2014 activate Capture Keyboard or click viewport (Shift+Escape to release)";
-    visibleHint = isNarrow ? "Keyboard: local (Shift+Escape to release)" : fullHint;
+    if (!isConnected()) {
+      fullHint = "Keyboard: local (Shift+Escape releases capture)";
+      visibleHint = isNarrow ? "Keyboard: local (Shift+Escape)" : fullHint;
+    } else if (keyboardCaptured) {
+      fullHint = "Keyboard captured: press Shift+Escape to release";
+      visibleHint = isNarrow ? "Captured (Shift+Escape)" : fullHint;
+    } else {
+      fullHint = "Keyboard: local \u2014 activate Capture Keyboard or click viewport (Shift+Escape to release)";
+      visibleHint = isNarrow ? "Keyboard: local (Shift+Escape to release)" : fullHint;
+    }
   }
   if (captureHintEl.textContent !== visibleHint) {
     captureHintEl.textContent = visibleHint;
+    layoutChanged = true;
   }
   captureHintEl.title = fullHint;
+  if (layoutChanged) {
+    invalidateVideoRect();
+  }
 }
 
 function setKeyboardCaptured(captured, options = {}) {
@@ -1146,6 +1199,7 @@ function announceAlert(text) {
 function setStatus(state, text) {
   debugLog("status", "set", { state, text });
   statusDot.className = "status-dot" + (state ? " " + state : "");
+  const prevText = statusText.textContent;
   if (state === "error") {
     statusText.setAttribute("aria-live", "off");
     statusText.textContent = text;
@@ -1156,6 +1210,9 @@ function setStatus(state, text) {
     statusText.textContent = text;
     statusText.title = text;
     clearAlert();
+  }
+  if (prevText !== text) {
+    invalidateVideoRect();
   }
 }
 
@@ -1224,6 +1281,8 @@ const OVERLAY_MESSAGES = {
 
 function setConnectionState(nextState, opts) {
   const options = opts || {};
+  const activeBefore = document.activeElement;
+  const focusInOverlay = Boolean(activeBefore && videoOverlay.contains(activeBefore));
   connState = nextState;
   debugLog("lifecycle", "state_change", { state: nextState, reason: options.reason || null });
 
@@ -1231,6 +1290,10 @@ function setConnectionState(nextState, opts) {
   const isConnecting = nextState === "connecting";
   const isError = nextState === "error";
   const isDisconnected = nextState === "disconnected";
+
+  if (isConnecting) {
+    overlayConnectFocusPending = activeBefore === overlayPrimaryBtn;
+  }
 
   // Toolbar Connect / Cancel / Disconnect / Retry button
   btnConnect.disabled = false;
@@ -1249,6 +1312,11 @@ function setConnectionState(nextState, opts) {
   // Reset explicit keyboard capture on connection state change
   setKeyboardCaptured(false, { trigger: isLive ? "connect" : (options.reason || nextState) });
 
+  // Move focus out of overlay before hiding #video-overlay or #overlay-actions
+  if ((isConnecting || isLive) && focusInOverlay) {
+    btnConnect.focus({ preventScroll: true });
+  }
+
   // Video overlay
   videoOverlay.classList.toggle("hidden", isLive);
   videoOverlay.classList.toggle("error", isError);
@@ -1264,17 +1332,29 @@ function setConnectionState(nextState, opts) {
       overlayPrimaryBtn.textContent = "Retry";
       overlayActions.hidden = false;
       overlayDebugBtn.hidden = false;
+      const currentActive = document.activeElement;
+      if (
+        overlayConnectFocusPending &&
+        (currentActive === btnConnect || !currentActive || currentActive === document.body)
+      ) {
+        overlayPrimaryBtn.focus({ preventScroll: true });
+      }
+      overlayConnectFocusPending = false;
     } else if (isDisconnected) {
       overlayMessage.textContent = options.overlayText || OVERLAY_MESSAGES[options.reason] || OVERLAY_MESSAGES.user;
       overlayPrimaryBtn.textContent = "Connect";
       overlayActions.hidden = false;
       overlayDebugBtn.hidden = false;
+      overlayConnectFocusPending = false;
     } else {
       overlayMessage.textContent = options.overlayText || OVERLAY_MESSAGES.init;
       overlayPrimaryBtn.textContent = "Connect";
       overlayActions.hidden = false;
       overlayDebugBtn.hidden = true;
+      overlayConnectFocusPending = false;
     }
+  } else {
+    overlayConnectFocusPending = false;
   }
 
   // Input overlay cursor
@@ -1299,18 +1379,16 @@ function setConnectionState(nextState, opts) {
   } else {
     setStatus("", options.statusText || "Disconnected");
   }
+
+  invalidateVideoRect();
 }
 
 // Video resolution display
-let cachedVideoRect = null;
-
-function invalidateVideoRect() {
-  cachedVideoRect = null;
-}
-
 if (typeof ResizeObserver !== "undefined") {
   const videoResizeObserver = new ResizeObserver(invalidateVideoRect);
-  videoResizeObserver.observe(videoEl);
+  for (const el of [videoEl, videoContainer, toolbar, tabBar, urlBar, debugPanel, statusBar]) {
+    if (el) videoResizeObserver.observe(el);
+  }
 }
 window.addEventListener("resize", () => {
   invalidateVideoRect();
@@ -1872,8 +1950,38 @@ function mapButton(e) {
 
 const pressedButtons = new Set();
 const activePointerIds = new Set();
+const TOUCH_MOVE_THRESHOLD_PX = 10;
+const TOUCH_LONG_PRESS_MS = 450;
+const activeTouchPointers = new Map();
+let touchGesture = null;
 let wheelAccumX = 0;
 let wheelAccumY = 0;
+
+function clearTouchLongPress(gesture) {
+  if (gesture && gesture.longPressTimer !== null) {
+    clearTimeout(gesture.longPressTimer);
+    gesture.longPressTimer = null;
+  }
+}
+
+function cancelTouchGesture(reason) {
+  if (!touchGesture) return;
+  clearTouchLongPress(touchGesture);
+  if (touchGesture.mode === "drag") {
+    cancelPendingMouseMove();
+    if (pressedButtons.delete(0)) {
+      debugLog("input", "touch_drag_cancel", { button: 0, reason });
+      sendButtonUp(0);
+    }
+  }
+  touchGesture.mode = "cancelled";
+}
+
+function resetTouchState(reason) {
+  cancelTouchGesture(reason);
+  touchGesture = null;
+  activeTouchPointers.clear();
+}
 
 function releasePointerCaptureIfHeld(pointerId) {
   if (typeof pointerId !== "number") return;
@@ -1888,6 +1996,7 @@ function releasePointerCaptureIfHeld(pointerId) {
 }
 
 function releaseAllPressedButtons(reason) {
+  resetTouchState(reason);
   if (pressedButtons.size === 0 && activePointerIds.size === 0) return;
   if (reason !== "cleanup" && isConnected()) {
     flushPendingMouseMove();
@@ -1927,15 +2036,13 @@ function flushPendingMouseMove() {
   sendMouseMove(x, y);
 }
 
-// --- Event handlers ---
-function onPointerMove(e) {
-  if (!isConnected()) return;
+function queueMouseMove(clientX, clientY, buttons) {
   if (!pendingMouseMove) {
-    pendingMouseMove = { clientX: e.clientX, clientY: e.clientY, buttons: e.buttons };
+    pendingMouseMove = { clientX, clientY, buttons };
   } else {
-    pendingMouseMove.clientX = e.clientX;
-    pendingMouseMove.clientY = e.clientY;
-    pendingMouseMove.buttons = e.buttons;
+    pendingMouseMove.clientX = clientX;
+    pendingMouseMove.clientY = clientY;
+    pendingMouseMove.buttons = buttons;
   }
   if (mouseMoveRafId === null) {
     mouseMoveRafId = requestAnimationFrame(() => {
@@ -1945,8 +2052,186 @@ function onPointerMove(e) {
   }
 }
 
-function onPointerDown(e) {
+function emitTouchScroll(gesture, deltaX, deltaY) {
+  gesture.accumX += deltaX;
+  gesture.accumY += deltaY;
+  const sx = Math.trunc(gesture.accumX);
+  const sy = Math.trunc(gesture.accumY);
+  gesture.accumX -= sx;
+  gesture.accumY -= sy;
+  if (sx === 0 && sy === 0) return;
+  const clampedDx = clampInt16(sx);
+  const clampedDy = clampInt16(sy);
+  debugLog("input", "touch_scroll", { deltaX: clampedDx, deltaY: clampedDy });
+  sendScroll(clampedDx, clampedDy);
+}
+
+function onTouchPointerDown(e) {
   if (!isConnected()) return;
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  if (!lastInputWasTouch) {
+    lastInputWasTouch = true;
+    updateCaptureUI();
+  }
+  const pointerId = typeof e.pointerId === "number" ? e.pointerId : 0;
+  if (typeof e.pointerId === "number" && typeof inputOverlay.setPointerCapture === "function") {
+    try {
+      inputOverlay.setPointerCapture(e.pointerId);
+      activePointerIds.add(e.pointerId);
+    } catch {}
+  }
+  activeTouchPointers.set(pointerId, {
+    startX: e.clientX,
+    startY: e.clientY,
+    lastX: e.clientX,
+    lastY: e.clientY,
+  });
+
+  if (activeTouchPointers.size === 1) {
+    cancelPendingMouseMove();
+    const gesture = {
+      pointerId,
+      mode: "pending",
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      accumX: 0,
+      accumY: 0,
+      longPressTimer: null,
+    };
+    gesture.longPressTimer = setTimeout(() => {
+      gesture.longPressTimer = null;
+      if (
+        touchGesture !== gesture ||
+        gesture.mode !== "pending" ||
+        activeTouchPointers.size !== 1 ||
+        !isConnected()
+      ) {
+        return;
+      }
+      gesture.mode = "drag";
+      const [x, y] = videoCoords({ clientX: gesture.lastX, clientY: gesture.lastY });
+      pressedButtons.add(0);
+      debugLog("input", "touch_long_press", { x, y });
+      sendMouseMove(x, y);
+      sendButtonDown(0);
+    }, TOUCH_LONG_PRESS_MS);
+    touchGesture = gesture;
+  } else {
+    cancelTouchGesture("multitouch");
+  }
+}
+
+function onTouchPointerMove(e) {
+  if (!isConnected()) return;
+  const pointerId = typeof e.pointerId === "number" ? e.pointerId : 0;
+  const tracked = activeTouchPointers.get(pointerId);
+  if (tracked) {
+    tracked.lastX = e.clientX;
+    tracked.lastY = e.clientY;
+  }
+  if (!touchGesture || touchGesture.pointerId !== pointerId || touchGesture.mode === "cancelled") {
+    return;
+  }
+  if (activeTouchPointers.size > 1) return;
+
+  if (touchGesture.mode === "pending") {
+    const dxFromStart = e.clientX - touchGesture.startX;
+    const dyFromStart = e.clientY - touchGesture.startY;
+    if (Math.hypot(dxFromStart, dyFromStart) >= TOUCH_MOVE_THRESHOLD_PX) {
+      clearTouchLongPress(touchGesture);
+      touchGesture.mode = "scroll";
+      touchGesture.lastX = e.clientX;
+      touchGesture.lastY = e.clientY;
+      emitTouchScroll(touchGesture, -dxFromStart, -dyFromStart);
+    } else {
+      touchGesture.lastX = e.clientX;
+      touchGesture.lastY = e.clientY;
+    }
+    return;
+  }
+
+  if (touchGesture.mode === "scroll") {
+    const deltaX = -(e.clientX - touchGesture.lastX);
+    const deltaY = -(e.clientY - touchGesture.lastY);
+    touchGesture.lastX = e.clientX;
+    touchGesture.lastY = e.clientY;
+    emitTouchScroll(touchGesture, deltaX, deltaY);
+    return;
+  }
+
+  if (touchGesture.mode === "drag") {
+    touchGesture.lastX = e.clientX;
+    touchGesture.lastY = e.clientY;
+    queueMouseMove(e.clientX, e.clientY, 1);
+  }
+}
+
+function onTouchPointerUp(e) {
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  const pointerId = typeof e.pointerId === "number" ? e.pointerId : 0;
+  releasePointerCaptureIfHeld(e.pointerId);
+  activeTouchPointers.delete(pointerId);
+
+  if (touchGesture && touchGesture.pointerId === pointerId) {
+    const gesture = touchGesture;
+    clearTouchLongPress(gesture);
+    if (isConnected()) {
+      if (gesture.mode === "pending") {
+        const [x, y] = videoCoords(e);
+        debugLog("input", "touch_tap", { x, y });
+        sendMouseMove(x, y);
+        sendButtonDown(0);
+        sendButtonUp(0);
+      } else if (gesture.mode === "drag") {
+        flushPendingMouseMove();
+        if (pressedButtons.delete(0)) {
+          debugLog("input", "touch_drag_end", { button: 0 });
+          sendButtonUp(0);
+        }
+      }
+    }
+    if (activeTouchPointers.size === 0) {
+      touchGesture = null;
+    } else {
+      gesture.mode = "cancelled";
+    }
+  } else if (activeTouchPointers.size === 0) {
+    touchGesture = null;
+  }
+}
+
+function onTouchPointerCancel(e) {
+  const pointerId = typeof e.pointerId === "number" ? e.pointerId : 0;
+  releasePointerCaptureIfHeld(e.pointerId);
+  activeTouchPointers.delete(pointerId);
+  cancelTouchGesture("pointercancel");
+  if (activeTouchPointers.size === 0) {
+    touchGesture = null;
+  }
+}
+
+// --- Event handlers ---
+function onPointerMove(e) {
+  if (e.pointerType === "touch") {
+    onTouchPointerMove(e);
+    return;
+  }
+  if (!isConnected()) return;
+  queueMouseMove(e.clientX, e.clientY, e.buttons);
+}
+
+function onPointerDown(e) {
+  if (e.pointerType === "touch") {
+    onTouchPointerDown(e);
+    return;
+  }
+  if (!isConnected()) return;
+  if (lastInputWasTouch && e.pointerType === "mouse") {
+    lastInputWasTouch = false;
+    updateCaptureUI();
+  }
   cancelPendingMouseMove();
   if (typeof e.preventDefault === "function") e.preventDefault();
   if (typeof e.pointerId === "number" && typeof inputOverlay.setPointerCapture === "function") {
@@ -1965,6 +2250,10 @@ function onPointerDown(e) {
 }
 
 function onPointerUp(e) {
+  if (e.pointerType === "touch") {
+    onTouchPointerUp(e);
+    return;
+  }
   if (!isConnected()) return;
   flushPendingMouseMove();
   if (typeof e.preventDefault === "function") e.preventDefault();
@@ -1987,11 +2276,19 @@ function onPointerUp(e) {
 }
 
 function onPointerCancel(e) {
+  if (e.pointerType === "touch" || (typeof e.pointerId === "number" && activeTouchPointers.has(e.pointerId))) {
+    onTouchPointerCancel(e);
+    return;
+  }
   releasePointerCaptureIfHeld(e.pointerId);
   releaseAllPressedButtons("pointercancel");
 }
 
 function onLostPointerCapture(e) {
+  if (e.pointerType === "touch" || (typeof e.pointerId === "number" && activeTouchPointers.has(e.pointerId))) {
+    onTouchPointerCancel(e);
+    return;
+  }
   if (typeof e.pointerId === "number") {
     activePointerIds.delete(e.pointerId);
   }
@@ -2120,13 +2417,56 @@ function clearIceDisconnectTimer() {
   }
 }
 
-function startConnectTimeout(attemptId) {
+function abortActiveConnect() {
+  if (connectAbortController) {
+    const ac = connectAbortController;
+    connectAbortController = null;
+    try { ac.abort(); } catch {}
+  }
+}
+
+function sleepWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+function startConnectTimeout(attemptId, timeoutMs, phase) {
   clearConnectTimeout();
+  const budget = typeof timeoutMs === "number" ? timeoutMs : HANDSHAKE_TIMEOUT_MS;
   connectTimeoutTimer = setTimeout(() => {
     if (attemptId !== connectAttemptId || connState !== "connecting") return;
-    debugLog("webrtc", "connect_timeout", { attemptId, timeoutMs: CONNECT_TIMEOUT_MS });
+    debugLog("webrtc", "connect_timeout", { attemptId, phase: phase || "handshake", timeoutMs: budget });
     failConnection(attemptId, OVERLAY_MESSAGES.timeout, "timeout");
-  }, CONNECT_TIMEOUT_MS);
+  }, budget);
+}
+
+const STREAMER_STATES = new Set(["idle", "downloading", "starting", "ready", "error"]);
+
+function setConnectingPhase(text) {
+  if (connState !== "connecting") return;
+  overlayMessage.textContent = text;
+  setStatus("connecting", text);
 }
 
 function cleanupResources(reason) {
@@ -2172,6 +2512,7 @@ function cleanupResources(reason) {
 function failConnection(attemptId, userMessage, reason) {
   if (attemptId !== connectAttemptId) return;
   connectAttemptId++;
+  abortActiveConnect();
   invoke("stream.close", {}).catch(() => {});
   cleanupResources(reason || "error");
   setConnectionState("error", {
@@ -2181,19 +2522,79 @@ function failConnection(attemptId, userMessage, reason) {
   });
 }
 
+async function waitForStreamerReady(attemptId, signal) {
+  let status;
+  try {
+    status = await invoke("stream.status", { prepare: true }, { signal });
+  } catch (err) {
+    if (attemptId !== connectAttemptId || (signal && signal.aborted)) return false;
+    const msg = String(err && err.message ? err.message : err || "").toLowerCase();
+    // Backward compatibility: older daemons or mocks without stream.status
+    if (
+      msg.includes("404") ||
+      msg.includes("not classified as remote-safe") ||
+      msg.includes("unknown command") ||
+      msg.includes("not found")
+    ) {
+      debugLog("webrtc", "stream_status_fallback", { attemptId, reason: msg });
+      return true;
+    }
+    throw err;
+  }
+  if (attemptId !== connectAttemptId || (signal && signal.aborted)) return false;
+  if (!status || typeof status !== "object" || !STREAMER_STATES.has(status.state)) {
+    return true;
+  }
+
+  while (status.state !== "ready") {
+    if (attemptId !== connectAttemptId || (signal && signal.aborted)) return false;
+    if (status.state === "error") {
+      throw new Error(status.error || "Streaming service failed to start");
+    }
+    if (status.state === "downloading") {
+      setConnectingPhase("Downloading streaming service...");
+    } else {
+      setConnectingPhase("Starting streaming service...");
+    }
+    await sleepWithSignal(PROVISION_POLL_INTERVAL_MS, signal);
+    if (attemptId !== connectAttemptId || (signal && signal.aborted)) return false;
+    status = await invoke(
+      "stream.status",
+      { prepare: status.state === "idle" },
+      { signal },
+    );
+    if (attemptId !== connectAttemptId || (signal && signal.aborted)) return false;
+    if (!status || typeof status !== "object" || !STREAMER_STATES.has(status.state)) {
+      return true;
+    }
+  }
+  return true;
+}
+
 async function connect() {
   if (connState === "connected" || connState === "connecting") return;
   const attemptId = ++connectAttemptId;
+  abortActiveConnect();
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  connectAbortController = ac;
+  const signal = ac ? ac.signal : undefined;
+
   setConnectionState("connecting", {
-    statusText: "Starting video stream...",
-    overlayText: "Connecting...",
+    statusText: "Starting streaming service...",
+    overlayText: "Starting streaming service...",
   });
   debugLog("webrtc", "connect_start", { attemptId, tab: activeTabId });
-  startConnectTimeout(attemptId);
+  startConnectTimeout(attemptId, PROVISION_TIMEOUT_MS, "provisioning");
 
   try {
+    const provisioned = await waitForStreamerReady(attemptId, signal);
+    if (!provisioned || attemptId !== connectAttemptId) return;
+
+    startConnectTimeout(attemptId, HANDSHAKE_TIMEOUT_MS, "handshake");
+    setConnectingPhase("Establishing video connection...");
+
     const startParams = activeTabId ? { tab: activeTabId } : {};
-    const offer = await invoke("stream.start", startParams);
+    const offer = await invoke("stream.start", startParams, { signal });
     if (attemptId !== connectAttemptId) return;
     debugLog("webrtc", "offer_received", {
       attemptId,
@@ -2236,6 +2637,7 @@ async function connect() {
         if (attemptId !== connectAttemptId) return;
         debugLog("webrtc", "datachannel_open", { attemptId });
         clearConnectTimeout();
+        if (connectAbortController === ac) connectAbortController = null;
         setConnectionState("connected");
         // Keep focus on #btn-connect if focus was dropped to body or #ime-input
         if (!document.activeElement || document.activeElement === document.body || document.activeElement === imeInput) {
@@ -2281,7 +2683,7 @@ async function connect() {
           }, ICE_DISCONNECT_GRACE_MS);
         }
       } else if (state === "checking" && connState === "connecting") {
-        setStatus("connecting", "Establishing connection...");
+        setStatus("connecting", "Establishing video connection...");
       }
     };
 
@@ -2350,7 +2752,7 @@ async function connect() {
     await invoke("stream.answer", {
       answer_sdp: peer.localDescription.sdp,
       candidates: localCandidates,
-    });
+    }, { signal });
     if (attemptId !== connectAttemptId) return;
     debugLog("webrtc", "answer_sent", { attemptId });
 
@@ -2366,6 +2768,7 @@ async function connect() {
 function cancelConnect() {
   if (connState !== "connecting") return;
   connectAttemptId++;
+  abortActiveConnect();
   debugLog("webrtc", "connect_cancelled");
   invoke("stream.close", {}).catch(() => {});
   cleanupResources("cancelled");
@@ -2375,6 +2778,7 @@ function cancelConnect() {
 async function disconnect(reason) {
   reason = reason || "user";
   connectAttemptId++;
+  abortActiveConnect();
   debugLog("webrtc", "disconnect", { reason });
   // Fire-and-forget: don't wait for stream.close response.
   // The server may be slow or unreachable; cleanup must happen immediately

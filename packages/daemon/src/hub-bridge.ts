@@ -165,9 +165,31 @@ const CLIP_VERSION = readPackageVersion();
 // Streamer (viewer) sidecar management
 // ---------------------------------------------------------------------------
 
+export type StreamerReadinessState = "idle" | "downloading" | "starting" | "ready" | "error";
+
+export interface StreamerStatus {
+  state: StreamerReadinessState;
+  error?: string;
+}
+
 let streamerProcess: ChildProcess | null = null;
 let streamerCredCleanup: (() => void) | null = null;
 let activeHubUrl: string | null = null;
+let streamerState: StreamerReadinessState = "idle";
+let streamerError: string | null = null;
+let ensureStreamerInFlight: Promise<void> | null = null;
+const downloadStreamerInFlight = new Map<string, Promise<void>>();
+
+export function getStreamerStatus(): StreamerStatus {
+  if (streamerState === "ready" && (!streamerProcess || streamerProcess.killed)) {
+    streamerState = "idle";
+    streamerError = null;
+  }
+  if (streamerState === "error" && streamerError) {
+    return { state: "error", error: streamerError };
+  }
+  return { state: streamerState };
+}
 
 export interface TurnCredentials {
   url: string;
@@ -349,56 +371,73 @@ export async function downloadStreamerBinary(
   destPath: string,
   options?: DownloadStreamerOptions,
 ): Promise<void> {
-  const key = options && "platformKey" in options ? options.platformKey : viewerPlatformKey();
-  if (!key) throw new Error(`No pre-built bb-viewer for ${platform()}/${arch()}`);
+  const inflightKey = resolve(destPath);
+  const existing = downloadStreamerInFlight.get(inflightKey);
+  if (existing) {
+    return existing;
+  }
 
-  const manifest = options?.manifest ?? BB_VIEWER_MANIFEST;
-  const expectedSha256 = getExpectedStreamerSha256(key, manifest);
+  const run = (async () => {
+    const key = options && "platformKey" in options ? options.platformKey : viewerPlatformKey();
+    if (!key) throw new Error(`No pre-built bb-viewer for ${platform()}/${arch()}`);
 
-  const url = `${manifest.baseUrl}/bb-viewer-${key}`;
-  console.error(`${LOG_PREFIX} Downloading bb-viewer ${manifest.version} from ${url}...`);
+    const manifest = options?.manifest ?? BB_VIEWER_MANIFEST;
+    const expectedSha256 = getExpectedStreamerSha256(key, manifest);
 
-  const resp = await fetch(url, { signal: AbortSignal.timeout(60000) });
-  if (!resp.ok || !resp.body) throw new Error(`Failed to download bb-viewer: ${resp.status}`);
+    const url = `${manifest.baseUrl}/bb-viewer-${key}`;
+    console.error(`${LOG_PREFIX} Downloading bb-viewer ${manifest.version} from ${url}...`);
 
-  mkdirSync(dirname(destPath), { recursive: true });
-const tmpPath = `${destPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(60000) });
+    if (!resp.ok || !resp.body) throw new Error(`Failed to download bb-viewer: ${resp.status}`);
 
-  try {
-    const hash = createHash("sha256");
-    const hasher = new Transform({
-      transform(chunk: Buffer, _encoding, callback) {
-        hash.update(chunk);
-        callback(null, chunk);
-      },
-    });
+    mkdirSync(dirname(destPath), { recursive: true });
+    const tmpPath = `${destPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
 
-    await pipeline(
-      resp.body,
-      hasher,
-      createWriteStream(tmpPath, { mode: 0o600, flags: "wx" }),
-    );
-
-    const actualSha256 = hash.digest("hex").toLowerCase();
-    const actualBuf = Buffer.from(actualSha256, "hex");
-    const expectedBuf = Buffer.from(expectedSha256, "hex");
-    if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
-      throw new Error(
-        `SHA-256 mismatch (sha256 checksum failed for bb-viewer-${key} ${manifest.version}): ` +
-          `expected ${expectedSha256}, got ${actualSha256}`,
-      );
-    }
-
-    renameSync(tmpPath, destPath);
-    chmodSync(destPath, 0o755);
-    console.error(`${LOG_PREFIX} bb-viewer ${manifest.version} installed at ${destPath} (sha256: ${actualSha256})`);
-  } catch (err) {
     try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Best-effort cleanup; never mask the original download/integrity error.
+      const hash = createHash("sha256");
+      const hasher = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          hash.update(chunk);
+          callback(null, chunk);
+        },
+      });
+
+      await pipeline(
+        resp.body,
+        hasher,
+        createWriteStream(tmpPath, { mode: 0o600, flags: "wx" }),
+      );
+
+      const actualSha256 = hash.digest("hex").toLowerCase();
+      const actualBuf = Buffer.from(actualSha256, "hex");
+      const expectedBuf = Buffer.from(expectedSha256, "hex");
+      if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+        throw new Error(
+          `SHA-256 mismatch (sha256 checksum failed for bb-viewer-${key} ${manifest.version}): ` +
+            `expected ${expectedSha256}, got ${actualSha256}`,
+        );
+      }
+
+      renameSync(tmpPath, destPath);
+      chmodSync(destPath, 0o755);
+      console.error(`${LOG_PREFIX} bb-viewer ${manifest.version} installed at ${destPath} (sha256: ${actualSha256})`);
+    } catch (err) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Best-effort cleanup; never mask the original download/integrity error.
+      }
+      throw err;
     }
-    throw err;
+  })();
+
+  downloadStreamerInFlight.set(inflightKey, run);
+  try {
+    await run;
+  } finally {
+    if (downloadStreamerInFlight.get(inflightKey) === run) {
+      downloadStreamerInFlight.delete(inflightKey);
+    }
   }
 }
 
@@ -407,6 +446,7 @@ export interface EnsureStreamerBinaryOptions {
   localPath?: string;
   findInPath?: () => string | null;
   downloadOptions?: DownloadStreamerOptions;
+  onDownloadStart?: () => void;
 }
 
 async function defaultFindStreamerInPath(): Promise<string | null> {
@@ -439,6 +479,7 @@ export async function ensureStreamerBinary(options?: EnsureStreamerBinaryOptions
   }
 
   // 4. Auto-download pinned release with SHA-256 verification
+  options?.onDownloadStart?.();
   await downloadStreamerBinary(localPath, options?.downloadOptions);
   return localPath;
 }
@@ -455,80 +496,137 @@ export interface EnsureStreamerOptions extends EnsureStreamerBinaryOptions {
 }
 
 export async function ensureStreamer(options?: EnsureStreamerOptions): Promise<void> {
-  if (streamerProcess && !streamerProcess.killed) {
-    try {
-      const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
-      if (resp.ok) return;
-    } catch {}
-    try { streamerProcess.kill(); } catch {}
-    streamerProcess = null;
-    streamerCredCleanup?.();
-    streamerCredCleanup = null;
+  if (ensureStreamerInFlight) {
+    return ensureStreamerInFlight;
   }
 
-  const bin = await ensureStreamerBinary(options);
-
-  // TURN relay for WebRTC NAT traversal.
-  // Fetch temporary credentials from Hub API (secret stays server-side).
-  // Fall back to env vars for standalone (no-hub) mode.
-  const turnCreds = await fetchTurnCredentials();
-  const spawnConfig = buildStreamerSpawnConfig(bin, turnCreds);
-  const loggedArgs = redactStreamerArgs(spawnConfig.args);
-
-  console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${loggedArgs.join(" ")}`);
-  const spawnFn = options?.spawnImpl ?? spawn;
-  let child: ChildProcess;
-  try {
-    child = spawnFn(bin, spawnConfig.args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      env: spawnConfig.env,
-    });
-  } catch (err) {
-    spawnConfig.cleanup();
-    throw err;
-  }
-  streamerProcess = child;
-  streamerCredCleanup = spawnConfig.cleanup;
-
-  const redactOutput = (line: string): string =>
-    turnCreds?.password ? line.split(turnCreds.password).join(REDACTED) : line;
-
-  child.on("error", (err) => {
-    console.error(`${LOG_PREFIX} [streamer] spawn error: ${err.message}`);
-    spawnConfig.cleanup();
-    if (streamerProcess === child) {
-      streamerProcess = null;
-      streamerCredCleanup = null;
-    }
-  });
-  child.stdout?.on("data", (d: Buffer) => {
-    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
-  });
-  child.stderr?.on("data", (d: Buffer) => {
-    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
-  });
-  child.on("exit", (code) => {
-    console.error(`${LOG_PREFIX} [streamer] exited with code ${code}`);
-    spawnConfig.cleanup();
-    if (streamerProcess === child) {
-      streamerProcess = null;
-      streamerCredCleanup = null;
-    }
-  });
-
-  const deadline = Date.now() + 10000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 300));
+  const run = (async () => {
     try {
-      const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
-      if (resp.ok) {
-        console.error(`${LOG_PREFIX} Streamer ready at port ${STREAMER_PORT}`);
-        return;
+      if (streamerProcess && !streamerProcess.killed) {
+        try {
+          const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
+          if (resp.ok) {
+            streamerState = "ready";
+            streamerError = null;
+            return;
+          }
+        } catch {}
+        try { streamerProcess.kill(); } catch {}
+        streamerProcess = null;
+        streamerCredCleanup?.();
+        streamerCredCleanup = null;
       }
-    } catch {}
+
+      streamerState = "starting";
+      streamerError = null;
+
+      const bin = await ensureStreamerBinary({
+        ...options,
+        onDownloadStart: () => {
+          streamerState = "downloading";
+          streamerError = null;
+          options?.onDownloadStart?.();
+        },
+      });
+
+      streamerState = "starting";
+      streamerError = null;
+
+      // TURN relay for WebRTC NAT traversal.
+      // Fetch temporary credentials from Hub API (secret stays server-side).
+      // Fall back to env vars for standalone (no-hub) mode.
+      const turnCreds = await fetchTurnCredentials();
+      const spawnConfig = buildStreamerSpawnConfig(bin, turnCreds);
+      const loggedArgs = redactStreamerArgs(spawnConfig.args);
+
+      console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${loggedArgs.join(" ")}`);
+      const spawnFn = options?.spawnImpl ?? spawn;
+      let child: ChildProcess;
+      try {
+        child = spawnFn(bin, spawnConfig.args, {
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+          env: spawnConfig.env,
+        });
+      } catch (err) {
+        spawnConfig.cleanup();
+        throw err;
+      }
+      streamerProcess = child;
+      streamerCredCleanup = spawnConfig.cleanup;
+
+      const redactOutput = (line: string): string =>
+        turnCreds?.password ? line.split(turnCreds.password).join(REDACTED) : line;
+
+      child.on("error", (err) => {
+        console.error(`${LOG_PREFIX} [streamer] spawn error: ${err.message}`);
+        spawnConfig.cleanup();
+        if (streamerProcess === child) {
+          streamerProcess = null;
+          streamerCredCleanup = null;
+          if (streamerState === "ready") {
+            streamerState = "idle";
+          }
+        }
+      });
+      child.stdout?.on("data", (d: Buffer) => {
+        for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
+      });
+      child.stderr?.on("data", (d: Buffer) => {
+        for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
+      });
+      child.on("exit", (code) => {
+        console.error(`${LOG_PREFIX} [streamer] exited with code ${code}`);
+        spawnConfig.cleanup();
+        if (streamerProcess === child) {
+          streamerProcess = null;
+          streamerCredCleanup = null;
+          if (streamerState === "ready") {
+            streamerState = "idle";
+          }
+        }
+      });
+
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 300));
+        try {
+          const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
+          if (resp.ok) {
+            streamerState = "ready";
+            streamerError = null;
+            console.error(`${LOG_PREFIX} Streamer ready at port ${STREAMER_PORT}`);
+            return;
+          }
+        } catch {}
+      }
+      throw new Error("Streamer did not become healthy in 10s");
+    } catch (err) {
+      streamerState = "error";
+      streamerError = err instanceof Error ? err.message : String(err);
+      throw err;
+    }
+  })();
+
+  ensureStreamerInFlight = run;
+  try {
+    await run;
+  } finally {
+    if (ensureStreamerInFlight === run) {
+      ensureStreamerInFlight = null;
+    }
   }
-  throw new Error("Streamer did not become healthy in 10s");
+}
+
+export function prepareStreamer(options?: EnsureStreamerOptions): StreamerStatus {
+  const current = getStreamerStatus();
+  if (current.state === "ready" || current.state === "downloading" || current.state === "starting") {
+    return current;
+  }
+  ensureStreamer(options).catch(() => {
+    // Error is recorded in streamerState / streamerError for status polling.
+  });
+  return getStreamerStatus();
 }
 
 async function streamerCommand(path: string, body?: unknown): Promise<unknown> {
@@ -553,6 +651,8 @@ export function stopStreamer(): void {
   }
   streamerCredCleanup?.();
   streamerCredCleanup = null;
+  streamerState = "idle";
+  streamerError = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +662,17 @@ export function stopStreamer(): void {
 const BROWSER_COMMANDS = COMMANDS.filter((c) => c.group !== "site");
 
 export const STREAM_COMMANDS = [
+  {
+    name: "stream.status",
+    description: "Check streamer readiness status and optionally start provisioning the streaming service",
+    inputSchema: JSON.stringify({
+      type: "object",
+      properties: {
+        prepare: { type: "boolean", description: "If true, start downloading/starting the streaming service when idle" },
+      },
+      additionalProperties: true,
+    }),
+  },
   {
     name: "stream.start",
     description: "Start remote viewing: creates a WebRTC peer and returns offer SDP + ICE candidates",
@@ -615,6 +726,7 @@ export const STREAM_COMMANDS = [
 
 const BROWSER_COMMAND_NAMES = [
   ...BROWSER_COMMANDS.map((c) => c.method),
+  "stream.status",
   "stream.start",
   "stream.answer",
   "stream.close",
@@ -1189,8 +1301,13 @@ export class HubBridge {
 
       // stream.* commands → streamer sidecar (Protocol 2: /command)
       // Streamer returns {result: {...}} — unwrap to pass the inner result to Hub.
-      if (clipName === BROWSER_CLIP_ALIAS && command === "stream.start") {
-await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
+      if (clipName === BROWSER_CLIP_ALIAS && command === "stream.status") {
+        const shouldPrepare = Boolean((input as Record<string, unknown>).prepare);
+        result = shouldPrepare
+          ? prepareStreamer({ noStreamerDownload: this.noStreamerDownload })
+          : getStreamerStatus();
+      } else if (clipName === BROWSER_CLIP_ALIAS && command === "stream.start") {
+        await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
         const cdpUrl = await this.resolveStreamStartCdpUrl(input);
         const resp = await streamerCommand("/command", {
           method: "connect",
@@ -1207,10 +1324,14 @@ await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
         if (!streamerProcess || streamerProcess.killed) {
           result = { ok: true };
         } else {
-          const resp = await streamerCommand("/command", {
-            method: "stop",
-          }) as any;
-          result = resp?.result ?? resp;
+          try {
+            const resp = await streamerCommand("/command", {
+              method: "stop",
+            }) as any;
+            result = resp?.result ?? resp;
+          } catch {
+            result = { ok: true };
+          }
         }
       } else if (clipName === BROWSER_CLIP_ALIAS && command === "stream.switch") {
         const tabRef = (input as Record<string, unknown>).tab;
