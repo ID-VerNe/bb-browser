@@ -161,6 +161,13 @@ export class TabState {
   /** Element refs from the most recent snapshot. */
   refs: Record<string, RefInfo> = {};
 
+  /**
+   * Last known pointer position in top-frame viewport coordinates. Raw
+   * `mouse` down/up/wheel without explicit x/y reuse this so a press follows
+   * the most recent move or ref click.
+   */
+  lastPointer?: { x: number; y: number };
+
   /** Active frame ID for iframe navigation, null = main frame. */
   activeFrameId: string | null = null;
 

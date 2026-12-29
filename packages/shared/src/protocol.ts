@@ -2,11 +2,17 @@
  * bb-browser 通信协议 — CLI ↔ Daemon ↔ Chrome CDP
  */
 
+/** 鼠标按键 */
+export type MouseButton = "left" | "right" | "middle";
+
 /** 支持的操作类型 */
 export type ActionType =
   | "open"
   | "snap"
   | "click"
+  | "dblclick"
+  | "drag"
+  | "mouse"
   | "hover"
   | "fill"
   | "type"
@@ -57,6 +63,16 @@ export interface Request {
   url?: string;
   /** 元素引用（click, fill, get 操作时使用） */
   ref?: string;
+  /** 拖拽目标元素引用（drag 命令使用） */
+  targetRef?: string;
+  /** 鼠标按键（dblclick/drag/mouse 使用，默认 left） */
+  button?: MouseButton;
+  /** 原始指针坐标（mouse move/down/up 使用；省略时复用上次指针位置） */
+  x?: number;
+  y?: number;
+  /** 滚轮增量（mouse wheel 使用） */
+  deltaX?: number;
+  deltaY?: number;
   /** 输入文本（fill 操作时使用） */
   text?: string;
   /** 获取属性类型（get 操作时使用） */

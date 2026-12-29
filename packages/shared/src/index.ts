@@ -14,6 +14,7 @@ export {
   type DownloadedFileInfo,
   type FrameListEntry,
   type JSErrorInfo,
+  type MouseButton,
   type NetworkRequestInfo,
   type NetworkRouteInfo,
   type RecordStatus,

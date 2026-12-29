@@ -21,6 +21,7 @@ import {
   parseKeyCombo,
   type ActionType,
   type ModifierName,
+  type MouseButton,
   type Request,
   type Response,
   type ResponseData,
@@ -822,26 +823,32 @@ async function maybeCaptureTraceStepAssets(
   }
 }
 
+/** Resolved geometry, frame routing, and probe scope for one element ref. */
+interface ResolvedRefPoint {
+  refInfo?: RefInfo;
+  backendNodeId: number;
+  point: { x: number; y: number; topFrame: boolean; hitIsContent: boolean };
+  frameTarget?: ActiveFrameTarget;
+  probeScope: RootChainStep[];
+  probeFrameTarget?: { sessionId?: string; contextId?: number };
+}
+
 /**
- * Click an element identified by ref using soft focus, input probing, and
- * focus-emulation replay when needed. Shared by `click` and `download <ref>`.
+ * Soft-focus, resolve the ref's node and top-viewport point (including frame
+ * offsets and OOPIF hit-test sync), and derive the page-side probe scope.
+ * Shared by `click`/`dblclick`/`drag`.
  */
-async function performClickRef(
+async function resolveRefPoint(
   cdp: CdpConnection,
   targetId: string,
   tab: TabState,
   ref: string,
-  options?: { force?: boolean },
-): Promise<ResponseData["replay"]> {
-  const refInfo = tab.refs[ref];
-  // Soft focus first: a hidden renderer drops input, but activating the
-  // target would raise the browser window (issue #9). Only a probe that
-  // confirms the press never arrived on a hidden page falls back to a hard
-  // activation, which toggles focus emulation around one replay and leaves
-  // the window where it is.
+  options: { checkActionability: boolean; force?: boolean },
+): Promise<ResolvedRefPoint> {
   // The probe is armed after the point is resolved so a failure in
   // parseRef/getInteractablePoint cannot leave a listener behind.
   await ensureSoftFocus(cdp, targetId);
+  const refInfo = tab.refs[ref];
   const refFrameId = refInfo?.frameId ?? tab.activeFrameId;
   const frameTarget = refFrameId
     ? await resolveActiveFrameTarget(cdp, targetId, tab, refFrameId)
@@ -858,18 +865,44 @@ async function performClickRef(
     refInfo?.rootChain ?? [],
     tab,
     frameTarget,
-    { checkActionability: true, force: options?.force },
+    { checkActionability: options.checkActionability, force: options.force },
   );
   // The probe is installed in the ref's own document window (top window,
   // or the same-origin iframe's window reached through its root chain), so
-  // events dispatched inside an iframe are observed too. The hit test runs
-  // in that same document: a ref that is itself a frame owner, or a point
-  // covered by a nested frame, routes the press elsewhere, and without a
-  // probe there is no replay (and no double click).
+  // events dispatched inside an iframe are observed too.
   const probeScope = refInfo?.rootChain ?? [];
   const probeFrameTarget = frameTarget?.active
     ? { sessionId: frameTarget.sessionId, contextId: frameTarget.contextId }
     : undefined;
+  return { refInfo, backendNodeId, point, frameTarget, probeScope, probeFrameTarget };
+}
+
+/**
+ * Click an element identified by ref using soft focus, input probing, and
+ * focus-emulation replay when needed. Shared by `click`, `dblclick`, and
+ * `download <ref>`.
+ */
+async function performClickRef(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  ref: string,
+  options?: { force?: boolean; button?: MouseButton; clickCount?: number },
+): Promise<ResponseData["replay"]> {
+  const button = options?.button ?? "left";
+  const clickCount = options?.clickCount ?? 1;
+  const {
+    refInfo,
+    backendNodeId,
+    point,
+    frameTarget,
+    probeScope,
+    probeFrameTarget,
+  } = await resolveRefPoint(cdp, targetId, tab, ref, {
+    checkActionability: true,
+    force: options?.force,
+  });
+  tab.lastPointer = { x: point.x, y: point.y };
   const canProbe = point.hitIsContent;
 
   const movePointer = () =>
@@ -890,8 +923,15 @@ async function performClickRef(
     try {
       // The pointer is already on the point: sending the second
       // `mouseMoved` inside `mouseClick` costs another ~5s on a hidden
-      // renderer and changes nothing (#47).
-      await mouseClick(cdp, targetId, point.x, point.y, { pointerAlreadyMoved: true });
+      // renderer and changes nothing (#47). A double-click is two press/
+      // release pairs with clickCount 1 then 2.
+      for (let count = 1; count <= clickCount; count++) {
+        await mouseClick(cdp, targetId, point.x, point.y, {
+          pointerAlreadyMoved: true,
+          button,
+          clickCount: count,
+        });
+      }
     } catch (err) {
       // Clear the probe even when the press failed, otherwise the guard and
       // its capture listener stay in the page until the next click.
@@ -933,10 +973,107 @@ async function performClickRef(
         }
         // Probe said nothing arrived in the target document, so replaying
         // cannot click twice there.
-        await mouseClick(cdp, targetId, replayX, replayY);
+        for (let count = 1; count <= clickCount; count++) {
+          await mouseClick(cdp, targetId, replayX, replayY, {
+            button,
+            clickCount: count,
+          });
+        }
       },
       probeScope,
       probeFrameTarget,
+    );
+  });
+}
+
+/**
+ * Drag from a source element to a target element: soft focus, source
+ * actionability + input probe, interpolated moves, and a focus-emulation
+ * replay only when the source press was dropped on a hidden page. Target is a
+ * drop coordinate, so it is resolved without actionability checks (covered
+ * drop zones are legitimate targets).
+ */
+async function performDragRef(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  sourceRef: string,
+  targetRef: string,
+  options?: { force?: boolean; button?: MouseButton },
+): Promise<ResponseData["replay"]> {
+  const button = options?.button ?? "left";
+  const source = await resolveRefPoint(cdp, targetId, tab, sourceRef, {
+    checkActionability: true,
+    force: options?.force,
+  });
+  const target = await resolveRefPoint(cdp, targetId, tab, targetRef, {
+    checkActionability: false,
+  });
+  const from = source.point;
+  const to = target.point;
+  tab.lastPointer = { x: from.x, y: from.y };
+  const canProbe = from.hitIsContent;
+
+  return withTargetInputLock(targetId, async () => {
+    const probeToken = canProbe
+      ? await armInputProbe(cdp, targetId, "mousedown", source.probeScope, source.probeFrameTarget)
+      : null;
+    await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: from.x, y: from.y, button: "none",
+    });
+    try {
+      await mouseDrag(cdp, targetId, from.x, from.y, to.x, to.y, {
+        button,
+        pointerAlreadyMoved: true,
+      });
+    } catch (err) {
+      if (probeToken) {
+        await readInputProbe(cdp, targetId, probeToken, source.probeScope, source.probeFrameTarget);
+      }
+      throw err;
+    }
+    tab.lastPointer = { x: to.x, y: to.y };
+    const probe = probeToken
+      ? await readInputProbe(cdp, targetId, probeToken, source.probeScope, source.probeFrameTarget)
+      : null;
+    if (!needsHardActivation(probe)) return undefined;
+
+    return await replayWithFocusEmulation(
+      cdp,
+      targetId,
+      async () => {
+        let replayFromX = from.x;
+        let replayFromY = from.y;
+        let replayToX = to.x;
+        let replayToY = to.y;
+        // After focus emulation flips a hidden tab visible, OOPIF hit-test
+        // regions may need a compositor frame and coordinates can shift.
+        if (source.frameTarget?.active && source.frameTarget.isOopif) {
+          const refreshed = await getInteractablePoint(
+            cdp, targetId, source.backendNodeId, source.refInfo?.rootChain ?? [],
+            tab, source.frameTarget, { checkActionability: false },
+          ).catch(() => null);
+          if (refreshed) {
+            replayFromX = refreshed.x;
+            replayFromY = refreshed.y;
+          }
+        }
+        if (target.frameTarget?.active && target.frameTarget.isOopif) {
+          const refreshed = await getInteractablePoint(
+            cdp, targetId, target.backendNodeId, target.refInfo?.rootChain ?? [],
+            tab, target.frameTarget, { checkActionability: false },
+          ).catch(() => null);
+          if (refreshed) {
+            replayToX = refreshed.x;
+            replayToY = refreshed.y;
+          }
+        }
+        await mouseDrag(cdp, targetId, replayFromX, replayFromY, replayToX, replayToY, {
+          button,
+        });
+      },
+      source.probeScope,
+      source.probeFrameTarget,
     );
   });
 }
@@ -1913,18 +2050,80 @@ async function mouseClick(
   targetId: string,
   x: number,
   y: number,
-  opts?: { pointerAlreadyMoved?: boolean },
+  opts?: {
+    pointerAlreadyMoved?: boolean;
+    button?: MouseButton;
+    clickCount?: number;
+  },
 ): Promise<void> {
+  const button = opts?.button ?? "left";
+  const clickCount = opts?.clickCount ?? 1;
   if (!opts?.pointerAlreadyMoved) {
     await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
       type: "mouseMoved", x, y, button: "none",
     });
   }
   await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
-    type: "mousePressed", x, y, button: "left", clickCount: 1,
+    type: "mousePressed", x, y, button, clickCount,
   });
   await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
-    type: "mouseReleased", x, y, button: "left", clickCount: 1,
+    type: "mouseReleased", x, y, button, clickCount,
+  });
+}
+
+/** CDP `buttons` bitfield for the currently held mouse button. */
+function mouseButtonMask(button: MouseButton): number {
+  if (button === "right") return 2;
+  if (button === "middle") return 4;
+  return 1;
+}
+
+/** Validate an optional `button` request field (undefined means default left). */
+function isValidMouseButton(raw: unknown): raw is MouseButton | undefined {
+  return raw === undefined || raw === "left" || raw === "right" || raw === "middle";
+}
+
+/**
+ * Press at `from`, interpolate `steps` moves while the button is held, and
+ * release at `to`. The intermediate moves are what make drag handlers (HTML5
+ * DnD, sliders, canvas) observe a drag rather than two disconnected clicks.
+ */
+async function mouseDrag(
+  cdp: CdpConnection,
+  targetId: string,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  opts?: {
+    button?: MouseButton;
+    steps?: number;
+    pointerAlreadyMoved?: boolean;
+  },
+): Promise<void> {
+  const button = opts?.button ?? "left";
+  const steps = Math.max(1, opts?.steps ?? 10);
+  const buttons = mouseButtonMask(button);
+  if (!opts?.pointerAlreadyMoved) {
+    await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: fromX, y: fromY, button: "none",
+    });
+  }
+  await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+    type: "mousePressed", x: fromX, y: fromY, button, buttons, clickCount: 1,
+  });
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: fromX + (toX - fromX) * t,
+      y: fromY + (toY - fromY) * t,
+      button,
+      buttons,
+    });
+  }
+  await cdp.sessionCommand(targetId, "Input.dispatchMouseEvent", {
+    type: "mouseReleased", x: toX, y: toY, button, buttons: 0, clickCount: 1,
   });
 }
 
@@ -4289,8 +4488,14 @@ export async function dispatchRequest(
     // Element interaction
     // -----------------------------------------------------------------------
     case "click":
+    case "dblclick":
     case "hover": {
       if (!request.ref) return fail("Missing ref parameter");
+      if (request.method !== "hover" && !isValidMouseButton(request.button)) {
+        return fail(
+          `Invalid mouse button: ${String(request.button)} (expected left, right, or middle)`,
+        );
+      }
       const refInfo = tab.refs[request.ref];
       const seq = tab.recordAction({
         action: request.method,
@@ -4328,6 +4533,8 @@ export async function dispatchRequest(
       try {
         const replayStatus = await performClickRef(cdp, target.id, tab, request.ref, {
           force: request.force,
+          button: (request.button as MouseButton | undefined) ?? "left",
+          clickCount: request.method === "dblclick" ? 2 : 1,
         });
 
         return ok({
@@ -4343,6 +4550,119 @@ export async function dispatchRequest(
         }
         throw error;
       }
+    }
+
+    case "drag": {
+      if (!request.ref) return fail("Missing source ref parameter");
+      if (!request.targetRef) return fail("Missing target ref parameter");
+      if (!isValidMouseButton(request.button)) {
+        return fail(
+          `Invalid mouse button: ${String(request.button)} (expected left, right, or middle)`,
+        );
+      }
+      const sourceInfo = tab.refs[request.ref];
+      const seq = tab.recordAction({
+        action: "drag",
+        ref: Number(request.ref),
+        text: sourceInfo?.name?.slice(0, 80),
+        role: sourceInfo?.role,
+        tag: sourceInfo?.tagName,
+      });
+      try {
+        const replayStatus = await performDragRef(
+          cdp,
+          target.id,
+          tab,
+          request.ref,
+          request.targetRef,
+          {
+            force: request.force,
+            button: (request.button as MouseButton | undefined) ?? "left",
+          },
+        );
+        return ok({
+          tab: shortId,
+          seq,
+          ...(sourceInfo?.role ? { role: sourceInfo.role } : {}),
+          ...(sourceInfo?.name ? { name: sourceInfo.name } : {}),
+          ...(replayStatus ? { replay: replayStatus } : {}),
+        });
+      } catch (error) {
+        if (error instanceof ActionabilityError) {
+          return fail(error);
+        }
+        throw error;
+      }
+    }
+
+    case "mouse": {
+      const subAction = request.action;
+      if (
+        subAction !== "move" &&
+        subAction !== "down" &&
+        subAction !== "up" &&
+        subAction !== "wheel"
+      ) {
+        return fail(
+          `Unknown mouse action: ${String(subAction)} (expected move, down, up, or wheel)`,
+        );
+      }
+      if (!isValidMouseButton(request.button)) {
+        return fail(
+          `Invalid mouse button: ${String(request.button)} (expected left, right, or middle)`,
+        );
+      }
+      const button = (request.button ?? "left") as MouseButton;
+      const hasX = request.x !== undefined;
+      const hasY = request.y !== undefined;
+      if (hasX !== hasY) {
+        return fail("x and y must be provided together");
+      }
+      if (hasX && (typeof request.x !== "number" || !Number.isFinite(request.x))) {
+        return fail("Invalid x coordinate (expected a finite number)");
+      }
+      if (hasY && (typeof request.y !== "number" || !Number.isFinite(request.y))) {
+        return fail("Invalid y coordinate (expected a finite number)");
+      }
+      const deltaX = request.deltaX ?? 0;
+      const deltaY = request.deltaY ?? 0;
+      if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY)) {
+        return fail("Invalid wheel delta (expected finite numbers)");
+      }
+
+      let x = request.x;
+      let y = request.y;
+      if (x === undefined || y === undefined) {
+        x = tab.lastPointer?.x ?? 0;
+        y = tab.lastPointer?.y ?? 0;
+      }
+
+      const seq = tab.recordAction({ action: `mouse_${subAction}` });
+      await ensureSoftFocus(cdp, target.id);
+      await withTargetInputLock(target.id, async () => {
+        if (subAction === "move") {
+          await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+            type: "mouseMoved", x, y, button: "none",
+          });
+          tab.lastPointer = { x, y };
+        } else if (subAction === "down") {
+          await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+            type: "mousePressed", x, y, button, buttons: mouseButtonMask(button), clickCount: 1,
+          });
+          tab.lastPointer = { x, y };
+        } else if (subAction === "up") {
+          await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+            type: "mouseReleased", x, y, button, buttons: 0, clickCount: 1,
+          });
+          tab.lastPointer = { x, y };
+        } else {
+          await cdp.sessionCommand(target.id, "Input.dispatchMouseEvent", {
+            type: "mouseWheel", x, y, deltaX, deltaY, button: "none",
+          });
+        }
+      });
+
+      return ok({ tab: shortId, seq });
     }
 
     case "fill":

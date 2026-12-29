@@ -100,6 +100,11 @@ export const REMOTE_ALLOWED_COMMANDS = [
  * - `upload`    reads an arbitrary local file and hands it to the page
  * - `download`  writes an arbitrary local file with bytes fetched from the browser
  * - `clipboard` reads or writes the host OS clipboard through the browser
+ * - `dblclick` / `drag` / `mouse` are low-level pointer synthesis: arbitrary
+ *   coordinates/button state and multi-step gestures not constrained to a
+ *   resolved snapshot element (unlike the ref-bound `click`/`fill` actions).
+ *   A remote caller could drive canvas gestures, drag-and-drop paths, or
+ *   repeated clicks on arbitrary coordinates.
  */
 export const REMOTE_SENSITIVE_COMMANDS = [
   "eval",
@@ -114,6 +119,9 @@ export const REMOTE_SENSITIVE_COMMANDS = [
   "clipboard",
   "auth",
   "record",
+  "dblclick",
+  "drag",
+  "mouse",
 ] as const;
 
 const REMOTE_ALLOWED = new Set<string>(REMOTE_ALLOWED_COMMANDS);
