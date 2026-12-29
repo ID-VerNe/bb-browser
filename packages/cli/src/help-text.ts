@@ -26,7 +26,7 @@ bb-browser - AI Agent 浏览器自动化工具
 开始使用：
   site recommend               推荐你可能需要的 adapter（基于浏览历史）
   site list                    列出所有 adapter
-  site search <query>          按关键词搜索 adapter
+  site search <query...>      按关键词搜索 adapter（多词 AND）
   site info <name>             查看 adapter 用法（参数、返回值、示例）
   site <name> [args]           运行 adapter
   site update                  更新社区 adapter 库

@@ -1258,11 +1258,15 @@ export async function siteCommand(
     case "list":   await siteList(options); break;
     case "search": {
       // Join all positional words so a multi-word query ("reddit user") is
-      // matched as a tokenized AND query (#299).
+      // matched as a tokenized AND query (#299). A whitespace-only query is
+      // treated as missing and rejected at the CLI boundary. Note this is an
+      // intentional layering choice: matchSiteSearch() and the daemon
+      // site_search handler treat an empty query as "list all", while the
+      // interactive `site search` command requires at least one keyword.
       const query = args.slice(1).join(" ").trim();
       if (!query) {
         throw new CliUsageError(
-          "site search: <query> is required.",
+          "site search: <query> is required (a blank/whitespace-only query is treated as missing).",
           "  Usage: bb-browser site search <query> [more words...]",
         );
       }

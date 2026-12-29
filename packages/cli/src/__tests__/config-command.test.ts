@@ -123,6 +123,21 @@ describe("config command --json output", () => {
     assert.match(warned.warning, /无法解析/);
     assert.deepEqual(err, [], "json mode keeps stderr clean and embeds the warning");
   });
+
+  it("merges a lang-only warning into list --json without adding a lang key", () => {
+    const configPath = freshConfigPath();
+    const { out, err } = run(["list"], {
+      configPath,
+      json: true,
+      env: { BB_BROWSER_LANG: "fr" },
+    });
+    assert.equal(out.length, 1);
+    const payload = JSON.parse(out[0]);
+    assert.equal(payload.key, "update-interval");
+    assert.equal("lang" in payload, false, "list --json stays a single interval object");
+    assert.match(payload.warning, /BB_BROWSER_LANG/);
+    assert.deepEqual(err, [], "json mode keeps stderr clean");
+  });
 });
 
 describe("config command validation", () => {

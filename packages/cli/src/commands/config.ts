@@ -213,8 +213,19 @@ export function configCommand(
       const langRes = resolveLocale(resolveOptions);
       locale = langRes.value;
       if (json) {
-        // Historical list --json contract: a single interval payload.
-        out(JSON.stringify(payloadOfInterval(intervalRes)));
+        // Historical list --json contract: a single interval payload. The
+        // `lang` key is not added to this object; only its non-fatal warning
+        // is merged into the existing `warning` field so a bad
+        // BB_BROWSER_LANG/config lang is not lost in machine mode (#299 N2).
+        const payload = payloadOfInterval(intervalRes);
+        const warnings = [intervalRes.warning, langRes.warning].filter(
+          (w): w is string => Boolean(w),
+        );
+        const deduped = warnings.filter((w, i) => warnings.indexOf(w) === i);
+        if (deduped.length > 0) {
+          payload.warning = deduped.join(locale === "en" ? "; " : "；");
+        }
+        out(JSON.stringify(payload));
         return;
       }
       out(renderIntervalResolution(intervalRes, locale));

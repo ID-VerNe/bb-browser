@@ -80,7 +80,7 @@ import {
 
 import { parseArgs, type ParsedArgs } from "./parse-args.js";
 import { getHelpText } from "./help-text.js";
-import { getCliLocale } from "./i18n.js";
+import { getCliLocale, resolveLocale } from "./i18n.js";
 
 const VERSION = BUILD_VERSION;
 
@@ -139,6 +139,17 @@ async function main(): Promise<void> {
 
   setJqExpression(parsed.flags.jq);
   setProtocolWarningSuppressed(parsed.flags.json || isMcpMode);
+
+  // Surface a non-fatal invalid-locale/config warning once at entry for
+  // every command except `config`, which resolves and prints its own
+  // per-subcommand warnings. JSON mode and MCP stdio stay stderr-clean.
+  if (!parsed.flags.json && !isMcpMode && parsed.command !== "config") {
+    const localeResolution = resolveLocale();
+    if (localeResolution.warning) {
+      const prefix = localeResolution.value === "en" ? "Hint: " : "提示：";
+      console.error(`${prefix}${localeResolution.warning}`);
+    }
+  }
 
   // Global --tab / --since come from the parser so `--tab=<id>`, `--since=<seq>`
   // and duplicate flags (last wins) behave consistently (#158).
