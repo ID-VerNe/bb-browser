@@ -28,6 +28,21 @@ function makeBridge(cdp: FakeCdp): {
 }
 
 describe("stream.start tab targeting", () => {
+  it("publishes stream.status with an optional prepare boolean property", () => {
+    const statusCmd = STREAM_COMMANDS.find((cmd) => cmd.name === "stream.status");
+    assert.ok(statusCmd, "stream.status command must be registered");
+    const schema = JSON.parse(statusCmd.inputSchema) as {
+      type: string;
+      properties?: Record<string, { type: string; description?: string }>;
+      required?: string[];
+      additionalProperties?: boolean;
+    };
+    assert.equal(schema.type, "object");
+    assert.equal(schema.properties?.prepare?.type, "boolean");
+    assert.ok(!schema.required?.includes("prepare"), "prepare must be optional");
+    assert.equal(schema.additionalProperties, true);
+  });
+
   it("publishes an optional tab property in stream.start inputSchema", () => {
     const startCmd = STREAM_COMMANDS.find((cmd) => cmd.name === "stream.start");
     assert.ok(startCmd, "stream.start command must be registered");

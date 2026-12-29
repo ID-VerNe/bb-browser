@@ -131,11 +131,47 @@ Skill on ClawHub: [bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
 
 ### Agent integration (Claude Code / Cursor)
 
-bb-browser does **not** ship an MCP server — it was removed upstream before 0.14, and
-the `--mcp` flag still documented in the upstream README does not exist
-(upstream [#233](https://github.com/epiral/bb-browser/issues/233),
-[#235](https://github.com/epiral/bb-browser/issues/235)). Agents drive it by running
-the CLI, which needs no protocol layer:
+bb-browser ships a native stdio MCP server via both `bb-browser mcp` and the `--mcp` flag — no extra package required — while also supporting direct CLI usage:
+
+**Claude Code**:
+
+```bash
+claude mcp add bb-browser -- npx -y @id-verne/bb-browser --mcp
+```
+
+Or in `.mcp.json` / Claude Code settings:
+
+```json
+{
+  "mcpServers": {
+    "bb-browser": {
+      "command": "npx",
+      "args": ["-y", "@id-verne/bb-browser", "--mcp"]
+    }
+  }
+}
+```
+
+**Cursor** (`.cursor/mcp.json` or Settings → MCP):
+
+```json
+{
+  "mcpServers": {
+    "bb-browser": {
+      "command": "bb-browser",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Optional startup flags:
+
+- `--group <groups>`: expose only a focused subset of tool groups (e.g. `--group navigate,observe,interact,site`) for clients with tool count limits; valid groups: `navigate`, `observe`, `interact`, `tab`, `frame`, `site`, `debug`
+- `--session <name>`: bind a default isolated browser session for all MCP tool calls
+- `--port <n>` / `--cdp-host <host>`: target a specific Chrome CDP port or host
+
+Agents with shell access can also drive the CLI directly:
 
 ```bash
 bb-browser open https://example.com    # prints tabId, e.g. 8c08

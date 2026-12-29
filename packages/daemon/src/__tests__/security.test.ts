@@ -281,7 +281,7 @@ describe("assertHubCommandAllowed", () => {
   it("covers the stream commands, which are not in COMMANDS", () => {
     // stream.* is registered from a separate list, so the completeness check
     // above cannot see them — deleting one from the allowlist must still fail.
-    for (const command of ["stream.start", "stream.answer", "stream.close", "stream.switch"]) {
+    for (const command of ["stream.status", "stream.start", "stream.answer", "stream.close", "stream.switch"]) {
       assert.ok((REMOTE_ALLOWED_COMMANDS as readonly string[]).includes(command), `${command} missing from the allowlist`);
       assert.doesNotThrow(() => assertHubCommandAllowed(command, {}));
     }

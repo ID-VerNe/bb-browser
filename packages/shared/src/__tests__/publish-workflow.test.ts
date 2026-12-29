@@ -73,8 +73,8 @@ function extractStepRunScript(jobBlock: string, stepName: string): string {
 }
 
 describe("publish.yml workflow_run gating and ancestry verification", () => {
-  it("gates prepare-and-build workflow_run to base repository main pushes while preserving workflow_dispatch", () => {
-    const job = extractJobBlock(PUBLISH_YML, "prepare-and-build");
+  it("gates release workflow_run to base repository main pushes while preserving workflow_dispatch", () => {
+    const job = extractJobBlock(PUBLISH_YML, "release");
     assert.match(job, /github\.event_name == 'workflow_dispatch'/);
     assert.match(job, /github\.event\.workflow_run\.conclusion == 'success'/);
     assert.match(job, /github\.event\.workflow_run\.event == 'push'/);
@@ -86,7 +86,7 @@ describe("publish.yml workflow_run gating and ancestry verification", () => {
   });
 
   it("verifies commit ancestry immediately after actions/checkout@v7 for workflow_run", () => {
-    const job = extractJobBlock(PUBLISH_YML, "prepare-and-build");
+    const job = extractJobBlock(PUBLISH_YML, "release");
     const checkoutIdx = job.indexOf("uses: actions/checkout@v7");
     const verifyIdx = job.indexOf("- name: Verify commit is on base repository main");
     const prepareIdx = job.indexOf("- name: Prepare release mode");
@@ -104,7 +104,7 @@ describe("publish.yml workflow_run gating and ancestry verification", () => {
   });
 
   it("accepts origin/main tip and ancestors and rejects diverged commits", () => {
-    const job = extractJobBlock(PUBLISH_YML, "prepare-and-build");
+    const job = extractJobBlock(PUBLISH_YML, "release");
     const verifyScript = extractStepRunScript(job, "Verify commit is on base repository main");
 
     const workDir = mkdtempSync(path.join(tmpdir(), "bb-publish-ancestry-"));
@@ -164,33 +164,26 @@ describe("publish.yml workflow_run gating and ancestry verification", () => {
   });
 });
 
-describe("publish.yml per-job concurrency, timeouts, and preserved guardrails", () => {
-  it("removes top-level concurrency and defines distinct per-job concurrency and timeouts", () => {
+describe("publish.yml consolidated release concurrency, timeouts, and preserved guardrails", () => {
+  it("removes top-level concurrency and defines only release and promote-latest with distinct concurrency groups", () => {
     assert.doesNotMatch(PUBLISH_YML, /^concurrency:/m, "top-level concurrency must be removed");
+    assert.doesNotMatch(PUBLISH_YML, /^ {2}prepare-and-build:\s*$/m);
+    assert.doesNotMatch(PUBLISH_YML, /^ {2}publish-npm:\s*$/m);
+    assert.doesNotMatch(PUBLISH_YML, /^ {2}github-release:\s*$/m);
 
     const expected: Record<
       string,
       { group: string; cancelInProgress: boolean; timeoutMinutes: number }
     > = {
-      "prepare-and-build": {
-        group: "publish-prepare",
+      release: {
+        group: "publish-release",
         cancelInProgress: false,
-        timeoutMinutes: 15,
-      },
-      "publish-npm": {
-        group: "publish-npm",
-        cancelInProgress: false,
-        timeoutMinutes: 10,
+        timeoutMinutes: 25,
       },
       "promote-latest": {
         group: "publish-promote-latest",
         cancelInProgress: true,
         timeoutMinutes: 55,
-      },
-      "github-release": {
-        group: "publish-github-release",
-        cancelInProgress: false,
-        timeoutMinutes: 10,
       },
     };
 
@@ -212,30 +205,156 @@ describe("publish.yml per-job concurrency, timeouts, and preserved guardrails", 
       );
       seenGroups.add(cfg.group);
     }
-    assert.equal(seenGroups.size, 4, "all four jobs must use distinct concurrency groups");
+    assert.equal(seenGroups.size, 2, "release and promote-latest must use distinct concurrency groups");
   });
 
-  it("preserves least-privilege permissions, provenance attestation, dry_run, and repair_tag", () => {
-    const prepare = extractJobBlock(PUBLISH_YML, "prepare-and-build");
-    const publishNpm = extractJobBlock(PUBLISH_YML, "publish-npm");
+  it("serializes critical release steps in order with Node 22 build -> Node 24 OIDC publish and no tarball artifact transfer", () => {
+    const release = extractJobBlock(PUBLISH_YML, "release");
+    const orderedSteps = [
+      "- name: Check out repository",
+      "- name: Verify commit is on base repository main",
+      "- name: Prepare release mode",
+      "- name: Decide whether to publish",
+      "- name: Resolve version",
+      "- name: Set up Node.js",
+      "- name: Install dependencies",
+      "- name: Build",
+      "- name: Package tarball",
+      "- name: Attest build provenance",
+      "- name: Set up Node.js for npm publish",
+      "- name: Publish to npm",
+      "- name: Tag the commit",
+      "- name: Create or repair GitHub Release",
+    ];
+
+    let prevIdx = -1;
+    for (const step of orderedSteps) {
+      const idx = release.indexOf(step);
+      assert.ok(idx !== -1, `Expected step "${step}" in release job`);
+      assert.ok(idx > prevIdx, `Expected "${step}" to appear after previous step`);
+      prevIdx = idx;
+    }
+
+    assert.doesNotMatch(release, /actions\/upload-artifact/);
+    assert.doesNotMatch(release, /actions\/download-artifact/);
+
+    const node24Start = release.indexOf("- name: Set up Node.js for npm publish");
+    const publishStart = release.indexOf("- name: Publish to npm");
+    const node24Section = release.slice(node24Start, publishStart);
+    assert.match(node24Section, /uses: actions\/setup-node@v7/);
+    assert.match(node24Section, /node-version:\s*"?24"?/);
+    assert.doesNotMatch(node24Section, /^\s*registry-url:/m);
+  });
+
+  it("preserves permissions, provenance attestation, dry_run, repair_tag, and documents single-job permissions tradeoff", () => {
+    const release = extractJobBlock(PUBLISH_YML, "release");
     const promoteLatest = extractJobBlock(PUBLISH_YML, "promote-latest");
-    const githubRelease = extractJobBlock(PUBLISH_YML, "github-release");
 
-    assert.match(prepare, /actions\/attest-build-provenance@v4/);
-    assert.match(prepare, /id-token: write/);
-    assert.match(prepare, /attestations: write/);
-    assert.match(prepare, /INPUT_REPAIR_TAG/);
+    assert.match(PUBLISH_YML, /Security tradeoff:.*contents: write.*id-token: write.*attestations: write/s);
 
-    assert.match(publishNpm, /inputs\.dry_run != true/);
-    assert.match(publishNpm, /needs\.prepare-and-build\.outputs\.mode == 'normal'/);
-    assert.match(publishNpm, /npm publish "\$TARBALL" --provenance --access public --tag latest/);
+    assert.match(release, /contents: write/);
+    assert.match(release, /id-token: write/);
+    assert.match(release, /attestations: write/);
+    assert.match(release, /actions\/attest-build-provenance@v4/);
+    assert.match(release, /INPUT_REPAIR_TAG/);
+    assert.match(release, /inputs\.dry_run != true/);
+    assert.match(release, /steps\.prepare\.outputs\.mode == 'normal'/);
+    assert.match(release, /steps\.prepare\.outputs\.mode == 'repair'/);
+    assert.match(release, /npm publish "\$TARBALL" --provenance --access public --tag latest/);
 
-    assert.match(promoteLatest, /needs\.publish-npm\.result == 'success'/);
+    assert.match(promoteLatest, /^ {4}needs: release$/m);
+    assert.match(promoteLatest, /needs\.release\.outputs\.published == 'true'/);
+    assert.match(promoteLatest, /contents: read/);
     assert.match(promoteLatest, /id-token: write/);
+  });
+});
 
-    assert.match(githubRelease, /contents: write/);
-    assert.match(githubRelease, /needs\.prepare-and-build\.outputs\.mode == 'repair'/);
-    assert.match(githubRelease, /inputs\.dry_run != true/);
+describe("Decide whether to publish path filtering", () => {
+  const releaseJob = extractJobBlock(PUBLISH_YML, "release");
+  const decideScript = extractStepRunScript(releaseJob, "Decide whether to publish");
+
+  function runDecideForFiles(files: Record<string, string>): { skip: string; stdout: string } {
+    const workDir = mkdtempSync(path.join(tmpdir(), "bb-publish-paths-"));
+    try {
+      const repoDir = path.join(workDir, "repo");
+      const outputFile = path.join(workDir, "github-output.txt");
+      writeFileSync(outputFile, "", "utf8");
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+        EVENT_NAME: "workflow_run",
+        GITHUB_OUTPUT: outputFile,
+      };
+
+      const runGit = (args: string[], cwd?: string) =>
+        execFileSync("git", args, { cwd, env: gitEnv, stdio: "pipe", encoding: "utf8" });
+
+      runGit(["init", "--initial-branch=main", repoDir]);
+      writeFileSync(path.join(repoDir, "README.md"), "base\n");
+      runGit(["add", "README.md"], repoDir);
+      runGit(["commit", "-m", "initial"], repoDir);
+      runGit(["tag", "v2026.1226.162232"], repoDir);
+
+      for (const [relPath, content] of Object.entries(files)) {
+        const absPath = path.join(repoDir, relPath);
+        execFileSync("mkdir", ["-p", path.dirname(absPath)]);
+        writeFileSync(absPath, content, "utf8");
+      }
+      runGit(["add", "."], repoDir);
+      runGit(["commit", "-m", "change"], repoDir);
+
+      const res = spawnSync("bash", ["-c", decideScript], {
+        cwd: repoDir,
+        env: gitEnv,
+        encoding: "utf8",
+      });
+      assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
+      const output = readFileSync(outputFile, "utf8");
+      const match = output.match(/^skip=(true|false)$/m);
+      assert.ok(match, `expected skip output in: ${output}`);
+      return { skip: match[1], stdout: res.stdout };
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+
+  it("sets skip=true for skills-only and non-shipped packages test/markdown changes", () => {
+    assert.equal(
+      runDecideForFiles({ "skills/bb-browser/SKILL.md": "# docs\n" }).skip,
+      "true",
+    );
+    assert.equal(
+      runDecideForFiles({ "packages/daemon/src/__tests__/harness-scenarios.md": "# scenarios\n" })
+        .skip,
+      "true",
+    );
+    assert.equal(
+      runDecideForFiles({
+        "packages/shared/src/__tests__/publish-workflow.test.ts": "// test\n",
+        "packages/cli/src/foo.test.ts": "// test\n",
+        "packages/cli/src/bar.spec.mjs": "// spec\n",
+        "packages/cli/README.md": "# readme\n",
+      }).skip,
+      "true",
+    );
+  });
+
+  it("sets skip=false for shipped package sources, web assets, and root build files", () => {
+    for (const relPath of [
+      "packages/cli/src/index.ts",
+      "packages/shared/buildDomTree.js",
+      "web/view.html",
+      "package.json",
+    ]) {
+      assert.equal(
+        runDecideForFiles({ [relPath]: "updated\n" }).skip,
+        "false",
+        `expected skip=false for ${relPath}`,
+      );
+    }
   });
 });
 

@@ -1204,18 +1204,30 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
       await loadFreshView();
       await evalPage(`localStorage.removeItem("bb-view-debug")`);
 
-      // 1. Verify #debug-log attributes (tabindex="0" and accessible name)
-      const logAttrs = await evalPage<{ tabIndex: number; tabIndexAttr: string | null; accessibleName: string }>(`(() => {
+      // 1. Verify #debug-log attributes (role="group", tabindex="0", accessible name, non-region/non-live)
+      const logAttrs = await evalPage<{
+        role: string | null;
+        ariaLive: string | null;
+        tabIndex: number;
+        tabIndexAttr: string | null;
+        accessibleName: string;
+      }>(`(() => {
         const el = document.getElementById("debug-log");
         const labelledBy = el.getAttribute("aria-labelledby");
         const labelFromId = labelledBy ? (document.getElementById(labelledBy)?.textContent || "").trim() : "";
         const ariaLabel = (el.getAttribute("aria-label") || "").trim();
         return {
+          role: el.getAttribute("role"),
+          ariaLive: el.getAttribute("aria-live"),
           tabIndex: el.tabIndex,
           tabIndexAttr: el.getAttribute("tabindex"),
           accessibleName: ariaLabel || labelFromId,
         };
       })()`);
+      assert.equal(logAttrs.role, "group", '#debug-log must expose explicit role="group" (WCAG 4.1.2)');
+      assert.notEqual(logAttrs.role, "region", "#debug-log must not nest a redundant region landmark");
+      assert.notEqual(logAttrs.role, "log", "#debug-log must not use implicit live-region role=log");
+      assert.equal(logAttrs.ariaLive, null, "#debug-log must not declare aria-live");
       assert.equal(logAttrs.tabIndex, 0, "#debug-log must have tabIndex 0");
       assert.equal(logAttrs.tabIndexAttr, "0", '#debug-log must have tabindex="0" attribute');
       assert.ok(logAttrs.accessibleName.length > 0, "#debug-log must have an accessible name");
@@ -1367,6 +1379,207 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
       );
 
       await evalPage(`localStorage.removeItem("bb-view-debug")`);
+    } finally {
+      await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
+    }
+  });
+
+  it("preserves overlay Connect/Retry keyboard focus across connecting, error, connected, cancel, and tab-away transitions (WCAG 2.4.3)", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    assert.ok(cdp, "cdp connected");
+    await cdp.sessionCommand(targetId, "Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 720,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    try {
+      await loadFreshView();
+      failStreamStart = true;
+
+      // 1. Activate #overlay-primary-btn (Connect) with Enter -> moves focus to #btn-connect during connecting, then restores to Retry on error
+      await evalPage(`document.getElementById("overlay-primary-btn").focus()`);
+      assert.equal(await evalPage<string>(`document.activeElement?.id || ""`), "overlay-primary-btn");
+      await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("video-overlay").classList.contains("error")`),
+        "error state after overlay Connect failure",
+      );
+      const afterError = await evalPage<{ activeId: string; activeTag: string; btnText: string }>(`({
+        activeId: document.activeElement?.id || "",
+        activeTag: document.activeElement?.tagName || "",
+        btnText: document.getElementById("overlay-primary-btn").textContent || "",
+      })`);
+      assert.equal(afterError.activeId, "overlay-primary-btn", "focus must return to #overlay-primary-btn (Retry) after overlay-initiated error");
+      assert.notEqual(afterError.activeTag, "BODY");
+      assert.equal(afterError.btnText, "Retry");
+
+      // Next Tab from Retry reaches #overlay-debug-btn
+      await dispatchKey({ key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+      assert.equal(
+        await evalPage<string>(`document.activeElement?.id || ""`),
+        "overlay-debug-btn",
+        "Tab from Retry must move sequentially to #overlay-debug-btn",
+      );
+
+      // 2. Activate Retry with Space -> recovers back to #overlay-primary-btn on second error
+      await evalPage(`document.getElementById("overlay-primary-btn").focus()`);
+      await dispatchKey({ key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("video-overlay").classList.contains("error") && document.getElementById("overlay-primary-btn").textContent === "Retry"`),
+        "error state after Space Retry",
+      );
+      assert.equal(
+        await evalPage<string>(`document.activeElement?.id || ""`),
+        "overlay-primary-btn",
+        "Space-triggered Retry failure must keep focus on #overlay-primary-btn",
+      );
+
+      // 3. Connect from overlay succeeds -> focus moves cleanly to #btn-connect (Disconnect)
+      failStreamStart = false;
+      await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Disconnect"`),
+        "connected after overlay Retry",
+      );
+      assert.equal(
+        await evalPage<string>(`document.activeElement?.id || ""`),
+        "btn-connect",
+        "successful overlay connect must move focus to #btn-connect without dropping to BODY",
+      );
+
+      // 4. Mid-connect: focus is on #btn-connect (Cancel); pressing Enter cancels and keeps focus on #btn-connect
+      await evalPage(`document.getElementById("btn-connect").click()`); // Disconnect
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Connect"`),
+        "disconnected",
+      );
+      await evalPage(`(() => {
+        const origFetch = window.fetch;
+        window.__restoreFetch = () => { window.fetch = origFetch; };
+        window.fetch = (url, init) => {
+          if (String(url).includes("/api/stream.status")) {
+            return new Promise((_resolve, reject) => {
+              if (init && init.signal) {
+                init.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+              }
+            });
+          }
+          return origFetch(url, init);
+        };
+      })()`);
+      await evalPage(`document.getElementById("overlay-primary-btn").focus()`);
+      await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Cancel"`),
+        "connecting state",
+      );
+      assert.equal(
+        await evalPage<string>(`document.activeElement?.id || ""`),
+        "btn-connect",
+        "focus must move to #btn-connect (Cancel) immediately when #overlay-actions hides",
+      );
+      await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Connect"`),
+        "cancelled state",
+      );
+      assert.equal(
+        await evalPage<string>(`document.activeElement?.id || ""`),
+        "btn-connect",
+        "cancelling from #btn-connect must keep focus on #btn-connect",
+      );
+
+      // 5. Tabbing away to #url-input mid-connect must NOT have focus stolen on error
+      await evalPage(`(() => {
+        window.__failNextStatus = null;
+        const origFetch = window.__restoreFetch ? (window.__restoreFetch(), window.fetch) : window.fetch;
+        window.__restoreFetch = () => { window.fetch = origFetch; };
+        window.fetch = (url, init) => {
+          if (String(url).includes("/api/stream.status")) {
+            return new Promise((resolve) => {
+              window.__failNextStatus = () => resolve(new Response("boom", { status: 500 }));
+            });
+          }
+          return origFetch(url, init);
+        };
+      })()`);
+      await evalPage(`document.getElementById("overlay-primary-btn").focus()`);
+      await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Cancel"`),
+        "connecting state for tab-away test",
+      );
+      await evalPage(`document.getElementById("url-input").focus()`);
+      await evalPage(`window.__failNextStatus && window.__failNextStatus()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("video-overlay").classList.contains("error")`),
+        "error state after tab-away",
+      );
+      assert.equal(
+        await evalPage<string>(`document.activeElement?.id || ""`),
+        "url-input",
+        "error transition must not steal focus when user tabbed away to #url-input",
+      );
+      await evalPage(`window.__restoreFetch && window.__restoreFetch()`);
+    } finally {
+      await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
+    }
+  });
+
+  it("supports mobile touch scrolling, clean taps without focusing #ime-input, and touch capture hints", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    assert.ok(cdp, "cdp connected");
+    await cdp.sessionCommand(targetId, "Emulation.setDeviceMetricsOverride", {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    try {
+      await loadFreshView();
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Disconnect"`),
+        "connected for mobile touch test",
+      );
+
+      const touchResult = await evalPage<{
+        scrollOpcodes: number[];
+        tapOpcodes: number[];
+        activeAfterTap: string;
+        capturedAfterTap: string | null;
+        hintAfterCapture: string;
+      }>(`(() => {
+        const overlay = document.getElementById("input-overlay");
+        window.__sentPackets.length = 0;
+
+        // Single-finger scroll drag
+        overlay.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch", pointerId: 1, clientX: 150, clientY: 300, button: 0 }));
+        overlay.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerType: "touch", pointerId: 1, clientX: 150, clientY: 250, buttons: 1 }));
+        overlay.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "touch", pointerId: 1, clientX: 150, clientY: 250, button: 0, buttons: 0 }));
+        const scrollOpcodes = window.__sentPackets.map((p) => p.opcode);
+
+        // Short tap
+        window.__sentPackets.length = 0;
+        overlay.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch", pointerId: 2, clientX: 150, clientY: 250, button: 0 }));
+        overlay.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "touch", pointerId: 2, clientX: 151, clientY: 251, button: 0, buttons: 0 }));
+        const tapOpcodes = window.__sentPackets.map((p) => p.opcode);
+        const activeAfterTap = document.activeElement?.id || "";
+        const capturedAfterTap = document.getElementById("btn-keyboard-capture").getAttribute("aria-pressed");
+
+        // Explicit toolbar keyboard capture
+        document.getElementById("btn-keyboard-capture").click();
+        const hintAfterCapture = document.getElementById("capture-hint").textContent || "";
+        return { scrollOpcodes, tapOpcodes, activeAfterTap, capturedAfterTap, hintAfterCapture };
+      })()`);
+
+      assert.deepEqual(touchResult.scrollOpcodes, [0x02], "touch drag must emit scroll opcode 0x02");
+      assert.deepEqual(touchResult.tapOpcodes, [0x01, 0x05, 0x06], "touch tap must emit move + down + up");
+      assert.notEqual(touchResult.activeAfterTap, "ime-input", "touch tap must not focus #ime-input");
+      assert.equal(touchResult.capturedAfterTap, "false", "touch tap must not enable keyboard capture");
+      assert.match(touchResult.hintAfterCapture, /Release Keyboard/i);
+      assert.equal(touchResult.hintAfterCapture.includes("Shift+Escape"), false);
     } finally {
       await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
     }
