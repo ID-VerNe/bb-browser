@@ -21,6 +21,11 @@ describe("command aliases", () => {
     assert.equal(normalizeCommand(""), "");
   });
 
+  it("resolves skill to skills (#287)", () => {
+    assert.equal(normalizeCommand("skill"), "skills");
+    assert.equal(normalizeCommand("skills"), "skills");
+  });
+
   it("accepts snapshot through the built CLI", (t) => {
     const entry = path.resolve(import.meta.dirname, "../../dist/index.js");
     if (!existsSync(entry)) {

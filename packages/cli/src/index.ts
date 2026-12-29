@@ -41,6 +41,7 @@ import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
 import { mcpCommand } from "./commands/mcp.js";
+import { skillsCommand } from "./commands/skills.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
@@ -171,6 +172,11 @@ Frame / 对话框：
   config get update-interval   查看更新检查间隔（默认 6h）
   config set update-interval <duration>  设置更新检查间隔（30m/6h/1d，范围 1m~30d）
   config unset update-interval 恢复默认 6h
+
+内置技能（离线可用，无需 daemon/Chrome）：
+  skills list [--json]         列出随包发布的 Agent skill（名称、描述、参考文件数）
+  skills get <name> [--ref f] 原样输出 SKILL.md 或 references/<file>
+  skills install [name|all]    安装到 .agents/skills（--target claude|all、--global、--dir、--force）
 
 选项：
   --json               以 JSON 格式输出
@@ -987,6 +993,19 @@ async function main(): Promise<void> {
           session: resolvedSession,
           port: parsed.flags.port,
           cdpHost: parsed.flags.cdpHost,
+        });
+        break;
+      }
+
+      case "skills": {
+        const f = parsed.flags as Record<string, unknown>;
+        await skillsCommand(parsed.args, {
+          json: parsed.flags.json,
+          target: f.target as string | undefined,
+          dir: f.dir as string | undefined,
+          ref: f.ref as string | undefined,
+          global: parsed.flags.global === true,
+          force: parsed.flags.force === true,
         });
         break;
       }

@@ -89,6 +89,15 @@ echo "smoke: packed cli.js reports $VERSION"
 node "$BIN/daemon.js" --help > /dev/null 2>&1 || fail "packed daemon.js cannot print its help text"
 echo "smoke: packed daemon.js starts"
 
+# Bundled skills (#287): the tarball must ship skills/ and the offline
+# `skills list` / `skills get` commands must work from the packed entry
+# without a daemon or Chrome.
+SKILLS_JSON="$(node "$BIN/cli.js" skills list --json)" || fail "packed cli.js skills list failed"
+echo "$SKILLS_JSON" | grep -q '"name":"bb-browser"' || fail "packed skills list did not include bb-browser"
+node "$BIN/cli.js" skills get bb-browser --ref site-system.md > /dev/null \
+  || fail "packed cli.js skills get --ref failed"
+echo "smoke: packed cli.js lists and reads bundled skills"
+
 # 3. Boot it and ask for /status.
 #
 #    Two traps to avoid here, both found in review:
