@@ -29,6 +29,14 @@ export interface DaemonInfo {
   cdpHost?: string;
   cdpPort?: number;
   cdpWsUrl?: string;
+  /**
+   * Build version recorded at daemon startup (#293). Lets the CLI reuse a
+   * warm daemon without a GET /status probe. Absent on daemons started before
+   * this field was written, which the CLI treats as a version mismatch.
+   */
+  version?: string;
+  /** Protocol version recorded at daemon startup (#293). */
+  protocolVersion?: number;
 }
 
 // ---------------------------------------------------------------------------

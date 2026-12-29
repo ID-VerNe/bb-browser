@@ -17,12 +17,19 @@ import {
   DAEMON_JSON,
   DAEMON_PORT,
   PROTOCOL_VERSION,
+  DaemonHttpError,
+  DaemonTimeoutError,
   type DaemonInfo,
   readDaemonJson,
   isProcessAlive,
   httpJson,
 } from "@bb-browser/shared";
-import { discoverCdpPort, type CdpEndpoint, type DiscoverCdpOptions } from "./cdp-discovery.js";
+import {
+  discoverCdpPort,
+  hasExplicitCdpOverride,
+  type CdpEndpoint,
+  type DiscoverCdpOptions,
+} from "./cdp-discovery.js";
 
 // ---------------------------------------------------------------------------
 // Cached state
@@ -47,6 +54,132 @@ export function resetDaemonCacheForTests(): void {
   cachedInfo = null;
   daemonReady = false;
   defaultCdpOptions = {};
+}
+
+/**
+ * Drop the in-process daemon record after a dispatch-level recovery failure.
+ * Unlike {@link resetDaemonCacheForTests} this keeps user/MCP-injected CDP
+ * options, which are independent of the cached daemon record.
+ */
+export function clearDaemonCache(): void {
+  cachedInfo = null;
+  daemonReady = false;
+}
+
+/**
+ * Thrown when no daemon.json record exists for a command dispatch. The request
+ * was never sent, so the caller may recover by starting a daemon and retrying.
+ * The message is unchanged from the historical plain `Error`.
+ */
+export class DaemonRecordMissingError extends Error {
+  constructor() {
+    super("No daemon.json found. Is the daemon running?");
+    this.name = "DaemonRecordMissingError";
+  }
+}
+
+/**
+ * Whether the CLI can trust a file-only warm record without any HTTP probe or
+ * CDP discovery. A live PID, matching build version, no explicit CDP override
+ * and no policy-checking `daemon start` args are all required.
+ *
+ * Protocol mismatch intentionally does NOT disqualify the record: the daemon
+ * is reused and the mismatch is warned once (see {@link warnIfProtocolMismatch}).
+ */
+export function canUseFileWarmPath(
+  info: DaemonInfo | null,
+  options: EnsureDaemonOptions = {},
+): boolean {
+  if (!info) return false;
+  if (options.forceFullHealthCheck) return false;
+  if (options.daemonArgs && options.daemonArgs.length > 0) return false;
+  if (hasExplicitCdpOverride()) return false;
+  if (defaultCdpOptions.host || defaultCdpOptions.port) return false;
+  if (!isProcessAlive(info.pid)) return false;
+  if (!isDaemonVersionMatch({ version: info.version })) return false;
+  return true;
+}
+
+export interface ResolveWarmDaemonInfoOptions {
+  expectedVersion?: string;
+  /** Test seam: override explicit-CDP detection. */
+  explicitCdpOverride?: boolean;
+  /** Test seam: inject a record instead of the cache/daemon.json. */
+  info?: DaemonInfo | null;
+}
+
+/**
+ * File-only warm-daemon resolution for optimistic command dispatch (#293).
+ *
+ * Returns the daemon record when it is alive, version-matched and not subject
+ * to an explicit CDP override; otherwise `null`, meaning the caller should run
+ * the full {@link ensureDaemon} path (cold start, dead PID, version upgrade,
+ * `--cdp-host`/`BB_BROWSER_CDP_URL`, or policy flags).
+ *
+ * This performs no network I/O: the POST itself is the liveness probe, and a
+ * connection-level failure is recovered once by the caller.
+ */
+export async function resolveWarmDaemonInfo(
+  options: ResolveWarmDaemonInfoOptions = {},
+): Promise<DaemonInfo | null> {
+  const explicit =
+    options.explicitCdpOverride ??
+    (hasExplicitCdpOverride() ||
+      Boolean(defaultCdpOptions.host || defaultCdpOptions.port));
+  if (explicit) return null;
+
+  const info = options.info ?? cachedInfo ?? (await readDaemonJson());
+  if (!info) return null;
+  if (!isProcessAlive(info.pid)) return null;
+  if (!isDaemonVersionMatch({ version: info.version }, options.expectedVersion)) {
+    return null;
+  }
+  return info;
+}
+
+/**
+ * Node socket error codes that mean the TCP connection was never established
+ * (DNS failure, routing/unreachable, refused). The request bytes never reached
+ * the daemon's command handler, so re-dispatching is safe even for non-idempotent
+ * commands such as `click`/`press`/`upload`.
+ *
+ * Ambiguous codes (`ECONNRESET`, `EPIPE`, socket hang-up) are deliberately
+ * excluded: they can occur after the request body was written and the command
+ * may already have executed, so retrying could duplicate a side effect.
+ */
+const PRE_EXECUTION_SOCKET_CODES = new Set([
+  "ECONNREFUSED",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+]);
+
+/**
+ * Whether a `POST /command` (or `/batch`) failure is recoverable by clearing
+ * the cache, running full daemon readiness and retrying the same request once.
+ *
+ * Retryable: pre-connection socket errors, HTTP 401 (rejected by the auth
+ * middleware before command dispatch; a restart rotates the token) and a
+ * missing daemon record (nothing was sent).
+ *
+ * Never retry: transport timeouts ({@link DaemonTimeoutError}, the command may
+ * still be running), HTTP 400/413/503 and every other non-401 status, ambiguous
+ * post-write socket errors, and application error payloads (which resolve as
+ * HTTP 200 envelopes and are handled by the command layer).
+ */
+export function isRecoverableWarmDispatchError(error: unknown): boolean {
+  if (error instanceof DaemonHttpError) {
+    return error.statusCode === 401;
+  }
+  if (error instanceof DaemonTimeoutError) {
+    return false;
+  }
+  if (error instanceof DaemonRecordMissingError) {
+    return true;
+  }
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return Boolean(code && PRE_EXECUTION_SOCKET_CODES.has(code));
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +621,13 @@ export interface EnsureDaemonOptions {
   spawnFn?: typeof spawn;
   /** Additional daemon CLI flags forwarded from `bb-browser daemon start`. */
   daemonArgs?: readonly string[];
+  /**
+   * Internal: bypass the file-only warm fast path and run the full HTTP health
+   * check / CDP discovery / stop-and-respawn flow. Used after a dispatch-level
+   * transport failure, where the recorded PID may be alive but the daemon HTTP
+   * server is unresponsive.
+   */
+  forceFullHealthCheck?: boolean;
 }
 
 /**
@@ -501,6 +641,16 @@ export interface EnsureDaemonOptions {
 export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<void> {
   if (daemonReady && cachedInfo) {
     const warmInfo = cachedInfo;
+    // File-only fast path (#293): a version-matched live record with no explicit
+    // CDP override needs no HTTP probe. The POST itself is the liveness check;
+    // a connection failure is recovered by the caller with a forced full check.
+    if (canUseFileWarmPath(warmInfo, options)) {
+      warnIfProtocolMismatch({
+        running: true,
+        protocolVersion: warmInfo.protocolVersion,
+      });
+      return;
+    }
     // Quick re-check: is it still alive and CDP connected?
     let status: ReusableDaemonStatus | null = null;
     try {
@@ -531,6 +681,19 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
       await deleteDaemonJson();
       info = null;
     }
+  }
+
+  // File-only warm reuse (#293): skip CDP discovery and the /status probe when
+  // the record is a current build, the PID is alive and no explicit CDP
+  // override/policy args force the full discovery-and-verify flow.
+  if (info && canUseFileWarmPath(info, options)) {
+    cachedInfo = info;
+    daemonReady = true;
+    warnIfProtocolMismatch({
+      running: true,
+      protocolVersion: info.protocolVersion,
+    });
+    return;
   }
 
   // Discover CDP port (auto-launches Chrome if needed)
@@ -668,7 +831,7 @@ export async function daemonCommand(
     cachedInfo = await readDaemonJson();
   }
   if (!cachedInfo) {
-    throw new Error("No daemon.json found. Is the daemon running?");
+    throw new DaemonRecordMissingError();
   }
   return httpJson<Response>("POST", "/command", cachedInfo, request, timeoutMs);
 }
@@ -684,7 +847,7 @@ export async function daemonBatch(
     cachedInfo = await readDaemonJson();
   }
   if (!cachedInfo) {
-    throw new Error("No daemon.json found. Is the daemon running?");
+    throw new DaemonRecordMissingError();
   }
   return httpJson<BatchResponse>("POST", "/batch", cachedInfo, request, timeoutMs);
 }

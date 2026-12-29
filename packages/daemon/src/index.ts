@@ -18,8 +18,10 @@ import os from "node:os";
 import path from "node:path";
 import {
   type CdpEndpoint,
+  BUILD_VERSION,
   DAEMON_HOST,
   DAEMON_PORT,
+  PROTOCOL_VERSION,
   isLocalHost,
   tryDevToolsActivePortSync,
 } from "@bb-browser/shared";
@@ -255,6 +257,8 @@ interface DaemonInfo {
   cdpHost: string;
   cdpPort: number;
   cdpWsUrl?: string;
+  version?: string;
+  protocolVersion?: number;
 }
 
 function writeDaemonJson(info: DaemonInfo): void {
@@ -520,6 +524,8 @@ async function main(): Promise<void> {
     cdpHost: cdpEndpoint.host,
     cdpPort: cdpEndpoint.port,
     cdpWsUrl: cdpEndpoint.browserWebSocketUrl,
+    version: BUILD_VERSION,
+    protocolVersion: PROTOCOL_VERSION,
   });
 
   console.error(
