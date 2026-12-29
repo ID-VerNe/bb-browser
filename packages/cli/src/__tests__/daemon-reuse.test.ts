@@ -833,4 +833,87 @@ describe("daemon Hub token environment passing", () => {
     assert.ok(!spawnedArgs.join(" ").includes(hubToken), "spawned argv must not contain Hub token");
     assert.equal(spawnedEnv?.BB_BROWSER_HUB_TOKEN, hubToken, "spawned child env must carry BB_BROWSER_HUB_TOKEN");
   });
+
+  it("buildDaemonSpawnSpec forwards containment flags and moves --hub-token from daemonArgs to env", () => {
+    const spec = manager.buildDaemonSpawnSpec(
+      "/fake/daemon.js",
+      { host: "127.0.0.1", port: 9222 },
+      {},
+      [
+        "--allowed-domains",
+        "example.com,*.example.com",
+        "--content-boundaries",
+        "--hub",
+        "https://hub.example.com",
+        "--hub-token",
+        "cli-hub-secret",
+      ],
+    );
+
+    assert.ok(spec.args.includes("--allowed-domains"));
+    assert.ok(spec.args.includes("example.com,*.example.com"));
+    assert.ok(spec.args.includes("--content-boundaries"));
+    assert.ok(spec.args.includes("--hub"));
+    assert.ok(!spec.args.includes("--hub-token"));
+    assert.ok(!spec.args.join(" ").includes("cli-hub-secret"));
+    assert.equal(spec.env.BB_BROWSER_HUB_TOKEN, "cli-hub-secret");
+
+    const eqSpec = manager.buildDaemonSpawnSpec(
+      "/fake/daemon.js",
+      { host: "127.0.0.1", port: 9222 },
+      {},
+      ["--hub-token=eq-secret", "--content-boundaries"],
+    );
+    assert.ok(!eqSpec.args.join(" ").includes("eq-secret"));
+    assert.equal(eqSpec.env.BB_BROWSER_HUB_TOKEN, "eq-secret");
+  });
+
+  it("ensureDaemon fails closed when requested containment flags conflict with a running daemon", async () => {
+    manager.resetDaemonCacheForTests();
+    writeFileSync(DAEMON_JSON, JSON.stringify(baseInfo));
+    respawnSimulated = false;
+    statusResponse = {
+      running: true,
+      protocolVersion,
+      cdpConnected: true,
+      version: buildVersion,
+      allowedDomains: [],
+      contentBoundaries: false,
+    };
+    shutdownCalls = 0;
+
+    await assert.rejects(
+      manager.ensureDaemon({
+        daemonArgs: ["--allowed-domains", "example.com", "--content-boundaries"],
+      }),
+      /different security policy[\s\S]*bb-browser daemon stop/i,
+    );
+    assert.equal(shutdownCalls, 0, "policy mismatch must fail closed without killing the daemon");
+
+    // Bare ensureDaemon() with no extra flags keeps reusing the running daemon.
+    await manager.ensureDaemon();
+    assert.equal(shutdownCalls, 0);
+
+    // Warm-cache check also fails closed on policy mismatch.
+    await assert.rejects(
+      manager.ensureDaemon({
+        daemonArgs: ["--content-boundaries"],
+      }),
+      /different security policy[\s\S]*bb-browser daemon stop/i,
+    );
+
+    // Matching policy succeeds and reuses the running daemon.
+    statusResponse = {
+      running: true,
+      protocolVersion,
+      cdpConnected: true,
+      version: buildVersion,
+      allowedDomains: ["example.com", "sub.example.com"],
+      contentBoundaries: true,
+    };
+    await manager.ensureDaemon({
+      daemonArgs: ["--allowed-domains", "SUB.EXAMPLE.COM,example.com", "--content-boundaries"],
+    });
+    assert.equal(shutdownCalls, 0);
+  });
 });

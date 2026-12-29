@@ -226,4 +226,213 @@ describe("ScreencastRecorder", () => {
     assert.equal(statusRes.error, undefined);
     assert.equal(statusRes.result?.recordStatus?.recording, false);
   });
+
+  it("serializes overlapping start/stop/abortForTab calls without leaking ffmpeg or Chrome screencast streams", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "bb-rec-race-"));
+    try {
+      let spawnCount = 0;
+
+      const mockRunner: FfmpegRunner = {
+        checkAvailable: () => true,
+        spawn: () => {
+          spawnCount += 1;
+          const proc = new EventEmitter() as unknown as ChildProcess;
+          const stdin = new PassThrough();
+          const stderr = new PassThrough();
+          let exited = false;
+          const emitExit = () => {
+            if (exited) return;
+            exited = true;
+            proc.emit("exit", 0, null);
+          };
+          stdin.on("finish", () => {
+            // Defer exit slightly to test overlapping stop awaiting exit
+            setTimeout(emitExit, 20);
+          });
+          (proc as unknown as { stdin: PassThrough; stderr: PassThrough; kill: () => boolean }).stdin = stdin;
+          (proc as unknown as { stdin: PassThrough; stderr: PassThrough; kill: () => boolean }).stderr = stderr;
+          (proc as unknown as { stdin: PassThrough; stderr: PassThrough; kill: () => boolean }).kill = () => {
+            setImmediate(emitExit);
+            return true;
+          };
+          return proc;
+        },
+      };
+
+      let releaseStartScreencast!: () => void;
+      let notifyStartScreencastHeld: (() => void) | null = null;
+      let startScreencastHeld = Promise.resolve();
+      const armHoldStartScreencast = () => {
+        startScreencastHeld = new Promise<void>((resolve) => {
+          notifyStartScreencastHeld = resolve;
+        });
+      };
+      const cdpCalls: Array<{ targetId: string; method: string }> = [];
+      const sender: ScreencastSessionSender = {
+        sessionCommand: async <T = unknown>(targetId: string, method: string) => {
+          cdpCalls.push({ targetId, method });
+          if (method === "Page.startScreencast" && notifyStartScreencastHeld) {
+            const notify = notifyStartScreencastHeld;
+            notifyStartScreencastHeld = null;
+            await new Promise<void>((resolve) => {
+              releaseStartScreencast = resolve;
+              notify();
+            });
+          }
+          return {} as T;
+        },
+        evaluate: async <T = unknown>() => ({}) as T,
+      };
+
+      const recorder = new ScreencastRecorder(mockRunner);
+
+      // 1. Overlapping start calls: second must fail with "already active" and spawn only once
+      armHoldStartScreencast();
+      const start1 = recorder.start(sender, {
+        targetId: "t1",
+        tabShortId: "tab1",
+        outputPath: path.join(tmpDir, "one.webm"),
+      });
+      await startScreencastHeld;
+      const start2 = recorder.start(sender, {
+        targetId: "t1",
+        tabShortId: "tab1",
+        outputPath: path.join(tmpDir, "two.webm"),
+      });
+      releaseStartScreencast();
+
+      const res1 = await start1;
+      assert.equal(res1.recording, true);
+      await assert.rejects(start2, /already active/i);
+      assert.equal(spawnCount, 1);
+
+      // 2. Overlapping stop calls: first stops cleanly, second is serialized and returns recording: false
+      const stop1 = recorder.stop(sender);
+      const stop2 = recorder.stop(sender);
+      const stopped = await stop1;
+      assert.equal(stopped.recording, false);
+      const stopped2 = await stop2;
+      assert.equal(stopped2.recording, false);
+
+      // 3. Early stop called while start is still awaiting Page.startScreencast
+      armHoldStartScreencast();
+      const start3 = recorder.start(sender, {
+        targetId: "t1",
+        tabShortId: "tab1",
+        outputPath: path.join(tmpDir, "three.webm"),
+      });
+      await startScreencastHeld;
+      const earlyStop = recorder.stop(sender);
+      releaseStartScreencast();
+
+      await start3;
+      const earlyStopped = await earlyStop;
+      assert.equal(earlyStopped.recording, false);
+      assert.equal(recorder.getStatus().recording, false);
+
+      // 4. abortForTab called while start is still in flight
+      armHoldStartScreencast();
+      const start4 = recorder.start(sender, {
+        targetId: "t1",
+        tabShortId: "tab1",
+        outputPath: path.join(tmpDir, "four.webm"),
+      });
+      await startScreencastHeld;
+      const aborting = recorder.abortForTab("t1");
+      releaseStartScreencast();
+
+      await start4;
+      await aborting;
+      assert.equal(recorder.getStatus().recording, false);
+      assert.equal(cdpCalls.filter((c) => c.method === "Page.stopScreencast").length, 2);
+      assert.equal(spawnCount, 3);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates recordings per session, enforces maxConcurrentRecordings, and releases mutex after start error", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "bb-rec-sess-"));
+    try {
+      let failNextStart = true;
+      const mockRunner: FfmpegRunner = {
+        checkAvailable: () => true,
+        spawn: () => {
+          const proc = new EventEmitter() as unknown as ChildProcess;
+          const stdin = new PassThrough();
+          const stderr = new PassThrough();
+          stdin.on("finish", () => setImmediate(() => proc.emit("exit", 0, null)));
+          (proc as unknown as { stdin: PassThrough; stderr: PassThrough; kill: () => boolean }).stdin = stdin;
+          (proc as unknown as { stdin: PassThrough; stderr: PassThrough; kill: () => boolean }).stderr = stderr;
+          (proc as unknown as { stdin: PassThrough; stderr: PassThrough; kill: () => boolean }).kill = () => {
+            setImmediate(() => proc.emit("exit", 0, "SIGTERM"));
+            return true;
+          };
+          return proc;
+        },
+      };
+
+      const sender: ScreencastSessionSender = {
+        sessionCommand: async <T = unknown>(_tid: string, method: string) => {
+          if (method === "Page.startScreencast" && failNextStart) {
+            failNextStart = false;
+            throw new Error("simulated CDP start failure");
+          }
+          return {} as T;
+        },
+        evaluate: async <T = unknown>() => ({}) as T,
+      };
+
+      const recorder = new ScreencastRecorder(mockRunner, { maxConcurrentRecordings: 2 });
+
+      // Start error releases mutex so a subsequent start succeeds
+      await assert.rejects(
+        recorder.start(sender, {
+          targetId: "t-def",
+          tabShortId: "tab0",
+          outputPath: path.join(tmpDir, "fail.webm"),
+        }),
+        /simulated CDP start failure/,
+      );
+      assert.equal(recorder.getStatus().recording, false);
+
+      // Concurrent recordings in default and "alpha" sessions are isolated
+      await recorder.start(sender, {
+        targetId: "t-def",
+        tabShortId: "tab0",
+        outputPath: path.join(tmpDir, "def.webm"),
+      });
+      await recorder.start(sender, {
+        targetId: "t-alpha",
+        tabShortId: "tab1",
+        outputPath: path.join(tmpDir, "alpha.webm"),
+        sessionName: "alpha",
+      });
+
+      assert.equal(recorder.getStatus().recording, true);
+      assert.equal(recorder.getStatus("alpha").recording, true);
+      assert.equal(recorder.getStatus("beta").recording, false);
+
+      // Exceeding maxConcurrentRecordings (2) fails closed
+      await assert.rejects(
+        recorder.start(sender, {
+          targetId: "t-beta",
+          tabShortId: "tab2",
+          outputPath: path.join(tmpDir, "beta.webm"),
+          sessionName: "beta",
+        }),
+        /Maximum concurrent recordings \(2\) reached/,
+      );
+
+      // Stopping "alpha" leaves default session recording intact
+      await recorder.stopForSession("alpha", sender);
+      assert.equal(recorder.getStatus("alpha").recording, false);
+      assert.equal(recorder.getStatus().recording, true);
+
+      await recorder.shutdown(sender);
+      assert.equal(recorder.getStatus().recording, false);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

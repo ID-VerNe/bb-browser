@@ -675,4 +675,208 @@ describe("OOPIF session tracking and frame-scoped command routing", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("routes download <ref> DOM.resolveNode and Runtime.callFunctionOn through the OOPIF session for image and non-image refs", async () => {
+    const fake = await startFakeCdp();
+    const tabManager = new TabStateManager();
+    const cdp = new CdpConnection("127.0.0.1", fake.port, tabManager, undefined, {
+      autoReconnect: false,
+      attachEnableTimeoutMs: 200,
+      commandTimeoutMs: 2000,
+    });
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bb-oopif-dl-"));
+    const resolveNodeCalls: Array<{ sessionId: string | undefined; backendNodeId: number }> = [];
+    const callFunctionCalls: Array<{ sessionId: string | undefined; objectId: string }> = [];
+
+    fake.setHandler((sessionId, method, params) => {
+      if (method === "Page.getFrameTree") {
+        if (sessionId === PAGE_SESSION_ID) {
+          return {
+            frameTree: {
+              frame: { id: "F-MAIN", url: "http://127.0.0.1:8080/top", name: "" },
+              childFrames: [
+                {
+                  frame: {
+                    id: OOPIF_TARGET_ID,
+                    parentId: "F-MAIN",
+                    url: "http://localhost:8080/oopif",
+                    name: "crossFrame",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (sessionId === OOPIF_SESSION_ID) {
+          return {
+            frameTree: {
+              frame: {
+                id: OOPIF_TARGET_ID,
+                parentId: "F-MAIN",
+                url: "http://localhost:8080/oopif",
+                name: "crossFrame",
+              },
+            },
+          };
+        }
+      }
+
+      if (method === "DOM.resolveNode") {
+        resolveNodeCalls.push({ sessionId, backendNodeId: Number(params?.backendNodeId) });
+        if (sessionId !== OOPIF_SESSION_ID) {
+          throw new Error("DOM.resolveNode must target OOPIF session");
+        }
+        if (params?.backendNodeId === 701) {
+          return { object: { objectId: "obj-oopif-img" } };
+        }
+        if (params?.backendNodeId === 702) {
+          return { object: { objectId: "obj-oopif-link" } };
+        }
+      }
+
+      if (method === "Runtime.callFunctionOn") {
+        callFunctionCalls.push({ sessionId, objectId: String(params?.objectId ?? "") });
+        if (sessionId !== OOPIF_SESSION_ID) {
+          throw new Error("Runtime.callFunctionOn must target OOPIF session");
+        }
+        if (params?.objectId === "obj-oopif-img") {
+          return { result: { type: "string", value: "https://cdn.example.com/photo.png" } };
+        }
+        if (params?.objectId === "obj-oopif-link") {
+          const fnDecl = String(params?.functionDeclaration ?? "");
+          if (fnDecl.includes("currentSrc")) {
+            return { result: { type: "object", subtype: "null", value: null } };
+          }
+          return {
+            result: {
+              type: "object",
+              value: { x: 25, y: 20, width: 40, height: 20, inViewport: true },
+            },
+          };
+        }
+      }
+
+      if (method === "DOM.getBoxModel") {
+        // Trigger click on non-image link ref inside OOPIF
+        return { model: { content: [10, 10, 50, 10, 50, 30, 10, 30] } };
+      }
+
+      if (method === "Runtime.evaluate") {
+        const expr = String(params?.expression ?? "");
+        if (expr.includes("cdn.example.com/photo.png")) {
+          return {
+            result: {
+              type: "object",
+              value: {
+                data: Buffer.from("fake-png-bytes").toString("base64"),
+                mimeType: "image/png",
+              },
+            },
+          };
+        }
+        return { result: { type: "string", value: "ok" } };
+      }
+
+      return undefined;
+    });
+
+    try {
+      await cdp.connect();
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: OOPIF_SESSION_ID,
+          targetInfo: {
+            targetId: OOPIF_TARGET_ID,
+            type: "iframe",
+            title: "Cross-Origin",
+            url: "http://localhost:8080/oopif",
+          },
+          waitingForDebugger: false,
+        },
+      });
+      await until(() => cdp.childSessionCount === 1, "OOPIF attached");
+      await cdp.waitForSessionReady(OOPIF_SESSION_ID);
+
+      fake.emit({
+        sessionId: OOPIF_SESSION_ID,
+        method: "Runtime.executionContextCreated",
+        params: { context: { id: 21, auxData: { frameId: OOPIF_TARGET_ID, isDefault: true } } },
+      });
+      await until(
+        () => cdp.getFrameExecutionContextId(PAGE_TARGET_ID, OOPIF_TARGET_ID) === 21,
+        "OOPIF execution context recorded",
+      );
+
+      // Switch active frame to the OOPIF
+      const switchRes = await dispatchRequest(cdp, { method: "frame", selector: "crossFrame" });
+      assert.equal(switchRes.error, undefined);
+
+      const tab = tabManager.getTab(PAGE_TARGET_ID)!;
+      tab.refs = {
+        "1": { backendDOMNodeId: 701, role: "img", name: "Photo", tagName: "img" },
+        "2": { backendDOMNodeId: 702, role: "link", name: "Report", tagName: "a" },
+      };
+
+      // 1. Image ref inside OOPIF resolves via OOPIF session
+      const imgOut = path.join(tmpDir, "photo.png");
+      const imgRes = await dispatchRequest(cdp, {
+        method: "download",
+        ref: "1",
+        path: imgOut,
+      });
+      assert.equal(imgRes.error, undefined);
+      assert.equal(imgRes.result?.downloadedImage?.path, imgOut);
+      assert.ok(
+        resolveNodeCalls.some((c) => c.sessionId === OOPIF_SESSION_ID && c.backendNodeId === 701),
+        "DOM.resolveNode for image ref must route through OOPIF session",
+      );
+      assert.ok(
+        callFunctionCalls.some((c) => c.sessionId === OOPIF_SESSION_ID && c.objectId === "obj-oopif-img"),
+        "Runtime.callFunctionOn for image ref must route through OOPIF session",
+      );
+
+      // 2. Non-image ref inside OOPIF resolves null via OOPIF session and falls through to click+wait
+      const stagingFile = path.join(tmpDir, "staged-oopif-dl");
+      writeFileSync(stagingFile, "report-content");
+      const fileOut = path.join(tmpDir, "report.pdf");
+      setTimeout(() => {
+        tabManager.recordDownloadWillBegin({
+          guid: "oopif-dl-1",
+          url: "http://localhost:8080/report.pdf",
+          suggestedFilename: "report.pdf",
+          stagingPath: stagingFile,
+        });
+        tabManager.updateDownloadProgress({
+          guid: "oopif-dl-1",
+          totalBytes: 14,
+          receivedBytes: 14,
+          state: "completed",
+        });
+      }, 25);
+
+      const linkRes = await dispatchRequest(cdp, {
+        method: "download",
+        ref: "2",
+        path: fileOut,
+        timeoutMs: 2000,
+      });
+      assert.equal(linkRes.error, undefined);
+      assert.equal(linkRes.result?.downloadedFile?.path, fileOut);
+      assert.ok(
+        resolveNodeCalls.some((c) => c.sessionId === OOPIF_SESSION_ID && c.backendNodeId === 702),
+        "DOM.resolveNode for non-image ref must route through OOPIF session",
+      );
+      assert.ok(
+        callFunctionCalls.some((c) => c.sessionId === OOPIF_SESSION_ID && c.objectId === "obj-oopif-link"),
+        "Runtime.callFunctionOn for non-image ref must route through OOPIF session",
+      );
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

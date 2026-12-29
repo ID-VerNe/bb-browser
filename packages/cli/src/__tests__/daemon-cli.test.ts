@@ -4,14 +4,36 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { resolveDaemonCli, statusCommand } from "../commands/daemon.js";
+import { resolveDaemonCli, startCommand, statusCommand } from "../commands/daemon.js";
 
 describe("resolveDaemonCli", () => {
   it("maps lifecycle subcommands", () => {
     assert.deepEqual(resolveDaemonCli(["status"]), { kind: "status" });
     assert.deepEqual(resolveDaemonCli(["stop"]), { kind: "stop" });
     assert.deepEqual(resolveDaemonCli(["shutdown"]), { kind: "stop" });
-    assert.deepEqual(resolveDaemonCli(["start"]), { kind: "start" });
+    assert.deepEqual(resolveDaemonCli(["start"]), { kind: "start", args: [] });
+  });
+
+  it("preserves daemon options after `daemon start` and strips CLI-only flags", () => {
+    assert.deepEqual(
+      resolveDaemonCli([
+        "start",
+        "--allowed-domains",
+        "example.com,*.example.com",
+        "--content-boundaries",
+      ]),
+      {
+        kind: "start",
+        args: ["--allowed-domains", "example.com,*.example.com", "--content-boundaries"],
+      },
+    );
+    assert.deepEqual(
+      resolveDaemonCli(
+        ["--json", "--no-auto-update", "start", "--content-boundaries", "--jq", ".running"],
+        ["start"],
+      ),
+      { kind: "start", args: ["--content-boundaries"] },
+    );
   });
 
   it("keeps bare daemon as foreground run with no forwarded args", () => {
@@ -176,5 +198,44 @@ describe("statusCommand browser mode and CDP output", () => {
     assert.match(out, /专用 Chrome 窗口已关闭（不会自动重开）/);
     assert.match(out, /下次执行 bb-browser 命令时会重新启动浏览器/);
     assert.doesNotMatch(out, /正在自动重启/);
+  });
+
+  it("prints active allowedDomains and contentBoundaries in statusCommand and startCommand", async () => {
+    const out = await runStatus({
+      running: true,
+      cdpConnected: true,
+      allowedDomains: ["example.com", "*.example.com"],
+      contentBoundaries: true,
+      tabs: [],
+    });
+    assert.match(out, /Allowed domains:\s+example\.com, \*\.example\.com/);
+    assert.match(out, /Content boundaries:\s+enabled/);
+
+    const logs: string[] = [];
+    const originalLog = console.log;
+    let forwardedArgs: readonly string[] | undefined;
+    console.log = (...parts: unknown[]) => { logs.push(parts.map(String).join(" ")); };
+    try {
+      await startCommand({
+        daemonArgs: ["--allowed-domains", "example.com", "--content-boundaries"],
+        ensureDaemonFn: async (opts) => {
+          forwardedArgs = opts?.daemonArgs;
+        },
+        getStatus: async () => ({
+          running: true,
+          cdpConnected: true,
+          allowedDomains: ["example.com"],
+          contentBoundaries: true,
+          tabs: [],
+        }),
+      });
+    } finally {
+      console.log = originalLog;
+    }
+    assert.deepEqual(forwardedArgs, ["--allowed-domains", "example.com", "--content-boundaries"]);
+    const startOut = logs.join("\n");
+    assert.match(startOut, /Daemon started/);
+    assert.match(startOut, /Allowed domains:\s+example\.com/);
+    assert.match(startOut, /Content boundaries:\s+enabled/);
   });
 });

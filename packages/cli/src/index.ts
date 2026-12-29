@@ -647,7 +647,7 @@ async function main(): Promise<void> {
           break;
         }
         if (action.kind === "start") {
-          await startCommand({ json: parsed.flags.json });
+          await startCommand({ json: parsed.flags.json, daemonArgs: action.args });
           break;
         }
 

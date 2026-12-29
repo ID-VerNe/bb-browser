@@ -8,15 +8,18 @@ import {
 
 export interface DaemonOptions {
   json?: boolean;
+  /** Additional daemon CLI flags forwarded from `bb-browser daemon start`. */
+  daemonArgs?: string[];
   /** Test seams — production reads live daemon status and daemon.json. */
   getStatus?: () => Promise<Record<string, unknown> | null>;
   readDaemonInfo?: () => Promise<{ host: string; port: number } | null>;
+  ensureDaemonFn?: typeof ensureDaemon;
 }
 
 export type DaemonCliAction =
   | { kind: "status" }
   | { kind: "stop" }
-  | { kind: "start" }
+  | { kind: "start"; args: string[] }
   | { kind: "run"; args: string[] };
 
 const CLI_ONLY_BOOLEAN_FLAGS = new Set(["--json", "--no-auto-update", "--openclaw"]);
@@ -55,7 +58,12 @@ export function resolveDaemonCli(
   const subcommand = positionalArgs[0];
   if (subcommand === "status") return { kind: "status" };
   if (subcommand === "stop" || subcommand === "shutdown") return { kind: "stop" };
-  if (subcommand === "start") return { kind: "start" };
+  if (subcommand === "start") {
+    const forwarded = stripCliOnlyFlags(argvAfterDaemon);
+    const startIndex = forwarded.indexOf("start");
+    if (startIndex >= 0) forwarded.splice(startIndex, 1);
+    return { kind: "start", args: forwarded };
+  }
 
   const forwarded = stripCliOnlyFlags(argvAfterDaemon).filter((arg) => arg !== "--foreground");
   if (subcommand === "run") {
@@ -127,6 +135,7 @@ export async function statusCommand(
   }
   console.log(`Uptime:         ${formatUptime(status.uptime as number)}`);
   console.log(`Global seq:     ${status.currentSeq ?? "N/A"}`);
+  printContainmentPolicy(status);
 
   const tabs = status.tabs as Array<{
     shortId: string;
@@ -213,8 +222,12 @@ export async function statusCommand(
 export async function startCommand(
   options: DaemonOptions = {}
 ): Promise<void> {
-  await ensureDaemon();
-  const status = await getDaemonStatus();
+  await (options.ensureDaemonFn ?? ensureDaemon)(
+    options.daemonArgs && options.daemonArgs.length > 0
+      ? { daemonArgs: options.daemonArgs }
+      : undefined,
+  );
+  const status = await (options.getStatus ?? getDaemonStatus)();
   if (options.json) {
     console.log(JSON.stringify(status, null, 2));
   } else {
@@ -223,8 +236,19 @@ export async function startCommand(
       console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
       const tabs = status.tabs as Array<{ shortId: string }> | undefined;
       console.log(`Tabs:           ${tabs?.length ?? 0}`);
+      printContainmentPolicy(status);
     }
   }
+}
+
+function printContainmentPolicy(status: Record<string, unknown>): void {
+  const allowedDomains = Array.isArray(status.allowedDomains)
+    ? status.allowedDomains.filter((d): d is string => typeof d === "string")
+    : [];
+  const domainsLabel = allowedDomains.length > 0 ? allowedDomains.join(", ") : "(unrestricted)";
+  const boundariesLabel = status.contentBoundaries === true ? "enabled" : "disabled";
+  console.log(`Allowed domains:    ${domainsLabel}`);
+  console.log(`Content boundaries: ${boundariesLabel}`);
 }
 
 export async function shutdownCommand(

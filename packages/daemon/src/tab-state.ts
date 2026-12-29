@@ -232,7 +232,8 @@ export class TabState {
     this.lastActionSeq = seq;
 
     // Push to trace timeline if this tab is being traced
-    const session = this.manager?.traceSession;
+    const ownerSession = this.manager?.getSessionForTarget(this.targetId);
+    const session = this.manager?.getTraceSession(ownerSession);
     if (session?.active && session.tracedTabs.has(this.targetId) && detail) {
       const entry: TraceAction = {
         seq,
@@ -251,7 +252,7 @@ export class TabState {
         direction: detail.direction,
         url: detail.url,
       };
-      this.manager.tracePush(entry);
+      this.manager?.tracePush(entry, ownerSession);
     }
 
     return seq;
@@ -597,6 +598,20 @@ export interface NamedSession {
   targetIds: Set<string>;
 }
 
+/** Reserved map key for the default (unnamed) browser profile. Cannot collide with validateSessionName. */
+const DEFAULT_SESSION_KEY = "";
+
+function toSessionKey(sessionName?: string): string {
+  return sessionName ?? DEFAULT_SESSION_KEY;
+}
+
+interface SessionDownloadStore {
+  byGuid: Map<string, DownloadEntry>;
+  order: string[];
+  waiters: Set<DownloadWaiter>;
+  claimedGuids: Set<string>;
+}
+
 export class TabStateManager {
   private seq = 0;
   private tabs = new Map<string, TabState>(); // targetId -> TabState
@@ -610,13 +625,41 @@ export class TabStateManager {
   /** targetId -> owning named session name. */
   private targetToSession = new Map<string, string>();
 
-  /** Active trace session (at most one at a time) */
-  traceSession: TraceSession | null = null;
+  /** Active trace sessions partitioned by session key ("" for default profile). */
+  private traceSessions = new Map<string, TraceSession>();
 
-  /** Bounded browser-level download registry keyed by guid, ordered by seq */
-  private downloadsByGuid = new Map<string, DownloadEntry>();
-  private downloadOrder: string[] = [];
-  private downloadWaiters = new Set<DownloadWaiter>();
+  /** Bounded browser-level download registries partitioned by session key. */
+  private downloadStores = new Map<string, SessionDownloadStore>();
+  /** guid -> owning session key for O(1) progress and consumption updates. */
+  private downloadGuidToSession = new Map<string, string>();
+
+  /** Default-session trace getter/setter for backwards compatibility. */
+  get traceSession(): TraceSession | null {
+    return this.traceSessions.get(DEFAULT_SESSION_KEY) ?? null;
+  }
+
+  set traceSession(session: TraceSession | null) {
+    if (session) {
+      this.traceSessions.set(DEFAULT_SESSION_KEY, session);
+    } else {
+      this.traceSessions.delete(DEFAULT_SESSION_KEY);
+    }
+  }
+
+  private getOrCreateDownloadStore(sessionName?: string): SessionDownloadStore {
+    const key = toSessionKey(sessionName);
+    let store = this.downloadStores.get(key);
+    if (!store) {
+      store = {
+        byGuid: new Map<string, DownloadEntry>(),
+        order: [],
+        waiters: new Set<DownloadWaiter>(),
+        claimedGuids: new Set<string>(),
+      };
+      this.downloadStores.set(key, store);
+    }
+    return store;
+  }
 
   /** Generate a globally unique short ID for a target. */
   private generateShortId(targetId: string): string {
@@ -743,6 +786,13 @@ export class TabStateManager {
     return session;
   }
 
+  /** Clear all named session records and context/target mappings (e.g. on CDP disconnect). */
+  clearNamedSessions(): void {
+    this.namedSessions.clear();
+    this.contextToSession.clear();
+    this.targetToSession.clear();
+  }
+
   /** Return all active named sessions sorted by name. */
   allSessions(): NamedSession[] {
     return Array.from(this.namedSessions.values()).sort((a, b) =>
@@ -783,8 +833,11 @@ export class TabStateManager {
     suggestedFilename: string;
     tab?: string;
     stagingPath?: string;
+    session?: string;
   }): DownloadEntry {
-    const existing = this.downloadsByGuid.get(info.guid);
+    const key = toSessionKey(info.session);
+    const store = this.getOrCreateDownloadStore(info.session);
+    const existing = store.byGuid.get(info.guid);
     if (existing) {
       existing.url = info.url || existing.url;
       existing.suggestedFilename = info.suggestedFilename || existing.suggestedFilename;
@@ -805,11 +858,18 @@ export class TabStateManager {
       ...(info.stagingPath ? { stagingPath: info.stagingPath } : {}),
       startedAt: Date.now(),
     };
-    this.downloadsByGuid.set(info.guid, entry);
-    this.downloadOrder.push(info.guid);
-    while (this.downloadOrder.length > MAX_DOWNLOAD_RECORDS) {
-      const oldestGuid = this.downloadOrder.shift();
-      if (oldestGuid) this.downloadsByGuid.delete(oldestGuid);
+    store.byGuid.set(info.guid, entry);
+    store.order.push(info.guid);
+    this.downloadGuidToSession.set(info.guid, key);
+    while (store.order.length > MAX_DOWNLOAD_RECORDS) {
+      const oldestGuid = store.order.shift();
+      if (oldestGuid) {
+        store.byGuid.delete(oldestGuid);
+        store.claimedGuids.delete(oldestGuid);
+        if (this.downloadGuidToSession.get(oldestGuid) === key) {
+          this.downloadGuidToSession.delete(oldestGuid);
+        }
+      }
     }
     return entry;
   }
@@ -820,8 +880,10 @@ export class TabStateManager {
     receivedBytes?: number;
     totalBytes?: number;
   }): DownloadEntry | undefined {
-    const entry = this.downloadsByGuid.get(info.guid);
-    if (!entry) return undefined;
+    const key = this.downloadGuidToSession.get(info.guid);
+    const store = key !== undefined ? this.downloadStores.get(key) : undefined;
+    const entry = store?.byGuid.get(info.guid);
+    if (!store || !entry) return undefined;
     entry.state = info.state;
     if (typeof info.receivedBytes === "number" && Number.isFinite(info.receivedBytes)) {
       entry.receivedBytes = info.receivedBytes;
@@ -831,41 +893,95 @@ export class TabStateManager {
     }
     if (info.state === "completed" || info.state === "canceled") {
       entry.completedAt = Date.now();
-      this.notifyDownloadWaiters(entry);
+      this.notifyDownloadWaiters(store, entry);
     }
     return entry;
   }
 
-  private notifyDownloadWaiters(entry: DownloadEntry): void {
-    for (const waiter of Array.from(this.downloadWaiters)) {
+  /** Mark a claimed download as moved so its stagingPath is cleared while history remains. */
+  completeDownloadConsumption(guid: string): void {
+    const key = this.downloadGuidToSession.get(guid);
+    if (key === undefined) return;
+    const store = this.downloadStores.get(key);
+    if (!store) return;
+    store.claimedGuids.add(guid);
+    const entry = store.byGuid.get(guid);
+    if (entry) {
+      entry.stagingPath = undefined;
+    }
+  }
+
+  /** Release a download claim if moving the staged file failed while the file still exists. */
+  releaseDownloadClaim(guid: string): void {
+    const key = this.downloadGuidToSession.get(guid);
+    if (key === undefined) return;
+    const store = this.downloadStores.get(key);
+    if (!store) return;
+    store.claimedGuids.delete(guid);
+  }
+
+  private notifyDownloadWaiters(store: SessionDownloadStore, entry: DownloadEntry): void {
+    if (entry.state === "completed") {
+      if (store.claimedGuids.has(entry.guid)) return;
+      for (const waiter of Array.from(store.waiters)) {
+        if (entry.seq <= waiter.sinceSeq) continue;
+        store.claimedGuids.add(entry.guid);
+        waiter.cleanup();
+        waiter.resolve(entry);
+        return;
+      }
+      return;
+    }
+
+    for (const waiter of Array.from(store.waiters)) {
       if (entry.seq <= waiter.sinceSeq) continue;
       waiter.cleanup();
-      if (entry.state === "completed") {
-        waiter.resolve(entry);
-      } else {
-        waiter.reject(
-          new Error(
-            `Download canceled: ${entry.suggestedFilename || entry.guid} (${entry.url || "unknown URL"})`,
-          ),
-        );
+      waiter.reject(
+        new Error(
+          `Download canceled: ${entry.suggestedFilename || entry.guid} (${entry.url || "unknown URL"})`,
+        ),
+      );
+    }
+  }
+
+  /** Reject all active download waiters across all sessions (e.g. Chrome disconnected mid-download). */
+  failAllDownloadWaiters(reason: string): void {
+    const error = new Error(reason);
+    for (const store of this.downloadStores.values()) {
+      for (const waiter of Array.from(store.waiters)) {
+        waiter.cleanup();
+        waiter.reject(error);
       }
     }
   }
 
-  /** Reject all active download waiters (e.g. Chrome disconnected mid-download). */
-  failAllDownloadWaiters(reason: string): void {
+  /** Fail pending waiters and clear all tracked download state for a disposed named session. */
+  cleanupSessionDownloads(sessionName: string, reason: string): void {
+    const key = toSessionKey(sessionName);
+    const store = this.downloadStores.get(key);
+    if (!store) return;
     const error = new Error(reason);
-    for (const waiter of Array.from(this.downloadWaiters)) {
+    for (const waiter of Array.from(store.waiters)) {
       waiter.cleanup();
       waiter.reject(error);
     }
+    for (const guid of store.byGuid.keys()) {
+      if (this.downloadGuidToSession.get(guid) === key) {
+        this.downloadGuidToSession.delete(guid);
+      }
+    }
+    this.downloadStores.delete(key);
   }
 
-  getDownloads(options?: { since?: number }): { items: DownloadEntry[]; cursor: number } {
+  getDownloads(options?: { since?: number; session?: string }): { items: DownloadEntry[]; cursor: number } {
     const threshold = options?.since ?? 0;
+    const store = this.downloadStores.get(toSessionKey(options?.session));
+    if (!store) {
+      return { items: [], cursor: threshold };
+    }
     const items: DownloadEntry[] = [];
-    for (const guid of this.downloadOrder) {
-      const entry = this.downloadsByGuid.get(guid);
+    for (const guid of store.order) {
+      const entry = store.byGuid.get(guid);
       if (!entry) continue;
       if (entry.seq > threshold) {
         items.push({ ...entry });
@@ -876,17 +992,21 @@ export class TabStateManager {
   }
 
   /**
-   * Wait for the next download with `entry.seq > sinceSeq` to reach `completed`.
-   * If a matching download already finished after `sinceSeq`, resolves/rejects immediately.
+   * Wait for the next unconsumed download in `session` with `entry.seq > sinceSeq`
+   * to reach `completed`. Claims the matched download so repeated calls advance
+   * to subsequent downloads instead of re-reading a moved file.
    */
-  waitForDownload(options: { sinceSeq: number; timeoutMs: number }): Promise<DownloadEntry> {
-    const { sinceSeq, timeoutMs } = options;
+  waitForDownload(options: { sinceSeq: number; timeoutMs: number; session?: string }): Promise<DownloadEntry> {
+    const { sinceSeq, timeoutMs, session } = options;
+    const store = this.getOrCreateDownloadStore(session);
 
-    // Check already-settled downloads since sinceSeq first.
-    for (const guid of this.downloadOrder) {
-      const entry = this.downloadsByGuid.get(guid);
+    // Check already-settled, unconsumed downloads since sinceSeq first.
+    for (const guid of store.order) {
+      if (store.claimedGuids.has(guid)) continue;
+      const entry = store.byGuid.get(guid);
       if (!entry || entry.seq <= sinceSeq) continue;
       if (entry.state === "completed") {
+        store.claimedGuids.add(entry.guid);
         return Promise.resolve(entry);
       }
       if (entry.state === "canceled") {
@@ -907,10 +1027,10 @@ export class TabStateManager {
         cleanup: () => {
           if (timer) clearTimeout(timer);
           timer = undefined;
-          this.downloadWaiters.delete(waiter);
+          store.waiters.delete(waiter);
         },
       };
-      this.downloadWaiters.add(waiter);
+      store.waiters.add(waiter);
       timer = setTimeout(() => {
         waiter.cleanup();
         reject(new Error(`Download timed out after ${timeoutMs}ms`));
@@ -921,27 +1041,57 @@ export class TabStateManager {
 
   // --------------- Trace session helpers ---------------
 
-  /** Clean up temporary directory from the current trace session, if any. */
-  cleanupTraceTempDir(): void {
-    const dir = this.traceSession?.tempDir;
-    if (!dir) return;
-    this.traceSession!.tempDir = undefined;
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // best effort cleanup
+  /** Get the trace session for a given session name (or default profile when omitted). */
+  getTraceSession(sessionName?: string): TraceSession | null {
+    return this.traceSessions.get(toSessionKey(sessionName)) ?? null;
+  }
+
+  /** Clean up temporary directory for one session's trace (or all trace sessions when omitted). */
+  cleanupTraceTempDir(sessionName?: string): void {
+    const targets =
+      sessionName !== undefined
+        ? [this.traceSessions.get(toSessionKey(sessionName))].filter(
+            (s): s is TraceSession => s !== undefined,
+          )
+        : Array.from(this.traceSessions.values());
+    for (const session of targets) {
+      const dir = session.tempDir;
+      if (!dir) continue;
+      session.tempDir = undefined;
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // best effort cleanup
+      }
     }
   }
 
-  /** Start a new trace session. If a targetId is given, only trace that tab
-   *  (plus any tabs it opens). If omitted, trace all current and future tabs. */
-  traceStart(targetId?: string, options: TraceStartOptions = {}): TraceSession {
-    this.cleanupTraceTempDir();
+  /** Clean up temp files and remove all trace state for a disposed named session. */
+  cleanupTraceSession(sessionName: string): void {
+    this.cleanupTraceTempDir(sessionName);
+    this.traceSessions.delete(toSessionKey(sessionName));
+  }
+
+  /** Start a new trace session scoped to `sessionName` (or default profile).
+   *  If a targetId is given, only trace that tab (plus any same-session tabs it opens).
+   *  If omitted, trace all current and future tabs belonging to that session. */
+  traceStart(
+    targetId?: string,
+    options: TraceStartOptions = {},
+    sessionName?: string,
+  ): TraceSession {
+    const resolvedSession = sessionName ?? (targetId ? this.getSessionForTarget(targetId) : undefined);
+    const key = toSessionKey(resolvedSession);
+    this.cleanupTraceTempDir(resolvedSession);
     const tracedTabs = new Set<string>();
     if (targetId) {
       tracedTabs.add(targetId);
     } else {
-      for (const tid of this.tabs.keys()) tracedTabs.add(tid);
+      for (const tid of this.tabs.keys()) {
+        if (this.getSessionForTarget(tid) === resolvedSession) {
+          tracedTabs.add(tid);
+        }
+      }
     }
     const screenshots = Boolean(options.screenshots);
     const snapshots = Boolean(options.snapshots);
@@ -949,7 +1099,7 @@ export class TabStateManager {
     if (screenshots || snapshots) {
       tempDir = mkdtempSync(path.join(os.tmpdir(), "bb-browser-trace-"));
     }
-    this.traceSession = {
+    const session: TraceSession = {
       active: true,
       tracedTabs,
       timeline: [],
@@ -960,21 +1110,23 @@ export class TabStateManager {
       assetCounter: 0,
       spilledBytes: 0,
     };
-    return this.traceSession;
+    this.traceSessions.set(key, session);
+    return session;
   }
 
-  /** Stop the current trace session. Data is preserved for querying. */
-  traceStop(): void {
-    if (this.traceSession) {
-      this.traceSession.active = false;
+  /** Stop the current trace session for `sessionName`. Data is preserved for querying. */
+  traceStop(sessionName?: string): void {
+    const session = this.traceSessions.get(toSessionKey(sessionName));
+    if (session) {
+      session.active = false;
     }
   }
 
-  /** Push a trace entry (used by cdp-connection for network/navigation events).
+  /** Push a trace entry into the owning session's timeline.
    *  Bounded to MAX_TRACE_TIMELINE_ENTRIES: trims the oldest entries from the
    *  front so the newest tail is retained. */
-  tracePush(entry: TraceEntry): void {
-    const session = this.traceSession;
+  tracePush(entry: TraceEntry, sessionName?: string): void {
+    const session = this.traceSessions.get(toSessionKey(sessionName));
     if (!session) return;
     const timeline = session.timeline;
     timeline.push(entry);
@@ -984,9 +1136,10 @@ export class TabStateManager {
     }
   }
 
-  /** Check if a target is being traced. */
+  /** Check if a target is being traced in its owning session. */
   isTraced(targetId: string): boolean {
-    const s = this.traceSession;
+    const owner = this.getSessionForTarget(targetId);
+    const s = this.traceSessions.get(toSessionKey(owner));
     return !!s?.active && s.tracedTabs.has(targetId);
   }
 
@@ -995,9 +1148,9 @@ export class TabStateManager {
     return this.tabs.get(targetId)?.shortId;
   }
 
-  /** Infer which action likely triggered a network request (heuristic). */
-  inferTriggerSeq(requestTs: number): number | undefined {
-    const tl = this.traceSession?.timeline;
+  /** Infer which action likely triggered a network request (heuristic) within the owning session. */
+  inferTriggerSeq(requestTs: number, sessionName?: string): number | undefined {
+    const tl = this.traceSessions.get(toSessionKey(sessionName))?.timeline;
     if (!tl) return undefined;
     for (let i = tl.length - 1; i >= 0; i--) {
       const e = tl[i];
