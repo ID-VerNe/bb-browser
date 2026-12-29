@@ -624,12 +624,63 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     ],
   },
   cookies: {
-    usage: ["bb-browser cookies [--filter <str>] --tab <tabId>"],
-    summary: "查看当前页面可访问的 cookies。",
+    usage: [
+      "bb-browser cookies [list] [--filter <str>] --tab <tabId>",
+      "bb-browser cookies get <name> [--url <url>|--domain <domain>] [--path <path>] --tab <tabId>",
+      "bb-browser cookies set <name> <value> [--url <url>|--domain <domain>] [--path <path>] [--expires <unix-seconds>] [--same-site strict|lax|none] [--secure] [--http-only] --tab <tabId>",
+      "bb-browser cookies delete <name> [--url <url>|--domain <domain>] [--path <path>] --tab <tabId>",
+      "bb-browser cookies clear [--all] [--url <url>|--domain <domain>] [--path <path>] --tab <tabId>",
+    ],
+    summary: "列出、读取、写入、删除或清理 cookies；默认清理范围为当前页面 origin。",
+    args: [
+      ["list|get|set|delete|clear", "子命令（默认 list）"],
+      ["name", "cookie 名称"],
+      ["value", "set 时的 cookie 值"],
+    ],
     options: [
-      ["--filter <str>", "按名称/值/域名过滤"],
+      ["--filter <str>", "list：按名称/域名/值过滤"],
+      ["--url <url>", "cookie URL 作用域"],
+      ["--domain <domain>", "cookie 域名作用域"],
+      ["--path <path>", "cookie path（默认 /）"],
+      ["--expires <seconds>", "过期时间（Unix 秒，0 为会话 cookie）"],
+      ["--same-site <policy>", "strict、lax 或 none"],
+      ["--secure", "仅通过 HTTPS 发送"],
+      ["--http-only", "禁止 JavaScript 读取"],
+      ["--all", "clear：清理整个浏览器上下文，而不只是当前 origin"],
       TAB_OPTION,
     ],
+  },
+  storage: {
+    usage: [
+      "bb-browser storage list [--type local|session] [--origin <origin>] --tab <tabId>",
+      "bb-browser storage get <key> [--type local|session] [--origin <origin>] --tab <tabId>",
+      "bb-browser storage set <key> <value> [--type local|session] [--origin <origin>] --tab <tabId>",
+      "bb-browser storage delete <key> [--type local|session] [--origin <origin>] --tab <tabId>",
+      "bb-browser storage clear [--type local|session] [--origin <origin>] --tab <tabId>",
+    ],
+    summary: "读写、删除或清理当前 origin 的 localStorage/sessionStorage。",
+    args: [
+      ["list|get|set|delete|clear", "子命令"],
+      ["key", "storage 键名"],
+      ["value", "set 时的键值"],
+    ],
+    options: [
+      ["--type <local|session>", "存储类型，默认 local"],
+      ["--origin <origin>", "目标 origin，默认当前 tab 的 HTTP(S) origin"],
+      TAB_OPTION,
+    ],
+  },
+  state: {
+    usage: [
+      "bb-browser state save [name] --tab <tabId>",
+      "bb-browser state load <name> --tab <tabId>",
+    ],
+    summary: "保存或恢复 cookies 与 localStorage 快照；文件仅写入 daemon 托管的 state-snapshots 目录。",
+    args: [
+      ["save|load", "子命令"],
+      ["name", "快照文件名或托管目录内相对路径；save 省略时自动生成"],
+    ],
+    options: [TAB_OPTION],
   },
   source: {
     usage: ["bb-browser source grep <pattern> --tab <tabId>"],
@@ -811,7 +862,7 @@ const TAB_REQUIRED_NAMES = new Set([
   "check", "uncheck", "select", "upload",
   "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
-  "goto", "cookies", "source",
+  "goto", "cookies", "storage", "state", "source",
 ]);
 
 /** `eval` accepts either `--tab` or `--domain`; the XOR check is in its case. */
@@ -1021,6 +1072,10 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--margin-left", field: "marginLeft", kind: "nonnegative-number" },
   { name: "--margin-right", field: "marginRight", kind: "nonnegative-number" },
   { name: "--page-ranges", field: "pageRanges", kind: "string" },
+  { name: "--path", field: "cookiePath", kind: "string" },
+  { name: "--expires", field: "expires", kind: "int" },
+  { name: "--same-site", field: "sameSite", kind: "string" },
+  { name: "--origin", field: "origin", kind: "string" },
 
   // Boolean flags (historical `BOOLEAN_FLAGS` order).
   { name: "--json", field: "json", kind: "boolean" },
@@ -1060,6 +1115,9 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--print-background", field: "printBackground", kind: "boolean" },
   { name: "--header-footer", field: "headerFooter", kind: "boolean" },
   { name: "--prefer-css-page-size", field: "preferCssPageSize", kind: "boolean" },
+  { name: "--secure", field: "secure", kind: "boolean" },
+  { name: "--http-only", field: "httpOnly", kind: "boolean" },
+  { name: "--all", field: "all", kind: "boolean" },
 ];
 
 export interface ValueFlagSpec {

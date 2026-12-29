@@ -56,7 +56,9 @@ export type ActionType =
   | "session_close"
   | "session_close_all"
   | "auth"
-  | "record";
+  | "record"
+  | "storage"
+  | "state";
 
 /** 请求类型 */
 export interface Request {
@@ -100,8 +102,26 @@ export interface Request {
   timeoutMs?: number;
   /** eval 在隔离的函数作用域中执行，顶层 const/let/class/var 不持久保留到页面（默认共享页面顶层作用域） */
   scoped?: boolean;
-  /** 选项值（select 命令使用） */
+  /** 选项值（select 命令使用）；cookie/storage set 的写入值也复用该字段 */
   value?: string;
+  /** cookie/storage 项名称 */
+  name?: string;
+  /** cookie path（区别于截图/下载/快照文件的 path） */
+  cookiePath?: string;
+  /** cookie 过期时间（Unix 秒；0 表示会话 cookie） */
+  expires?: number;
+  /** cookie SameSite 策略 */
+  sameSite?: "strict" | "lax" | "none";
+  /** 写入 cookie 是否仅安全传输 */
+  secure?: boolean;
+  /** 写入 cookie 是否禁止脚本读取 */
+  httpOnly?: boolean;
+  /** 清理 cookie 时是否作用于整个浏览器上下文（默认仅当前 origin） */
+  all?: boolean;
+  /** web storage 类型 */
+  storageType?: "local" | "session";
+  /** web storage / state 快照的目标 origin */
+  origin?: string;
   /** 标签页索引（tab 命令使用） */
   index?: number;
   /** 标签页 ID（tab 命令使用，优先于 index） */
@@ -392,6 +412,52 @@ export interface JSErrorInfo {
   columnNumber?: number;
   stackTrace?: string;
   timestamp: number;
+}
+
+/** Cookie 信息（本地 CLI --json 可包含 value；远程 Hub 默认拒绝 cookies） */
+export interface CookieInfo {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires: number;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite?: "Strict" | "Lax" | "None";
+}
+
+/** Web storage 键值对 */
+export interface StorageEntry {
+  name: string;
+  value: string;
+}
+
+/** Playwright storageState 兼容的 origin 存储片段 */
+export interface StateOrigin {
+  origin: string;
+  localStorage: StorageEntry[];
+}
+
+/** 敏感浏览器状态快照；仅保存在 daemon 托管目录，不通过远程响应回传值 */
+export interface BrowserStateSnapshot {
+  version: 1;
+  savedAt: string;
+  origin?: string;
+  cookies: CookieInfo[];
+  origins: StateOrigin[];
+}
+
+/** state save/load 的非敏感结果摘要 */
+export interface StateSnapshotResult {
+  action: "save" | "load";
+  path?: string;
+  uri?: string;
+  origin?: string;
+  cookieCount: number;
+  storageCount: number;
+  restoredCookieCount?: number;
+  restoredStorageCount?: number;
+  skipped?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -745,7 +811,28 @@ export interface ResponseData {
   /** Screencast video recording status (record start/stop/status) */
   recordStatus?: RecordStatus;
   /** Cookies for the current page (cookies command) */
-  cookies?: Array<{ name: string; value: string; domain: string; path: string; expires: number; httpOnly: boolean; secure: boolean }>;
+  cookies?: CookieInfo[];
+  /** Web storage entries (storage command) */
+  storageEntries?: StorageEntry[];
+  /** Subcommand result name (cookie/storage mutations) */
+  action?: string;
+  /** Cookie domain in mutation results */
+  domain?: string;
+  /** Whether a mutation succeeded */
+  success?: boolean;
+  /** Whether clear targeted the whole browser context */
+  all?: boolean;
+  /** Result metadata for cookie/storage mutations */
+  storageResult?: {
+    action: string;
+    type?: "local" | "session";
+    origin?: string;
+    count?: number;
+    deleted?: boolean;
+    cleared?: boolean;
+  };
+  /** State snapshot save result (no cookie/storage values are returned) */
+  stateResult?: StateSnapshotResult;
   /** Source grep results (source command) */
   sourceResults?: Array<{ url: string; matches: string[] }>;
   /** 上传的文件路径列表（upload 命令返回） */

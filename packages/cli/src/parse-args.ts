@@ -169,6 +169,20 @@ export interface ParsedArgs {
     marginRight?: number;
     /** pdf: page ranges, e.g. "1-3,5". */
     pageRanges?: string;
+    /** cookies: cookie path (distinct from positional snapshot/download paths). */
+    cookiePath?: string;
+    /** cookies: Unix expiry seconds. */
+    expires?: number;
+    /** cookies: SameSite policy. */
+    sameSite?: string;
+    /** storage/state: target origin. */
+    origin?: string;
+    /** cookies: Secure attribute. */
+    secure?: boolean;
+    /** cookies: HttpOnly attribute. */
+    httpOnly?: boolean;
+    /** cookies clear: operate on the whole browser context. */
+    all?: boolean;
   };
 }
 

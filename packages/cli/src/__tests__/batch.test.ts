@@ -320,6 +320,8 @@ describe("shared CLI/batch request builder parity contract", () => {
     trace: ["trace", "start", "--screenshots", "--snapshots"],
     record: ["record", "start", "./out.mp4", "--cursor"],
     cookies: ["cookies", "--filter", "session"],
+    storage: ["storage", "list"],
+    state: ["state", "save", "batch.json"],
     source: ["source", "grep", "token"],
     auth: ["auth", "login", "demo", "--tab", "abcd"],
   };
