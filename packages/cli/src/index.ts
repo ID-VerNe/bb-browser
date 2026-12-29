@@ -80,6 +80,8 @@ import {
 
 import { parseArgs, type ParsedArgs } from "./parse-args.js";
 import { getHelpText } from "./help-text.js";
+import { getGuideText } from "./guide-text.js";
+import { starGhHint } from "./usage-copy.js";
 import { getCliLocale, resolveLocale } from "./i18n.js";
 
 const VERSION = BUILD_VERSION;
@@ -1073,7 +1075,7 @@ async function main(): Promise<void> {
         try {
           execSync("gh auth status", { stdio: "pipe" });
         } catch {
-          console.error("需要先安装并登录 GitHub CLI: https://cli.github.com");
+          console.error(starGhHint(getCliLocale()));
           process.exitCode = 1; return;
         }
         const repos = ["ID-VerNe/bb-browser", "ID-VerNe/bb-sites"];
@@ -1090,25 +1092,7 @@ async function main(): Promise<void> {
       }
 
       case "guide": {
-        console.log(`How to turn any website into a bb-browser site adapter
-=======================================================
-
-1. REVERSE ENGINEER the API
-   bb-browser network clear --tab <tabId>
-   bb-browser reload --tab <tabId>
-   bb-browser network requests --filter "api" --with-body --json --tab <tabId>
-
-2. TEST if direct fetch works (Tier 1)
-   bb-browser eval "fetch('/api/endpoint',{credentials:'include'}).then(r=>r.json())" --tab <tabId>
-
-3. WRITE the adapter (one JS file per operation)
-
-4. TEST it
-   Save to ~/.bb-browser/sites/platform/command.js (private, takes priority)
-   bb-browser site platform/command "test query" --json
-
-5. CONTRIBUTE
-   Full guide: https://github.com/ID-VerNe/bb-sites/blob/main/SKILL.md`);
+        console.log(getGuideText(getCliLocale()));
         break;
       }
 

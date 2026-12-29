@@ -1,0 +1,164 @@
+/**
+ * English overlay for the one-off usage/argument errors thrown from the
+ * `index.ts` dispatch layer (issue #361).
+ *
+ * The Chinese source strings stay exactly as they are: `zh-CN` always returns
+ * the input unchanged, so existing Chinese CLI snapshots and spawn-based
+ * e2e assertions are byte-identical. In `en` mode the renderer maps each
+ * static line through {@link USAGE_LINE_EN} and handles the two lines that
+ * interpolate a runtime value via explicit patterns.
+ *
+ * Command-module level usage errors (e.g. `auth`/`cookies`/`session`/
+ * `storage` subcommand validation) are out of scope for #361 and are not
+ * mapped here; unknown lines pass through unchanged.
+ */
+
+import type { Locale } from "./i18n.js";
+
+/** Exact full-line translations for static index.ts usage messages. */
+export const USAGE_LINE_EN: Record<string, string> = {
+  // --jq gate
+  "用法：bb-browser site <adapter> [args] --jq <expr>":
+    "Usage: bb-browser site <adapter> [args] --jq <expr>",
+
+  // open
+  "错误：缺少 URL 参数": "Error: Missing URL parameter",
+  "用法：bb-browser open [url] [--tab current|<tabId>]":
+    "Usage: bb-browser open [url] [--tab current|<tabId>]",
+
+  // goto
+  "用法：bb-browser goto <url> --tab <tabId>":
+    "Usage: bb-browser goto <url> --tab <tabId>",
+
+  // click / hover / check / uncheck / dblclick
+  "错误：缺少 ref 参数": "Error: Missing ref parameter",
+  "用法：bb-browser click <ref> --tab <tabId>":
+    "Usage: bb-browser click <ref> --tab <tabId>",
+  "用法：bb-browser dblclick <ref> --tab <tabId>":
+    "Usage: bb-browser dblclick <ref> --tab <tabId>",
+
+  // drag
+  "错误：缺少源/目标 ref 参数":
+    "Error: Missing source/target ref parameters",
+  "用法：bb-browser drag <sourceRef> <targetRef> --tab <tabId>":
+    "Usage: bb-browser drag <sourceRef> <targetRef> --tab <tabId>",
+
+  // mouse
+  "错误：缺少 mouse 子动作": "Error: Missing mouse sub-action",
+  "用法：bb-browser mouse <move|down|up|wheel> ... --tab <tabId>":
+    "Usage: bb-browser mouse <move|down|up|wheel> ... --tab <tabId>",
+
+  // fill / type / select
+  "用法：bb-browser fill <ref> <text> --tab <tabId>":
+    "Usage: bb-browser fill <ref> <text> --tab <tabId>",
+  "用法：bb-browser type <ref> <text> --tab <tabId>":
+    "Usage: bb-browser type <ref> <text> --tab <tabId>",
+  "用法：bb-browser select <ref> <value> --tab <tabId>":
+    "Usage: bb-browser select <ref> <value> --tab <tabId>",
+
+  // upload
+  "错误：缺少 ref 或 selector 参数":
+    "Error: Missing ref or selector parameter",
+  "错误：缺少待上传的文件路径": "Error: Missing file path(s) to upload",
+  "用法：bb-browser upload <ref|selector> <file-paths...> [--nth <index>] --tab <tabId>":
+    "Usage: bb-browser upload <ref|selector> <file-paths...> [--nth <index>] --tab <tabId>",
+
+  // download
+  "错误：缺少输出路径": "Error: Missing output path",
+  "用法：bb-browser download wait <path> [--timeout <ms>] [--since <seq>] --tab <tabId>":
+    "Usage: bb-browser download wait <path> [--timeout <ms>] [--since <seq>] --tab <tabId>",
+  "错误：缺少图片 URL/ref 或输出路径":
+    "Error: Missing image URL/ref or output path",
+  "用法：bb-browser download <url|ref> <path> [--timeout <ms>] --tab <tabId>":
+    "Usage: bb-browser download <url|ref> <path> [--timeout <ms>] --tab <tabId>",
+
+  // eval
+  "用法：bb-browser eval <script> | --file <path> | --stdin | - [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]":
+    "Usage: bb-browser eval <script> | --file <path> | --stdin | - [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]",
+
+  // get
+  "用法：bb-browser get <text|url|title|value|html|attr|count|box> [args...] --tab <tabId>":
+    "Usage: bb-browser get <text|url|title|value|html|attr|count|box> [args...] --tab <tabId>",
+  "用法：bb-browser get attr <name> <ref> --tab <tabId>":
+    "Usage: bb-browser get attr <name> <ref> --tab <tabId>",
+  "用法：bb-browser get count <selector> --tab <tabId>":
+    "Usage: bb-browser get count <selector> --tab <tabId>",
+  "用法：bb-browser get box <ref|selector> --tab <tabId>":
+    "Usage: bb-browser get box <ref|selector> --tab <tabId>",
+  "支持的属性：text, url, title, value, html, attr, count, box":
+    "Supported properties: text, url, title, value, html, attr, count, box",
+
+  // find
+  "用法：bb-browser find <role|text|label|testid|css> <query> [action] [action-args...] --tab <tabId>":
+    "Usage: bb-browser find <role|text|label|testid|css> <query> [action] [action-args...] --tab <tabId>",
+
+  // clipboard
+  "用法：bb-browser clipboard <read|write> [text] --tab <tabId>":
+    "Usage: bb-browser clipboard <read|write> [text] --tab <tabId>",
+
+  // press
+  "用法：bb-browser press <key> --tab <tabId>":
+    "Usage: bb-browser press <key> --tab <tabId>",
+
+  // scroll
+  "用法：bb-browser scroll <up|down|left|right> [pixels] [--selector <sel>] --tab <tabId>":
+    "Usage: bb-browser scroll <up|down|left|right> [pixels] [--selector <sel>] --tab <tabId>",
+
+  // frame / dialog
+  "用法：bb-browser frame list --tab <tabId>":
+    "Usage: bb-browser frame list --tab <tabId>",
+  "用法：bb-browser dialog <accept|dismiss|status|disarm> [text] --tab <tabId>":
+    "Usage: bb-browser dialog <accept|dismiss|status|disarm> [text] --tab <tabId>",
+
+  // source / trace / record
+  "用法：bb-browser source grep <pattern> --tab <tabId>":
+    "Usage: bb-browser source grep <pattern> --tab <tabId>",
+  "用法：bb-browser trace <start|stop|export|status|events|body> [path|requestId] [--tab <tabId>]":
+    "Usage: bb-browser trace <start|stop|export|status|events|body> [path|requestId] [--tab <tabId>]",
+  "用法：bb-browser record <start|stop|status> [path] [--cursor] [--tab <tabId>]":
+    "Usage: bb-browser record <start|stop|status> [path] [--cursor] [--tab <tabId>]",
+};
+
+/**
+ * Pattern translators for lines containing an interpolated runtime value.
+ * Each returns the English line or `null` when the pattern does not match.
+ */
+const USAGE_PATTERNS: ReadonlyArray<{
+  match: RegExp;
+  translate: (m: RegExpMatchArray) => string;
+}> = [
+  {
+    // `--jq 仅支持 site 命令（当前命令: ${command}）`
+    match: /^--jq 仅支持 site 命令（当前命令: (.+)）$/,
+    translate: (m) => `--jq is only supported by the site command (current command: ${m[1]})`,
+  },
+  {
+    // `错误：未知属性 "${subCommand}"`
+    match: /^错误：未知属性 "(.+)"$/,
+    translate: (m) => `Error: Unknown property "${m[1]}"`,
+  },
+];
+
+/**
+ * Localize a single CLI usage/error line. For `zh-CN` (and any non-en locale)
+ * the input is returned unchanged. In `en`, exact overlays and interpolated
+ * patterns are applied; lines that are already English or unknown pass
+ * through verbatim.
+ */
+export function translateCliUsageLine(line: string, locale: Locale): string {
+  if (locale !== "en") return line;
+  const exact = USAGE_LINE_EN[line];
+  if (exact !== undefined) return exact;
+  for (const { match, translate } of USAGE_PATTERNS) {
+    const m = line.match(match);
+    if (m) return translate(m);
+  }
+  return line;
+}
+
+/** The GitHub CLI missing-install hint printed by the `star` command. */
+export function starGhHint(locale: Locale): string {
+  return locale === "en"
+    ? "GitHub CLI is required; install it and sign in: https://cli.github.com"
+    : "需要先安装并登录 GitHub CLI: https://cli.github.com";
+}

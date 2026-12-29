@@ -84,6 +84,7 @@ const EVAL_SOURCE_MESSAGES = {
       "从标准输入读取的脚本过大（超过 1 MiB）；eval 请求体上限约 1 MiB，请拆分脚本或减少内容。",
     requestTooLarge: (bytes: number) =>
       `脚本序列化后的 eval 请求体约 ${bytes} 字节，超过 daemon 1 MiB 上限；请拆分脚本或减少内容。`,
+    missingScript: "缺少 script 参数",
   },
   en: {
     conflictFileStdin:
@@ -109,6 +110,7 @@ const EVAL_SOURCE_MESSAGES = {
       "Script read from stdin is too large (over 1 MiB); the eval request body limit is about 1 MiB. Split the script or reduce its size.",
     requestTooLarge: (bytes: number) =>
       `Serialized eval request body is about ${bytes} bytes, over the daemon 1 MiB limit. Split the script or reduce its size.`,
+    missingScript: "Missing script argument",
   },
 } as const;
 
@@ -317,7 +319,11 @@ export function buildEvalRequest(
   defaults: RequestBuildDefaults = {},
 ): Request {
   const script = parsed.args[0];
-  if (!script) throw new CliUsageError("缺少 script 参数");
+  if (!script) {
+    throw new CliUsageError(
+      evalSourceMessage(getCliLocale(), "missingScript"),
+    );
+  }
 
   let evalTimeoutMs: number | undefined;
   if (parsed.flags.timeoutRaw !== undefined) {
@@ -351,7 +357,11 @@ export async function evalCommand(
   script: string,
   options: EvalOptions = {}
 ): Promise<void> {
-  if (!script) throw new CliUsageError("缺少 script 参数");
+  if (!script) {
+    throw new CliUsageError(
+      evalSourceMessage(getCliLocale(), "missingScript"),
+    );
+  }
 
   if (
     options.timeoutMs !== undefined &&
