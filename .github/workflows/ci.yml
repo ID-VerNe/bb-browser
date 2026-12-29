@@ -23,16 +23,23 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-      - uses: actions/cache@v6
+      - name: Restore Turborepo cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
         with:
           path: .turbo/cache
           key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
           restore-keys: |
             turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-
-            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm lint
+      - name: Save Turborepo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
 
   build-smoke:
     runs-on: ubuntu-latest
@@ -43,13 +50,14 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-      - uses: actions/cache@v6
+      - name: Restore Turborepo cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
         with:
           path: .turbo/cache
           key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
           restore-keys: |
             turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-
-            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       # `npm pack --dry-run` in the publish workflow only lists files, and the
@@ -58,6 +66,12 @@ jobs:
       # printing its help text (#56); this step runs the artifacts instead.
       - name: Smoke-test the packed artifact
         run: bash scripts/smoke-packed-artifact.sh
+      - name: Save Turborepo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
 
   test-unit:
     runs-on: ubuntu-latest
@@ -68,16 +82,23 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-      - uses: actions/cache@v6
+      - name: Restore Turborepo cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
         with:
           path: .turbo/cache
           key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
           restore-keys: |
             turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-
-            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
       - run: pnpm install --frozen-lockfile
       - name: Run unit tests
         run: pnpm test:unit
+      - name: Save Turborepo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
 
   test-browser:
     runs-on: ubuntu-latest
@@ -88,13 +109,14 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-      - uses: actions/cache@v6
+      - name: Restore Turborepo cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
         with:
           path: .turbo/cache
           key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
           restore-keys: |
             turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-
-            turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
       - run: pnpm install --frozen-lockfile
       - name: Run browser tests
         run: pnpm test:browser
@@ -103,6 +125,12 @@ jobs:
           # floor is 20 s and CI can raise it without a code change.
           BB_FIXTURE_READY_TIMEOUT_MS: "60000"
           BB_PAGE_READY_TIMEOUT_MS: "60000"
+      - name: Save Turborepo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.job }}-${{ github.sha }}
 
   docker:
     runs-on: ubuntu-latest
@@ -119,7 +147,7 @@ jobs:
           load: true
           tags: bb-browser:ci
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
       - name: Smoke-test container daemon
         run: |
           set -euo pipefail

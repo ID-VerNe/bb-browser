@@ -68,7 +68,8 @@ RUN mkdir -p /data/bin && \
     (echo "${BB_VIEWER_LINUX_AMD64_SHA256}  /tmp/bb-viewer" | sha256sum -c - || { rm -f /tmp/bb-viewer; exit 1; }) && \
     mv /tmp/bb-viewer /data/bin/bb-viewer && \
     chmod 755 /data/bin/bb-viewer && \
-    test -x /data/bin/bb-viewer && test -s /data/bin/bb-viewer
+    test -x /data/bin/bb-viewer && test -s /data/bin/bb-viewer && \
+    chown -R node:node /data
 
 # Pre-install Chrome for Testing (avoids runtime download, version-pinned and SHA-256 verified).
 # Try COS mirror first, fall back to Google CDN.
@@ -82,15 +83,17 @@ RUN mkdir -p /data/browser && \
     chmod 755 /data/browser/chrome-linux64/chrome && \
     test -x /data/browser/chrome-linux64/chrome && test -s /data/browser/chrome-linux64/chrome && \
     echo "${CHROME_VERSION}" > /data/browser/version && \
-    rm /tmp/chrome.zip
+    rm /tmp/chrome.zip && \
+    chown -R node:node /data/browser && \
+    chown node:node /app
 
-# Copy built daemon and lockfile-pinned production dependencies
-COPY --from=builder /src/dist ./dist
-COPY --from=builder /src/web ./web
-COPY --from=builder /src/packages/shared/buildDomTree.js ./packages/shared/buildDomTree.js
-COPY --from=builder /src/package.json ./package.json
-COPY --from=builder /src/node_modules ./node_modules
-RUN chown -R node:node /app /data
+# Copy lockfile-pinned production dependencies before built application files
+# so source-only edits reuse the dependency layer without touching /data.
+COPY --chown=node:node --from=builder /src/node_modules ./node_modules
+COPY --chown=node:node --from=builder /src/dist ./dist
+COPY --chown=node:node --from=builder /src/web ./web
+COPY --chown=node:node --from=builder /src/packages/shared/buildDomTree.js ./packages/shared/buildDomTree.js
+COPY --chown=node:node --from=builder /src/package.json ./package.json
 
 ENV NODE_ENV=production
 ENV BB_BROWSER_HOME=/data
