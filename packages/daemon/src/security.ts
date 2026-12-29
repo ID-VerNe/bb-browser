@@ -471,6 +471,42 @@ const defaultResolver: AddressResolver = async (hostname) => {
   return records.map((record) => record.address);
 };
 
+const DEFAULT_DNS_CACHE_TTL_MS = 5_000;
+const MAX_DNS_CACHE_ENTRIES = 512;
+
+/**
+ * Wrap an `AddressResolver` with a short-TTL bounded in-memory cache so
+ * subresource-heavy pages do not repeat DNS lookups on every paused CDP Fetch
+ * request while still picking up address changes after a few seconds.
+ */
+export function createCachedAddressResolver(
+  resolveAddresses: AddressResolver = defaultResolver,
+  ttlMs: number = DEFAULT_DNS_CACHE_TTL_MS,
+): AddressResolver {
+  const cache = new Map<string, { addresses: string[]; expiresAt: number }>();
+  return async (hostname: string): Promise<string[]> => {
+    const key = hostname.toLowerCase();
+    const now = Date.now();
+    const cached = cache.get(key);
+    if (cached && cached.expiresAt > now) {
+      return cached.addresses;
+    }
+    const addresses = await resolveAddresses(hostname);
+    if (cache.size >= MAX_DNS_CACHE_ENTRIES) {
+      // Evict expired entries first, then oldest entry if still full.
+      for (const [entryKey, entry] of cache) {
+        if (entry.expiresAt <= now) cache.delete(entryKey);
+      }
+      if (cache.size >= MAX_DNS_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
+    }
+    cache.set(key, { addresses, expiresAt: now + ttlMs });
+    return addresses;
+  };
+}
+
 /** Resolve a remote navigation target and reject host-local / private results. */
 export async function assertRemoteHostPublic(
   url: string,

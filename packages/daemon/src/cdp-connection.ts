@@ -12,10 +12,15 @@ import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import { COMMAND_TIMEOUT, validateSessionName } from "@bb-browser/shared";
+import { COMMAND_TIMEOUT, parseUrlScheme, validateSessionName } from "@bb-browser/shared";
 import { TabStateManager, type NamedSession, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
-import { isSubresourceUrlAllowed } from "./security.js";
+import {
+  assertRemoteUrlPublic,
+  createCachedAddressResolver,
+  isSubresourceUrlAllowed,
+  type AddressResolver,
+} from "./security.js";
 import { serializeRemoteObject, type RawRemoteObject } from "./eval-serialize.js";
 import { ScreencastRecorder } from "./screencast-recorder.js";
 import {
@@ -241,6 +246,10 @@ export interface CdpConnectionOptions {
   onConnectionFailure?: (error: unknown, everConnected: boolean) => void;
   /** Optional domain allowlist enforced on sub-resource requests via CDP Fetch. */
   allowedDomains?: readonly string[];
+  /** Block private/loopback/link-local requests via CDP Fetch (default for --hub mode). */
+  blockPrivateNetwork?: boolean;
+  /** Optional DNS resolver override for private-network Fetch checks (injectable for tests). */
+  resolveAddresses?: AddressResolver;
 }
 
 export class CdpConnection {
@@ -294,6 +303,8 @@ export class CdpConnection {
   readonly tabManager: TabStateManager;
   readonly autoDialog: boolean;
   readonly allowedDomains: readonly string[];
+  readonly blockPrivateNetwork: boolean;
+  private readonly cachedResolveAddresses: AddressResolver;
 
   /** In-flight named session context creations (coalesces concurrent calls). */
   private creatingSessions = new Map<string, Promise<NamedSession>>();
@@ -363,6 +374,8 @@ export class CdpConnection {
     this.tabManager = tabManager;
     this.autoDialog = options.autoDialog ?? true;
     this.allowedDomains = options.allowedDomains ?? [];
+    this.blockPrivateNetwork = options.blockPrivateNetwork ?? false;
+    this.cachedResolveAddresses = createCachedAddressResolver(options.resolveAddresses);
     this.autoReconnect = options.autoReconnect ?? true;
     this.reconnectDelays = options.reconnectDelaysMs ?? CDP_RECONNECT_DELAYS_MS;
     this.connectAttemptTimeoutMs = options.connectAttemptTimeoutMs ?? CONNECT_ATTEMPT_TIMEOUT_MS;
@@ -1312,9 +1325,19 @@ export class CdpConnection {
   private async handleBrowserFetchPaused(requestId: string, url: string): Promise<void> {
     let allowed = false;
     try {
+      let privateOk = true;
+      if (this.blockPrivateNetwork) {
+        const scheme = parseUrlScheme(url.trim());
+        if (scheme === "file:") {
+          privateOk = false;
+        } else {
+          await assertRemoteUrlPublic(url, {}, this.cachedResolveAddresses);
+        }
+      }
       allowed =
-        this.allowedDomains.length === 0 ||
-        isSubresourceUrlAllowed(url, this.allowedDomains);
+        privateOk &&
+        (this.allowedDomains.length === 0 ||
+          isSubresourceUrlAllowed(url, this.allowedDomains));
       if (!allowed) {
         await this.browserCommand("Fetch.failRequest", {
           requestId,
@@ -1344,7 +1367,8 @@ export class CdpConnection {
    *
    * Delegates the decision to network-routes so the behaviour is unit-testable;
    * an unanswered pause would hang the page, so a tab without state still gets a
-   * `Fetch.continueRequest`.
+   * `Fetch.continueRequest` (or `Fetch.failRequest` when private-network
+   * blocking rejects the URL).
    */
   private async handleFetchPaused(
     targetId: string,
@@ -1362,6 +1386,10 @@ export class CdpConnection {
       method,
       resourceType,
       this.allowedDomains,
+      {
+        blockPrivateNetwork: this.blockPrivateNetwork,
+        resolveAddresses: this.cachedResolveAddresses,
+      },
     );
   }
 
@@ -1407,6 +1435,7 @@ export class CdpConnection {
       tab.fetchEnabled = false;
       const applied = await syncFetchInterception(send, tab, this.allowedDomains, {
         browserFetchActive: this._browserFetchEnabled,
+        blockPrivateNetwork: this.blockPrivateNetwork,
       });
       if (applied.error) tab.fetchEnabled = false;
     });
@@ -1462,7 +1491,7 @@ export class CdpConnection {
 
     // Enable required domains on the OOPIF session with bounded timeouts so a
     // slow or hung third-party iframe never blocks page attachment.
-    const enablePromise = Promise.allSettled([
+    const enableCalls: Promise<void>[] = [
       this.enableSessionDomain(sessionId, "Page.enable"),
       this.enableSessionDomain(sessionId, "Runtime.enable"),
       this.enableSessionDomain(sessionId, "DOM.enable"),
@@ -1472,7 +1501,15 @@ export class CdpConnection {
         waitForDebuggerOnStart: false,
         flatten: true,
       }),
-    ])
+    ];
+    if (this.blockPrivateNetwork || (!this._browserFetchEnabled && this.allowedDomains.length > 0)) {
+      enableCalls.push(
+        this.enableSessionDomain(sessionId, "Fetch.enable", {
+          patterns: [{ urlPattern: "*", requestStage: "Request" }],
+        }),
+      );
+    }
+    const enablePromise = Promise.allSettled(enableCalls)
       .then(() => {})
       .finally(() => {
         if (this.childSessionEnabling.get(sessionId) === enablePromise) {
@@ -1517,6 +1554,30 @@ export class CdpConnection {
     if (typeof method !== "string") return;
 
     const parentTab = this.tabManager.getTab(child.parentTabTargetId);
+
+    if (method === "Fetch.requestPaused") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : "";
+      if (!requestId) return;
+      const request = params.request as JsonObject | undefined;
+      const url = typeof request?.url === "string" ? request.url : "";
+      const requestMethod = typeof request?.method === "string" ? request.method : undefined;
+      const resourceType =
+        typeof params.resourceType === "string" ? params.resourceType : undefined;
+      await respondToPausedRequest(
+        (cdpMethod, cdpParams) => this.sendSessionCommand(child.sessionId, cdpMethod, cdpParams),
+        parentTab?.networkRoutes ?? [],
+        requestId,
+        url,
+        requestMethod,
+        resourceType,
+        this.allowedDomains,
+        {
+          blockPrivateNetwork: this.blockPrivateNetwork,
+          resolveAddresses: this.cachedResolveAddresses,
+        },
+      );
+      return;
+    }
 
     if (method === "Runtime.executionContextCreated") {
       const context = params.context as JsonObject | undefined;

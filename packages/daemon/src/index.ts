@@ -453,9 +453,13 @@ async function main(): Promise<void> {
     console.error("[Daemon] Content boundaries enabled (per-process CSPRNG nonce active)");
   }
 
+  const blockPrivateNetwork =
+    Boolean(options.hubUrl) && process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE !== "1";
+
   const cdp = new CdpConnection(cdpEndpoint.host, cdpEndpoint.port, tabManager, cdpEndpoint.browserWebSocketUrl, {
     autoDialog: !options.noAutoDialog,
     allowedDomains: options.allowedDomains,
+    blockPrivateNetwork,
     chromeStatus: () => chromeSupervisor.status,
     onConnectionSuccess: () => chromeSupervisor.noteCdpReady(),
     onConnectionFailure: (error, everConnected) => {

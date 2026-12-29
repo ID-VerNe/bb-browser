@@ -14,7 +14,12 @@
  * cost at all.
  */
 
-import { isSubresourceUrlAllowed } from "./security.js";
+import { parseUrlScheme } from "@bb-browser/shared";
+import {
+  assertRemoteUrlPublic,
+  isSubresourceUrlAllowed,
+  type AddressResolver,
+} from "./security.js";
 
 export type RouteAction = "abort" | "fulfill" | "continue";
 
@@ -268,11 +273,19 @@ export function matchRoute(
  * `continue` rules are not registered at all: pausing every request just to
  * continue it would slow the page down for no benefit.
  */
+export interface FetchInterceptionOptions {
+  browserFetchActive?: boolean;
+  blockPrivateNetwork?: boolean;
+}
+
 export function toFetchPatterns(
   routes: NetworkRoute[],
   allowedDomains?: readonly string[],
-  options?: { browserFetchActive?: boolean },
+  options?: FetchInterceptionOptions,
 ): FetchPattern[] {
+  if (options?.blockPrivateNetwork) {
+    return [{ urlPattern: "*", requestStage: "Request" as const }];
+  }
   if (!options?.browserFetchActive && allowedDomains && allowedDomains.length > 0) {
     return [{ urlPattern: "*", requestStage: "Request" as const }];
   }
@@ -395,7 +408,7 @@ export async function syncFetchInterception(
   send: CdpSender,
   tab: InterceptionState,
   allowedDomains?: readonly string[],
-  options?: { browserFetchActive?: boolean },
+  options?: FetchInterceptionOptions,
 ): Promise<{ error?: string }> {
   const patterns = toFetchPatterns(tab.networkRoutes, allowedDomains, options);
   try {
@@ -413,11 +426,37 @@ export async function syncFetchInterception(
   }
 }
 
+export interface PausedRequestOptions {
+  blockPrivateNetwork?: boolean;
+  resolveAddresses?: AddressResolver;
+}
+
+/**
+ * Evaluate whether a paused request URL violates the Hub private-network
+ * boundary. Throws when the URL targets a private/loopback/link-local host or
+ * local file scheme.
+ */
+async function assertFetchUrlPublic(
+  url: string,
+  resolveAddresses?: AddressResolver,
+): Promise<void> {
+  const scheme = parseUrlScheme(url.trim());
+  if (scheme === "file:") {
+    throw new Error(`Scheme not allowed for remote callers: ${scheme}`);
+  }
+  // Pass an empty env so explicit `blockPrivateNetwork: true` is always
+  // enforced deterministically regardless of process.env mutations.
+  await assertRemoteUrlPublic(url, {}, resolveAddresses);
+}
+
 /**
  * Answer a request paused by the Fetch domain.
  *
- * A paused request that is never answered hangs the page, so every failure path
- * falls back to `Fetch.continueRequest`. Returns the action actually taken.
+ * A paused request that is never answered hangs the page. When
+ * `blockPrivateNetwork` is active, private-network evaluation runs before user
+ * routes and fails closed with `Fetch.failRequest` (`BlockedByClient`) on any
+ * blocked URL or evaluation error. Otherwise, failure paths fall back to
+ * `Fetch.continueRequest`. Returns the action actually taken.
  */
 export async function respondToPausedRequest(
   send: CdpSender,
@@ -427,9 +466,16 @@ export async function respondToPausedRequest(
   method?: string,
   resourceType?: string,
   allowedDomains?: readonly string[],
+  options?: PausedRequestOptions,
 ): Promise<RouteAction> {
-  let action: RouteAction = "continue";
+  const blockPrivate = options?.blockPrivateNetwork === true;
+  let privateCheckPassed = !blockPrivate;
+  let action: RouteAction = blockPrivate ? "abort" : "continue";
   try {
+    if (blockPrivate) {
+      await assertFetchUrlPublic(url, options?.resolveAddresses);
+      privateCheckPassed = true;
+    }
     const plan = planPausedRequest(routes, url, resourceType, allowedDomains);
     action = plan.action;
     if (plan.action === "abort") {
@@ -441,6 +487,13 @@ export async function respondToPausedRequest(
     }
     return plan.action;
   } catch {
+    // Fail closed whenever private-network validation has not succeeded.
+    if (blockPrivate && !privateCheckPassed) {
+      try {
+        await send("Fetch.failRequest", buildAbortParams(requestId));
+      } catch {}
+      return "abort";
+    }
     // The request may already be handled; a failed continue is not fatal.
     try {
       await send("Fetch.continueRequest", { requestId });

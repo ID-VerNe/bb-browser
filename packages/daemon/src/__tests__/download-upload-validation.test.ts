@@ -438,3 +438,202 @@ describe("async upload, screenshot, and non-blocking fs checks", () => {
     assert.equal(/\bexistsSync\b/.test(source), false, "existsSync must not remain in command-dispatch.ts");
   });
 });
+
+describe("Hub upload path confinement and BB_BROWSER_HOME protection", () => {
+  it("blocks absolute paths, traversals, escaping symlinks, and BB_BROWSER_HOME for Hub upload while allowing uploads root", async (t) => {
+    const base = mkdtempSync(join(tmpdir(), "bb-hub-upload-"));
+    const pinixHome = join(base, "pinix-home");
+    const bbHome = join(base, "bb-home");
+    const uploadsDir = join(pinixHome, "data", "browser", "uploads");
+    mkdirSync(uploadsDir, { recursive: true });
+    mkdirSync(bbHome, { recursive: true });
+
+    const outsideCanary = join(base, "outside-secret.txt");
+    const homeCanary = join(bbHome, "daemon.json");
+    const allowedFile = join(uploadsDir, "allowed.txt");
+    writeFileSync(outsideCanary, "outside-secret");
+    writeFileSync(homeCanary, '{"token":"secret"}');
+    writeFileSync(allowedFile, "hello-upload");
+
+    const prevPinix = process.env.PINIX_HOME;
+    const prevBb = process.env.BB_BROWSER_HOME;
+    const prevSensitive = process.env.BB_ALLOW_SENSITIVE_REMOTE;
+
+    try {
+      process.env.PINIX_HOME = pinixHome;
+      process.env.BB_BROWSER_HOME = bbHome;
+      process.env.BB_ALLOW_SENSITIVE_REMOTE = "1";
+
+      const uploadRecorded: RecordedCall[] = [];
+      const uploadCdp = {
+        tabManager,
+        ensurePageTarget: async () => ({
+          id: "target-1234",
+          type: "page",
+          title: "Test",
+          url: "https://example.com",
+        }),
+        pageCommand: async <T = unknown>(_targetId: string, method: string, params: any = {}): Promise<T> => {
+          uploadRecorded.push({ method, params });
+          if (method === "DOM.getDocument") return { root: { nodeId: 1 } } as T;
+          if (method === "DOM.querySelectorAll") return { nodeIds: [42] } as T;
+          if (method === "DOM.describeNode") return { node: { backendNodeId: 99 } } as T;
+          return {} as T;
+        },
+        sessionCommand: async <T = unknown>(_targetId: string, method: string, params: any = {}): Promise<T> => {
+          uploadRecorded.push({ method, params });
+          return {} as T;
+        },
+        browserCommand: async <T = unknown>(): Promise<T> => ({} as T),
+      } as unknown as CdpConnection;
+
+      // 1. Absolute outside path rejected with zero CDP calls.
+      const absRes = await dispatchRequest(
+        uploadCdp,
+        makeRequest({ method: "upload", selector: "input[type=file]", files: [outsideCanary] }),
+        { source: "hub" },
+      );
+      assert.ok(absRes.error);
+      assert.match(absRes.error.message, /Absolute upload paths are not allowed/);
+      assert.equal(uploadRecorded.length, 0);
+
+      // 2. Relative traversal escaping uploads root rejected with zero CDP calls.
+      const travRes = await dispatchRequest(
+        uploadCdp,
+        makeRequest({ method: "upload", selector: "input[type=file]", files: ["../../../../outside-secret.txt"] }),
+        { source: "hub" },
+      );
+      assert.ok(travRes.error);
+      assert.match(travRes.error.message, /Path escapes root/);
+      assert.equal(uploadRecorded.length, 0);
+
+      // 3. Symlink inside uploads root pointing outside rejected with zero CDP calls.
+      const escapeLink = join(uploadsDir, "escape.txt");
+      let symlinksSupported = true;
+      try {
+        symlinkSync(outsideCanary, escapeLink);
+      } catch {
+        symlinksSupported = false;
+      }
+      if (symlinksSupported) {
+        const symRes = await dispatchRequest(
+          uploadCdp,
+          makeRequest({ method: "upload", selector: "input[type=file]", files: ["escape.txt"] }),
+          { source: "hub" },
+        );
+        assert.ok(symRes.error);
+        assert.match(symRes.error.message, /Path escapes/);
+        assert.equal(uploadRecorded.length, 0);
+      }
+
+      // 4. Local CLI upload must also refuse BB_BROWSER_HOME files.
+      const cliHomeRes = await dispatchRequest(
+        uploadCdp,
+        makeRequest({ method: "upload", selector: "input[type=file]", files: [homeCanary] }),
+        { source: "cli" },
+      );
+      assert.ok(cliHomeRes.error);
+      assert.match(cliHomeRes.error.message, /Refusing to read inside daemon home/);
+      assert.equal(uploadRecorded.length, 0);
+
+      // 5. Valid relative file inside Hub uploads root succeeds and passes canonical path.
+      const okRes = await dispatchRequest(
+        uploadCdp,
+        makeRequest({ method: "upload", selector: "input[type=file]", files: ["allowed.txt"] }),
+        { source: "hub" },
+      );
+      assert.equal(okRes.error, undefined, `expected Hub upload inside uploads root to succeed: ${okRes.error?.message}`);
+      const setFilesCall = uploadRecorded.find((c) => c.method === "DOM.setFileInputFiles");
+      assert.ok(setFilesCall, "expected DOM.setFileInputFiles to be called");
+      assert.equal(setFilesCall.params.files.length, 1);
+      assert.ok(String(setFilesCall.params.files[0]).endsWith("allowed.txt"));
+
+      if (!symlinksSupported) {
+        t.diagnostic("symlink sub-check skipped on this platform");
+      }
+    } finally {
+      if (prevPinix === undefined) delete process.env.PINIX_HOME;
+      else process.env.PINIX_HOME = prevPinix;
+      if (prevBb === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevBb;
+      if (prevSensitive === undefined) delete process.env.BB_ALLOW_SENSITIVE_REMOTE;
+      else process.env.BB_ALLOW_SENSITIVE_REMOTE = prevSensitive;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Hub download artifact directory containment", () => {
+  it("confines Hub download <url> and download wait inside PINIX_HOME/data/browser/downloads", async () => {
+    const base = mkdtempSync(join(tmpdir(), "bb-hub-download-"));
+    const pinixHome = join(base, "pinix-home");
+    const bbHome = join(base, "bb-home");
+    const downloadsDir = join(pinixHome, "data", "browser", "downloads");
+    mkdirSync(downloadsDir, { recursive: true });
+    mkdirSync(bbHome, { recursive: true });
+
+    const outsideCanary = join(base, "outside-download.png");
+    const prevPinix = process.env.PINIX_HOME;
+    const prevBb = process.env.BB_BROWSER_HOME;
+    const prevSensitive = process.env.BB_ALLOW_SENSITIVE_REMOTE;
+
+    try {
+      process.env.PINIX_HOME = pinixHome;
+      process.env.BB_BROWSER_HOME = bbHome;
+      process.env.BB_ALLOW_SENSITIVE_REMOTE = "1";
+
+      const downloadCdp = createDownloadMockCdp(tabManager, recorded);
+
+      // 1. Absolute path rejected for Hub download <url>.
+      const absRes = await dispatchRequest(
+        downloadCdp,
+        makeRequest({ url: "https://example.com/canary.png", path: outsideCanary }),
+        { source: "hub", resolveAddresses: async () => ["93.184.216.34"] },
+      );
+      assert.ok(absRes.error);
+      assert.match(absRes.error.message, /Absolute output paths are not allowed/);
+      assert.equal(existsSync(outsideCanary), false);
+      assert.equal(recorded.length, 0);
+
+      // 2. Traversal path rejected for Hub download <url>.
+      const travRes = await dispatchRequest(
+        downloadCdp,
+        makeRequest({ url: "https://example.com/canary.png", path: "../../../../escaped.png" }),
+        { source: "hub", resolveAddresses: async () => ["93.184.216.34"] },
+      );
+      assert.ok(travRes.error);
+      assert.match(travRes.error.message, /Path escapes root/);
+      assert.equal(recorded.length, 0);
+
+      // 3. Absolute path rejected for Hub download wait.
+      const waitRes = await dispatchRequest(
+        downloadCdp,
+        makeRequest({ action: "wait", path: outsideCanary }),
+        { source: "hub" },
+      );
+      assert.ok(waitRes.error);
+      assert.match(waitRes.error.message, /Absolute output paths are not allowed/);
+      assert.equal(recorded.length, 0);
+
+      // 4. Safe relative path inside Hub downloads root succeeds.
+      const okRes = await dispatchRequest(
+        downloadCdp,
+        makeRequest({ url: "https://example.com/canary.png", path: "nested/safe.png" }),
+        { source: "hub", resolveAddresses: async () => ["93.184.216.34"] },
+      );
+      assert.equal(okRes.error, undefined, `expected relative Hub download to succeed: ${okRes.error?.message}`);
+      const expectedPath = join(downloadsDir, "nested", "safe.png");
+      assert.equal(existsSync(expectedPath), true);
+      assert.deepEqual(readFileSync(expectedPath), SAMPLE_PNG);
+    } finally {
+      if (prevPinix === undefined) delete process.env.PINIX_HOME;
+      else process.env.PINIX_HOME = prevPinix;
+      if (prevBb === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevBb;
+      if (prevSensitive === undefined) delete process.env.BB_ALLOW_SENSITIVE_REMOTE;
+      else process.env.BB_ALLOW_SENSITIVE_REMOTE = prevSensitive;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+

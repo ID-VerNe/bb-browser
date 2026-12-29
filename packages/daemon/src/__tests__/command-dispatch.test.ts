@@ -2506,6 +2506,81 @@ describe("dispatchRequest source grep", () => {
       0,
     );
   });
+
+  it("rejects overly long patterns before querying CDP", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "source",
+      action: "grep",
+      pattern: "a".repeat(257),
+    } satisfies Request);
+
+    assert.match(response.error?.message ?? "", /Search pattern too long/);
+    assert.equal(
+      cdp.commands.filter((cmd) => cmd.method === "Page.getResourceTree").length,
+      0,
+    );
+  });
+
+  it("rejects catastrophic-backtracking regex patterns without stalling the event loop", async () => {
+    const cdp = fakeConnection();
+    cdp.resourceTree = {
+      frame: { id: "main-frame" },
+      resources: [{ type: "Script", url: "https://example.com/app.js" }],
+    };
+    cdp.resourceContentHandler = async () => ({
+      content: `const marker = "${"a".repeat(30)}!";\n`,
+    });
+
+    const started = Date.now();
+    const response = await dispatchRequest(cdp, {
+      method: "source",
+      action: "grep",
+      pattern: "(a+)+$",
+    } satisfies Request);
+    const elapsedMs = Date.now() - started;
+
+    assert.match(response.error?.message ?? "", /Unsafe regex pattern/);
+    assert.ok(elapsedMs < 250, `expected immediate rejection, took ${elapsedMs}ms`);
+    assert.equal(
+      cdp.commands.filter((cmd) => cmd.method === "Page.getResourceTree").length,
+      0,
+    );
+  });
+
+  it("executes safe regex patterns in an isolated worker and handles >100KB minified lines", async () => {
+    const cdp = fakeConnection();
+    cdp.resourceTree = {
+      frame: { id: "main-frame" },
+      resources: [
+        { type: "Script", url: "https://example.com/first.js" },
+        { type: "Script", url: "https://example.com/minified.js" },
+      ],
+    };
+    const bigMinified = `${"x".repeat(120_000)}token_9876${"y".repeat(20_000)}`;
+    cdp.resourceContentHandler = async ({ url }) => {
+      if (url.endsWith("/first.js")) {
+        return { content: "const a = 1;\nconst secret = 'token_1234';\n" };
+      }
+      return { content: bigMinified };
+    };
+
+    const response = await dispatchRequest(cdp, {
+      method: "source",
+      action: "grep",
+      pattern: "token_\\d+",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined, `unexpected error: ${response.error?.message}`);
+    const results = response.result?.sourceResults ?? [];
+    assert.equal(results.length, 2);
+    assert.equal(results[0].url, "/first.js");
+    assert.deepEqual(results[0].matches, ["const secret = 'token_1234';"]);
+    assert.equal(results[1].url, "/minified.js");
+    assert.equal(results[1].matches.length, 1);
+    assert.ok(results[1].matches[0].includes("token_9876"));
+    assert.ok(results[1].matches[0].length <= 200);
+  });
 });
 
 describe("convertBuildDomTreeResult hoisted role mapping", () => {

@@ -167,6 +167,8 @@ const CLIP_VERSION = readPackageVersion();
 
 let streamerProcess: ChildProcess | null = null;
 let streamerCredCleanup: (() => void) | null = null;
+let streamerStartPromise: Promise<void> | null = null;
+let streamerGeneration = 0;
 let activeHubUrl: string | null = null;
 
 export interface TurnCredentials {
@@ -452,83 +454,151 @@ function generateTurnCredentials(secret: string, ttlSeconds = 86400): { username
 
 export interface EnsureStreamerOptions extends EnsureStreamerBinaryOptions {
   spawnImpl?: typeof spawn;
+  healthTimeoutMs?: number;
+  healthPollIntervalMs?: number;
 }
 
 export async function ensureStreamer(options?: EnsureStreamerOptions): Promise<void> {
-  if (streamerProcess && !streamerProcess.killed) {
-    try {
-      const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
-      if (resp.ok) return;
-    } catch {}
-    try { streamerProcess.kill(); } catch {}
-    streamerProcess = null;
-    streamerCredCleanup?.();
-    streamerCredCleanup = null;
+  if (streamerStartPromise) {
+    return streamerStartPromise;
   }
 
-  const bin = await ensureStreamerBinary(options);
+  const generation = streamerGeneration;
+  const assertNotCancelled = (): void => {
+    if (generation !== streamerGeneration) {
+      throw new Error("Streamer startup cancelled");
+    }
+  };
 
-  // TURN relay for WebRTC NAT traversal.
-  // Fetch temporary credentials from Hub API (secret stays server-side).
-  // Fall back to env vars for standalone (no-hub) mode.
-  const turnCreds = await fetchTurnCredentials();
-  const spawnConfig = buildStreamerSpawnConfig(bin, turnCreds);
-  const loggedArgs = redactStreamerArgs(spawnConfig.args);
-
-  console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${loggedArgs.join(" ")}`);
-  const spawnFn = options?.spawnImpl ?? spawn;
-  let child: ChildProcess;
-  try {
-    child = spawnFn(bin, spawnConfig.args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      env: spawnConfig.env,
-    });
-  } catch (err) {
-    spawnConfig.cleanup();
-    throw err;
-  }
-  streamerProcess = child;
-  streamerCredCleanup = spawnConfig.cleanup;
-
-  const redactOutput = (line: string): string =>
-    turnCreds?.password ? line.split(turnCreds.password).join(REDACTED) : line;
-
-  child.on("error", (err) => {
-    console.error(`${LOG_PREFIX} [streamer] spawn error: ${err.message}`);
-    spawnConfig.cleanup();
-    if (streamerProcess === child) {
+  const startPromise = (async (): Promise<void> => {
+    if (streamerProcess && !streamerProcess.killed) {
+      try {
+        const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
+        if (resp.ok) {
+          assertNotCancelled();
+          return;
+        }
+      } catch {}
+      assertNotCancelled();
+      try { streamerProcess.kill(); } catch {}
       streamerProcess = null;
+      streamerCredCleanup?.();
       streamerCredCleanup = null;
     }
-  });
-  child.stdout?.on("data", (d: Buffer) => {
-    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
-  });
-  child.stderr?.on("data", (d: Buffer) => {
-    for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
-  });
-  child.on("exit", (code) => {
-    console.error(`${LOG_PREFIX} [streamer] exited with code ${code}`);
-    spawnConfig.cleanup();
-    if (streamerProcess === child) {
-      streamerProcess = null;
-      streamerCredCleanup = null;
-    }
-  });
 
-  const deadline = Date.now() + 10000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 300));
+    assertNotCancelled();
+    const bin = await ensureStreamerBinary(options);
+    assertNotCancelled();
+
+    // TURN relay for WebRTC NAT traversal.
+    // Fetch temporary credentials from Hub API (secret stays server-side).
+    // Fall back to env vars for standalone (no-hub) mode.
+    const turnCreds = await fetchTurnCredentials();
+    assertNotCancelled();
+
+    const spawnConfig = buildStreamerSpawnConfig(bin, turnCreds);
+    const loggedArgs = redactStreamerArgs(spawnConfig.args);
+
+    console.error(`${LOG_PREFIX} Spawning streamer: ${bin} ${loggedArgs.join(" ")}`);
+    const spawnFn = options?.spawnImpl ?? spawn;
+    let child: ChildProcess;
     try {
-      const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
-      if (resp.ok) {
-        console.error(`${LOG_PREFIX} Streamer ready at port ${STREAMER_PORT}`);
-        return;
+      child = spawnFn(bin, spawnConfig.args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        env: spawnConfig.env,
+      });
+    } catch (err) {
+      spawnConfig.cleanup();
+      throw err;
+    }
+
+    if (generation !== streamerGeneration) {
+      try { child.kill(); } catch {}
+      spawnConfig.cleanup();
+      throw new Error("Streamer startup cancelled");
+    }
+
+    streamerProcess = child;
+    streamerCredCleanup = spawnConfig.cleanup;
+
+    const redactOutput = (line: string): string =>
+      turnCreds?.password ? line.split(turnCreds.password).join(REDACTED) : line;
+
+    let earlyFailure: Error | null = null;
+
+    child.on("error", (err) => {
+      console.error(`${LOG_PREFIX} [streamer] spawn error: ${err.message}`);
+      earlyFailure ??= err;
+      spawnConfig.cleanup();
+      if (streamerProcess === child) {
+        streamerProcess = null;
+        streamerCredCleanup = null;
       }
-    } catch {}
-  }
-  throw new Error("Streamer did not become healthy in 10s");
+    });
+    child.stdout?.on("data", (d: Buffer) => {
+      for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
+    });
+    child.stderr?.on("data", (d: Buffer) => {
+      for (const line of d.toString().trim().split("\n")) console.error(`${LOG_PREFIX} [streamer] ${redactOutput(line)}`);
+    });
+    child.on("exit", (code) => {
+      console.error(`${LOG_PREFIX} [streamer] exited with code ${code}`);
+      earlyFailure ??= new Error(`Streamer exited prematurely with code ${code}`);
+      spawnConfig.cleanup();
+      if (streamerProcess === child) {
+        streamerProcess = null;
+        streamerCredCleanup = null;
+      }
+    });
+
+    const healthTimeoutMs = options?.healthTimeoutMs ?? 10000;
+    const healthPollIntervalMs = options?.healthPollIntervalMs ?? 300;
+    const deadline = Date.now() + healthTimeoutMs;
+
+    try {
+      while (Date.now() < deadline) {
+        assertNotCancelled();
+        if (earlyFailure) throw earlyFailure;
+        await new Promise((r) => setTimeout(r, healthPollIntervalMs));
+        assertNotCancelled();
+        if (earlyFailure) throw earlyFailure;
+        try {
+          const resp = await fetch(`${STREAMER_API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
+          assertNotCancelled();
+          if (earlyFailure) throw earlyFailure;
+          if (resp.ok) {
+            console.error(`${LOG_PREFIX} Streamer ready at port ${STREAMER_PORT}`);
+            return;
+          }
+        } catch (err) {
+          if (err instanceof Error && (err.message === "Streamer startup cancelled" || err === earlyFailure)) {
+            throw err;
+          }
+        }
+      }
+      assertNotCancelled();
+      if (earlyFailure) throw earlyFailure;
+      throw new Error(
+        `Streamer did not become healthy in ${healthTimeoutMs === 10000 ? "10s" : `${healthTimeoutMs}ms`}`,
+      );
+    } catch (err) {
+      try { child.kill(); } catch {}
+      spawnConfig.cleanup();
+      if (streamerProcess === child) {
+        streamerProcess = null;
+        streamerCredCleanup = null;
+      }
+      throw err;
+    }
+  })().finally(() => {
+    if (streamerStartPromise === startPromise) {
+      streamerStartPromise = null;
+    }
+  });
+
+  streamerStartPromise = startPromise;
+  return startPromise;
 }
 
 async function streamerCommand(path: string, body?: unknown): Promise<unknown> {
@@ -546,6 +616,8 @@ async function streamerCommand(path: string, body?: unknown): Promise<unknown> {
 }
 
 export function stopStreamer(): void {
+  streamerGeneration += 1;
+  streamerStartPromise = null;
   if (streamerProcess && !streamerProcess.killed) {
     console.error(`${LOG_PREFIX} Stopping streamer`);
     try { streamerProcess.kill(); } catch {}
@@ -1462,15 +1534,34 @@ await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
         return;
       }
 
-      const offset = Number(cmd.offset || 0n);
-      const length = Number(cmd.length || 0n);
+      const rawOffset = cmd.offset ?? 0n;
+      const rawLength = cmd.length ?? 0n;
+      if (
+        typeof rawOffset !== "bigint" ||
+        typeof rawLength !== "bigint" ||
+        rawOffset < 0n ||
+        rawLength < 0n ||
+        rawOffset > BigInt(Number.MAX_SAFE_INTEGER) ||
+        rawLength > BigInt(Number.MAX_SAFE_INTEGER)
+      ) {
+        throw new Error("Invalid byte range");
+      }
+      const offset = Number(rawOffset);
+      const length = Number(rawLength);
+      if (
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        !Number.isSafeInteger(length) ||
+        length < 0
+      ) {
+        throw new Error("Invalid byte range");
+      }
       let slice: Uint8Array;
-      if (length > 0) {
-        slice = new Uint8Array(content.buffer, content.byteOffset + offset, Math.min(length, content.length - offset));
-      } else if (offset > 0) {
-        slice = new Uint8Array(content.buffer, content.byteOffset + offset);
+      if (offset >= content.length) {
+        slice = new Uint8Array(0);
       } else {
-        slice = new Uint8Array(content);
+        const end = length > 0 ? Math.min(offset + length, content.length) : content.length;
+        slice = content.subarray(offset, end);
       }
 
       this.safePush(queue, create(ProviderMessageSchema, {
@@ -1488,7 +1579,10 @@ await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
     } catch (err) {
       if (queue.isClosed || this.isClosedQueueError(err)) return;
       const message = err instanceof Error ? err.message : String(err);
-      const code = message === "Invalid path" ? "invalid_argument" : "not_found";
+      const code =
+        message === "Invalid path" || message === "Invalid byte range"
+          ? "invalid_argument"
+          : "not_found";
       this.safePush(queue, create(ProviderMessageSchema, {
         payload: {
           case: "getClipWebResult",

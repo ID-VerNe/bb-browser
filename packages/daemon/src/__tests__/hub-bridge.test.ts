@@ -383,3 +383,82 @@ describe("HubBridge disconnect queue guards and rejection handling", () => {
     }
   });
 });
+
+describe("HubBridge handleGetClipWeb byte-range validation and Buffer slab safety", () => {
+  it("never over-reads pooled Buffer slabs and rejects invalid byte ranges with invalid_argument", async () => {
+    const { internals } = createBridge();
+
+    // Allocate three small buffers consecutively on Node's shared 8192-byte Buffer pool slab.
+    const beforeBuf = Buffer.from("CANARY_BEFORE_SLAB_MARKER_1111", "utf8");
+    const fileBuf = Buffer.from("HELLO", "utf8");
+    const afterBuf = Buffer.from("CANARY_AFTER_SLAB_MARKER_2222", "utf8");
+
+    internals.readWebFile = async () => fileBuf;
+
+    const sendCmd = async (cmd: {
+      requestId: string;
+      path?: string;
+      offset?: bigint;
+      length?: bigint;
+    }) => {
+      const pushed: ProviderMessage[] = [];
+      const queue = {
+        isClosed: false,
+        push(msg: ProviderMessage) {
+          pushed.push(msg);
+        },
+        close() {},
+      } as unknown as MockQueue;
+      await internals.handleGetClipWeb(queue, { path: "view.html", ...cmd });
+      assert.equal(pushed.length, 1);
+      assert.equal(pushed[0].payload.case, "getClipWebResult");
+      return pushed[0].payload.value;
+    };
+
+    // 1. offset=1, length=0 must return only the remaining 4 bytes ("ELLO"), never trailing slab bytes.
+    const tailRes = await sendCmd({ requestId: "req-tail", offset: 1n, length: 0n });
+    assert.equal(tailRes.error, undefined);
+    assert.equal(tailRes.content.byteLength, 4);
+    assert.equal(Buffer.from(tailRes.content).toString("utf8"), "ELLO");
+    assert.equal(Buffer.from(tailRes.content).includes(afterBuf), false);
+
+    // 2. Negative offset pointing back into beforeBuf must be rejected with invalid_argument.
+    const negOffset =
+      fileBuf.buffer === beforeBuf.buffer && fileBuf.byteOffset > beforeBuf.byteOffset
+        ? BigInt(-(fileBuf.byteOffset - beforeBuf.byteOffset))
+        : -16n;
+    const negRes = await sendCmd({
+      requestId: "req-neg-offset",
+      offset: negOffset,
+      length: BigInt(beforeBuf.length),
+    });
+    assert.ok(negRes.error, "negative offset must return an error");
+    assert.equal(negRes.error.code, "invalid_argument");
+    assert.equal(negRes.content.byteLength, 0);
+
+    // 3. Negative length must be rejected with invalid_argument.
+    const negLenRes = await sendCmd({ requestId: "req-neg-len", offset: 0n, length: -5n });
+    assert.ok(negLenRes.error);
+    assert.equal(negLenRes.error.code, "invalid_argument");
+
+    // 4. Values exceeding Number.MAX_SAFE_INTEGER must be rejected with invalid_argument.
+    const hugeRes = await sendCmd({
+      requestId: "req-huge",
+      offset: BigInt(Number.MAX_SAFE_INTEGER) + 1n,
+      length: 0n,
+    });
+    assert.ok(hugeRes.error);
+    assert.equal(hugeRes.error.code, "invalid_argument");
+
+    // 5. offset > content.length must return an empty slice without over-reading.
+    const pastEndRes = await sendCmd({ requestId: "req-past-end", offset: 999n, length: 10n });
+    assert.equal(pastEndRes.error, undefined);
+    assert.equal(pastEndRes.content.byteLength, 0);
+
+    // 6. Valid partial read clamps length to content.length.
+    const partialRes = await sendCmd({ requestId: "req-partial", offset: 1n, length: 3n });
+    assert.equal(partialRes.error, undefined);
+    assert.equal(Buffer.from(partialRes.content).toString("utf8"), "ELL");
+  });
+});
+
