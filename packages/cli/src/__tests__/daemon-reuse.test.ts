@@ -474,6 +474,77 @@ describe("two-phase startup (#295)", () => {
     );
     assert.equal(shutdownCalls, 0, "a failed boot must not trigger a stop/respawn loop");
   });
+
+  it("fails fast on failed phase even when CDP reconnecting keeps it reusable", async () => {
+    // Review blocker: a terminal managed-Chrome failure can coexist with the
+    // independent CDP auto-reconnect loop, so /status reports both
+    // startupPhase=failed and cdpReconnecting=true. The version-matched reuse
+    // fast path must not swallow the failure.
+    resetCold();
+    shutdownCalls = 0;
+    statusCalls = 0;
+    statusResponse = {
+      running: true,
+      cdpConnected: false,
+      cdpReconnecting: true,
+      cdpReconnectAttempts: 3,
+      cdpEverConnected: true,
+      startupPhase: "failed",
+      lastError: "managed Chrome launch failed: ENOENT",
+      logFile: "/tmp/failed-reconnect.log",
+      version: buildVersion,
+      protocolVersion,
+    };
+
+    await assert.rejects(
+      manager.ensureDaemon({ pollIntervalMs: 1, hardTimeoutMs: 5000 }),
+      (error: unknown) => {
+        assert.ok(error instanceof manager.DaemonStartupError);
+        assert.equal((error as { phase?: string }).phase, "failed");
+        assert.match((error as Error).message, /managed Chrome launch failed/);
+        assert.match((error as Error).message, /failed-reconnect\.log/);
+        return true;
+      },
+    );
+    assert.equal(shutdownCalls, 0, "failed+reconnecting must not stop/respawn");
+  });
+
+  it("polls a connecting daemon that is also reconnecting instead of early-returning", async () => {
+    // Review blocker: cdpReconnecting=true makes isReusableDaemonStatus() true;
+    // the in-progress phase must still drive waitForDaemonReady() rather than
+    // returning on the version match after a single health check.
+    resetCold();
+    shutdownCalls = 0;
+    statusCalls = 0;
+    statusQueue = [
+      {
+        running: true,
+        cdpConnected: false,
+        cdpReconnecting: true,
+        cdpReconnectAttempts: 1,
+        startupPhase: "connecting",
+        version: buildVersion,
+        protocolVersion,
+        logFile: "/tmp/connecting.log",
+      },
+      {
+        running: true,
+        cdpConnected: true,
+        cdpReconnecting: false,
+        startupPhase: "ready",
+        version: buildVersion,
+        protocolVersion,
+      },
+    ];
+
+    await manager.ensureDaemon({ pollIntervalMs: 1, hardTimeoutMs: 5000 });
+
+    assert.equal(shutdownCalls, 0, "a booting/reconnecting daemon must not be killed");
+    assert.ok(
+      statusCalls >= 2,
+      `expected phase polling after the initial health check, got ${statusCalls} /status calls`,
+    );
+  });
 });
 
 describe("daemon build version (#194)", () => {

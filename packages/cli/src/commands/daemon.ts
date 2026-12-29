@@ -10,7 +10,7 @@ import {
   stopDaemonDetailed,
   type StopDaemonOptions,
 } from "../daemon-manager.js";
-import { readRecentDaemonErrors } from "../daemon-log.js";
+import { readRecentDaemonErrors, redactLogLine } from "../daemon-log.js";
 
 export interface DaemonOptions {
   json?: boolean;
@@ -123,9 +123,16 @@ export async function statusCommand(
   // daemon.json is the only place that knows it.
   const info = await (options.readDaemonInfo ?? readDaemonJson)();
   const address = info ? `${info.host}:${info.port}` : null;
+  // Structured lastError may carry tokens/credentials; redact it for both
+  // machine and human output (#295 review). recentErrors already go through
+  // the redacting log tail reader.
+  const safeLastError =
+    typeof status.lastError === "string" && status.lastError
+      ? redactLogLine(status.lastError)
+      : status.lastError;
 
   if (options.json) {
-    console.log(JSON.stringify({ ...status, address }, null, 2));
+    console.log(JSON.stringify({ ...status, lastError: safeLastError, address }, null, 2));
     return;
   }
 
@@ -142,8 +149,8 @@ export async function statusCommand(
     const label =
       STARTUP_PHASE_LABELS[startupPhase as DaemonStartupPhase] ?? startupPhase;
     console.log(`Startup phase:  ${label}`);
-    if (typeof status.lastError === "string" && status.lastError) {
-      console.log(`Startup error:  ${status.lastError}`);
+    if (typeof safeLastError === "string" && safeLastError) {
+      console.log(`Startup error:  ${safeLastError}`);
     }
     if (typeof status.logFile === "string" && status.logFile) {
       console.log(`Log file:       ${status.logFile}`);

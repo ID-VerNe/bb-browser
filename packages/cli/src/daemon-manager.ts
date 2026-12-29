@@ -39,6 +39,7 @@ import {
   closeLogFd,
   openDaemonLogFd,
   readDaemonLogTail,
+  redactLogLine,
 } from "./daemon-log.js";
 
 // ---------------------------------------------------------------------------
@@ -443,7 +444,9 @@ function buildStartupFailure(input: {
   const lines: string[] = [];
   lines.push(`bb-browser: 守护进程启动失败：${input.reason}`);
   if (input.lastError) {
-    lines.push(`错误：${input.lastError}`);
+    // Structured daemon error may embed tokens/URL credentials; redact it
+    // the same way as the log tail (#295 review).
+    lines.push(`错误：${redactLogLine(input.lastError)}`);
   }
   if (input.phase) {
     lines.push(`阶段：${STARTUP_PHASE_LABELS[input.phase] ?? input.phase}`);
@@ -1004,6 +1007,38 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
       info = null;
     }
     if (status) {
+      // Terminal boot failure and an in-progress boot take precedence over
+      // the reusable/version fast path. A managed Chrome can hit a terminal
+      // failure while the independent CDP reconnect loop still reports
+      // cdpReconnecting:true, which makes isReusableDaemonStatus() true and
+      // would otherwise early-return on a matching version (#295 review).
+      if (status.running && status.startupPhase === "failed") {
+        // Surface the root cause/log instead of stopping and respawning in a
+        // loop. This must run even when cdpReconnecting is true.
+        throw buildStartupFailure({
+          reason: "守护进程启动失败（startupPhase=failed）",
+          phase: "failed",
+          logFile: status.logFile ?? DAEMON_LOG,
+          lastError: status.lastError ?? null,
+        });
+      }
+
+      if (status.running && isDaemonStartupInProgress(status.startupPhase)) {
+        // A daemon still downloading/launching/connecting must not be killed
+        // as a "genuine disconnect" nor restarted on a version mismatch while
+        // it is booting (#295). Poll it to readiness.
+        const readyInfo = await waitForDaemonReady({
+          info: activeInfo,
+          logFile: status.logFile ?? DAEMON_LOG,
+          pollIntervalMs: options.pollIntervalMs,
+          hardTimeoutMs: options.hardTimeoutMs,
+          phaseBudgets: options.phaseBudgetMs,
+        });
+        cachedInfo = readyInfo;
+        daemonReady = true;
+        return;
+      }
+
       if (isReusableDaemonStatus(status)) {
         if (isDaemonVersionMatch(status)) {
           assertDaemonPolicyMatch(status, options.daemonArgs);
@@ -1015,28 +1050,6 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
         warnIfDaemonVersionMismatch(status);
         await stopExistingDaemon(activeInfo.pid);
         info = null;
-      } else if (status.running && status.startupPhase === "failed") {
-        // Terminal boot failure: surface the root cause/log instead of
-        // stopping and respawning in a loop (#295).
-        throw buildStartupFailure({
-          reason: "守护进程启动失败（startupPhase=failed）",
-          phase: "failed",
-          logFile: status.logFile ?? DAEMON_LOG,
-          lastError: status.lastError ?? null,
-        });
-      } else if (status.running && isDaemonStartupInProgress(status.startupPhase)) {
-        // A daemon still downloading/launching/connecting must not be killed
-        // as a "genuine disconnect" (#295). Poll it to readiness.
-        const readyInfo = await waitForDaemonReady({
-          info: activeInfo,
-          logFile: status.logFile ?? DAEMON_LOG,
-          pollIntervalMs: options.pollIntervalMs,
-          hardTimeoutMs: options.hardTimeoutMs,
-          phaseBudgets: options.phaseBudgetMs,
-        });
-        cachedInfo = readyInfo;
-        daemonReady = true;
-        return;
       } else if (status.running && status.cdpConnected === false && !status.cdpReconnecting) {
         await stopExistingDaemon(activeInfo.pid);
         info = null;
