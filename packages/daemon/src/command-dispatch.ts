@@ -53,6 +53,16 @@ import {
   sendOnFrameSession,
   type ActiveFrameTarget,
 } from "./frame-routing.js";
+import {
+  findMatches,
+  hasExplicitLocatorPrefix,
+  locatorCacheKey,
+  MAX_FIND_LIMIT,
+  parseLocatorInput,
+  rememberLocatorWarning,
+  resolveElement,
+  takeLocatorWarning,
+} from "./locator-resolver.js";
 import { findSite, getAllSites, executeSiteAdapter } from "./site-adapter.js";
 import {
   createRoute,
@@ -86,6 +96,20 @@ import {
   type AddressResolver,
   type InvokeSource,
 } from "./security.js";
+import {
+  buildStateSnapshot,
+  cookieMatchesScope,
+  isMissingStorageAreaError,
+  readStateSnapshotFile,
+  resolveCookieScope,
+  resolveStateSnapshotPath,
+  resolveStorageTarget,
+  stateSnapshotUri,
+  validateCookieWrite,
+  validateStorageKey,
+  validateStorageValue,
+  writeStateSnapshot,
+} from "./browser-state.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
 import {
   DEFAULT_MOBILE_VIEWPORT,
@@ -419,6 +443,130 @@ async function resolveRefOrSelector(
     throw new Error(`Element not found for selector: ${selector}`);
   }
   return described.node.backendNodeId;
+}
+
+/** Coerce a snapshot-ref string to a finite number, or undefined for locators. */
+function numericRef(ref: string | undefined): number | undefined {
+  if (ref === undefined) return undefined;
+  const n = Number(ref);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * Normalize an element target for interaction commands (#298).
+ *
+ * Numeric / `@N` snapshot refs are left untouched so the legacy parseRef
+ * path (and its exact "Unknown ref" error) is preserved. Direct CSS and
+ * structured locators (`css=`, `text=`, `role=`, `label=`, `testid=`) are
+ * resolved in the active frame, registered as a transient `tab.refs` entry,
+ * and `request.ref` is rewritten to that key. The resolved selector/locator
+ * are recorded on the request for trace metadata.
+ */
+async function normalizeElementTarget(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  request: Request,
+  field: "ref" | "targetRef" = "ref",
+): Promise<void> {
+  const current = request[field];
+
+  // Already resolved by `find <locator> <action>` delegation (or a previous
+  // normalize pass): the canonical `loc:` cache key is registered in tab.refs.
+  // Do not re-parse it as CSS.
+  if (
+    typeof current === "string" &&
+    current.startsWith("loc:") &&
+    tab.refs[current]
+  ) {
+    return;
+  }
+
+  const isPrimary = field === "ref";
+  const explicitLocator = isPrimary ? request.locator?.trim() : undefined;
+  const explicitSelector = isPrimary ? request.selector?.trim() : undefined;
+
+  // Precedence: structured `locator` > explicit `selector` > positional ref.
+  const raw = explicitLocator || explicitSelector || current;
+  if (!raw) return;
+
+  const parsed = parseLocatorInput(raw, {
+    exact: isPrimary ? request.findExact : undefined,
+    name: isPrimary ? request.findName : undefined,
+  });
+
+  // Bare snapshot ref (@N / N): preserve the legacy parseRef path and its
+  // exact "Unknown ref" error.
+  if (parsed.kind === "ref") return;
+
+  // Plain CSS (bare selector or explicit `css=`): use the mature frame-aware
+  // selector resolution so OOPIF / same-origin context handling, error
+  // messages and the existing get/scroll/upload behaviour stay unchanged.
+  if (parsed.kind === "css") {
+    // The legacy selector path selects only the first match; an explicit
+    // --nth > 0 needs the unified matcher's index selection.
+    if (isPrimary && typeof request.nth === "number" && request.nth > 0) {
+      const nthResolved = await resolveElement(cdp, targetId, tab, {
+        ref: raw,
+        nth: request.nth,
+      });
+      if (!nthResolved.isRef) {
+        request[field] = nthResolved.key;
+        request.selector = nthResolved.selector;
+        request.locator = nthResolved.locator;
+        if (nthResolved.warning) {
+          rememberLocatorWarning(request, nthResolved.warning);
+        }
+      }
+      return;
+    }
+
+    const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
+    const backendNodeId = await resolveRefOrSelector(
+      cdp,
+      targetId,
+      tab,
+      undefined,
+      parsed.value,
+      frameTarget,
+    );
+    const key = locatorCacheKey(parsed, 0);
+    const existing = tab.refs[key];
+    if (existing) {
+      existing.backendDOMNodeId = backendNodeId;
+      existing.frameId = frameTarget.frameId ?? existing.frameId;
+    } else {
+      tab.refs[key] = {
+        backendDOMNodeId: backendNodeId,
+        role: "",
+        frameId: frameTarget.frameId ?? undefined,
+        rootChain: [],
+      };
+    }
+    request[field] = key;
+    if (isPrimary) {
+      request.selector = parsed.value;
+      request.locator = `css=${parsed.value}`;
+    }
+    return;
+  }
+
+  // Structured locators (text/role/label/testid): unified page matcher.
+  const resolved = await resolveElement(cdp, targetId, tab, {
+    locator: explicitLocator,
+    selector: explicitSelector,
+    ref: current,
+    nth: isPrimary ? request.nth : undefined,
+  });
+
+  if (resolved.isRef) return;
+
+  request[field] = resolved.key;
+  if (isPrimary) {
+    request.selector = resolved.selector;
+    request.locator = resolved.locator;
+  }
+  if (resolved.warning) rememberLocatorWarning(request, resolved.warning);
 }
 
 /**
@@ -4955,10 +5103,13 @@ export async function dispatchRequest(
           `Invalid mouse button: ${String(request.button)} (expected left, right, or middle)`,
         );
       }
+      await normalizeElementTarget(cdp, target.id, tab, request);
       const refInfo = tab.refs[request.ref];
       const seq = tab.recordAction({
         action: request.method,
-        ref: Number(request.ref),
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
         text: refInfo?.name?.slice(0, 80),
         role: refInfo?.role,
         tag: refInfo?.tagName,
@@ -5019,10 +5170,13 @@ export async function dispatchRequest(
           `Invalid mouse button: ${String(request.button)} (expected left, right, or middle)`,
         );
       }
+      await normalizeElementTarget(cdp, target.id, tab, request);
       const sourceInfo = tab.refs[request.ref];
       const seq = tab.recordAction({
         action: "drag",
-        ref: Number(request.ref),
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
         text: sourceInfo?.name?.slice(0, 80),
         role: sourceInfo?.role,
         tag: sourceInfo?.tagName,
@@ -5129,10 +5283,13 @@ export async function dispatchRequest(
       if (!request.ref) return fail("Missing ref parameter");
       await ensureSoftFocus(cdp, target.id);
       if (request.text == null) return fail("Missing text parameter");
+      await normalizeElementTarget(cdp, target.id, tab, request);
       const fillRefInfo = tab.refs[request.ref];
       const seq = tab.recordAction({
         action: request.method,
-        ref: Number(request.ref),
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
         value: request.text,
         text: fillRefInfo?.name?.slice(0, 80),
         role: fillRefInfo?.role,
@@ -5169,7 +5326,13 @@ export async function dispatchRequest(
     case "check":
     case "uncheck": {
       if (!request.ref) return fail("Missing ref parameter");
-      const seq = tab.recordAction({ action: request.method, ref: Number(request.ref) });
+      await normalizeElementTarget(cdp, target.id, tab, request);
+      const seq = tab.recordAction({
+        action: request.method,
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
+      });
       const desired = request.method === "check";
       const checkRefInfo = tab.refs[request.ref];
       const checkFrameId = checkRefInfo?.frameId ?? tab.activeFrameId;
@@ -5272,7 +5435,14 @@ export async function dispatchRequest(
 
     case "select": {
       if (!request.ref || request.value == null) return fail("Missing ref or value parameter");
-      const seq = tab.recordAction({ action: 'select', ref: Number(request.ref), value: request.value });
+      await normalizeElementTarget(cdp, target.id, tab, request);
+      const seq = tab.recordAction({
+        action: 'select',
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
+        value: request.value,
+      });
       const selectRefInfo = tab.refs[request.ref];
       const selectFrameId = selectRefInfo?.frameId ?? tab.activeFrameId;
       const selectFrameTarget = selectFrameId
@@ -5665,6 +5835,129 @@ export async function dispatchRequest(
       }
     }
 
+    case "find": {
+      // The Hub clip JSON schema exposes the short field names
+      // (kind/query/name/exact/action/actionArgs/...); the CLI maps them to
+      // find* fields via buildFindRequest. Accept both shapes so a remote
+      // caller using the published schema does not get a Usage error.
+      const short = request as unknown as {
+        kind?: string;
+        name?: string;
+        exact?: boolean;
+        actionArgs?: string[];
+      };
+      const kind = request.findKind ?? short.kind;
+      const query = request.findQuery ?? request.query;
+      const findName = request.findName ?? short.name;
+      const findExact = request.findExact ?? short.exact;
+      const findLimit = request.findLimit ?? request.limit;
+      const action = request.findAction ?? request.action;
+      const actionArgs = Array.isArray(request.findActionArgs)
+        ? request.findActionArgs
+        : Array.isArray(short.actionArgs)
+          ? short.actionArgs
+          : [];
+      if (!kind || !query) {
+        return fail("Usage: find <role|text|label|testid|css> <query> [action] [action-args...]");
+      }
+      const locator = `${kind}=${query}`;
+
+      // Read-only list mode (no delegated action).
+      if (!action) {
+        try {
+          const found = await findMatches(cdp, target.id, tab, locator, {
+            limit: findLimit,
+            nth: request.nth,
+            exact: findExact,
+            name: findName,
+          });
+          // Wrap visible text/name for untrusted Hub callers when a content
+          // boundary nonce is configured (mirrors the get/snap output).
+          const matches = contentBoundaryNonce
+            ? found.items.map((item) => ({
+                ...item,
+                ...(item.text
+                  ? { text: wrapContentIfEnabled(item.text, contentBoundaryNonce, "find:text", target.url) }
+                  : {}),
+                ...(item.name
+                  ? { name: wrapContentIfEnabled(item.name, contentBoundaryNonce, "find:name", target.url) }
+                  : {}),
+              }))
+            : found.items;
+          return ok({
+            matches,
+            matchCount: found.matchCount,
+            findLimit: found.limit,
+            truncated: found.truncated,
+            ...(found.warning ? { warning: found.warning } : {}),
+            tab: shortId,
+          });
+        } catch (error) {
+          return fail(error);
+        }
+      }
+
+      // Action mode: resolve once, then delegate through the same dispatch
+      // pipeline (hidden-tab probing, checkbox verification, trace).
+      const supported = [
+        "click",
+        "dblclick",
+        "hover",
+        "fill",
+        "type",
+        "check",
+        "uncheck",
+        "select",
+        "get",
+      ];
+      if (!supported.includes(action)) {
+        return fail(
+          `Unsupported find action "${action}". Supported: ${supported.join(", ")}`,
+        );
+      }
+      try {
+        const resolved = await resolveElement(cdp, target.id, tab, {
+          locator,
+          nth: request.nth,
+          exact: findExact,
+          name: findName,
+        });
+        if (resolved.warning) rememberLocatorWarning(request, resolved.warning);
+
+        const actionRequest: Request = {
+          method: action as Request["method"],
+          tabId: request.tabId,
+          ref: resolved.key,
+          ...(resolved.selector ? { selector: resolved.selector } : {}),
+          ...(resolved.locator ? { locator: resolved.locator } : {}),
+          ...(request.force !== undefined ? { force: request.force } : {}),
+        };
+        if (action === "fill" || action === "type") {
+          actionRequest.text = actionArgs[0];
+        } else if (action === "select") {
+          actionRequest.value = actionArgs[0];
+        } else if (action === "get") {
+          // `find text=X get attr href` arrives as ["attr","href"]; the
+          // literal "attr" keyword must be stripped or getAttribute("attr")
+          // silently returns "". Bare `get href`/`get text` use args[0].
+          const attribute =
+            actionArgs[0] === "attr" ? actionArgs[1] : actionArgs[0];
+          actionRequest.attribute = attribute || "text";
+        }
+
+        const inner = await dispatchRequest(cdp, actionRequest, options);
+        const locatorWarning = takeLocatorWarning(request);
+        if (!inner.error && locatorWarning && inner.result) {
+          inner.result.warning = inner.result.warning
+            ? `${inner.result.warning}\n${locatorWarning}`
+            : locatorWarning;
+        }
+        return inner;
+      } catch (error) {
+        return fail(error);
+      }
+    }
+
     case "get": {
       if (!request.attribute) return fail("Missing attribute parameter");
       try {
@@ -5702,6 +5995,23 @@ export async function dispatchRequest(
         }
       }
       if (request.attribute === "count") {
+        const structuredRaw =
+          request.locator ||
+          (hasExplicitLocatorPrefix(request.selector) ? request.selector : undefined) ||
+          (hasExplicitLocatorPrefix(request.ref) ? request.ref : undefined);
+        if (structuredRaw) {
+          try {
+            const found = await findMatches(cdp, target.id, tab, structuredRaw, {
+              limit: MAX_FIND_LIMIT,
+            });
+            return ok(await withChallengeWarning(cdp, target.id, {
+              count: found.matchCount,
+              tab: shortId,
+            }));
+          } catch (error) {
+            return fail(error);
+          }
+        }
         const selector = request.selector ?? request.ref;
         if (!selector) return fail("Missing selector parameter");
         try {
@@ -5723,6 +6033,7 @@ export async function dispatchRequest(
       }
       if (request.attribute === "box") {
         try {
+          await normalizeElementTarget(cdp, target.id, tab, request);
           const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
           const backendNodeId = await resolveRefOrSelector(
             cdp,
@@ -5758,6 +6069,10 @@ export async function dispatchRequest(
           return fail(error);
         }
       }
+      if (!request.ref && !request.selector && !request.locator) {
+        return fail("Missing ref parameter");
+      }
+      await normalizeElementTarget(cdp, target.id, tab, request);
       if (!request.ref) return fail("Missing ref parameter");
       const getRefInfo = tab.refs[request.ref];
       const getFrameId = getRefInfo?.frameId ?? tab.activeFrameId;
@@ -5981,6 +6296,7 @@ export async function dispatchRequest(
     case "scroll": {
       if (request.direction === "into-view") {
         try {
+          await normalizeElementTarget(cdp, target.id, tab, request);
           const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
           const backendNodeId = await resolveRefOrSelector(
             cdp,
@@ -5994,6 +6310,7 @@ export async function dispatchRequest(
             action: "scroll",
             direction: "into-view",
             selector: request.selector,
+            locator: request.locator,
           });
           await ensureSoftFocus(cdp, target.id);
           const scrollSessionId = frameTarget.isOopif ? frameTarget.sessionId : undefined;
@@ -7075,27 +7392,434 @@ export async function dispatchRequest(
     // Cookies
     // -----------------------------------------------------------------------
     case "cookies": {
-      const seq = tab.recordAction({ action: "cookies" });
-      const { cookies } = await cdp.sessionCommand<{ cookies: any[] }>(target.id, "Network.getCookies", {});
-      let filtered = cookies;
-      if (request.filter) {
-        const f = request.filter.toLowerCase();
-        filtered = cookies.filter((c: any) =>
-          c.name.toLowerCase().includes(f) || c.domain.toLowerCase().includes(f)
+      const currentUrl = tab.lastUrl || target.url;
+      const subAction = request.action ?? "list";
+
+      if (subAction === "list" || subAction === "get") {
+        const seq = tab.recordAction({ action: "cookies_list" });
+        const scope = resolveCookieScope({
+          url: request.url,
+          domain: request.domain,
+          path: request.cookiePath,
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        const urls = scope.url ? [scope.url] : undefined;
+        const { cookies } = await cdp.sessionCommand<{ cookies: any[] }>(
+          target.id,
+          "Network.getCookies",
+          urls ? { urls } : {},
         );
+        const currentHost = scope.url ? new URL(scope.url).hostname : undefined;
+        let filtered = cookies.filter((cookie) =>
+          cookieMatchesScope(cookie, scope, currentHost),
+        );
+        if (request.name) {
+          filtered = filtered.filter((c: any) => c.name === request.name);
+        }
+        if (request.filter) {
+          const f = request.filter.toLowerCase();
+          filtered = filtered.filter((c: any) =>
+            c.name.toLowerCase().includes(f) ||
+            c.domain.toLowerCase().includes(f) ||
+            (typeof c.value === "string" && c.value.toLowerCase().includes(f))
+          );
+        }
+        if (subAction === "get" && filtered.length === 0) {
+          return fail(`Cookie not found: ${request.name ?? request.filter ?? ""}`);
+        }
+        return ok({
+          tab: shortId,
+          seq,
+          cookies: filtered.map((c: any) => ({
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            expires: c.expires,
+            httpOnly: c.httpOnly,
+            secure: c.secure,
+            ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+          })),
+        });
+      }
+
+      if (subAction === "set") {
+        const cookie = validateCookieWrite({
+          name: request.name,
+          value: request.value,
+          url: request.url,
+          domain: request.domain,
+          path: request.cookiePath,
+          expires: request.expires,
+          sameSite: request.sameSite,
+          secure: request.secure,
+          httpOnly: request.httpOnly,
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        const seq = tab.recordAction({ action: "cookies_set", url: cookie.url });
+        const params: Record<string, unknown> = {
+          name: cookie.name,
+          value: cookie.value,
+          ...(cookie.url ? { url: cookie.url } : {}),
+          ...(cookie.domain ? { domain: cookie.domain } : {}),
+          ...(cookie.path ? { path: cookie.path } : {}),
+          ...(cookie.expires !== undefined ? { expires: cookie.expires } : {}),
+          ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+          secure: cookie.secure,
+          httpOnly: cookie.httpOnly,
+        };
+        const result = await cdp.sessionCommand<{ success?: boolean }>(
+          target.id,
+          "Network.setCookie",
+          params,
+        );
+        if (result.success === false) return fail(`Failed to set cookie ${cookie.name}`);
+        return ok({
+          tab: shortId,
+          seq,
+          action: "set",
+          name: cookie.name,
+          domain: cookie.domain,
+          path: cookie.path,
+          success: true,
+        });
+      }
+
+      if (subAction === "delete") {
+        if (!request.name) return fail("Missing cookie name");
+        const scope = resolveCookieScope({
+          url: request.url,
+          domain: request.domain,
+          path: request.cookiePath,
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        const seq = tab.recordAction({ action: "cookies_delete", url: scope.url });
+        await cdp.sessionCommand(target.id, "Network.deleteCookies", {
+          name: request.name,
+          ...(scope.url ? { url: scope.url } : {}),
+          ...(scope.domain ? { domain: scope.domain } : {}),
+          ...(scope.path ? { path: scope.path } : {}),
+        });
+        return ok({
+          tab: shortId,
+          seq,
+          action: "delete",
+          name: request.name,
+          success: true,
+        });
+      }
+
+      if (subAction === "clear") {
+        const seq = tab.recordAction({ action: "cookies_clear" });
+        if (request.all) {
+          await cdp.sessionCommand(target.id, "Network.clearBrowserCookies", {});
+          return ok({ tab: shortId, seq, action: "clear", all: true, count: 0 });
+        }
+
+        const scope = resolveCookieScope({
+          url: request.url,
+          domain: request.domain,
+          path: request.cookiePath,
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        if (!scope.url && !scope.domain) {
+          return fail("Cannot determine cookie scope; provide --url, --domain, or use --all");
+        }
+        // Explicit URLs are matched by CDP and naturally cover only paths
+        // applicable to that URL. Default origin clearing enumerates the
+        // whole context because a root-only URL would omit /app and /api.
+        const enumerationParams = scope.explicitUrl && scope.url
+          ? { urls: [scope.url] }
+          : {};
+        const { cookies } = await cdp.sessionCommand<{ cookies: any[] }>(
+          target.id,
+          "Network.getCookies",
+          enumerationParams,
+        );
+        const currentHost = scope.url ? new URL(scope.url).hostname : undefined;
+        const matchedCookies = cookies.filter((cookie) =>
+          cookieMatchesScope(cookie, scope, currentHost),
+        );
+        let count = 0;
+        for (const cookie of matchedCookies) {
+          await cdp.sessionCommand(target.id, "Network.deleteCookies", {
+            name: cookie.name,
+            domain: cookie.domain,
+            path: cookie.path || "/",
+          });
+          count++;
+        }
+        return ok({ tab: shortId, seq, action: "clear", all: false, count });
+      }
+
+      return fail(`Unknown cookies subcommand: ${subAction}`);
+    }
+
+    // -----------------------------------------------------------------------
+    // Web storage
+    // -----------------------------------------------------------------------
+    case "storage": {
+      const subAction = request.action;
+      if (!["list", "get", "set", "delete", "clear"].includes(subAction ?? "")) {
+        return fail("Unknown storage subcommand. Use list, get, set, delete, or clear");
+      }
+
+      const currentUrl = tab.lastUrl || target.url;
+      const storage = resolveStorageTarget({
+        origin: request.origin,
+        type: request.storageType,
+        currentUrl,
+        allowedDomains: effectiveAllowedDomains,
+      });
+      const storageId = {
+        origin: storage.origin,
+        isLocalStorage: storage.isLocalStorage,
+      };
+      await cdp.sessionCommand(target.id, "Storage.enable", {});
+      const seq = tab.recordAction({ action: `storage_${subAction}`, url: storage.origin });
+
+      if (subAction === "list" || subAction === "get") {
+        const result = await cdp.sessionCommand<{ entries?: Array<{ name: string; value: string }> }>(
+          target.id,
+          "Storage.getDOMStorageItems",
+          { storageId },
+        );
+        let entries = result.entries ?? [];
+        if (request.name) entries = entries.filter((entry) => entry.name === request.name);
+        if (subAction === "get" && entries.length === 0) {
+          return fail(`Storage key not found: ${request.name}`);
+        }
+        return ok({
+          tab: shortId,
+          seq,
+          storageEntries: entries,
+          storageResult: {
+            action: subAction,
+            type: storage.storageType,
+            origin: storage.origin,
+            count: entries.length,
+          },
+        });
+      }
+
+      if (subAction === "set") {
+        const key = validateStorageKey(request.name);
+        const value = validateStorageValue(request.value);
+        await cdp.sessionCommand(target.id, "Storage.setDOMStorageItem", {
+          storageId,
+          key,
+          value,
+        });
+        return ok({
+          tab: shortId,
+          seq,
+          storageResult: {
+            action: "set",
+            type: storage.storageType,
+            origin: storage.origin,
+            count: 1,
+          },
+        });
+      }
+
+      if (subAction === "delete") {
+        const key = validateStorageKey(request.name);
+        await cdp.sessionCommand(target.id, "Storage.removeDOMStorageItem", {
+          storageId,
+          key,
+        });
+        return ok({
+          tab: shortId,
+          seq,
+          storageResult: {
+            action: "delete",
+            type: storage.storageType,
+            origin: storage.origin,
+            count: 1,
+            deleted: true,
+          },
+        });
+      }
+
+      const result = await cdp.sessionCommand<{ entries?: Array<{ name: string; value: string }> }>(
+        target.id,
+        "Storage.getDOMStorageItems",
+        { storageId },
+      );
+      const entries = result.entries ?? [];
+      for (const entry of entries) {
+        await cdp.sessionCommand(target.id, "Storage.removeDOMStorageItem", {
+          storageId,
+          key: entry.name,
+        });
       }
       return ok({
         tab: shortId,
         seq,
-        cookies: filtered.map((c: any) => ({
-          name: c.name,
-          value: c.value,
-          domain: c.domain,
-          path: c.path,
-          expires: c.expires,
-          httpOnly: c.httpOnly,
-          secure: c.secure,
-        })),
+        storageResult: {
+          action: "clear",
+          type: storage.storageType,
+          origin: storage.origin,
+          count: entries.length,
+          cleared: true,
+        },
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // State snapshots
+    // -----------------------------------------------------------------------
+    case "state": {
+      const subAction = request.action;
+      if (subAction !== "save" && subAction !== "load") {
+        return fail("Unknown state subcommand. Use save or load");
+      }
+      const currentUrl = tab.lastUrl || target.url;
+
+      if (subAction === "save") {
+        const storage = resolveStorageTarget({
+          type: "local",
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        const filePath = await resolveStateSnapshotPath(request.path, process.env, {
+          createParent: true,
+        });
+        await cdp.sessionCommand(target.id, "Storage.enable", {});
+        const [cookieResult, storageResult] = await Promise.all([
+          cdp.sessionCommand<{ cookies: any[] }>(target.id, "Network.getCookies", {}),
+          cdp.sessionCommand<{ entries?: Array<{ name: string; value: string }> }>(
+            target.id,
+            "Storage.getDOMStorageItems",
+            {
+              storageId: { origin: storage.origin, isLocalStorage: true },
+            },
+          ),
+        ]);
+        const cookies = (cookieResult.cookies ?? []).map((cookie) => ({
+          name: String(cookie.name ?? ""),
+          value: String(cookie.value ?? ""),
+          domain: String(cookie.domain ?? ""),
+          path: String(cookie.path ?? "/"),
+          expires: Number(cookie.expires ?? 0),
+          httpOnly: cookie.httpOnly === true,
+          secure: cookie.secure === true,
+          ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+        }));
+        const localStorage = (storageResult.entries ?? []).map((entry) => ({
+          name: entry.name,
+          value: entry.value,
+        }));
+        const snapshot = buildStateSnapshot({
+          origin: storage.origin,
+          cookies,
+          localStorage,
+        });
+        await writeStateSnapshot(filePath, snapshot);
+        const seq = tab.recordAction({ action: "state_save", url: storage.origin });
+        return ok({
+          tab: shortId,
+          seq,
+          stateResult: {
+            action: "save",
+            path: filePath,
+            uri: stateSnapshotUri(filePath),
+            origin: storage.origin,
+            cookieCount: cookies.length,
+            storageCount: localStorage.length,
+          },
+        });
+      }
+
+      const filePath = await resolveStateSnapshotPath(request.path, process.env);
+      const snapshot = await readStateSnapshotFile(filePath, effectiveAllowedDomains);
+      let restoredCookieCount = 0;
+      let restoredStorageCount = 0;
+      try {
+        for (const cookie of snapshot.cookies) {
+          await cdp.sessionCommand(target.id, "Network.setCookie", {
+            name: cookie.name,
+            value: cookie.value,
+            domain: cookie.domain,
+            path: cookie.path,
+            expires: cookie.expires,
+            httpOnly: cookie.httpOnly,
+            secure: cookie.secure,
+            ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+          });
+          restoredCookieCount++;
+        }
+
+        for (const originEntry of snapshot.origins) {
+          await cdp.sessionCommand(target.id, "Storage.enable", {});
+          const storageId = { origin: originEntry.origin, isLocalStorage: true };
+          let navigatedToCreateStorageArea = false;
+
+          for (const item of originEntry.localStorage) {
+            try {
+              await cdp.sessionCommand(target.id, "Storage.setDOMStorageItem", {
+                storageId,
+                key: item.name,
+                value: item.value,
+              });
+            } catch (error) {
+              if (
+                navigatedToCreateStorageArea ||
+                !isMissingStorageAreaError(error)
+              ) {
+                throw error;
+              }
+
+              // A fresh browser context may not have a storage area for this
+              // origin yet. Navigate once to the validated origin, then retry.
+              const navigationUrl = await guardNavigationUrl(
+                originEntry.origin,
+                source,
+                options.resolveAddresses,
+                effectiveAllowedDomains,
+              );
+              tab.activeFrameId = null;
+              tab.detachedFrameId = null;
+              tab.refs = {};
+              await cdp.pageCommand(target.id, "Page.navigate", { url: navigationUrl });
+              await new Promise((resolve) => setTimeout(resolve, 500));
+              tab.invalidateChallengeCache();
+              await cdp.sessionCommand(target.id, "Storage.enable", {});
+              navigatedToCreateStorageArea = true;
+
+              await cdp.sessionCommand(target.id, "Storage.setDOMStorageItem", {
+                storageId,
+                key: item.name,
+                value: item.value,
+              });
+            }
+            restoredStorageCount++;
+          }
+        }
+      } catch (error) {
+        return fail(
+          `State restore partially failed after ${restoredCookieCount} cookies and ` +
+          `${restoredStorageCount} storage items: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+
+      const seq = tab.recordAction({ action: "state_load" });
+      return ok({
+        tab: shortId,
+        seq,
+        stateResult: {
+          action: "load",
+          path: filePath,
+          uri: stateSnapshotUri(filePath),
+          cookieCount: snapshot.cookies.length,
+          storageCount: snapshot.origins.reduce((sum, originEntry) => sum + originEntry.localStorage.length, 0),
+          restoredCookieCount,
+          restoredStorageCount,
+        },
       });
     }
 
@@ -7282,6 +8006,14 @@ export async function dispatchRequest(
     TRACE_STEP_CAPTURE_METHODS.has(request.method)
   ) {
     await maybeCaptureTraceStepAssets(cdp, target.id, tab, response.result.seq);
+  }
+
+  // Surface non-fatal locator warnings (e.g. multi-match defaulting to first).
+  const locatorWarning = takeLocatorWarning(request);
+  if (!response.error && locatorWarning && response.result) {
+    response.result.warning = response.result.warning
+      ? `${response.result.warning}\n${locatorWarning}`
+      : locatorWarning;
   }
 
   const skipDialogWarning =

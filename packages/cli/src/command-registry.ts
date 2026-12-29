@@ -378,6 +378,32 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       ["--content-boundaries", "使用随机 nonce 边界包裹返回的不可信页面内容"],
     ],
   },
+  find: {
+    usage: [
+      "bb-browser find <role|text|label|testid|css> <query> [action] [action-args...] --tab <tabId>",
+      "bb-browser find role <role> [--name <accessible-name>] [--exact] [--nth <i>] [action ...]",
+    ],
+    summary:
+      "按 CSS、文本、ARIA 角色、关联 label 或 test id 查找元素；不带 action 时返回匹配列表，带 action 时对命中元素执行 click/fill/type/check/select/get 等操作。",
+    args: [
+      ["kind", "定位种类：role | text | label | testid | css"],
+      ["query", "查询值（角色名、可见文本、label 文本、test id 或 CSS 选择器）"],
+      ["action", "可选动作：click/dblclick/hover/fill/type/check/uncheck/select/get"],
+      ["action-args", "动作参数（fill/type 的文本、select 的值、get 的属性名）"],
+    ],
+    options: [
+      ["--name <name>", "role 定位的 accessible name 过滤（默认子串、大小写不敏感）"],
+      ["--exact", "文本/名称精确匹配（默认归一化空白后的子串匹配）"],
+      ["--nth <i>", "带 action 时选择第几个匹配（0 起始，默认 0）；不能与快照 ref 同用"],
+      ["--limit <n>", "无 action 时返回的最大条数（默认 50，上限 500）"],
+      TAB_OPTION,
+    ],
+    notes: [
+      "文本匹配默认取最深命中元素；label 定位返回关联的表单控件本身（含包裹式 label）。",
+      "匹配多个且未指定 --nth 时，action 默认作用于第 0 个并在警告中列出候选。",
+      "无匹配时返回成功空列表（matches: []），不报错；非法 CSS 或越界 --nth 才报错。",
+    ],
+  },
   clipboard: {
     usage: [
       "bb-browser clipboard read --tab <tabId>",
@@ -646,12 +672,63 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     ],
   },
   cookies: {
-    usage: ["bb-browser cookies [--filter <str>] --tab <tabId>"],
-    summary: "查看当前页面可访问的 cookies。",
+    usage: [
+      "bb-browser cookies [list] [--filter <str>] --tab <tabId>",
+      "bb-browser cookies get <name> [--url <url>|--domain <domain>] [--path <path>] --tab <tabId>",
+      "bb-browser cookies set <name> <value> [--url <url>|--domain <domain>] [--path <path>] [--expires <unix-seconds>] [--same-site strict|lax|none] [--secure] [--http-only] --tab <tabId>",
+      "bb-browser cookies delete <name> [--url <url>|--domain <domain>] [--path <path>] --tab <tabId>",
+      "bb-browser cookies clear [--all] [--url <url>|--domain <domain>] [--path <path>] --tab <tabId>",
+    ],
+    summary: "列出、读取、写入、删除或清理 cookies；默认清理范围为当前页面 origin。",
+    args: [
+      ["list|get|set|delete|clear", "子命令（默认 list）"],
+      ["name", "cookie 名称"],
+      ["value", "set 时的 cookie 值"],
+    ],
     options: [
-      ["--filter <str>", "按名称/值/域名过滤"],
+      ["--filter <str>", "list：按名称/域名/值过滤"],
+      ["--url <url>", "cookie URL 作用域"],
+      ["--domain <domain>", "cookie 域名作用域"],
+      ["--path <path>", "cookie path（默认 /）"],
+      ["--expires <seconds>", "过期时间（Unix 秒，0 为会话 cookie）"],
+      ["--same-site <policy>", "strict、lax 或 none"],
+      ["--secure", "仅通过 HTTPS 发送"],
+      ["--http-only", "禁止 JavaScript 读取"],
+      ["--all", "clear：清理整个浏览器上下文，而不只是当前 origin"],
       TAB_OPTION,
     ],
+  },
+  storage: {
+    usage: [
+      "bb-browser storage list [--type local|session] [--origin <origin>] --tab <tabId>",
+      "bb-browser storage get <key> [--type local|session] [--origin <origin>] --tab <tabId>",
+      "bb-browser storage set <key> <value> [--type local|session] [--origin <origin>] --tab <tabId>",
+      "bb-browser storage delete <key> [--type local|session] [--origin <origin>] --tab <tabId>",
+      "bb-browser storage clear [--type local|session] [--origin <origin>] --tab <tabId>",
+    ],
+    summary: "读写、删除或清理当前 origin 的 localStorage/sessionStorage。",
+    args: [
+      ["list|get|set|delete|clear", "子命令"],
+      ["key", "storage 键名"],
+      ["value", "set 时的键值"],
+    ],
+    options: [
+      ["--type <local|session>", "存储类型，默认 local"],
+      ["--origin <origin>", "目标 origin，默认当前 tab 的 HTTP(S) origin"],
+      TAB_OPTION,
+    ],
+  },
+  state: {
+    usage: [
+      "bb-browser state save [name] --tab <tabId>",
+      "bb-browser state load <name> --tab <tabId>",
+    ],
+    summary: "保存或恢复 cookies 与 localStorage 快照；文件仅写入 daemon 托管的 state-snapshots 目录。",
+    args: [
+      ["save|load", "子命令"],
+      ["name", "快照文件名或托管目录内相对路径；save 省略时自动生成"],
+    ],
+    options: [TAB_OPTION],
   },
   source: {
     usage: ["bb-browser source grep <pattern> --tab <tabId>"],
@@ -824,16 +901,17 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
 
 /**
  * Commands that require `--tab` at the top-level dispatch guard. This is the
- * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (33 entries after
- * #288 added dblclick/drag/mouse, #289 added resize/emulate and #294 added pdf).
+ * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (34 entries after
+ * #288 added dblclick/drag/mouse, #289 added resize/emulate, #294 added pdf and
+ * #298 added find).
  */
 const TAB_REQUIRED_NAMES = new Set([
-  "snap", "screenshot", "pdf", "get", "download", "clipboard",
+  "snap", "screenshot", "pdf", "get", "find", "download", "clipboard",
   "click", "dblclick", "drag", "mouse", "hover", "fill", "type",
   "check", "uncheck", "select", "upload",
   "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
-  "goto", "cookies", "source",
+  "goto", "cookies", "storage", "state", "source",
 ]);
 
 /** `eval` accepts either `--tab` or `--domain`; the XOR check is in its case. */
@@ -1011,6 +1089,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--type", field: "type", kind: "string" },
   { name: "--filter", field: "filter", kind: "string" },
   { name: "--limit", field: "limit", kind: "int" },
+  { name: "--name", field: "name", kind: "string" },
   { name: "--request-id", field: "request-id", kind: "string" },
   { name: "--body", field: "body", kind: "string" },
   { name: "--session", field: "session", kind: "string" },
@@ -1044,6 +1123,10 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--margin-left", field: "marginLeft", kind: "nonnegative-number" },
   { name: "--margin-right", field: "marginRight", kind: "nonnegative-number" },
   { name: "--page-ranges", field: "pageRanges", kind: "string" },
+  { name: "--path", field: "cookiePath", kind: "string" },
+  { name: "--expires", field: "expires", kind: "int" },
+  { name: "--same-site", field: "sameSite", kind: "string" },
+  { name: "--origin", field: "origin", kind: "string" },
 
   // Boolean flags (historical `BOOLEAN_FLAGS` order).
   { name: "--json", field: "json", kind: "boolean" },
@@ -1086,6 +1169,10 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--print-background", field: "printBackground", kind: "boolean" },
   { name: "--header-footer", field: "headerFooter", kind: "boolean" },
   { name: "--prefer-css-page-size", field: "preferCssPageSize", kind: "boolean" },
+  { name: "--secure", field: "secure", kind: "boolean" },
+  { name: "--http-only", field: "httpOnly", kind: "boolean" },
+  { name: "--all", field: "all", kind: "boolean" },
+  { name: "--exact", field: "exact", kind: "boolean" },
 ];
 
 export interface ValueFlagSpec {

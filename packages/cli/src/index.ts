@@ -17,6 +17,7 @@ import { typeCommand } from "./commands/type.js";
 import { closeCommand } from "./commands/close.js";
 import { getCommand, type GetAttribute } from "./commands/get.js";
 import { readCommand } from "./commands/read.js";
+import { findCommand } from "./commands/find.js";
 import { screenshotCommand } from "./commands/screenshot.js";
 import { pdfCommand } from "./commands/pdf.js";
 import { pressCommand } from "./commands/press.js";
@@ -42,6 +43,8 @@ import { errorsCommand } from "./commands/errors.js";
 import { traceCommand } from "./commands/trace.js";
 import { recordCommand } from "./commands/record.js";
 import { cookiesCommand } from "./commands/cookies.js";
+import { storageCommand } from "./commands/storage.js";
+import { stateCommand } from "./commands/state.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
@@ -165,7 +168,9 @@ Frame / 对话框：
                                拦截请求：阻断或改写响应 (--tab required)
   network unroute              移除所有拦截规则 (--tab required)
   network clear                清空请求记录 (--tab required)
-  cookies [--filter <str>]     查看页面 cookies (--tab required)
+  cookies <list|get|set|delete|clear>  管理 cookies (--tab required)
+  storage <list|get|set|delete|clear> 管理 localStorage/sessionStorage (--tab required)
+  state save|load <name>       保存/恢复 cookies+localStorage 快照 (--tab required)
   source grep <pattern>        搜索已加载 JS 源码 (--tab required)
   console [--clear]            查看/清空控制台 (--tab required)
   errors [--clear]             查看/清空 JS 错误 (--tab required)
@@ -207,8 +212,16 @@ Frame / 对话框：
   --tab <tabId>        指定操作的标签页 ID
   --session <name>     使用隔离的命名会话（也可设 BB_BROWSER_SESSION）
   --since <seq>        增量查询（network/console/errors/trace events）
-  --type <t>           过滤事件类型（trace events: action/request/response）
+  --type <t>           过滤事件类型（trace events: action/request/response）；storage 可指定 local/session
   --filter <str>       URL 或文字过滤（trace events/network requests/cookies）
+  --domain <d>         cookie 域名作用域
+  --path <p>           cookie path 作用域
+  --expires <sec>      cookie 过期 Unix 秒（0 为会话 cookie）
+  --same-site <p>      cookie SameSite：strict/lax/none
+  --secure             仅 HTTPS 发送 cookie
+  --http-only          禁止 JavaScript 读取 cookie
+  --all                clear 时清理整个浏览器上下文
+  --origin <o>         storage 目标 origin
   --exclude-static     排除静态资源（trace events/network requests）
   --limit <n>          限制返回条数
   --request-id <id>    请求 ID（trace body）
@@ -775,6 +788,27 @@ async function main(): Promise<void> {
         break;
       }
 
+      case "find": {
+        const kind = parsed.args[0];
+        const query = parsed.args[1];
+        if (!kind || !query) {
+          throw new CliUsageError(
+            "用法：bb-browser find <role|text|label|testid|css> <query> [action] [action-args...] --tab <tabId>",
+          );
+        }
+        const action = parsed.args[2];
+        const actionArgs = action ? parsed.args.slice(3) : [];
+        await findCommand(kind, query, action, actionArgs, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          name: parsed.flags.name,
+          exact: parsed.flags.exact,
+          nth: parsed.flags.nth,
+          limit: parsed.flags.limit,
+        });
+        break;
+      }
+
       case "clipboard": {
         const action = parsed.args[0];
         if (!action) {
@@ -1076,11 +1110,28 @@ async function main(): Promise<void> {
       }
 
       case "cookies": {
-        const f = parsed.flags as Record<string, unknown>;
         await cookiesCommand({
           json: parsed.flags.json,
           tabId: globalTabId,
-          filter: f.filter as string | undefined,
+          parsed,
+        });
+        break;
+      }
+
+      case "storage": {
+        await storageCommand({
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          parsed,
+        });
+        break;
+      }
+
+      case "state": {
+        await stateCommand({
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          parsed,
         });
         break;
       }

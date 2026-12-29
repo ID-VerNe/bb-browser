@@ -280,6 +280,7 @@ describe("shared CLI/batch request builder parity contract", () => {
     pdf: ["pdf", "./out.pdf", "--landscape", "--print-background"],
     get: ["get", "attr", "href", "@5"],
     read: ["read", "https://example.com", "--outline", "--filter", "intro"],
+    find: ["find", "role", "Submit", "--name", "Submit", "--limit", "10"],
     eval: ["eval", "document.title", "--scoped", "--args", '{"x":1}'],
     click: ["click", "@1"],
     dblclick: ["dblclick", "@1", "--button", "right"],
@@ -321,6 +322,8 @@ describe("shared CLI/batch request builder parity contract", () => {
     trace: ["trace", "start", "--screenshots", "--snapshots"],
     record: ["record", "start", "./out.mp4", "--cursor"],
     cookies: ["cookies", "--filter", "session"],
+    storage: ["storage", "list"],
+    state: ["state", "save", "batch.json"],
     source: ["source", "grep", "token"],
     auth: ["auth", "login", "demo", "--tab", "abcd"],
   };

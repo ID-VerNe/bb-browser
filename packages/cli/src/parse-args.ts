@@ -65,8 +65,12 @@ export interface ParsedArgs {
     annotate?: boolean;
     /** Wait for network idle before taking a screenshot. */
     waitNetworkIdle?: boolean;
-    /** 0-based index among selector matches (upload, #182). */
+    /** 0-based index among selector matches (upload, #182; find/action). */
     nth?: number;
+    /** find: accessible-name filter for role locators. */
+    name?: string;
+    /** find: exact text/name match (default case-insensitive substring). */
+    exact?: boolean;
     args?: string;
     /** eval: run in an isolated function scope so top-level declarations do not persist (#181). */
     scoped?: boolean;
@@ -177,6 +181,20 @@ export interface ParsedArgs {
     marginRight?: number;
     /** pdf: page ranges, e.g. "1-3,5". */
     pageRanges?: string;
+    /** cookies: cookie path (distinct from positional snapshot/download paths). */
+    cookiePath?: string;
+    /** cookies: Unix expiry seconds. */
+    expires?: number;
+    /** cookies: SameSite policy. */
+    sameSite?: string;
+    /** storage: target origin. State snapshots use the active tab origin. */
+    origin?: string;
+    /** cookies: Secure attribute. */
+    secure?: boolean;
+    /** cookies: HttpOnly attribute. */
+    httpOnly?: boolean;
+    /** cookies clear: operate on the whole browser context. */
+    all?: boolean;
   };
 }
 

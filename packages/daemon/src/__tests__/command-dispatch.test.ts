@@ -153,6 +153,18 @@ class FakeCdp {
   readonly buildDomTreeArgs: Array<Record<string, unknown>> = [];
   /** Count of CLEANUP_HIGHLIGHTS_SCRIPT evaluations. */
   highlightCleanupCalls = 0;
+  /**
+   * Canned result for the page-side locator collector (`__bbCollect`).
+   * Defaults to an empty match set; tests set `count`/`items` to simulate
+   * zero/multiple/truncated matches.
+   */
+  locatorCollectResult?: { count: number; items: Array<Record<string, unknown>> };
+  /** objectId returned for `__bbMatchAll` node selection (returnByValue:false). */
+  locatorObjectId = "loc-object-1";
+  /** backendNodeId returned by DOM.describeNode for the selected locator node. */
+  locatorBackendId = 77;
+  /** Every locator collector expression evaluated, in call order. */
+  readonly locatorExpressions: string[] = [];
   private pressCount = 0;
 
   constructor() {
@@ -231,6 +243,10 @@ class FakeCdp {
       }
       return (this.buildDomTreeResult ?? { rootId: "0", map: { "0": { tagName: "body" } } }) as T;
     }
+    if (expression.includes("__bbCollect")) {
+      this.locatorExpressions.push(expression);
+      return (this.locatorCollectResult ?? { count: 0, items: [] }) as T;
+    }
     if (expression === "document.visibilityState") {
       if (this.failVisibilityRead) throw new Error("Execution context was destroyed");
       return this.visibilityState as T;
@@ -296,6 +312,13 @@ class FakeCdp {
       return (this.failFrameOffset
         ? { result: { value: null } }
         : { result: { value: { x: 10, y: 20 } } }) as T;
+    }
+    if (
+      method === "Runtime.evaluate" &&
+      params.returnByValue === false &&
+      String(params.expression ?? "").includes("__bbMatchAll")
+    ) {
+      return { result: { objectId: this.locatorObjectId, subtype: "object" } } as T;
     }
     if (method === "Emulation.setFocusEmulationEnabled" && this.failEmulation) {
       throw new Error("Emulation.setFocusEmulationEnabled failed");
@@ -418,6 +441,11 @@ class FakeCdp {
     if (method === "DOM.getDocument") return { root: { nodeId: 1 } } as T;
     if (method === "DOM.querySelector") return { nodeId: 2 } as T;
     if (method === "DOM.describeNode") {
+      if (params.objectId === this.locatorObjectId) {
+        return {
+          node: { backendNodeId: this.locatorBackendId, nodeName: "BUTTON" },
+        } as T;
+      }
       return {
         node: {
           frameId: this.frameIdForSelector,
@@ -5261,5 +5289,290 @@ describe("dispatchRequest snap snapshot cache and diff", () => {
     const response = await dispatchRequest(cdp, { method: "snap" } satisfies Request);
     assert.equal(response.error, undefined);
     assert.deepEqual(Object.keys(response.result?.snapshotData ?? {}).sort(), ["refs", "snapshot"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #298 find command — mock-CDP behavior (B3 review blocker)
+// ---------------------------------------------------------------------------
+
+describe("dispatchRequest find (#298)", () => {
+  const textLocator = {
+    method: "find",
+    findKind: "text",
+    findQuery: "Submit",
+  } satisfies Request;
+
+  function items(count: number): Array<Record<string, unknown>> {
+    return Array.from({ length: count }, (_, i) => ({
+      tag: "button",
+      role: "button",
+      name: `Submit ${i + 1}`,
+      text: `Submit ${i + 1}`,
+    }));
+  }
+
+  it("returns an empty match list when the collector finds nothing", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 0, items: [] };
+
+    const response = await dispatchRequest(cdp, textLocator);
+
+    assert.equal(response.error, undefined);
+    assert.deepEqual(response.result?.matches, []);
+    assert.equal(response.result?.matchCount, 0);
+    assert.equal(response.result?.truncated, false);
+    assert.equal(response.result?.warning, undefined);
+    assert.equal(typeof response.result?.tab, "string");
+  });
+
+  it("caps the list at --limit and warns on truncation", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 3, items: items(3) };
+
+    const response = await dispatchRequest(cdp, {
+      ...textLocator,
+      findLimit: 2,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.matches?.length, 2);
+    assert.equal(response.result?.matchCount, 3);
+    assert.equal(response.result?.findLimit, 2);
+    assert.equal(response.result?.truncated, true);
+    assert.match(response.result?.warning ?? "", /showing first 2/);
+  });
+
+  it("clamps an oversized limit to MAX_FIND_LIMIT (500)", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 600, items: items(600) };
+
+    const response = await dispatchRequest(cdp, {
+      ...textLocator,
+      findLimit: 99999,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.findLimit, 500);
+    assert.equal(response.result?.matches?.length, 500);
+    assert.equal(response.result?.truncated, true);
+  });
+
+  it("rejects an action when no element matches", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 0, items: [] };
+
+    const response = await dispatchRequest(cdp, {
+      ...textLocator,
+      findAction: "click",
+    } satisfies Request);
+
+    assert.ok(response.error);
+    assert.match(response.error?.message ?? "", /No element matches/);
+    // No node selection (returnByValue:false) should run after a zero-match
+    // collect. The collector expression itself contains the __bbMatchAll
+    // helper source, so distinguish selection by returnByValue.
+    assert.equal(
+      cdp.commands.some(
+        (c) =>
+          c.method === "Runtime.evaluate" &&
+          c.params.returnByValue === false &&
+          String(c.params.expression).includes("__bbMatchAll"),
+      ),
+      false,
+    );
+  });
+
+  it("rejects an out-of-range --nth before node selection", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 1, items: items(1) };
+
+    const response = await dispatchRequest(cdp, {
+      ...textLocator,
+      findAction: "click",
+      nth: 3,
+    } satisfies Request);
+
+    assert.ok(response.error);
+    assert.match(response.error?.message ?? "", /out of range/);
+  });
+
+  it("warns on a multi-match action, resolves once, and strips the attr keyword (B2)", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 2, items: items(2) };
+
+    const response = await dispatchRequest(cdp, {
+      ...textLocator,
+      findAction: "get",
+      findActionArgs: ["attr", "href"],
+    } satisfies Request);
+
+    assert.equal(response.error, undefined, response.error?.message);
+    assert.match(response.result?.warning ?? "", /matched 2 elements/);
+
+    // Exactly one page-side node selection (returnByValue:false; the inner
+    // get must not re-resolve). The collect expression embeds the matcher
+    // source and is excluded by the returnByValue filter.
+    const selections = cdp.commands.filter(
+      (c) =>
+        c.method === "Runtime.evaluate" &&
+        c.params.returnByValue === false &&
+        String(c.params.expression).includes("__bbMatchAll"),
+    );
+    assert.equal(selections.length, 1);
+
+    // The registered transient ref points at the selected backend node.
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    const locKey = Object.keys(tab.refs).find((k) => k.startsWith("loc:text:"));
+    assert.ok(
+      locKey,
+      `a loc: ref must be registered; keys=${JSON.stringify(Object.keys(tab.refs))}`,
+    );
+    assert.equal(tab.refs[locKey!].backendDOMNodeId, 77);
+
+    // get attr href must evaluate getAttribute("href"), never the literal "attr".
+    const attrCall = cdp.commands.find(
+      (c) =>
+        c.method === "Runtime.callFunctionOn" &&
+        String(c.params.functionDeclaration ?? "").includes("getAttribute"),
+    );
+    assert.ok(attrCall, "getAttribute call should be recorded");
+    const fn = String(attrCall!.params.functionDeclaration);
+    assert.match(fn, /getAttribute\("href"\)/);
+    assert.doesNotMatch(fn, /getAttribute\("attr"\)/);
+  });
+
+  it("routes the collector through the active same-origin frame context", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 0, items: [] };
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.activeFrameId = "frame-1";
+
+    await dispatchRequest(cdp, textLocator);
+
+    const collect = cdp.commands.find(
+      (c) =>
+        c.method === "Runtime.evaluate" &&
+        String(c.params.expression).includes("__bbCollect"),
+    );
+    assert.ok(collect);
+    assert.equal(collect!.params.contextId, 101);
+  });
+
+  it("routes the collector through an OOPIF child session", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 0, items: [] };
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.activeFrameId = "oopif-frame";
+    (tab as unknown as { getFrameSession: (id: string) => unknown }).getFrameSession = () => ({
+      isOopif: true,
+      sessionId: "oopif-session",
+    });
+    const evaluateInSession = async (
+      sessionId: string,
+      _expression: string,
+      _returnByValue: boolean,
+      contextId?: number,
+    ) => {
+      cdp.commands.push({
+        scope: "session",
+        targetId: cdp.target.id,
+        method: "Runtime.evaluate",
+        params: { sessionId, contextId },
+      });
+      return { count: 0, items: [] };
+    };
+    Object.assign(cdp, {
+      resolveFrameSession: () => ({ isOopif: true, sessionId: "oopif-session" }),
+      waitForSessionReady: async () => undefined,
+      getFrameExecutionContextId: () => 202,
+      evaluateInSession,
+    });
+
+    await dispatchRequest(cdp, textLocator);
+
+    const oopif = cdp.commands.find(
+      (c) =>
+        c.method === "Runtime.evaluate" &&
+        c.params.sessionId === "oopif-session" &&
+        c.params.contextId === 202,
+    );
+    assert.ok(oopif, "collector must run on the OOPIF session/context");
+  });
+
+  it("errors when the active frame has no execution context instead of falling back", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 0, items: [] };
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.activeFrameId = "detached-frame";
+    // frameContexts only knows frame-1; no getFrameSession OOPIF mapping.
+
+    const response = await dispatchRequest(cdp, textLocator);
+
+    assert.ok(response.error);
+    assert.match(response.error?.message ?? "", /execution context|detached|navigated/);
+  });
+
+  it("rejects a remote Hub find action that is a sensitive command via the inner gate", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 1, items: items(1) };
+    const previous = process.env.BB_ALLOW_SENSITIVE_REMOTE;
+    delete process.env.BB_ALLOW_SENSITIVE_REMOTE;
+    try {
+      const response = await dispatchRequest(
+        cdp,
+        {
+          ...textLocator,
+          findAction: "dblclick",
+        } satisfies Request,
+        { source: "hub" },
+      );
+
+      assert.ok(response.error);
+      assert.match(response.error?.message ?? "", /not available to remote callers/);
+      assert.equal(
+        cdp.commands.some((c) => c.method === "Input.dispatchMouseEvent"),
+        false,
+        "the sensitive inner action must be denied before any input is dispatched",
+      );
+    } finally {
+      if (previous !== undefined) process.env.BB_ALLOW_SENSITIVE_REMOTE = previous;
+    }
+  });
+
+  it("accepts the published short field names directly on the daemon (B1 fallback)", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 1, items: items(1) };
+
+    // No find* fields — exactly the Hub clip schema shape.
+    const response = await dispatchRequest(cdp, {
+      method: "find",
+      kind: "text",
+      query: "Submit",
+      exact: false,
+      limit: 1,
+    } as unknown as Request);
+
+    assert.equal(response.error, undefined, response.error?.message);
+    assert.equal(response.result?.matchCount, 1);
+  });
+
+  it("passes role name/exact args into the page matcher expression", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 0, items: [] };
+
+    await dispatchRequest(cdp, {
+      method: "find",
+      findKind: "role",
+      findQuery: "button",
+      findName: "Submit",
+      findExact: true,
+    } satisfies Request);
+
+    const expr = cdp.locatorExpressions[0] ?? "";
+    assert.match(expr, /"kind":"role"/);
+    assert.match(expr, /"value":"button"/);
+    assert.match(expr, /"name":"Submit"/);
+    assert.match(expr, /"exact":true/);
   });
 });
