@@ -404,6 +404,8 @@ bb-browser record stop [--tab <id>]                        # 停止录屏并输�
 bb-browser record status [--tab <id>]                      # 查看录屏状态
 ```
 
+> ⚠ **响应体有时效（#358）**：`--with-body` 在查询时才调用 `Network.getResponseBody`。请求完成后若发生 `reload` 或导航，CDP 可能已回收该响应资源，此时 `responseBody` 缺失、只剩 `bodyError`（如 `No resource with given identifier found`），状态码等元数据仍在。请在提交/请求完成后、跳转前立即 `network requests <filter> --with-body --json` 查询，或在跳转前把响应体存文件；文本模式会显示原因与建议。详见 [references/fetch-and-network.md](references/fetch-and-network.md#响应体丢失bodyerror与导航时序)。
+
 增量查询用 `--since <seq>`（`network` / `console` / `errors` / `download wait|list` 支持数字 seq 或 `last_action`；`trace events` 只接受数字 seq）。`console` / `errors` 的 `--clear` 清空对应记录；`network` 需用 `network clear` 子命令清空。
 
 详细的 network / download / trace / record 高级用法：参见 [references/fetch-and-network.md](references/fetch-and-network.md)

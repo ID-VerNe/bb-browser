@@ -5,6 +5,7 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { CliCommandError, CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import { getCliLocale, type Locale } from "../i18n.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -22,6 +23,74 @@ export function formatBodyPreview(body: string): string {
     `${body.slice(0, BODY_PREVIEW_CHARS)}…` +
     `（已截断，共 ${body.length} 字符，用 --json 查看完整内容）`
   );
+}
+
+/**
+ * Text-mode copy for a per-request `bodyError` (#358).
+ *
+ * `Network.getResponseBody` is evaluated at query time and only works while
+ * CDP still holds the response resource. After a reload/navigation the
+ * resource is released and Chrome returns "No resource with given
+ * identifier found". The warning explains the likely cause and the
+ * immediate-query / save-before-navigation workaround. `--json` keeps the
+ * raw `bodyError` field untouched; this copy is text-mode only.
+ */
+const BODY_ERROR_COPY: Record<
+  Locale,
+  {
+    title: string;
+    releasedCause: string;
+    releasedAdvice: string;
+    genericCause: string;
+    genericAdvice: string;
+  }
+> = {
+  "zh-CN": {
+    title: "响应体获取失败（bodyError）",
+    releasedCause:
+      "可能原因：响应体依赖 CDP 资源存活；请求完成后若发生 reload 或导航，该响应资源可能已被浏览器回收，无法再通过 Network.getResponseBody 补取。",
+    releasedAdvice:
+      "建议：在请求完成后、reload/导航前立即执行 bb-browser network requests <filter> --with-body --json --tab <id>；若提交后必然跳转，请在跳转前把响应体保存到文件，或改用 eval/fetch 重新请求。",
+    genericCause:
+      "可能原因：CDP 未能返回该请求的响应体（资源可能已被回收、响应体过大，或请求尚未完成）。",
+    genericAdvice:
+      "建议：在请求完成后立即用 --with-body 查询；若页面已经 reload/导航，旧响应体通常无法补取，可在导航前保存或重新发起请求。",
+  },
+  en: {
+    title: "Response body unavailable (bodyError)",
+    releasedCause:
+      "Likely cause: the response body depends on the CDP resource still being alive. If the page reloaded or navigated after the request finished, the browser may have released that resource, so Network.getResponseBody can no longer fetch it.",
+    releasedAdvice:
+      "Fix: run `bb-browser network requests <filter> --with-body --json --tab <id>` immediately after the request completes and before reload/navigation. If submitting always navigates away, save the body to a file before navigating, or re-request it via eval/fetch.",
+    genericCause:
+      "Likely cause: CDP could not return this response body (the resource may have been released, the body may be too large, or the request has not finished).",
+    genericAdvice:
+      "Fix: query with --with-body immediately after the request completes. If the page already reloaded/navigated, the old body usually cannot be recovered; save it before navigating or re-issue the request.",
+  },
+};
+
+/** Chrome's canonical "resource already released" error for getResponseBody. */
+const RELEASED_RESOURCE_PATTERN =
+  /no resource with given identifier|resource.{0,40}identifier|no resource found/i;
+
+export function isReleasedResponseBodyError(rawError: string): boolean {
+  return RELEASED_RESOURCE_PATTERN.test(rawError);
+}
+
+/**
+ * Render the multi-line prominent warning for a request whose body fetch
+ * failed. The raw CDP error is preserved on the title line.
+ */
+export function formatBodyErrorWarning(rawError: string, locale: Locale): string {
+  const copy = BODY_ERROR_COPY[locale];
+  const released = isReleasedResponseBodyError(rawError);
+  const cause = released ? copy.releasedCause : copy.genericCause;
+  const advice = released ? copy.releasedAdvice : copy.genericAdvice;
+  return [
+    `  ⚠ ${copy.title}: ${rawError}`,
+    `    ${cause}`,
+    `    ${advice}`,
+  ].join("\n");
 }
 
 export interface NetworkOptions {
@@ -47,6 +116,8 @@ export interface NetworkOptions {
   limitRaw?: string;
   /** Test seam — production uses the daemon client. */
   send?: (request: Request) => Promise<Response>;
+  /** Test seam / explicit locale override; defaults to getCliLocale(). */
+  locale?: Locale;
 }
 
 const VALID_NETWORK_SUBCOMMANDS = new Set([
@@ -275,6 +346,7 @@ export async function networkCommand(
 
   switch (subCommand) {
     case "requests": {
+      const locale = options.locale ?? getCliLocale();
       const requests = data?.networkRequests || [];
       if (requests.length === 0) {
         console.log("没有网络请求记录");
@@ -298,7 +370,7 @@ export async function networkCommand(
               console.log(`  响应体: ${formatBodyPreview(req.responseBody)}`);
             }
             if (req.bodyError) {
-              console.log(`  Body错误: ${req.bodyError}`);
+              console.log(formatBodyErrorWarning(req.bodyError, locale));
             }
           }
           console.log("");

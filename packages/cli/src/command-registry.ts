@@ -633,7 +633,7 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     ],
     summary: "查看、拦截、切换离线模式或清空当前标签页的网络请求。",
     options: [
-      ["--with-body", "requests：附带请求/响应 body（文本模式只预览前 200 字符，完整内容用 --json）"],
+      ["--with-body", "requests：附带请求/响应 body（文本模式只预览前 200 字符，完整内容用 --json）。响应体在查询时实时获取，reload/导航后可能已被 CDP 回收而缺失（bodyError），需在请求完成后、导航前查询"],
       ["--exclude-static", "requests：排除静态资源"],
       ["--method <method>", "requests：按 HTTP 方法过滤"],
       ["--status <code|4xx|5xx>", "requests 按状态码过滤；route 设置 mock 状态码"],
@@ -645,6 +645,9 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       ["--filter <str>", "requests：按 URL/文字过滤"],
       ["--limit <n>", "requests：限制返回条数"],
       TAB_OPTION,
+    ],
+    notes: [
+      "--with-body 在查询时才调用 Network.getResponseBody；请求完成后若发生 reload/导航，CDP 可能已回收该响应资源，此时 responseBody 缺失、仅返回 bodyError（如 “No resource with given identifier found”）。请在提交/请求完成后、导航前立即查询，或在跳转前把响应体保存到文件；文本模式会以醒目警告说明原因与建议，--json 仍原样保留 bodyError 字段。",
     ],
   },
   console: {

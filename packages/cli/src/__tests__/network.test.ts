@@ -13,6 +13,8 @@ import {
   BODY_PREVIEW_CHARS,
   buildNetworkRequest,
   formatBodyPreview,
+  formatBodyErrorWarning,
+  isReleasedResponseBodyError,
   networkCommand,
   parseNetworkLimit,
   type NetworkOptions,
@@ -135,6 +137,115 @@ describe("network requests --with-body text output", () => {
       cursor: 15,
     });
     assert.ok(nonEmpty.logs.includes("cursor: 15"));
+  });
+});
+
+describe("network requests --with-body bodyError warning (#358)", () => {
+  const releasedError =
+    "Network.getResponseBody: No resource with given identifier found";
+
+  it("shows a prominent cause and advice for a released-resource error in zh-CN", async () => {
+    const { logs } = await run({
+      networkRequests: [
+        {
+          method: "POST",
+          url: "https://example.com/submit",
+          type: "Fetch",
+          status: 200,
+          bodyError: releasedError,
+        },
+      ],
+    });
+    const text = logs.join("\n");
+    assert.match(text, /响应体获取失败/);
+    assert.ok(text.includes(releasedError), "raw CDP error must be preserved");
+    assert.match(text, /reload|导航/);
+    assert.match(text, /导航前/);
+    assert.match(text, /--with-body/);
+  });
+
+  it("does not warn when bodyError is absent and keeps normal body output", async () => {
+    const { logs } = await run({
+      networkRequests: [
+        {
+          method: "POST",
+          url: "https://example.com/api",
+          type: "Fetch",
+          status: 200,
+          responseBody: '{"ok":true}',
+        },
+      ],
+    });
+    const text = logs.join("\n");
+    assert.doesNotMatch(text, /响应体获取失败/);
+    assert.ok(text.includes('响应体: {"ok":true}'));
+  });
+
+  it("uses generic cause/advice for an unrelated bodyError", async () => {
+    const { logs } = await run({
+      networkRequests: [
+        {
+          method: "GET",
+          url: "https://example.com/large",
+          status: 200,
+          bodyError: "Network.getResponseBody: Response body too large",
+        },
+      ],
+    });
+    const text = logs.join("\n");
+    assert.match(text, /响应体获取失败/);
+    assert.ok(text.includes("Response body too large"));
+    assert.match(text, /请求完成后立即/);
+  });
+
+  it("renders the warning in English when locale=en", async () => {
+    const { logs } = await run(
+      {
+        networkRequests: [
+          {
+            method: "POST",
+            url: "https://example.com/submit",
+            status: 200,
+            bodyError: releasedError,
+          },
+        ],
+      },
+      { locale: "en" },
+    );
+    const text = logs.join("\n");
+    assert.match(text, /Response body unavailable/);
+    assert.match(text, /reload|navigation/i);
+    assert.match(text, /immediately after the request completes/i);
+    assert.doesNotMatch(text, /响应体获取失败/);
+  });
+
+  it("keeps the raw bodyError in --json output and prints no text warning", async () => {
+    const { logs } = await run(
+      { networkRequests: [{ method: "POST", url: "https://example.com", bodyError: releasedError }] },
+      { json: true },
+    );
+    const parsed = JSON.parse(logs.join("\n")) as {
+      result: { networkRequests: Array<{ bodyError?: string }> };
+    };
+    assert.equal(parsed.result.networkRequests[0].bodyError, releasedError);
+    assert.doesNotMatch(logs.join("\n"), /响应体获取失败|Response body unavailable/);
+  });
+
+  it("classifies only the canonical released-resource message", () => {
+    assert.equal(isReleasedResponseBodyError(releasedError), true);
+    assert.equal(
+      isReleasedResponseBodyError("No resource with given identifier found"),
+      true,
+    );
+    assert.equal(isReleasedResponseBodyError("Network.getResponseBody: boom"), false);
+  });
+
+  it("formats a multi-line warning block with the raw error on the title", () => {
+    const block = formatBodyErrorWarning(releasedError, "zh-CN");
+    const lines = block.split("\n");
+    assert.equal(lines.length, 3);
+    assert.ok(lines[0].includes("响应体获取失败"));
+    assert.ok(lines[0].includes(releasedError));
   });
 });
 

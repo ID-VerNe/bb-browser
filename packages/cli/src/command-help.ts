@@ -67,6 +67,11 @@ const DESCRIPTION_EN: Record<string, string> = {
     "An empty or whitespace-only file/stdin input errors instead of running an empty script; a request body over the daemon's ~1 MiB limit errors before sending — split the script.",
   "--file/--stdin/- 仅用于直接执行的 eval；batch --stdin 读取的是命令流，batch 内的 eval 仍请使用内联脚本。":
     "--file/--stdin/- apply to a direct `eval`; `batch --stdin` reads a command stream, and eval inside batch still takes an inline script.",
+  // #358 network --with-body response lifetime after reload/navigation
+  "requests：附带请求/响应 body（文本模式只预览前 200 字符，完整内容用 --json）。响应体在查询时实时获取，reload/导航后可能已被 CDP 回收而缺失（bodyError），需在请求完成后、导航前查询":
+    "requests: include request/response bodies (text mode previews only the first 200 characters; use --json for the full content). Bodies are fetched at query time; after reload/navigation CDP may have released the response resource, so the body can be missing with only a bodyError. Query immediately after the request completes and before navigation.",
+  "--with-body 在查询时才调用 Network.getResponseBody；请求完成后若发生 reload/导航，CDP 可能已回收该响应资源，此时 responseBody 缺失、仅返回 bodyError（如 “No resource with given identifier found”）。请在提交/请求完成后、导航前立即查询，或在跳转前把响应体保存到文件；文本模式会以醒目警告说明原因与建议，--json 仍原样保留 bodyError 字段。":
+    "--with-body calls Network.getResponseBody at query time. If a reload/navigation happens after the request completes, CDP may have released the response resource, leaving responseBody absent and only bodyError (e.g. \"No resource with given identifier found\"). Query immediately after the request finishes and before navigating, or save the body to a file before the page jumps. Text mode prints a prominent warning with the cause and next steps; --json keeps the raw bodyError field unchanged.",
 };
 
 function translateDescription(description: string, locale: Locale): string {
