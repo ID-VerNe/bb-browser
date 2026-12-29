@@ -80,169 +80,14 @@ import {
 } from "./cli-errors.js";
 
 import { parseArgs, type ParsedArgs } from "./parse-args.js";
+import { getHelpText } from "./help-text.js";
+import { getCliLocale, resolveLocale } from "./i18n.js";
 
 const VERSION = BUILD_VERSION;
 
 // Commands requiring --tab are declared as `tab: "required"` in the command
 // registry (see `isTabRequired` in command-registry.ts). `eval` uses a
 // separate --tab|--domain check below; `auth login` validates its own tab.
-
-const HELP_TEXT = `
-bb-browser - AI Agent 浏览器自动化工具
-
-安装：
-  npm install -g @id-verne/bb-browser
-
-提示：大多数数据获取任务请直接使用 site 命令，无需手动操作浏览器：
-  bb-browser site list                    查看所有可用命令
-  bb-browser site twitter/search "AI"     示例：搜索推文
-
-用法：
-  bb-browser <command> [options]
-
-开始使用：
-  site recommend               推荐你可能需要的 adapter（基于浏览历史）
-  site list                    列出所有 adapter
-  site search <query>          按关键词搜索 adapter
-  site info <name>             查看 adapter 用法（参数、返回值、示例）
-  site <name> [args]           运行 adapter
-  site update                  更新社区 adapter 库
-  guide                        如何把任何网站变成 adapter
-  star                         ⭐ Star bb-browser on GitHub
-
-浏览器操作：
-  open [url] [--tab]           打开 URL（省略 url 创建 about:blank；新 tab 或指定 tab；支持等待选项）
-  batch "<cmd1>" "<cmd2>" ...  单次请求顺序执行多条命令（支持 --stdin / --continue-on-error）
-  goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文；支持等待选项）
-  snap [-i] [-c] [-d <n>] [--diff] 获取页面快照 (--tab required；别名 snapshot；支持等待选项)
-  click <ref>                  点击元素 (--tab required；支持导航后等待选项)
-  dblclick <ref> [--button]    双击元素 (--tab required)
-  drag <src> <target> [--button] 拖拽元素到另一元素 (--tab required)
-  mouse <move|down|up|wheel>  原始鼠标坐标/按键/滚轮事件 (--tab required)
-  hover <ref>                  悬停元素 (--tab required)
-  fill <ref> <text>            填充输入框 (--tab required；支持等待选项)
-  type <ref> <text>            逐字符输入 (--tab required；支持等待选项)
-  check/uncheck <ref>          勾选/取消复选框 (--tab required)
-  select <ref> <val>           下拉框选择 (--tab required)
-  upload <ref|sel> <files...>  上传本地文件 (--tab required)
-  press <key>                  发送按键/组合键（Control+a、Ctrl+V；Ctrl+V 不保证原生粘贴）(--tab required；支持等待选项)
-  clipboard <read|write> [txt] 读写页面剪贴板文本 (--tab required)
-  scroll <dir> [px] [-s sel]   滚动页面或容器 (--tab required)
-  scroll into-view <ref|sel>   滚动直到目标元素进入视口 (--tab required)
-
-页面信息：
-  read [url] [options]         提取页面可读 Markdown（活动 tab 需 --tab；传 URL 时直连不启动 Chrome，支持 --llms/--outline/--filter）
-  get text|url|title|value|html|attr|count|box [args...]
-                               获取页面内容、任意属性、元素数量或边界框 (--tab required)
-  screenshot [path] [--full|--ref <r>] [--format] [--quality]
-                               截图/元素裁剪/整页 (--tab required；支持 --wait-for/--wait-network-idle)
-  pdf [path] [--landscape] [--print-background] [--scale] [--paper-*] [--margin-*]
-                               打印当前页面为 PDF (--tab required)
-  download <url|ref> <path>    下载页面图片到本地 (--tab required)
-  eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
-  wait <sel|ms> [--state s]   等待元素状态/文本/URL/加载/JS 条件或固定毫秒（纯毫秒无需 --tab）
-
-标签页与会话：
-  tab [list|new|select]        管理标签页（tab new --isolated-context <name> [url]）
-  tab select <ref>             切换到指定标签页（短 ID / targetId / 索引）
-  session [list|close|close-all]  管理隔离浏览器上下文会话
-  auth <save|login|list|delete>   AES-256-GCM 加密凭证库与登录表单填充
-  close                        关闭标签页 (--tab required)
-  status                       查看受管浏览器状态
-
-导航：
-  back / forward / reload      后退 / 前进 / 刷新 (--tab required)
-
-Frame / 对话框：
-  frame list                   列出页面所有 frame（含同源、跨域 OOPIF 与嵌套）(--tab required)
-  frame <target>               切换到 iframe（支持 CSS 选择器、ref、name 或 URL）(--tab required)
-  frame main                   回到主 frame (--tab required)
-  dialog accept [text]         先 arm 再触发；已有待处理对话框时直接接受它 (--tab required)
-  dialog dismiss               先 arm 再触发；已有待处理对话框时直接取消它 (--tab required)
-  dialog status                查看待处理对话框、已装配处理器与自动接受状态 (--tab required)
-  dialog disarm                解除已装配的对话框处理器（不影响已打开弹窗）(--tab required)
-
-调试：
-  network requests [filter]    查看网络请求 (--tab required)
-  network route <pattern> [--abort | --body <json> [--status <n>]]
-                               拦截请求：阻断或改写响应 (--tab required)
-  network unroute              移除所有拦截规则 (--tab required)
-  network clear                清空请求记录 (--tab required)
-  cookies <list|get|set|delete|clear>  管理 cookies (--tab required)
-  storage <list|get|set|delete|clear> 管理 localStorage/sessionStorage (--tab required)
-  state save|load <name>       保存/恢复 cookies+localStorage 快照 (--tab required)
-  source grep <pattern>        搜索已加载 JS 源码 (--tab required)
-  console [--clear]            查看/清空控制台 (--tab required)
-  errors [--clear]             查看/清空 JS 错误 (--tab required)
-  trace start [--tab <id>]     录制操作+网络的统一时间线
-  trace events [--type action|request] 查看时间线（支持 --since/--filter/--tab）
-  trace body <requestId>       获取某个请求的 response body
-  trace stop                   停止录制（数据保留）
-  trace status                 查看录制状态
-  daemon [start|status|stop|shutdown]  管理 daemon
-  daemon --foreground|run [daemon opts] 前台运行 daemon（沙箱/Job Object/进程管理器）
-  mcp [--group <groups>]       启动原生 stdio MCP server（也可直接传 --mcp）
-
-配置：
-  config [list]                查看本机配置（更新检查间隔等）
-  config get update-interval   查看更新检查间隔（默认 6h）
-  config set update-interval <duration>  设置更新检查间隔（30m/6h/1d，范围 1m~30d）
-  config unset update-interval 恢复默认 6h
-
-诊断：
-  doctor [--json] [--cdp-host <h>] [--port <n>]
-                               只读检查 Node/目录权限/浏览器/CDP/daemon/site；不启动浏览器、不写文件，有失败项时退出码 1
-
-内置技能（离线可用，无需 daemon/Chrome）：
-  skills list [--json]         列出随包发布的 Agent skill（名称、描述、参考文件数）
-  skills get <name> [--ref f] 原样输出 SKILL.md 或 references/<file>
-  skills install [name|all]    安装到 .agents/skills（--target claude|all、--global、--dir、--force）
-
-选项：
-  --json               以 JSON 格式输出
-  --port <n>           指定 Chrome CDP 端口
-  --cdp-host <host>    指定 Chrome CDP host（默认 127.0.0.1；WSL2 连 Windows 侧 Chrome）
-  --openclaw           优先复用 OpenClaw 浏览器实例
-  --jq <expr>          对 adapter JSON 结果应用 jq 过滤（仅 site 命令支持）
-  -i, --interactive    只输出可交互元素（snap 命令）
-  -c, --compact        移除空结构节点（snap 命令）
-  -d, --depth <n>      限制树深度（snap 命令）
-  -s, --selector <sel> 限定 CSS 选择器范围（snap 命令）
-      --diff           与该标签页最近一次兼容快照比较（snap 命令）
-  --tab <tabId>        指定操作的标签页 ID
-  --session <name>     使用隔离的命名会话（也可设 BB_BROWSER_SESSION）
-  --since <seq>        增量查询（network/console/errors/trace events）
-  --type <t>           过滤事件类型（trace events: action/request/response）；storage 可指定 local/session
-  --filter <str>       URL 或文字过滤（trace events/network requests/cookies）
-  --domain <d>         cookie 域名作用域
-  --path <p>           cookie path 作用域
-  --expires <sec>      cookie 过期 Unix 秒（0 为会话 cookie）
-  --same-site <p>      cookie SameSite：strict/lax/none
-  --secure             仅 HTTPS 发送 cookie
-  --http-only          禁止 JavaScript 读取 cookie
-  --all                clear 时清理整个浏览器上下文
-  --origin <o>         storage 目标 origin
-  --exclude-static     排除静态资源（trace events/network requests）
-  --limit <n>          限制返回条数
-  --request-id <id>    请求 ID（trace body）
-  --wait-for <js>      open/goto/snap/click/dblclick/fill/type/press 轮询布尔表达式（异步内容就绪等）
-  --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
-  --full               screenshot 截取整页（与 --ref 互斥）
-  --ref <ref>          screenshot 只截取指定元素（与 --full 互斥）
-  --format <png|jpeg|webp>  screenshot 图片格式（默认 png）
-  --quality <0-100>    screenshot jpeg/webp 压缩质量
-  --wait-network-idle  open/goto/snap/click/dblclick/fill/type/press/screenshot 等待网络空闲（连续 500ms 无在途请求）
-  --state <s>          wait：选择器目标状态 visible|hidden|attached|detached（默认 visible）
-  --text <str>         wait：等待可见文本包含子串
-  --url <pattern>      wait：等待 URL 匹配 glob（*、?）或子串
-  --load <s>           wait：等待 load|domcontentloaded|networkidle
-  --fn <js>            wait：轮询布尔 JS 表达式直到为真
-  --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
-  --version, -v        显示版本号
-  --mcp                无其他命令时启动 stdio MCP server（等价于 bb-browser mcp）
-  --group <groups>     MCP 模式限定暴露的工具组（逗号分隔，如 navigate,observe,interact,site）
-  --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
-`.trim();
 
 /**
  * A validation failure that has already printed its own message. It unwinds
@@ -263,7 +108,8 @@ async function main(): Promise<void> {
     if (argvWantsJson(process.argv)) {
       console.log(renderCliErrorJson(message));
     } else {
-      console.error(`错误：${message}`);
+      const prefix = getCliLocale() === "en" ? "Error: " : "错误：";
+      console.error(`${prefix}${message}`);
     }
     process.exitCode = 1;
     return;
@@ -294,6 +140,17 @@ async function main(): Promise<void> {
   setJqExpression(parsed.flags.jq);
   setProtocolWarningSuppressed(parsed.flags.json || isMcpMode);
 
+  // Surface a non-fatal invalid-locale/config warning once at entry for
+  // every command except `config`, which resolves and prints its own
+  // per-subcommand warnings. JSON mode and MCP stdio stay stderr-clean.
+  if (!parsed.flags.json && !isMcpMode && parsed.command !== "config") {
+    const localeResolution = resolveLocale();
+    if (localeResolution.warning) {
+      const prefix = localeResolution.value === "en" ? "Hint: " : "提示：";
+      console.error(`${prefix}${localeResolution.warning}`);
+    }
+  }
+
   // Global --tab / --since come from the parser so `--tab=<id>`, `--since=<seq>`
   // and duplicate flags (last wins) behave consistently (#158).
   const globalTabId = parsed.flags.tab || undefined;
@@ -305,12 +162,12 @@ async function main(): Promise<void> {
   }
 
   if (!parsed.command) {
-    console.log(HELP_TEXT);
+    console.log(getHelpText());
     return;
   }
 
   if (parsed.flags.help) {
-    console.log(getCommandHelp(parsed.command) ?? HELP_TEXT);
+    console.log(getCommandHelp(parsed.command) ?? getHelpText());
     return;
   }
 
@@ -1272,16 +1129,22 @@ async function main(): Promise<void> {
       }
 
       default: {
+        const en = getCliLocale() === "en";
         throw new CliUsageError(
-          `错误：未知命令 "${parsed.command}"`,
-          "运行 bb-browser --help 查看可用命令",
+          en
+            ? `Unknown command "${parsed.command}"`
+            : `错误：未知命令 "${parsed.command}"`,
+          en
+            ? "Run bb-browser --help to see available commands"
+            : "运行 bb-browser --help 查看可用命令",
         );
       }
     }
   } catch (error) {
     if (isMcpMode) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error(`错误：${message}`);
+      const prefix = getCliLocale() === "en" ? "Error: " : "错误：";
+      console.error(`${prefix}${message}`);
       process.exitCode = 1;
       return;
     }

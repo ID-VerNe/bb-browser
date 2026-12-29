@@ -13,8 +13,8 @@
     "dev": "tsup --watch",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tsup.config.ts",
-    "test": "tsx --test $(find src -name '*.test.ts' | sort)",
-    "test:unit": "tsx --test $(find src -name '*.test.ts' ! -name '*.browser.test.ts' | sort)"
+    "test": "tsx --import ./src/__tests__/setup.ts --test $(find src -name '*.test.ts' | sort)",
+    "test:unit": "tsx --import ./src/__tests__/setup.ts --test $(find src -name '*.test.ts' ! -name '*.browser.test.ts' | sort)"
   },
   "dependencies": {
     "@bb-browser/shared": "workspace:*",
