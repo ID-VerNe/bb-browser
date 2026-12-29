@@ -24,6 +24,8 @@ export type ActionType =
   | "close"
   | "press"
   | "scroll"
+  | "resize"
+  | "emulate"
   | "back"
   | "forward"
   | "reload"
@@ -155,6 +157,24 @@ export interface Request {
   direction?: string;
   /** 滚动距离（scroll 命令使用） */
   pixels?: number;
+  /** 视口宽度（CSS 像素，resize 命令使用） */
+  width?: number;
+  /** 视口高度（CSS 像素，resize 命令使用） */
+  height?: number;
+  /** 设备像素比 / DPR（resize/emulate 命令使用） */
+  deviceScaleFactor?: number;
+  /** 是否模拟移动端视口/触控（resize/emulate 命令使用） */
+  mobile?: boolean;
+  /** 预设设备名称（emulate 命令使用，如 "iPhone 15"、"Pixel 7"） */
+  device?: string;
+  /** CSS prefers-color-scheme 模拟（emulate 命令使用：light/dark/no-preference） */
+  colorScheme?: string;
+  /** CSS prefers-reduced-motion 模拟（emulate 命令使用：reduce/no-preference） */
+  reducedMotion?: string;
+  /** CSS media type 模拟（emulate 命令使用：screen/print） */
+  media?: string;
+  /** 重置当前 tab 的所有模拟设置（emulate --reset 使用） */
+  reset?: boolean;
   /** 增量查询起点（observation 命令使用，支持 seq 数值或 "last_action"） */
   since?: number | "last_action";
   /** HTTP 方法过滤（network requests 使用） */
@@ -638,6 +658,29 @@ export interface ResponseData {
   networkRoutes?: NetworkRouteInfo[];
   /** 当前离线模拟状态（network offline 命令返回） */
   offline?: boolean;
+  /** 当前视口尺寸设置（resize 命令返回） */
+  viewport?: {
+    width: number;
+    height: number;
+    deviceScaleFactor: number;
+    mobile: boolean;
+  };
+  /** 当前模拟设置状态（emulate 命令返回；reset 时为 { reset: true }） */
+  emulation?: {
+    device?: string;
+    viewport?: {
+      width: number;
+      height: number;
+      deviceScaleFactor: number;
+      mobile: boolean;
+    };
+    userAgent?: string;
+    hasTouch?: boolean;
+    colorScheme?: string;
+    reducedMotion?: string;
+    media?: string;
+    reset?: boolean;
+  };
   /** 控制台消息列表（console 命令返回） */
   consoleMessages?: ConsoleMessageInfo[];
   /** JS 错误列表（errors 命令返回） */
