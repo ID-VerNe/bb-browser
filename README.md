@@ -120,10 +120,47 @@ ClawHub Skill：[bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
 
 ### Agent 接入（Claude Code / Cursor）
 
-bb-browser **不提供** MCP server —— 上游在 0.14 之前就已移除，上游 README 里仍在写的
-`--mcp` 参数并不存在（上游 [#233](https://github.com/epiral/bb-browser/issues/233)、
-[#235](https://github.com/epiral/bb-browser/issues/235)）。Agent 直接调用 CLI 即可，
-不需要协议层：
+bb-browser 原生内置 stdio MCP server，同时支持 `bb-browser mcp` 与 `--mcp` 兼容参数，无需安装额外包，也继续支持直接调用 CLI：
+
+**Claude Code**：
+
+```bash
+claude mcp add bb-browser -- npx -y @id-verne/bb-browser --mcp
+```
+
+或在 `.mcp.json` / Claude Code 配置中写入：
+
+```json
+{
+  "mcpServers": {
+    "bb-browser": {
+      "command": "npx",
+      "args": ["-y", "@id-verne/bb-browser", "--mcp"]
+    }
+  }
+}
+```
+
+**Cursor**（`.cursor/mcp.json` 或 Settings → MCP）：
+
+```json
+{
+  "mcpServers": {
+    "bb-browser": {
+      "command": "bb-browser",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+可选启动参数：
+
+- `--group <groups>`：按组裁剪暴露的工具集（例如 `--group navigate,observe,interact,site`），适配对工具数量有上限的客户端；可选组：`navigate`、`observe`、`interact`、`tab`、`frame`、`site`、`debug`
+- `--session <name>`：为所有工具调用绑定默认隔离会话
+- `--port <n>` / `--cdp-host <host>`：指定要连接的 Chrome CDP 端口或主机
+
+有终端权限的 Agent 也可以直接调用 CLI：
 
 ```bash
 bb-browser open https://example.com    # 输出 tabId，如 8c08
