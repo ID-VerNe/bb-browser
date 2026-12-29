@@ -162,4 +162,8 @@ export {
   getVaultProfile,
   listVaultProfiles,
   deleteVaultProfile,
+  saveVaultProfileAsync,
+  getVaultProfileAsync,
+  listVaultProfilesAsync,
+  deleteVaultProfileAsync,
 } from "./auth-vault.js";

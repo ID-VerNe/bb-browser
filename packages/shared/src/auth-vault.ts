@@ -19,9 +19,10 @@ import {
   createCipheriv,
   createDecipheriv,
   randomBytes,
+  scrypt,
   scryptSync,
 } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -32,6 +33,15 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import {
+  chmod,
+  mkdir,
+  readFile,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -472,4 +482,413 @@ export function deleteVaultProfile(name: string, options: VaultOptions = {}): bo
   delete vault.profiles[validName];
   writeVault(vault, options);
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking async vault operations (libuv thread pool + child_process.execFile)
+// ---------------------------------------------------------------------------
+
+/** Per-vault-file promise queue serializing concurrent read-modify-write mutations. */
+const vaultWriteQueues = new Map<string, Promise<void>>();
+
+async function withVaultWriteLock<T>(vaultPath: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(vaultPath);
+  const previous = vaultWriteQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  vaultWriteQueues.set(key, chained);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (vaultWriteQueues.get(key) === chained) {
+      vaultWriteQueues.delete(key);
+    }
+  }
+}
+
+async function assertStrictPosixFileModeAsync(filePath: string): Promise<boolean> {
+  let st;
+  try {
+    st = await stat(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+    throw err;
+  }
+  if (process.platform !== "win32") {
+    const perms = st.mode & 0o777;
+    if ((perms & 0o077) !== 0) {
+      const octal = perms.toString(8).padStart(4, "0");
+      throw new Error(
+        `Refusing to use "${filePath}" with insecure permissions (${octal}); expected 0600. ` +
+          `Run "chmod 600 ${filePath}" to fix.`,
+      );
+    }
+  }
+  return true;
+}
+
+function execFileAsync(
+  file: string,
+  args: string[],
+  options: { timeout: number; env?: NodeJS.ProcessEnv; input?: string },
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      file,
+      args,
+      {
+        encoding: "utf8",
+        timeout: options.timeout,
+        env: options.env,
+      },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+        } else {
+          resolve(stdout);
+        }
+      },
+    );
+    if (options.input !== undefined && child.stdin) {
+      child.stdin.end(options.input);
+    }
+  });
+}
+
+async function tryReadOsKeychainAsync(env: NodeJS.ProcessEnv): Promise<string | null> {
+  try {
+    if (process.platform === "darwin") {
+      const out = (
+        await execFileAsync(
+          "security",
+          ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
+          { timeout: 2000, env },
+        )
+      ).trim();
+      return out || null;
+    }
+    if (process.platform === "linux") {
+      const out = (
+        await execFileAsync(
+          "secret-tool",
+          ["lookup", "service", KEYCHAIN_SERVICE, "account", KEYCHAIN_ACCOUNT],
+          { timeout: 2000, env },
+        )
+      ).trim();
+      return out || null;
+    }
+  } catch {
+    // Keychain unavailable or entry missing — fall back to local key file.
+  }
+  return null;
+}
+
+async function tryWriteOsKeychainAsync(
+  secretHex: string,
+  env: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  try {
+    if (process.platform === "darwin") {
+      await execFileAsync(
+        "security",
+        [
+          "add-generic-password",
+          "-U",
+          "-s",
+          KEYCHAIN_SERVICE,
+          "-a",
+          KEYCHAIN_ACCOUNT,
+          "-w",
+          secretHex,
+        ],
+        { timeout: 2000, env },
+      );
+      return true;
+    }
+    if (process.platform === "linux") {
+      await execFileAsync(
+        "secret-tool",
+        [
+          "store",
+          "--label",
+          "bb-browser auth vault key",
+          "service",
+          KEYCHAIN_SERVICE,
+          "account",
+          KEYCHAIN_ACCOUNT,
+        ],
+        { timeout: 2000, env, input: secretHex },
+      );
+      return true;
+    }
+  } catch {
+    // Keychain not available.
+  }
+  return false;
+}
+
+async function atomicWriteStrictFileAsync(filePath: string, data: string): Promise<void> {
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmpPath, data, { mode: 0o600, encoding: "utf8" });
+    if (process.platform !== "win32") {
+      await chmod(tmpPath, 0o600);
+    }
+    await rename(tmpPath, filePath);
+    if (process.platform !== "win32") {
+      await chmod(filePath, 0o600);
+    }
+  } catch (error) {
+    try {
+      await unlink(tmpPath);
+    } catch {
+      // best effort cleanup
+    }
+    throw error;
+  }
+}
+
+async function resolveMasterSecretAsync(
+  options: VaultOptions,
+  createIfMissing: boolean,
+): Promise<string | null> {
+  const env = options.env ?? process.env;
+  const envKey = env.BB_AUTH_VAULT_KEY?.trim() || env.BB_BROWSER_VAULT_KEY?.trim();
+  if (envKey) return envKey;
+
+  const allowKeychain = !options.disableKeychain && env.BB_AUTH_NO_KEYCHAIN !== "1";
+  if (allowKeychain) {
+    const kc = await tryReadOsKeychainAsync(env);
+    if (kc) return kc;
+  }
+
+  const keyFile = path.join(resolveVaultDir(options), VAULT_KEY_FILE_NAME);
+  const keyFileExists = await assertStrictPosixFileModeAsync(keyFile);
+  if (keyFileExists) {
+    const raw = (await readFile(keyFile, "utf8")).trim();
+    if (!raw) {
+      throw new Error(`Vault key file "${keyFile}" is empty`);
+    }
+    return raw;
+  }
+
+  if (!createIfMissing) return null;
+
+  const generated = randomBytes(32).toString("hex");
+  if (allowKeychain && (await tryWriteOsKeychainAsync(generated, env))) {
+    return generated;
+  }
+  await atomicWriteStrictFileAsync(keyFile, generated);
+  return generated;
+}
+
+function deriveAesKeyAsync(secret: string, salt: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(secret, salt, 32, { N: 16384, r: 8, p: 1 }, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
+
+async function encryptVaultPayloadAsync(payload: VaultPayload, secret: string): Promise<string> {
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const key = await deriveAesKeyAsync(secret, salt);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+
+  const envelope: EncryptedVaultEnvelope = {
+    version: VAULT_VERSION,
+    alg: "aes-256-gcm",
+    kdf: "scrypt",
+    salt: salt.toString("base64"),
+    iv: iv.toString("base64"),
+    tag: tag.toString("base64"),
+    ciphertext: encrypted.toString("base64"),
+  };
+  return JSON.stringify(envelope, null, 2);
+}
+
+async function decryptVaultPayloadAsync(raw: string, secret: string): Promise<VaultPayload> {
+  let envelope: EncryptedVaultEnvelope;
+  try {
+    envelope = JSON.parse(raw) as EncryptedVaultEnvelope;
+  } catch {
+    throw new Error("Vault file is corrupted (invalid JSON envelope)");
+  }
+  if (
+    !envelope ||
+    envelope.version !== VAULT_VERSION ||
+    envelope.alg !== "aes-256-gcm" ||
+    typeof envelope.salt !== "string" ||
+    typeof envelope.iv !== "string" ||
+    typeof envelope.tag !== "string" ||
+    typeof envelope.ciphertext !== "string"
+  ) {
+    throw new Error("Vault file has an unsupported or corrupted envelope format");
+  }
+
+  const salt = Buffer.from(envelope.salt, "base64");
+  const iv = Buffer.from(envelope.iv, "base64");
+  const tag = Buffer.from(envelope.tag, "base64");
+  const ciphertext = Buffer.from(envelope.ciphertext, "base64");
+
+  const key = await deriveAesKeyAsync(secret, salt);
+  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(tag);
+
+  let plaintext: string;
+  try {
+    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+  } catch {
+    throw new Error(
+      "Failed to decrypt auth vault: wrong key (check BB_AUTH_VAULT_KEY) or tampered vault file",
+    );
+  }
+
+  let payload: VaultPayload;
+  try {
+    payload = JSON.parse(plaintext) as VaultPayload;
+  } catch {
+    throw new Error("Decrypted vault payload is corrupted");
+  }
+  if (!payload || typeof payload.profiles !== "object" || payload.profiles === null) {
+    return { version: VAULT_VERSION, profiles: {} };
+  }
+  return payload;
+}
+
+async function readVaultAsync(
+  options: VaultOptions,
+  preResolvedSecret?: string,
+): Promise<{ vault: VaultPayload; exists: boolean; secret: string | null }> {
+  const vaultPath = resolveVaultPath(options);
+  const exists = await assertStrictPosixFileModeAsync(vaultPath);
+  if (!exists) {
+    return { vault: { version: VAULT_VERSION, profiles: {} }, exists: false, secret: preResolvedSecret ?? null };
+  }
+  const secret = preResolvedSecret ?? (await resolveMasterSecretAsync(options, false));
+  if (!secret) {
+    throw new Error(
+      "Cannot unlock auth vault: no vault key found. Set BB_AUTH_VAULT_KEY or ensure vault key file exists.",
+    );
+  }
+  const raw = await readFile(vaultPath, "utf8");
+  const vault = await decryptVaultPayloadAsync(raw, secret);
+  return { vault, exists: true, secret };
+}
+
+async function writeVaultAsync(
+  payload: VaultPayload,
+  options: VaultOptions,
+  preResolvedSecret?: string,
+): Promise<void> {
+  const vaultPath = resolveVaultPath(options);
+  await assertStrictPosixFileModeAsync(vaultPath);
+  const secret = preResolvedSecret ?? (await resolveMasterSecretAsync(options, true));
+  if (!secret) {
+    throw new Error("Failed to initialize auth vault encryption key");
+  }
+  const encrypted = await encryptVaultPayloadAsync(payload, secret);
+  await atomicWriteStrictFileAsync(vaultPath, encrypted);
+}
+
+/**
+ * Async version of `saveVaultProfile`: offloads keychain lookup, scrypt KDF,
+ * and file I/O off the event loop, resolves the master secret once, and
+ * serializes concurrent writes per vault path.
+ */
+export async function saveVaultProfileAsync(
+  input: SaveVaultProfileInput,
+  options: VaultOptions = {},
+): Promise<VaultProfileSummary> {
+  const name = validateProfileName(input.name);
+  const { url, origin } = normalizeProfileUrl(input.url);
+  if (typeof input.username !== "string" || input.username.length === 0) {
+    throw new Error("Username is required");
+  }
+  if (typeof input.password !== "string" || input.password.length === 0) {
+    throw new Error("Password is required");
+  }
+
+  const vaultPath = resolveVaultPath(options);
+  return withVaultWriteLock(vaultPath, async () => {
+    const { vault, secret: readSecret } = await readVaultAsync(options);
+    const secret = readSecret ?? (await resolveMasterSecretAsync(options, true));
+    if (!secret) {
+      throw new Error("Failed to initialize auth vault encryption key");
+    }
+
+    const now = new Date().toISOString();
+    const existing = vault.profiles[name];
+    const profile: VaultProfile = {
+      name,
+      url,
+      origin,
+      username: input.username,
+      password: input.password,
+      ...(input.usernameSelector?.trim() ? { usernameSelector: input.usernameSelector.trim() } : {}),
+      ...(input.passwordSelector?.trim() ? { passwordSelector: input.passwordSelector.trim() } : {}),
+      ...(input.submitSelector?.trim() ? { submitSelector: input.submitSelector.trim() } : {}),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    vault.profiles[name] = profile;
+    await writeVaultAsync(vault, options, secret);
+    return toSummary(profile);
+  });
+}
+
+/** Async version of `getVaultProfile` (daemon internal use only — never return to callers). */
+export async function getVaultProfileAsync(
+  name: string,
+  options: VaultOptions = {},
+): Promise<VaultProfile | undefined> {
+  const validName = validateProfileName(name);
+  const { vault } = await readVaultAsync(options);
+  return vault.profiles[validName];
+}
+
+/** Async version of `listVaultProfiles`. */
+export async function listVaultProfilesAsync(
+  options: VaultOptions = {},
+): Promise<VaultProfileSummary[]> {
+  const { vault } = await readVaultAsync(options);
+  return Object.values(vault.profiles)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(toSummary);
+}
+
+/**
+ * Async version of `deleteVaultProfile`: resolves the master secret once,
+ * serializes concurrent mutations per vault path, and returns true if deleted.
+ */
+export async function deleteVaultProfileAsync(
+  name: string,
+  options: VaultOptions = {},
+): Promise<boolean> {
+  const validName = validateProfileName(name);
+  const vaultPath = resolveVaultPath(options);
+  return withVaultWriteLock(vaultPath, async () => {
+    const { vault, exists, secret } = await readVaultAsync(options);
+    if (!exists || !Object.hasOwn(vault.profiles, validName)) {
+      return false;
+    }
+    delete vault.profiles[validName];
+    await writeVaultAsync(vault, options, secret ?? undefined);
+    return true;
+  });
 }

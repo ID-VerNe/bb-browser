@@ -6,7 +6,7 @@
  * for tab_list/tab_new/eval.
  */
 
-import { stat as statCallback, type Stats } from "node:fs";
+import type { Stats } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
@@ -195,6 +195,8 @@ export async function waitForSiteReady(
 interface FileFingerprint {
   mtimeMs: number;
   size: number;
+  source: "local" | "community";
+  sitesDir: string;
 }
 
 interface CachedFileEntry {
@@ -211,6 +213,17 @@ interface CatalogSnapshot {
   dirMtimes: Map<string, number | null>;
   fileFingerprints: Map<string, FileFingerprint>;
   sites: SiteMeta[];
+  validatedAt: number;
+}
+
+export interface SiteCatalogCacheOptions {
+  /** Freshness window in milliseconds; 0 disables TTL and validates on every call. */
+  freshnessTtlMs?: number;
+  /** Optional fs overrides for deterministic unit testing. */
+  fsOps?: {
+    stat?: typeof stat;
+    readdir?: typeof readdir;
+  };
 }
 
 interface DiscoveredFile {
@@ -219,16 +232,21 @@ interface DiscoveredFile {
   sitesDir: string;
 }
 
+const DEFAULT_DAEMON_FRESHNESS_TTL_MS = 500;
+const DIR_MTIME_GRACE_MS = 50;
+
 async function collectTreeEntries(
   rootDir: string,
   source: "local" | "community",
   dirMtimes: Map<string, number | null>,
   files: DiscoveredFile[],
+  statFn: typeof stat,
+  readdirFn: typeof readdir,
 ): Promise<void> {
   async function walk(currentDir: string): Promise<void> {
     let dirStat;
     try {
-      dirStat = await stat(currentDir);
+      dirStat = await statFn(currentDir);
     } catch {
       dirMtimes.set(currentDir, null);
       return;
@@ -241,7 +259,7 @@ async function collectTreeEntries(
 
     let entries;
     try {
-      entries = await readdir(currentDir, { withFileTypes: true });
+      entries = await readdirFn(currentDir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -262,6 +280,17 @@ async function collectTreeEntries(
   }
 
   await walk(rootDir);
+}
+
+function buildSortedSiteList(metas: Iterable<SiteMeta | null>): SiteMeta[] {
+  const byName = new Map<string, SiteMeta>();
+  for (const meta of metas) {
+    if (meta && meta.source === "community") byName.set(meta.name, meta);
+  }
+  for (const meta of metas) {
+    if (meta && meta.source === "local") byName.set(meta.name, meta);
+  }
+  return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function snapshotsMatch(
@@ -295,11 +324,35 @@ function snapshotsMatch(
  */
 export class SiteCatalogCache {
   private readonly fileCache = new Map<string, CachedFileEntry>();
+  private readonly inFlight = new Map<string, Promise<SiteMeta[]>>();
+  private readonly freshnessTtlMs: number;
+  private readonly statFn: typeof stat;
+  private readonly readdirFn: typeof readdir;
   private catalogSnapshot: CatalogSnapshot | null = null;
+
+  constructor(options: SiteCatalogCacheOptions = {}) {
+    this.freshnessTtlMs = Math.max(0, options.freshnessTtlMs ?? 0);
+    this.statFn = options.fsOps?.stat ?? stat;
+    this.readdirFn = options.fsOps?.readdir ?? readdir;
+  }
 
   reset(): void {
     this.fileCache.clear();
+    this.inFlight.clear();
     this.catalogSnapshot = null;
+  }
+
+  private isWithinFreshnessTtl(
+    snapshot: CatalogSnapshot,
+    localDir: string,
+    communityDir: string,
+  ): boolean {
+    return (
+      this.freshnessTtlMs > 0 &&
+      snapshot.localDir === localDir &&
+      snapshot.communityDir === communityDir &&
+      Date.now() - snapshot.validatedAt < this.freshnessTtlMs
+    );
   }
 
   private async probeDirectFile(
@@ -317,7 +370,7 @@ export class SiteCatalogCache {
       info = precomputedStat.info;
     } else {
       try {
-        info = await stat(candidate);
+        info = await this.statFn(candidate);
       } catch {
         info = null;
       }
@@ -359,8 +412,8 @@ export class SiteCatalogCache {
       const localCandidate = resolveDirectSitePath(localDir, name);
       const communityCandidate = resolveDirectSitePath(communityDir, name);
       const [localInfo, communityInfo] = await Promise.all([
-        localCandidate ? stat(localCandidate).catch(() => null) : Promise.resolve(null),
-        communityCandidate ? stat(communityCandidate).catch(() => null) : Promise.resolve(null),
+        localCandidate ? this.statFn(localCandidate).catch(() => null) : Promise.resolve(null),
+        communityCandidate ? this.statFn(communityCandidate).catch(() => null) : Promise.resolve(null),
       ]);
 
       if (localCandidate) {
@@ -385,102 +438,192 @@ export class SiteCatalogCache {
   }
 
   /**
-   * Fast-path validation for an existing snapshot: verifies all tracked
-   * directory `mtimeMs` values and file `(mtimeMs, size)` fingerprints via
-   * bounded concurrent `stat()` calls without re-walking `readdir()`.
-   *
-   * Any directory whose `mtimeMs` is within 50 ms of `now` forces a full
-   * `readdir` re-walk so rapid same-tick file additions (e.g. in tests or
-   * scripts on coarse-grained filesystems) are never missed.
+   * Single-pass directory-first validation of an existing snapshot:
+   * 1. Stat tracked directories first. If any directory's `mtimeMs` changed or
+   *    lies within the 50 ms grace window, return `"rescan"` so `collectTreeEntries`
+   *    discovers added/removed files or subdirectories.
+   * 2. Otherwise, stat only tracked files in one pass. If all `(mtimeMs, size)`
+   *    fingerprints match, return `"fresh"`. If one or more files changed in place
+   *    (without disappearing), return `"partial"` with the stat results so only
+   *    modified files are re-parsed without a second `stat` pass or `readdir`.
    */
-  private async isSnapshotStillFresh(
+  private async validateSnapshotSinglePass(
     snapshot: CatalogSnapshot,
     localDir: string,
     communityDir: string,
-  ): Promise<boolean> {
+  ): Promise<
+    | { kind: "fresh" }
+    | { kind: "rescan" }
+    | {
+        kind: "partial";
+        updatedFingerprints: Map<string, FileFingerprint>;
+        changedFiles: Array<{
+          filePath: string;
+          mtimeMs: number;
+          size: number;
+          source: "local" | "community";
+          sitesDir: string;
+        }>;
+      }
+  > {
     if (snapshot.localDir !== localDir || snapshot.communityDir !== communityDir) {
-      return false;
+      return { kind: "rescan" };
     }
 
     const now = Date.now();
-    type CheckItem =
-      | { kind: "dir"; path: string; expectedMtime: number | null }
-      | { kind: "file"; path: string; expectedFp: FileFingerprint };
+    const dirEntries = Array.from(snapshot.dirMtimes.entries());
+    const dirChecks = await mapWithConcurrency(
+      dirEntries,
+      SITE_SCAN_CONCURRENCY,
+      async ([dirPath, expectedMtime]) => {
+        try {
+          const info = await this.statFn(dirPath);
+          const currentMtime = info.isDirectory() ? info.mtimeMs : null;
+          if (
+            currentMtime !== expectedMtime ||
+            (currentMtime !== null && Math.abs(now - currentMtime) < DIR_MTIME_GRACE_MS)
+          ) {
+            return false;
+          }
+          return true;
+        } catch {
+          return expectedMtime === null;
+        }
+      },
+    );
 
-    const items: CheckItem[] = [];
-    for (const [path, expectedMtime] of snapshot.dirMtimes) {
-      items.push({ kind: "dir", path, expectedMtime });
+    if (dirChecks.some((ok) => !ok)) {
+      return { kind: "rescan" };
     }
-    for (const [path, expectedFp] of snapshot.fileFingerprints) {
-      items.push({ kind: "file", path, expectedFp });
+
+    const fileEntries = Array.from(snapshot.fileFingerprints.entries());
+    if (fileEntries.length === 0) {
+      return { kind: "fresh" };
     }
-    if (items.length === 0) return true;
 
-    const concurrency = Math.min(16, items.length);
-    return new Promise<boolean>((resolve) => {
-      let idx = 0;
-      let active = 0;
-      let valid = true;
-      let settled = false;
+    const fileChecks = await mapWithConcurrency(
+      fileEntries,
+      SITE_SCAN_CONCURRENCY,
+      async ([filePath, expectedFp]) => {
+        try {
+          const info = await this.statFn(filePath);
+          if (!info.isFile()) {
+            return { status: "missing" as const, filePath, expectedFp };
+          }
+          if (info.mtimeMs === expectedFp.mtimeMs && info.size === expectedFp.size) {
+            return { status: "unchanged" as const, filePath, expectedFp };
+          }
+          return {
+            status: "changed" as const,
+            filePath,
+            expectedFp,
+            mtimeMs: info.mtimeMs,
+            size: info.size,
+          };
+        } catch {
+          return { status: "missing" as const, filePath, expectedFp };
+        }
+      },
+    );
 
-      const finish = (result: boolean): void => {
-        if (!settled) {
-          settled = true;
-          resolve(result);
-        }
-      };
+    if (fileChecks.some((r) => r.status === "missing")) {
+      return { kind: "rescan" };
+    }
 
-      const pump = (): void => {
-        if (!valid) {
-          if (active === 0) finish(false);
-          return;
-        }
-        if (idx >= items.length) {
-          if (active === 0) finish(true);
-          return;
-        }
-        while (valid && active < concurrency && idx < items.length) {
-          const item = items[idx++];
-          active += 1;
-          statCallback(item.path, (err: NodeJS.ErrnoException | null, info: Stats) => {
-            active -= 1;
-            if (valid) {
-              if (item.kind === "dir") {
-                const currentMtime = !err && info.isDirectory() ? info.mtimeMs : null;
-                if (
-                  currentMtime !== item.expectedMtime ||
-                  (currentMtime !== null && Math.abs(now - currentMtime) < 50)
-                ) {
-                  valid = false;
-                }
-              } else {
-                if (
-                  err ||
-                  !info.isFile() ||
-                  info.mtimeMs !== item.expectedFp.mtimeMs ||
-                  info.size !== item.expectedFp.size
-                ) {
-                  valid = false;
-                }
-              }
-            }
-            pump();
-          });
-        }
-      };
+    const changedFiles: Array<{
+      filePath: string;
+      mtimeMs: number;
+      size: number;
+      source: "local" | "community";
+      sitesDir: string;
+    }> = [];
+    const updatedFingerprints = new Map<string, FileFingerprint>();
 
-      pump();
-    });
+    for (const check of fileChecks) {
+      if (check.status === "changed") {
+        const updatedFp: FileFingerprint = {
+          mtimeMs: check.mtimeMs,
+          size: check.size,
+          source: check.expectedFp.source,
+          sitesDir: check.expectedFp.sitesDir,
+        };
+        updatedFingerprints.set(check.filePath, updatedFp);
+        changedFiles.push({
+          filePath: check.filePath,
+          mtimeMs: check.mtimeMs,
+          size: check.size,
+          source: check.expectedFp.source,
+          sitesDir: check.expectedFp.sitesDir,
+        });
+      } else {
+        updatedFingerprints.set(check.filePath, check.expectedFp);
+      }
+    }
+
+    if (changedFiles.length === 0) {
+      return { kind: "fresh" };
+    }
+
+    return { kind: "partial", updatedFingerprints, changedFiles };
   }
 
-  async getAllSites(dirs?: SiteCatalogDirs): Promise<SiteMeta[]> {
-    const { localDir, communityDir } = resolveSiteCatalogDirs(dirs);
+  private async loadAllSites(localDir: string, communityDir: string): Promise<SiteMeta[]> {
+    const prevSnapshot = this.catalogSnapshot;
+    if (prevSnapshot) {
+      if (this.isWithinFreshnessTtl(prevSnapshot, localDir, communityDir)) {
+        return prevSnapshot.sites;
+      }
 
-    if (
-      this.catalogSnapshot &&
-      (await this.isSnapshotStillFresh(this.catalogSnapshot, localDir, communityDir))
-    ) {
-      return this.catalogSnapshot.sites;
+      const validation = await this.validateSnapshotSinglePass(prevSnapshot, localDir, communityDir);
+      if (validation.kind === "fresh") {
+        prevSnapshot.validatedAt = Date.now();
+        return prevSnapshot.sites;
+      }
+      if (validation.kind === "partial") {
+        await mapWithConcurrency(
+          validation.changedFiles,
+          SITE_SCAN_CONCURRENCY,
+          async ({ filePath, mtimeMs, size, source, sitesDir }) => {
+            const meta = await parseSiteMeta(filePath, source, sitesDir);
+            this.fileCache.set(filePath, {
+              mtimeMs,
+              size,
+              source,
+              sitesDir,
+              meta,
+            });
+          },
+        );
+
+        const metas: Array<SiteMeta | null> = [];
+        for (const [filePath, fp] of validation.updatedFingerprints) {
+          const cached = this.fileCache.get(filePath);
+          if (cached) {
+            metas.push(cached.meta);
+          } else {
+            const meta = await parseSiteMeta(filePath, fp.source, fp.sitesDir);
+            this.fileCache.set(filePath, {
+              mtimeMs: fp.mtimeMs,
+              size: fp.size,
+              source: fp.source,
+              sitesDir: fp.sitesDir,
+              meta,
+            });
+            metas.push(meta);
+          }
+        }
+
+        const sites = buildSortedSiteList(metas);
+        this.catalogSnapshot = {
+          localDir,
+          communityDir,
+          dirMtimes: prevSnapshot.dirMtimes,
+          fileFingerprints: validation.updatedFingerprints,
+          sites,
+          validatedAt: Date.now(),
+        };
+        return sites;
+      }
     }
 
     const dirMtimes = new Map<string, number | null>();
@@ -488,8 +631,8 @@ export class SiteCatalogCache {
     const localFiles: DiscoveredFile[] = [];
 
     await Promise.all([
-      collectTreeEntries(communityDir, "community", dirMtimes, communityFiles),
-      collectTreeEntries(localDir, "local", dirMtimes, localFiles),
+      collectTreeEntries(communityDir, "community", dirMtimes, communityFiles, this.statFn, this.readdirFn),
+      collectTreeEntries(localDir, "local", dirMtimes, localFiles, this.statFn, this.readdirFn),
     ]);
 
     const allFiles = [...communityFiles, ...localFiles];
@@ -498,7 +641,7 @@ export class SiteCatalogCache {
       SITE_SCAN_CONCURRENCY,
       async (entry) => {
         try {
-          const info = await stat(entry.filePath);
+          const info = await this.statFn(entry.filePath);
           return info.isFile() ? { entry, mtimeMs: info.mtimeMs, size: info.size } : null;
         } catch {
           return null;
@@ -513,11 +656,14 @@ export class SiteCatalogCache {
       fileFingerprints.set(item.entry.filePath, {
         mtimeMs: item.mtimeMs,
         size: item.size,
+        source: item.entry.source,
+        sitesDir: item.entry.sitesDir,
       });
       liveEntries.push(item);
     }
 
     if (snapshotsMatch(this.catalogSnapshot, localDir, communityDir, dirMtimes, fileFingerprints)) {
+      this.catalogSnapshot!.validatedAt = Date.now();
       return this.catalogSnapshot!.sites;
     }
 
@@ -555,27 +701,44 @@ export class SiteCatalogCache {
       }
     }
 
-    const byName = new Map<string, SiteMeta>();
-    for (const meta of parsedEntries) {
-      if (meta && meta.source === "community") byName.set(meta.name, meta);
-    }
-    for (const meta of parsedEntries) {
-      if (meta && meta.source === "local") byName.set(meta.name, meta);
-    }
-
-    const sites = Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const sites = buildSortedSiteList(parsedEntries);
     this.catalogSnapshot = {
       localDir,
       communityDir,
       dirMtimes,
       fileFingerprints,
       sites,
+      validatedAt: Date.now(),
     };
     return sites;
   }
+
+  async getAllSites(dirs?: SiteCatalogDirs): Promise<SiteMeta[]> {
+    const { localDir, communityDir } = resolveSiteCatalogDirs(dirs);
+
+    if (this.catalogSnapshot && this.isWithinFreshnessTtl(this.catalogSnapshot, localDir, communityDir)) {
+      return this.catalogSnapshot.sites;
+    }
+
+    const key = `${localDir}\0${communityDir}`;
+    const existing = this.inFlight.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = this.loadAllSites(localDir, communityDir).finally(() => {
+      if (this.inFlight.get(key) === promise) {
+        this.inFlight.delete(key);
+      }
+    });
+    this.inFlight.set(key, promise);
+    return promise;
+  }
 }
 
-const defaultCatalogCache = new SiteCatalogCache();
+const defaultCatalogCache = new SiteCatalogCache({
+  freshnessTtlMs: DEFAULT_DAEMON_FRESHNESS_TTL_MS,
+});
 
 /**
  * Reset the daemon's in-memory site catalog cache (intended for tests).

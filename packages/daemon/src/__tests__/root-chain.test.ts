@@ -132,15 +132,39 @@ describe("convertBuildDomTreeResult root refs", () => {
 
 /** Records CDP traffic; only the DOM/Runtime methods used by ref resolution. */
 class RefCdp {
-  readonly calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  readonly calls: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = [];
   /** What the chain expression evaluates to. */
   chainObjectId: string | null = "chain-object-1";
   backendNodeId = 4242;
   /** Set to make the in-page expression throw (e.g. an unparsable selector). */
   exceptionDescription: string | null = null;
+  /** Optional OOPIF frame session and execution context mappings for parseRef tests. */
+  readonly frameSessions = new Map<string, { isOopif: boolean; sessionId: string }>();
+  readonly frameContexts = new Map<string, number>();
+
+  resolveFrameSession(_targetId: string, frameId: string): { isOopif: boolean; sessionId: string } | null {
+    return this.frameSessions.get(frameId) ?? null;
+  }
+
+  getFrameExecutionContextId(_targetId: string, frameId: string): number | undefined {
+    return this.frameContexts.get(frameId);
+  }
+
+  async sendToSession<T = unknown>(
+    sessionId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<T> {
+    this.calls.push({ method, params, sessionId });
+    return this.handleCommand<T>(method);
+  }
 
   async sessionCommand<T = unknown>(targetId: string, method: string, params: Record<string, unknown> = {}): Promise<T> {
     this.calls.push({ method, params });
+    return this.handleCommand<T>(method);
+  }
+
+  private handleCommand<T>(method: string): T {
     if (method === "Runtime.evaluate") {
       if (this.exceptionDescription) {
         // Mirrors CDP: a throwing expression still returns a `result` — the
@@ -217,7 +241,7 @@ describe("parseRef", () => {
     assert.doesNotMatch(expression, /exec\(segment\)/);
   });
 
-  it("keeps the xpath path for light-DOM refs", async () => {
+  it("resolves light-DOM refs in 2 CDP calls via root-chain without DOM.performSearch and caches the result", async () => {
     const cdp = new RefCdp();
     const tab = tabWith({
       "8": { xpath: "html/body/button[1]", role: "button", tagName: "button" },
@@ -226,9 +250,63 @@ describe("parseRef", () => {
     const backendDOMNodeId = await parseRef(cdp as unknown as CdpConnection, "target-root", tab, "8");
 
     assert.equal(backendDOMNodeId, 4242);
-    const methods = cdp.calls.map((call) => call.method);
-    assert.ok(methods.includes("DOM.performSearch"), "light refs must stay on the xpath path");
-    assert.ok(!methods.includes("Runtime.evaluate"), "no JS evaluation for plain refs");
+    assert.deepEqual(cdp.calls.map((call) => call.method), ["Runtime.evaluate", "DOM.describeNode"]);
+    assert.ok(!cdp.calls.some((call) => call.method === "DOM.performSearch"));
+    assert.ok(!cdp.calls.some((call) => call.method === "DOM.getDocument"));
+
+    // Repeat call reuses cached backendDOMNodeId with 0 additional CDP calls.
+    const cachedId = await parseRef(cdp as unknown as CdpConnection, "target-root", tab, "8");
+    assert.equal(cachedId, 4242);
+    assert.equal(cdp.calls.length, 2);
+  });
+
+  it("routes OOPIF light-DOM refs through child sessionId and contextId in 2 calls", async () => {
+    const cdp = new RefCdp();
+    cdp.frameSessions.set("frame-oopif", { isOopif: true, sessionId: "oopif-session-1" });
+    cdp.frameContexts.set("frame-oopif", 77);
+    const tab = tabWith({
+      "19": { xpath: "html/body/button[1]", role: "button", tagName: "button", frameId: "frame-oopif" },
+    });
+
+    const backendDOMNodeId = await parseRef(cdp as unknown as CdpConnection, "target-root", tab, "19");
+
+    assert.equal(backendDOMNodeId, 4242);
+    assert.deepEqual(cdp.calls.map((call) => call.method), ["Runtime.evaluate", "DOM.describeNode"]);
+    assert.equal(cdp.calls[0].sessionId, "oopif-session-1");
+    assert.equal(cdp.calls[0].params.contextId, 77);
+    assert.equal(cdp.calls[1].sessionId, "oopif-session-1");
+    assert.deepEqual(cdp.calls[1].params, { objectId: "chain-object-1" });
+  });
+
+  it("fails fast on stale light-DOM refs without falling back to DOM.performSearch", async () => {
+    const cdp = new RefCdp();
+    cdp.chainObjectId = null;
+    const tab = tabWith({
+      "8": { xpath: "html/body/button[1]", role: "button", tagName: "button" },
+    });
+
+    await assert.rejects(
+      parseRef(cdp as unknown as CdpConnection, "target-root", tab, "8"),
+      /Unknown ref 8: root chain no longer resolves \(html\/body\/button\[1\]\)\. Run snapshot again\./,
+    );
+    assert.deepEqual(cdp.calls.map((call) => call.method), ["Runtime.evaluate"]);
+    assert.ok(!cdp.calls.some((call) => call.method === "DOM.performSearch"));
+  });
+
+  it("resolves top-level SVG and MathML element paths via lowercase nodeName matching", async () => {
+    const svgPath = stub("path");
+    const svgG = stub("g", [svgPath]);
+    const svg = stub("svg", [svgG]);
+    const mathMi = stub("mi");
+    const mathMrow = stub("mrow", [mathMi]);
+    const math = stub("math", [mathMrow]);
+    const document = stub("#document", [stub("HTML", [stub("BODY", [svg, math])])]);
+
+    const svgScript = buildRootChainResolveScript([{ path: "html/body/svg[1]/g[1]/path[1]" }]);
+    assert.equal(runExpression(svgScript, document), svgPath);
+
+    const mathScript = buildRootChainResolveScript([{ path: "html/body/math[1]/mrow[1]/mi[1]" }]);
+    assert.equal(runExpression(mathScript, document), mathMi);
   });
 
   it("explains a stale chain instead of resolving nothing", async () => {

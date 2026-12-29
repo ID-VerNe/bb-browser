@@ -27,6 +27,9 @@ function createHarness() {
   let setAllocations = 0;
   let lastHitElement: FakeElement | null = null;
   const OriginalSet = globalThis.Set;
+  const domEvents: Array<{ kind: "read" | "write"; detail: string }> = [];
+  const windowListeners: Array<{ type: string; fn: unknown; capture?: boolean }> = [];
+  let detachedOffsetReads = 0;
 
   class CountingSet<T> extends OriginalSet<T> {
     constructor(iterable?: Iterable<T> | null) {
@@ -100,8 +103,10 @@ function createHarness() {
     classList: FakeClassList;
     attrs: Map<string, string>;
     children: FakeElement[] = [];
-    offsetWidth = 100;
-    offsetHeight = 24;
+    style: Record<string, string> = {};
+    textContent = "";
+    private _offsetWidth = 100;
+    private _offsetHeight = 24;
     shadowRoot = null;
     isContentEditable = false;
     disabled = false;
@@ -111,6 +116,24 @@ function createHarness() {
     rect: FakeRect;
     clientRectsCalls = 0;
     ariaRoleReads = 0;
+
+    get offsetWidth(): number {
+      if (!this.parentNode) detachedOffsetReads++;
+      return this._offsetWidth;
+    }
+
+    set offsetWidth(v: number) {
+      this._offsetWidth = v;
+    }
+
+    get offsetHeight(): number {
+      if (!this.parentNode) detachedOffsetReads++;
+      return this._offsetHeight;
+    }
+
+    set offsetHeight(v: number) {
+      this._offsetHeight = v;
+    }
 
     constructor(
       tagName: string,
@@ -135,6 +158,20 @@ function createHarness() {
     }
 
     appendChild(child: FakeNode): FakeNode {
+      if (this === this.ownerDocument.body) {
+        domEvents.push({
+          kind: "write",
+          detail: child instanceof FakeElement ? `body.appendChild(${child.id || child.tagName})` : "body.appendChild(node)",
+        });
+      }
+      if (child instanceof FakeDocumentFragment) {
+        const moved = child.childNodes.slice();
+        child.childNodes = [];
+        for (const item of moved) {
+          this.appendChild(item);
+        }
+        return child;
+      }
       child.parentNode = this;
       child.parentElement = this;
       this.childNodes.push(child);
@@ -142,6 +179,15 @@ function createHarness() {
         this.children.push(child);
       }
       return child;
+    }
+
+    remove(): void {
+      if (!this.parentElement) return;
+      const p = this.parentElement;
+      p.childNodes = p.childNodes.filter((n) => n !== this);
+      p.children = p.children.filter((n) => n !== this);
+      this.parentNode = null;
+      this.parentElement = null;
     }
 
     getAttribute(name: string): string | null {
@@ -158,10 +204,12 @@ function createHarness() {
     }
 
     getBoundingClientRect(): FakeRect {
+      domEvents.push({ kind: "read", detail: `getBoundingClientRect(${this.tagName})` });
       return this.rect;
     }
 
     getClientRects(): FakeRect[] {
+      domEvents.push({ kind: "read", detail: `getClientRects(${this.tagName})` });
       this.clientRectsCalls++;
       recordLastHitElement(this);
       return [this.rect];
@@ -173,6 +221,17 @@ function createHarness() {
 
     closest(selector: string): FakeElement | null {
       return findClosest(this, selector);
+    }
+  }
+
+  class FakeDocumentFragment extends FakeNode {
+    constructor(ownerDocument: FakeDocument) {
+      super(11, ownerDocument);
+    }
+
+    appendChild(child: FakeNode): FakeNode {
+      this.childNodes.push(child);
+      return child;
     }
   }
 
@@ -188,8 +247,24 @@ function createHarness() {
       this.documentElement.appendChild(this.body);
     }
 
-    getElementById(): null {
-      return null;
+    createElement(tagName: string): FakeElement {
+      return new FakeElement(tagName, this);
+    }
+
+    createDocumentFragment(): FakeDocumentFragment {
+      return new FakeDocumentFragment(this);
+    }
+
+    getElementById(id: string): FakeElement | null {
+      const find = (el: FakeElement): FakeElement | null => {
+        if (el.id === id) return el;
+        for (const child of el.children) {
+          const hit = find(child);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      return find(this.documentElement);
     }
 
     createRange() {
@@ -220,6 +295,15 @@ function createHarness() {
     innerHeight: 800,
     scrollX: 0,
     scrollY: 0,
+    addEventListener(type: string, fn: unknown, capture?: boolean) {
+      windowListeners.push({ type, fn, capture });
+    },
+    removeEventListener(type: string, fn: unknown, capture?: boolean) {
+      const idx = windowListeners.findIndex(
+        (l) => l.type === type && l.fn === fn && l.capture === capture,
+      );
+      if (idx >= 0) windowListeners.splice(idx, 1);
+    },
     getComputedStyle(el: FakeElement) {
       return {
         visibility: "visible",
@@ -263,6 +347,7 @@ function createHarness() {
 
   return {
     doc,
+    sandboxWindow,
     FakeElement,
     FakeText,
     buildDomTree,
@@ -271,6 +356,19 @@ function createHarness() {
     },
     getSetCount() {
       return setAllocations;
+    },
+    resetDomEvents() {
+      domEvents.length = 0;
+      detachedOffsetReads = 0;
+    },
+    getDomEvents() {
+      return domEvents.slice();
+    },
+    getDetachedOffsetReads() {
+      return detachedOffsetReads;
+    },
+    getWindowListeners() {
+      return windowListeners.slice();
     },
   };
 }
@@ -551,5 +649,90 @@ describe("buildDomTree hot-loop perf regressions", () => {
         `snapshot output must match for ${JSON.stringify(opts)}`,
       );
     }
+  });
+
+  it("batches overlay DOM writes after all layout reads and attaches 0 window listeners in staticHighlightOverlays mode", () => {
+    const h = createHarness();
+    const buttons: InstanceType<typeof h.FakeElement>[] = [];
+    for (let i = 0; i < 30; i++) {
+      const btn = new h.FakeElement("button", h.doc, {
+        attrs: { type: "button" },
+        rect: { top: i * 30, left: 10, bottom: i * 30 + 24, right: 110, width: 100, height: 24 },
+      });
+      btn.appendChild(new h.FakeText(`Btn ${i}`, h.doc));
+      h.doc.body.appendChild(btn);
+      buttons.push(btn);
+    }
+
+    // Baseline snapshot without overlays
+    const noOverlayRes = h.buildDomTree({
+      showHighlightElements: true,
+      focusHighlightIndex: -1,
+      viewportExpansion: -1,
+      debugMode: false,
+      startId: 0,
+      startHighlightIndex: 0,
+      highlightOverlays: false,
+    });
+
+    h.resetDomEvents();
+    const staticOverlayRes = h.buildDomTree({
+      showHighlightElements: true,
+      focusHighlightIndex: -1,
+      viewportExpansion: -1,
+      debugMode: false,
+      startId: 0,
+      startHighlightIndex: 0,
+      highlightOverlays: true,
+      staticHighlightOverlays: true,
+    });
+
+    // 1. Exact snapshot & highlightIndex parity
+    assert.deepEqual(
+      convertBuildDomTreeResult(staticOverlayRes as never, { interactiveOnly: true, compact: false }),
+      convertBuildDomTreeResult(noOverlayRes as never, { interactiveOnly: true, compact: false }),
+    );
+
+    // 2. Zero detached offsetWidth/offsetHeight reads
+    assert.equal(h.getDetachedOffsetReads(), 0, "must not read offsetWidth/offsetHeight on detached label nodes");
+
+    // 3. No read/write interleaving: all layout reads finish before the single body.appendChild
+    const events = h.getDomEvents();
+    const writes = events.filter((e) => e.kind === "write");
+    assert.equal(writes.length, 1, `expected exactly 1 batched body.appendChild, got ${writes.length}`);
+    assert.equal(writes[0].detail, "body.appendChild(playwright-highlight-container)");
+    const firstWriteIdx = events.findIndex((e) => e.kind === "write");
+    const readsAfterWrite = events.slice(firstWriteIdx + 1).filter((e) => e.kind === "read");
+    assert.equal(readsAfterWrite.length, 0, "no layout reads may occur after overlay container insertion");
+
+    // 4. Single container with all 30 overlay boxes + 30 labels
+    const container = h.doc.getElementById("playwright-highlight-container");
+    assert.ok(container, "#playwright-highlight-container must be appended to document.body");
+    assert.equal(container.children.length, 60, "30 overlays + 30 labels expected");
+
+    // 5. Zero window scroll/resize listeners in static mode
+    assert.equal(h.getWindowListeners().length, 0, "staticHighlightOverlays must attach 0 window listeners");
+
+    // 6. CLEANUP_HIGHLIGHTS_SCRIPT removes the container cleanly
+    container.remove();
+    assert.equal(h.doc.getElementById("playwright-highlight-container"), null);
+
+    // 7. Live mode (staticHighlightOverlays: false) consolidates listeners to 2 (1 scroll + 1 resize) and cleans up
+    h.buildDomTree({
+      showHighlightElements: true,
+      focusHighlightIndex: -1,
+      viewportExpansion: -1,
+      debugMode: false,
+      startId: 0,
+      startHighlightIndex: 0,
+      highlightOverlays: true,
+      staticHighlightOverlays: false,
+    });
+    assert.equal(h.getWindowListeners().length, 2, "live mode should register a single consolidated scroll+resize pair");
+    const cleanups = h.sandboxWindow._highlightCleanupFunctions as Array<() => void>;
+    assert.equal(cleanups.length, 1);
+    cleanups.forEach((fn) => fn());
+    assert.equal(h.getWindowListeners().length, 0, "cleanup must remove consolidated window listeners");
+    assert.equal(h.doc.getElementById("playwright-highlight-container"), null);
   });
 });

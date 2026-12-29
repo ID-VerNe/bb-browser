@@ -1,10 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { ChildProcess } from "node:child_process";
 import { unzipSync, strFromU8 } from "fflate";
 import { TabStateManager } from "../tab-state.js";
@@ -107,6 +109,124 @@ describe("trace persistence, navigation/console/error events, and export", () =>
     } finally {
       if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
       else process.env.BB_BROWSER_HOME = prevHome;
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("stores PNG assets uncompressed (STORE) while deflating trace.json and text assets", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "bb-trace-store-"));
+    try {
+      const tm = new TabStateManager();
+      const tab = tm.addTab("target-store-1");
+      const session = tm.traceStart("target-store-1", { screenshots: true, snapshots: true });
+
+      const pngBytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), randomBytes(64 * 1024)]);
+      const txtContent = "hello world ".repeat(2000);
+      const shotPath = await spillTraceAsset(session, "step", "png", pngBytes);
+      const snapPath = await spillTraceAsset(session, "snapshot", "txt", txtContent);
+      assert.ok(shotPath && snapPath);
+
+      const zipOut = path.join(tmpDir, "stored.zip");
+      const res = await exportTraceBundle(session, zipOut, [tab.shortId]);
+      const zipBuf = await readFile(zipOut);
+      assert.equal(res.bytes, zipBuf.byteLength);
+
+      // Verify round-trip byte-for-byte integrity
+      const unpacked = unzipSync(new Uint8Array(zipBuf));
+      assert.deepEqual(Buffer.from(unpacked[shotPath]), pngBytes);
+      assert.equal(strFromU8(unpacked[snapPath]), txtContent);
+
+      // Parse ZIP central directory entries (signature 0x02014b50) to inspect compression method
+      const methods = new Map<string, number>();
+      for (let i = 0; i <= zipBuf.length - 46; i++) {
+        if (zipBuf.readUInt32LE(i) === 0x02014b50) {
+          const method = zipBuf.readUInt16LE(i + 10);
+          const nameLen = zipBuf.readUInt16LE(i + 28);
+          const name = zipBuf.subarray(i + 46, i + 46 + nameLen).toString("utf8");
+          methods.set(name, method);
+        }
+      }
+
+      assert.equal(methods.get(shotPath), 0, "PNG asset must be stored uncompressed (method 0 / STORE)");
+      assert.equal(methods.get("trace.json"), 8, "trace.json must be deflated (method 8 / DEFLATE)");
+      assert.equal(methods.get(snapPath), 8, "text snapshot must be deflated (method 8 / DEFLATE)");
+
+      tm.cleanupTraceTempDir();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up temporary files on export error and rejects BB_BROWSER_HOME before writing", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "bb-trace-err-"));
+    const prevHome = process.env.BB_BROWSER_HOME;
+    try {
+      const tm = new TabStateManager();
+      const tab = tm.addTab("target-err-1");
+      const session = tm.traceStart("target-err-1", { screenshots: false, snapshots: false });
+
+      // 1. Writing inside BB_BROWSER_HOME fails fast without leaving temp files
+      const homeDir = path.join(tmpDir, "home");
+      await mkdir(homeDir, { recursive: true });
+      process.env.BB_BROWSER_HOME = homeDir;
+      await assert.rejects(
+        exportTraceBundle(session, path.join(homeDir, "bad.zip"), [tab.shortId]),
+        /Refusing to write inside daemon home/,
+      );
+      assert.deepEqual(await readdir(homeDir), []);
+
+      // 2. Rename error (outputPath is an existing directory) unlinks tmpPath
+      const outDir = path.join(tmpDir, "out");
+      const targetAsDir = path.join(outDir, "existing-dir.zip");
+      await mkdir(targetAsDir, { recursive: true });
+      await assert.rejects(exportTraceBundle(session, targetAsDir, [tab.shortId]));
+      const remaining = await readdir(outDir);
+      assert.deepEqual(remaining, ["existing-dir.zip"], "temp file must be unlinked on rename error");
+
+      tm.cleanupTraceTempDir();
+    } finally {
+      if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevHome;
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the event loop responsive during multi-megabyte trace zip export", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "bb-trace-el-"));
+    try {
+      const tm = new TabStateManager();
+      const tab = tm.addTab("target-el-1");
+      const session = tm.traceStart("target-el-1", { screenshots: true, snapshots: false });
+
+      // 16 x 512 KiB = 8 MiB of incompressible random PNG bytes
+      for (let i = 0; i < 16; i++) {
+        await spillTraceAsset(session, "step", "png", randomBytes(512 * 1024));
+      }
+
+      const histogram = monitorEventLoopDelay({ resolution: 1 });
+      histogram.enable();
+      let heartbeatTicks = 0;
+      const timer = setInterval(() => {
+        heartbeatTicks++;
+      }, 10);
+
+      const zipOut = path.join(tmpDir, "large.zip");
+      try {
+        const res = await exportTraceBundle(session, zipOut, [tab.shortId]);
+        assert.ok(res.bytes >= 8 * 1024 * 1024);
+      } finally {
+        clearInterval(timer);
+        histogram.disable();
+      }
+
+      const maxDelayMs = histogram.max / 1e6;
+      assert.ok(
+        maxDelayMs < 50,
+        `expected max event-loop delay < 50ms during 8 MiB zip export, got ${maxDelayMs.toFixed(2)}ms (heartbeats=${heartbeatTicks})`,
+      );
+
+      tm.cleanupTraceTempDir();
+    } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
