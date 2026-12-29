@@ -25,6 +25,7 @@ import type {
 } from "@bb-browser/shared";
 import { RingBuffer } from "./ring-buffer.js";
 import type { NetworkRoute } from "./network-routes.js";
+import type { TabEmulationState } from "./emulation.js";
 
 // ---------------------------------------------------------------------------
 // Trace session — lives on TabStateManager, spans multiple tabs
@@ -208,6 +209,13 @@ export class TabState {
 
   /** Whether offline network emulation is enabled for this tab. */
   offline = false;
+
+  /**
+   * Active CDP emulation overrides (viewport, UA, touch, media). `null` means
+   * the tab has never been explicitly emulated and no `Emulation.*` call is
+   * made during attach/re-attach (preserves default browser behavior).
+   */
+  emulation: TabEmulationState | null = null;
 
   /** Last observed main-frame URL for emitting TraceNavigation `from`. */
   lastUrl?: string;

@@ -119,6 +119,28 @@ export interface ParsedArgs {
     llms?: string;
     /** read: fail cleanly if Markdown cannot be obtained directly. */
     requireMd?: boolean;
+    /** skills install: target agent set (agents|claude|all). */
+    target?: string;
+    /** skills install: custom skills parent directory. */
+    dir?: string;
+    /** skills get: reference file under references/. */
+    ref?: string;
+    /** skills install: install into the user home directory. */
+    global?: boolean;
+    /** resize/emulate: device scale factor / DPR (positive number). */
+    scale?: number;
+    /** emulate: named device preset. */
+    device?: string;
+    /** emulate: prefers-color-scheme override. */
+    colorScheme?: string;
+    /** emulate: prefers-reduced-motion override. */
+    reducedMotion?: string;
+    /** emulate: CSS media type (screen/print). */
+    media?: string;
+    /** resize/emulate: mobile viewport/touch emulation. */
+    mobile?: boolean;
+    /** emulate: clear all active overrides. */
+    reset?: boolean;
   };
 }
 

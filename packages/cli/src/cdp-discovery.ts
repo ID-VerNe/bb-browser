@@ -423,6 +423,33 @@ async function resolveExplicitHost(host: string, port: number | undefined): Prom
 const MISSING_CDP_HOST = "--cdp-host 缺少 host 值（用法：--cdp-host <host> --port <n>）";
 
 /**
+ * Whether the invocation explicitly pins a Chrome CDP endpoint.
+ *
+ * When true, the daemon manager must not skip CDP discovery / endpoint-move
+ * checks for a warm record: reusing a daemon attached to a different browser
+ * would drive the wrong Chrome (#83), and an unreachable explicit host must
+ * fail hard instead of falling back to the local managed browser.
+ *
+ * Covers `--cdp-host` (both `--cdp-host x` and `--cdp-host=x`), `--port`
+ * (both spellings), `--openclaw` and `BB_BROWSER_CDP_URL`. Programmatic
+ * overrides (MCP `setDefaultCdpOptions`) are checked separately.
+ */
+export function hasExplicitCdpOverride(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv,
+): boolean {
+  if (env.BB_BROWSER_CDP_URL && env.BB_BROWSER_CDP_URL.trim()) {
+    return true;
+  }
+  for (const arg of argv) {
+    if (arg === "--cdp-host" || arg.startsWith("--cdp-host=")) return true;
+    if (arg === "--port" || arg.startsWith("--port=")) return true;
+    if (arg === "--openclaw") return true;
+  }
+  return false;
+}
+
+/**
  * Reads `--cdp-host` in both spellings. The `=` form matters more than it looks:
  * an unparsed `--cdp-host=10.0.0.9` would fall through to the local fallback
  * chain and silently drive the wrong browser — exactly the failure this flag

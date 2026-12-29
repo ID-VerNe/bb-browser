@@ -43,6 +43,8 @@ import { buildReadRequest } from "./commands/read.js";
 import { buildRecordRequest } from "./commands/record.js";
 import { buildScreenshotRequest } from "./commands/screenshot.js";
 import { buildScrollRequest } from "./commands/scroll.js";
+import { buildResizeRequest } from "./commands/resize.js";
+import { buildEmulateRequest } from "./commands/emulate.js";
 import { buildSelectRequest } from "./commands/select.js";
 import { buildSessionRequest } from "./commands/session.js";
 import { buildSnapshotRequest } from "./commands/snapshot.js";
@@ -81,6 +83,8 @@ export const COMMAND_REQUEST_BUILDERS: Readonly<Record<string, CommandRequestBui
   select: buildSelectRequest,
   press: buildPressRequest,
   scroll: buildScrollRequest,
+  resize: buildResizeRequest,
+  emulate: buildEmulateRequest,
   clipboard: buildClipboardRequest,
   upload: buildUploadRequest,
   download: buildDownloadRequest,

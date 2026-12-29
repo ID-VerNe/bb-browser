@@ -183,6 +183,32 @@ bb-browser click '@3' --tab 8c08       # click element (quote @ref in PowerShell
 > so `@` refs must be wrapped in single quotes, e.g. `bb-browser click '@3' --tab 8c08`;
 > writing `@3` bare fails with "missing ref parameter" (bash/zsh/cmd need no quotes).
 
+### Bundled Agent skills (offline)
+
+The npm package ships a `skills/` directory (`bb-browser` and `bb-browser-openclaw`).
+You can inspect or install them into each agent's skills directory offline — no
+daemon or Chrome required:
+
+```bash
+bb-browser skills list                 # list bundled skills (name, description, reference count)
+bb-browser skills get bb-browser       # print SKILL.md verbatim
+bb-browser skills get bb-browser --ref site-system.md   # print a references/ file
+bb-browser skills install all          # install into .agents/skills/<name> in the current project
+bb-browser skills install bb-browser --target claude   # install into .claude/skills/<name>
+bb-browser skills install all --target all             # install into both agents and claude dirs
+bb-browser skills install bb-browser --global          # install into ~/.agents/skills (or ~/.claude/skills)
+bb-browser skills install bb-browser --dir ./vendor/skills   # custom skills parent directory
+bb-browser skills install all --force  # overwrite locally modified targets (preflight aborts without it)
+```
+
+- The default target is the project-level `.agents/skills`; `--target claude` writes
+  `.claude/skills`, and `all` writes both.
+- Re-installing identical content is reported as `unchanged` (idempotent). When a
+  destination differs and `--force` is not set, the whole install aborts before any
+  write so no partial copy or local edit is overwritten.
+- Add `--json` for structured output; run `bb-browser skills --help` for fields.
+- `skill` is an alias for `skills`.
+
 ## Community site adapters
 
 Community-driven via [bb-sites](https://github.com/ID-VerNe/bb-sites). One JS file per

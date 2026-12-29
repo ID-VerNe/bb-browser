@@ -279,6 +279,26 @@ describe("assertHubCommandAllowed", () => {
     assert.doesNotThrow(() => assertHubCommandAllowed("click", {}));
   });
 
+  it("classifies the #289 emulation primitives as remote-sensitive", () => {
+    // resize/emulate are stateful rendering/fingerprint overrides (viewport,
+    // UA, touch, CSS media) on the shared managed browser. The original #249
+    // prototype listed them remote-allowed; the current default-deny policy
+    // for newly added stateful browser overrides classifies them sensitive.
+    for (const command of ["resize", "emulate"]) {
+      assert.ok(
+        (REMOTE_SENSITIVE_COMMANDS as readonly string[]).includes(command),
+        `${command} must be in REMOTE_SENSITIVE_COMMANDS`,
+      );
+      assert.throws(
+        () => assertHubCommandAllowed(command, {}),
+        /not available to remote callers/,
+        `${command} must be refused for Hub callers`,
+      );
+    }
+    // Local CLI source bypasses the hub gate entirely; dispatch-level CLI
+    // coverage lives in command-dispatch.test.ts.
+  });
+
   it("denies unknown commands by default", () => {
     assert.throws(() => assertHubCommandAllowed("someFutureCommand", {}), /not classified as remote-safe/);
     assert.throws(() => assertHubCommandAllowed("", {}), /not classified as remote-safe/);

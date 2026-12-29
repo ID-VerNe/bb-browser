@@ -69,7 +69,7 @@ export interface CommandDefinition extends CommandHelpEntry {
 }
 
 /** Value type of a global parser flag. */
-export type FlagKind = "string" | "int" | "nonneg-int" | "timeout-ms" | "boolean";
+export type FlagKind = "string" | "int" | "nonneg-int" | "positive-number" | "timeout-ms" | "boolean";
 
 /**
  * One parser token. Short aliases (`-d`, `-s`, `-h`, ...) are separate specs
@@ -394,6 +394,46 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       TAB_OPTION,
     ],
   },
+  resize: {
+    usage: [
+      "bb-browser resize <width> <height> [--scale <n>] [--mobile] --tab <tabId>",
+    ],
+    summary: "通过 CDP 设备指标模拟调整当前标签页视口尺寸（CSS 像素）。",
+    args: [
+      ["width", "视口宽度（正整数，CSS 像素）"],
+      ["height", "视口高度（正整数，CSS 像素）"],
+    ],
+    options: [
+      ["--scale <n>", "设备像素比 DPR（正数，允许小数，如 2.625；默认 1）"],
+      ["--mobile", "按移动端视口行为模拟（mobile=true）"],
+      TAB_OPTION,
+    ],
+    notes: [
+      "仅在显式调用时才会发送 Emulation.setDeviceMetricsOverride；未设置过模拟的标签页在 attach/重连时不会产生任何 Emulation 调用。",
+      "重置视口与其它模拟项请使用 emulate --reset。",
+    ],
+  },
+  emulate: {
+    usage: [
+      "bb-browser emulate [--device <name>] [--color-scheme <light|dark|no-preference>] [--reduced-motion <reduce|no-preference>] [--media <screen|print>] [--mobile] [--scale <n>] [--reset] --tab <tabId>",
+    ],
+    summary: "模拟命名设备、移动端触控视口，或 CSS 媒体特性（配色方案、减弱动效、媒体类型）；--reset 清除全部模拟覆盖。",
+    args: [],
+    options: [
+      ["--device <name>", "命名设备预设（大小写不敏感）：iPhone 15、iPhone 15 Pro、iPhone 14、iPhone SE、Pixel 7、iPad Pro 11；同时设置视口、UA 与触控"],
+      ["--color-scheme <scheme>", "模拟 prefers-color-scheme：light、dark 或 no-preference"],
+      ["--reduced-motion <motion>", "模拟 prefers-reduced-motion：reduce 或 no-preference"],
+      ["--media <type>", "模拟 CSS media type：screen 或 print"],
+      ["--mobile", "启用移动端视口与触控模拟（无 --device/历史视口时使用默认移动视口 390x844@2）"],
+      ["--scale <n>", "覆盖设备像素比 DPR（正数；需配合 --device、--mobile 或此前的 resize）"],
+      ["--reset", "清除当前标签页的全部模拟覆盖（视口、UA、触控、CSS 媒体）；不能与其它选项同时使用"],
+      TAB_OPTION,
+    ],
+    notes: [
+      "多次调用的媒体特性（配色方案、减弱动效、media）按字段增量合并，未指定的项保持不变。",
+      "远程 Hub 调用默认被拒绝（敏感命令）；本地 CLI 不受影响，需显式设置 BB_ALLOW_SENSITIVE_REMOTE=1 才允许远程调用。",
+    ],
+  },
   back: {
     usage: ["bb-browser back --tab <tabId>"],
     summary: "浏览器后退。",
@@ -664,6 +704,30 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       "收到 stdin EOF、SIGINT 或 SIGTERM 时干净退出，不会终止后台共享 daemon。",
     ],
   },
+  skills: {
+    usage: [
+      "bb-browser skills [list] [--json]",
+      "bb-browser skills get <name> [--ref <file>] [--json]",
+      "bb-browser skills install [name|all] [--target agents|claude|all] [--global] [--dir <path>] [--force] [--json]",
+    ],
+    summary: "查看随 npm 包内置的 Agent skill 文档，并离线安装到各 Agent 的 skills 目录；无需启动 daemon 或 Chrome。",
+    args: [
+      ["subcommand", "list（默认）| get | install"],
+      ["name", "skill 名称（list/get 必需；install 可省略或传 all 安装全部）"],
+      ["file", "get 时读取的 references/ 下文件名，如 site-system.md（省略则输出 SKILL.md）"],
+    ],
+    options: [
+      ["--ref <file>", "get：读取 references/ 下的指定参考文件（禁止路径穿越）"],
+      ["--target <agents|claude|all>", "install：安装目标，默认 agents；agents 写 .agents/skills，claude 写 .claude/skills，all 两者都写"],
+      ["--global", "install：安装到用户主目录（~/.agents/skills、~/.claude/skills），默认安装到当前项目"],
+      ["--dir <path>", "install：自定义 skills 父目录（最终写入 <dir>/<name>）；不能与 --target/--global 同时使用"],
+      ["--force", "install：目标已存在且内容不同时先删除再覆盖；默认预检冲突并整体中止"],
+    ],
+    notes: [
+      "install 会先预检全部目标：内容一致记为 unchanged（幂等成功），存在差异且未加 --force 时整体中止、不产生半写。",
+      "skill 随 npm 包发布；源码仓库中位于 skills/ 目录。别名 skill 等价于 skills。",
+    ],
+  },
   guide: {
     usage: ["bb-browser guide"],
     summary: "查看如何把任意网站封装成 site adapter。",
@@ -680,14 +744,14 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
 
 /**
  * Commands that require `--tab` at the top-level dispatch guard. This is the
- * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (30 entries after
- * #288 added dblclick/drag/mouse).
+ * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (32 entries after
+ * #288 added dblclick/drag/mouse and #289 added resize/emulate).
  */
 const TAB_REQUIRED_NAMES = new Set([
   "snap", "screenshot", "get", "download", "clipboard",
   "click", "dblclick", "drag", "mouse", "hover", "fill", "type",
   "check", "uncheck", "select", "upload",
-  "press", "scroll", "back", "forward", "reload", "close",
+  "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
   "goto", "cookies", "source",
 ]);
@@ -705,6 +769,18 @@ const OPTIONAL_TAB_NAMES = new Set([
 
 /** Commands supporting `--jq` output filtering (currently only `site`). */
 const JQ_SUPPORTED_NAMES = new Set(["site"]);
+
+/**
+ * CLI-only commands: handled entirely in the local CLI and never registered
+ * with the daemon / Hub clip / MCP surface. `mcp` is the historical example
+ * (#332); `skills` is the offline bundled-skill command (#287).
+ */
+const CLI_ONLY_NAMES = new Set(["mcp", "skills"]);
+
+/** Declared subcommands for commands that have them (help/discovery only). */
+const SUBCOMMANDS: Record<string, readonly string[]> = {
+  skills: ["list", "get", "install"],
+};
 
 /** Commands whose argv after the command token is forwarded verbatim. */
 const RAW_PASSTHROUGH: Record<string, "site" | "daemon"> = {
@@ -732,6 +808,8 @@ export const COMMAND_REGISTRY: Record<string, CommandDefinition> =
         ...help,
         tab: tabRequirementFor(name),
         jq: JQ_SUPPORTED_NAMES.has(name),
+        ...(CLI_ONLY_NAMES.has(name) ? { cliOnly: true } : {}),
+        ...(SUBCOMMANDS[name] ? { subcommands: SUBCOMMANDS[name] } : {}),
         ...(RAW_PASSTHROUGH[name]
           ? { passthrough: RAW_PASSTHROUGH[name] }
           : {}),
@@ -794,6 +872,17 @@ export function parseNonNegativeIndex(raw: string): number {
   return value;
 }
 
+/** Positive finite number parser for `--scale` (DPR may be fractional, e.g. 2.625). */
+export function parsePositiveNumber(raw: string): number {
+  const value = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(value) || value <= 0) {
+    throw new Error(
+      `--scale must be a positive number, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return value;
+}
+
 /**
  * Flat declaration of every global parser token. Short aliases (`-d`, `-s`,
  * `-h`, ...) are separate entries sharing the same `field`. `timeout-ms`
@@ -839,6 +928,14 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--group", field: "group", kind: "string" },
   { name: "--button", field: "button", kind: "string" },
   { name: "--llms", field: "llms", kind: "string" },
+  { name: "--target", field: "target", kind: "string" },
+  { name: "--dir", field: "dir", kind: "string" },
+  { name: "--ref", field: "ref", kind: "string" },
+  { name: "--scale", field: "scale", kind: "positive-number" },
+  { name: "--device", field: "device", kind: "string" },
+  { name: "--color-scheme", field: "colorScheme", kind: "string" },
+  { name: "--reduced-motion", field: "reducedMotion", kind: "string" },
+  { name: "--media", field: "media", kind: "string" },
 
   // Boolean flags (historical `BOOLEAN_FLAGS` order).
   { name: "--json", field: "json", kind: "boolean" },
@@ -869,10 +966,13 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--stdin", field: "stdin", kind: "boolean" },
   { name: "--continue-on-error", field: "continueOnError", kind: "boolean" },
   { name: "--force", field: "force", kind: "boolean" },
+  { name: "--global", field: "global", kind: "boolean" },
   { name: "--mcp", field: "mcp", kind: "boolean" },
   { name: "--outline", field: "outline", kind: "boolean" },
   { name: "--raw", field: "raw", kind: "boolean" },
   { name: "--require-md", field: "requireMd", kind: "boolean" },
+  { name: "--mobile", field: "mobile", kind: "boolean" },
+  { name: "--reset", field: "reset", kind: "boolean" },
 ];
 
 export interface ValueFlagSpec {
@@ -896,6 +996,7 @@ function buildValueFlags(): Record<string, ValueFlagSpec> {
       field: spec.field,
       ...(spec.kind === "int" ? { parse: toInt } : {}),
       ...(spec.kind === "nonneg-int" ? { parse: parseNonNegativeIndex } : {}),
+      ...(spec.kind === "positive-number" ? { parse: parsePositiveNumber } : {}),
       ...(spec.alsoJson ? { alsoJson: true } : {}),
       ...(spec.repeatable ? { repeatable: true } : {}),
     };
