@@ -8,9 +8,9 @@
  */
 
 import {
-  deleteVaultProfile,
-  listVaultProfiles,
-  saveVaultProfile,
+  deleteVaultProfileAsync,
+  listVaultProfilesAsync,
+  saveVaultProfileAsync,
   type VaultOptions,
   type Request,
   type Response,
@@ -156,7 +156,7 @@ export async function authCommand(
         throw new CliUsageError("密码不能为空");
       }
 
-      const summary = saveVaultProfile(
+      const summary = await saveVaultProfileAsync(
         {
           name: profile,
           url: options.url,
@@ -190,7 +190,7 @@ export async function authCommand(
     }
 
     case "list": {
-      const profiles = listVaultProfiles(options.vaultOptions);
+      const profiles = await listVaultProfilesAsync(options.vaultOptions);
       if (options.json) {
         emitJsonResponse(
           {
@@ -217,7 +217,7 @@ export async function authCommand(
           "用法：bb-browser auth delete <profile>",
         );
       }
-      const deleted = deleteVaultProfile(profile, options.vaultOptions);
+      const deleted = await deleteVaultProfileAsync(profile, options.vaultOptions);
       if (!deleted) {
         throw new Error(`Auth profile "${profile}" not found`);
       }

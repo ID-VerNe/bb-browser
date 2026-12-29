@@ -204,6 +204,7 @@ window.buildDomTree = (
     startId: 0,
     startHighlightIndex: 0,
     highlightOverlays: true,
+    staticHighlightOverlays: false,
   },
 ) => {
   const {
@@ -216,13 +217,15 @@ window.buildDomTree = (
   } = args;
   // Highlight overlays are a *visual* aid only: they draw boxes on the page but
   // contribute nothing to the snapshot (tag/attrs/xpath/highlightIndex are all
-  // assigned before/independently of the overlay DOM writes). Each overlay
-  // writes styles then reads offsetWidth/getClientRects, which forces a
-  // synchronous layout; on a large flat DOM (10k interactive nodes) the
-  // write/read interleaving is O(n²) and the snapshot hangs. Callers that only
+  // assigned before/independently of the overlay DOM writes). Callers that only
   // need snapshot data (the daemon) pass highlightOverlays:false; index
   // assignment and every ref stay byte-for-byte identical.
   const doHighlightElements = args.highlightOverlays !== false;
+  // Static annotated captures (e.g. screenshot --annotate) tear down overlays
+  // immediately after capture and do not need scroll/resize listeners.
+  const staticHighlightOverlays = args.staticHighlightOverlays === true;
+  /** @type {Array<{ element: HTMLElement, index: number, parentIframe: HTMLElement | null, rects: Array<{ top: number, left: number, width: number, height: number }>, iframeOffset: { x: number, y: number } }>} */
+  const pendingHighlights = [];
 
   let highlightIndex = startHighlightIndex; // Reset highlight index
 
@@ -346,68 +349,79 @@ window.buildDomTree = (
   // );
 
   /**
-   * Highlights an element in the DOM and returns the index of the next element.
+   * Read-phase helper: collects highlight overlay geometry using cached rect
+   * reads without mutating the DOM. All overlay nodes are created and appended
+   * in a single batched write phase after traversal completes.
    *
    * @param {HTMLElement} element - The element to highlight.
    * @param {number} index - The index of the element.
    * @param {HTMLElement | null} parentIframe - The parent iframe node.
    * @returns {number} The index of the next element.
    */
-  function highlightElement(element, index, parentIframe = null) {
+  function collectHighlightGeometry(element, index, parentIframe = null) {
     if (!element) return index;
 
-    const overlays = [];
-    /**
-     * @type {HTMLElement | null}
-     */
-    let label = null;
-    let labelWidth = 20;
-    let labelHeight = 16;
-    let cleanupFn = null;
+    const rawRects = getCachedClientRects(element);
+    if (!rawRects || rawRects.length === 0) return index;
 
-    try {
-      // Create or get highlight container
-      let container = document.getElementById(HIGHLIGHT_CONTAINER_ID);
-      if (!container) {
-        container = document.createElement('div');
-        container.id = HIGHLIGHT_CONTAINER_ID;
-        container.style.position = 'fixed';
-        container.style.pointerEvents = 'none';
-        container.style.top = '0';
-        container.style.left = '0';
-        container.style.width = '100%';
-        container.style.height = '100%';
-        // Use the maximum valid value in zIndex to ensure the element is not blocked by overlapping elements.
-        container.style.zIndex = '2147483647';
-        container.style.backgroundColor = 'transparent';
-        // Show or hide the container based on the showHighlightElements flag
-        container.style.display = showHighlightElements ? 'block' : 'none';
-        document.body.appendChild(container);
+    const rects = [];
+    for (let i = 0; i < rawRects.length; i++) {
+      const r = rawRects[i];
+      rects.push({ top: r.top, left: r.left, width: r.width, height: r.height });
+    }
+
+    let iframeOffset = { x: 0, y: 0 };
+    if (parentIframe) {
+      const iframeRect = getCachedBoundingRect(parentIframe);
+      if (iframeRect) {
+        iframeOffset = { x: iframeRect.left, y: iframeRect.top };
       }
+    }
 
-      // Get element client rects
-      const rects = element.getClientRects(); // Use getClientRects()
+    pendingHighlights.push({ element, index, parentIframe, rects, iframeOffset });
+    return index + 1;
+  }
 
-      if (!rects || rects.length === 0) return index; // Exit if no rects
+  /**
+   * Write-phase helper: builds all highlight overlays and labels inside a
+   * single DocumentFragment and appends `#playwright-highlight-container` once
+   * so layout reads never interleave with DOM writes.
+   */
+  function renderPendingHighlights() {
+    if (pendingHighlights.length === 0 || !document.body) return;
 
-      // Generate a color based on the index
+    const viewportHeight = window.innerHeight;
+    const viewportWidth = window.innerWidth;
+
+    const container = document.createElement('div');
+    container.id = HIGHLIGHT_CONTAINER_ID;
+    container.style.position = 'fixed';
+    container.style.pointerEvents = 'none';
+    container.style.top = '0';
+    container.style.left = '0';
+    container.style.width = '100%';
+    container.style.height = '100%';
+    // Use the maximum valid value in zIndex to ensure the element is not blocked by overlapping elements.
+    container.style.zIndex = '2147483647';
+    container.style.backgroundColor = 'transparent';
+    // Show or hide the container based on the showHighlightElements flag
+    container.style.display = showHighlightElements ? 'block' : 'none';
+
+    const fragment = document.createDocumentFragment();
+    /** @type {Array<{ element: HTMLElement, parentIframe: HTMLElement | null, overlays: HTMLElement[], label: HTMLElement, labelWidth: number, labelHeight: number }>} */
+    const liveEntries = [];
+
+    for (let h = 0; h < pendingHighlights.length; h++) {
+      const item = pendingHighlights[h];
+      const { element, index, parentIframe, rects, iframeOffset } = item;
+
       const colorIndex = index % HIGHLIGHT_COLORS.length;
       const baseColor = HIGHLIGHT_COLORS[colorIndex];
       const backgroundColor = baseColor + '1A'; // 10% opacity version of the color
+      const overlays = [];
 
-      // Get iframe offset if necessary
-      let iframeOffset = { x: 0, y: 0 };
-      if (parentIframe) {
-        const iframeRect = parentIframe.getBoundingClientRect(); // Keep getBoundingClientRect for iframe offset
-        iframeOffset.x = iframeRect.left;
-        iframeOffset.y = iframeRect.top;
-      }
-
-      // Create fragment to hold overlay elements
-      const fragment = document.createDocumentFragment();
-
-      // Create highlight overlays for each client rect
-      for (const rect of rects) {
+      for (let i = 0; i < rects.length; i++) {
+        const rect = rects[i];
         if (rect.width === 0 || rect.height === 0) continue; // Skip empty rects
 
         const overlay = document.createElement('div');
@@ -426,23 +440,26 @@ window.buildDomTree = (
         overlay.style.height = `${rect.height}px`;
 
         fragment.appendChild(overlay);
-        overlays.push({ element: overlay, initialRect: rect }); // Store overlay and its rect
+        overlays.push(overlay);
       }
 
-      // Create and position a single label relative to the first rect
       const firstRect = rects[0];
-      label = document.createElement('div');
+      const fontSize = Math.min(12, Math.max(8, firstRect.height / 2));
+      const labelText = index.toString();
+      // Deterministic label bounds from font size & digit count — avoids forcing
+      // synchronous layout via offsetWidth/offsetHeight on detached nodes.
+      const labelWidth = Math.max(20, Math.ceil(labelText.length * fontSize * 0.65) + 8);
+      const labelHeight = Math.max(16, Math.ceil(fontSize * 1.2) + 2);
+
+      const label = document.createElement('div');
       label.className = 'playwright-highlight-label';
       label.style.position = 'fixed';
       label.style.background = baseColor;
       label.style.color = 'white';
       label.style.padding = '1px 4px';
       label.style.borderRadius = '4px';
-      label.style.fontSize = `${Math.min(12, Math.max(8, firstRect.height / 2))}px`;
-      label.textContent = index.toString();
-
-      labelWidth = label.offsetWidth > 0 ? label.offsetWidth : labelWidth; // Update actual width if possible
-      labelHeight = label.offsetHeight > 0 ? label.offsetHeight : labelHeight; // Update actual height if possible
+      label.style.fontSize = `${fontSize}px`;
+      label.textContent = labelText;
 
       const firstRectTop = firstRect.top + iframeOffset.y;
       const firstRectLeft = firstRect.left + iframeOffset.x;
@@ -453,117 +470,110 @@ window.buildDomTree = (
       // Adjust label position if first rect is too small
       if (firstRect.width < labelWidth + 4 || firstRect.height < labelHeight + 4) {
         labelTop = firstRectTop - labelHeight - 2;
-        labelLeft = firstRectLeft + firstRect.width - labelWidth; // Align with right edge
-        if (labelLeft < iframeOffset.x) labelLeft = firstRectLeft; // Prevent going off-left
+        labelLeft = firstRectLeft + firstRect.width - labelWidth;
+        if (labelLeft < iframeOffset.x) labelLeft = firstRectLeft;
       }
 
       // Ensure label stays within viewport bounds slightly better
-      labelTop = Math.max(0, Math.min(labelTop, window.innerHeight - labelHeight));
-      labelLeft = Math.max(0, Math.min(labelLeft, window.innerWidth - labelWidth));
+      labelTop = Math.max(0, Math.min(labelTop, viewportHeight - labelHeight));
+      labelLeft = Math.max(0, Math.min(labelLeft, viewportWidth - labelWidth));
 
       label.style.top = `${labelTop}px`;
       label.style.left = `${labelLeft}px`;
 
       fragment.appendChild(label);
 
-      // Update positions on scroll/resize
-      const updatePositions = () => {
-        const newRects = element.getClientRects(); // Get fresh rects
-        let newIframeOffset = { x: 0, y: 0 };
+      if (!staticHighlightOverlays) {
+        liveEntries.push({ element, parentIframe, overlays, label, labelWidth, labelHeight });
+      }
+    }
 
-        if (parentIframe) {
-          const iframeRect = parentIframe.getBoundingClientRect(); // Keep getBoundingClientRect for iframe
-          newIframeOffset.x = iframeRect.left;
-          newIframeOffset.y = iframeRect.top;
-        }
+    container.appendChild(fragment);
+    document.body.appendChild(container);
 
-        // Update each overlay
-        overlays.forEach((overlayData, i) => {
-          if (i < newRects.length) {
-            // Check if rect still exists
-            const newRect = newRects[i];
-            const newTop = newRect.top + newIframeOffset.y;
-            const newLeft = newRect.left + newIframeOffset.x;
+    if (!staticHighlightOverlays && liveEntries.length > 0) {
+      const updateAllPositions = () => {
+        const curViewportHeight = window.innerHeight;
+        const curViewportWidth = window.innerWidth;
+        const iframeOffsets = new WeakMap();
 
-            overlayData.element.style.top = `${newTop}px`;
-            overlayData.element.style.left = `${newLeft}px`;
-            overlayData.element.style.width = `${newRect.width}px`;
-            overlayData.element.style.height = `${newRect.height}px`;
-            overlayData.element.style.display = newRect.width === 0 || newRect.height === 0 ? 'none' : 'block';
-          } else {
-            // If fewer rects now, hide extra overlays
-            overlayData.element.style.display = 'none';
+        // Phase 1: read all fresh geometry before writing styles
+        const snapshots = liveEntries.map((entry) => {
+          const newRects = entry.element.getClientRects();
+          let offset = { x: 0, y: 0 };
+          if (entry.parentIframe) {
+            if (iframeOffsets.has(entry.parentIframe)) {
+              offset = iframeOffsets.get(entry.parentIframe);
+            } else {
+              const iframeRect = entry.parentIframe.getBoundingClientRect();
+              offset = { x: iframeRect.left, y: iframeRect.top };
+              iframeOffsets.set(entry.parentIframe, offset);
+            }
           }
+          return { entry, newRects, offset };
         });
 
-        // If there are fewer new rects than overlays, hide the extras
-        if (newRects.length < overlays.length) {
-          for (let i = newRects.length; i < overlays.length; i++) {
-            overlays[i].element.style.display = 'none';
-          }
-        }
+        // Phase 2: apply all style updates
+        for (let s = 0; s < snapshots.length; s++) {
+          const { entry, newRects, offset } = snapshots[s];
+          const { overlays, label, labelWidth, labelHeight } = entry;
 
-        // Update label position based on the first new rect
-        if (label && newRects.length > 0) {
-          const firstNewRect = newRects[0];
-          const firstNewRectTop = firstNewRect.top + newIframeOffset.y;
-          const firstNewRectLeft = firstNewRect.left + newIframeOffset.x;
-
-          let newLabelTop = firstNewRectTop + 2;
-          let newLabelLeft = firstNewRectLeft + firstNewRect.width - labelWidth - 2;
-
-          if (firstNewRect.width < labelWidth + 4 || firstNewRect.height < labelHeight + 4) {
-            newLabelTop = firstNewRectTop - labelHeight - 2;
-            newLabelLeft = firstNewRectLeft + firstNewRect.width - labelWidth;
-            if (newLabelLeft < newIframeOffset.x) newLabelLeft = firstNewRectLeft;
+          for (let i = 0; i < overlays.length; i++) {
+            if (i < newRects.length) {
+              const newRect = newRects[i];
+              overlays[i].style.top = `${newRect.top + offset.y}px`;
+              overlays[i].style.left = `${newRect.left + offset.x}px`;
+              overlays[i].style.width = `${newRect.width}px`;
+              overlays[i].style.height = `${newRect.height}px`;
+              overlays[i].style.display = newRect.width === 0 || newRect.height === 0 ? 'none' : 'block';
+            } else {
+              overlays[i].style.display = 'none';
+            }
           }
 
-          // Ensure label stays within viewport bounds
-          newLabelTop = Math.max(0, Math.min(newLabelTop, window.innerHeight - labelHeight));
-          newLabelLeft = Math.max(0, Math.min(newLabelLeft, window.innerWidth - labelWidth));
+          if (newRects.length > 0) {
+            const firstNewRect = newRects[0];
+            const firstNewRectTop = firstNewRect.top + offset.y;
+            const firstNewRectLeft = firstNewRect.left + offset.x;
 
-          label.style.top = `${newLabelTop}px`;
-          label.style.left = `${newLabelLeft}px`;
-          label.style.display = 'block';
-        } else if (label) {
-          // Hide label if element has no rects anymore
-          label.style.display = 'none';
+            let newLabelTop = firstNewRectTop + 2;
+            let newLabelLeft = firstNewRectLeft + firstNewRect.width - labelWidth - 2;
+
+            if (firstNewRect.width < labelWidth + 4 || firstNewRect.height < labelHeight + 4) {
+              newLabelTop = firstNewRectTop - labelHeight - 2;
+              newLabelLeft = firstNewRectLeft + firstNewRect.width - labelWidth;
+              if (newLabelLeft < offset.x) newLabelLeft = firstNewRectLeft;
+            }
+
+            newLabelTop = Math.max(0, Math.min(newLabelTop, curViewportHeight - labelHeight));
+            newLabelLeft = Math.max(0, Math.min(newLabelLeft, curViewportWidth - labelWidth));
+
+            label.style.top = `${newLabelTop}px`;
+            label.style.left = `${newLabelLeft}px`;
+            label.style.display = 'block';
+          } else {
+            label.style.display = 'none';
+          }
         }
       };
 
-      const throttleFunction = (func, delay) => {
-        let lastCall = 0;
-        return (...args) => {
-          const now = performance.now();
-          if (now - lastCall < delay) return;
-          lastCall = now;
-          return func(...args);
-        };
+      let lastCall = 0;
+      const throttledUpdatePositions = () => {
+        const now = performance.now();
+        if (now - lastCall < 16) return;
+        lastCall = now;
+        updateAllPositions();
       };
 
-      const throttledUpdatePositions = throttleFunction(updatePositions, 16); // ~60fps
       window.addEventListener('scroll', throttledUpdatePositions, true);
       window.addEventListener('resize', throttledUpdatePositions);
 
-      // Add cleanup function
-      cleanupFn = () => {
+      const cleanupFn = () => {
         window.removeEventListener('scroll', throttledUpdatePositions, true);
         window.removeEventListener('resize', throttledUpdatePositions);
-        // Remove overlay elements if needed
-        overlays.forEach(overlay => overlay.element.remove());
-        if (label) label.remove();
+        container.remove();
       };
-
-      // Then add fragment to container in one operation
-      container.appendChild(fragment);
-
-      return index + 1;
-    } finally {
-      // Store cleanup function for later use
-      if (cleanupFn) {
-        // Keep a reference to cleanup functions in a global array
-        (window._highlightCleanupFunctions = window._highlightCleanupFunctions || []).push(cleanupFn);
-      }
+      (window._highlightCleanupFunctions = window._highlightCleanupFunctions || []).push(cleanupFn);
     }
   }
 
@@ -1356,10 +1366,10 @@ window.buildDomTree = (
         if (doHighlightElements) {
           if (focusHighlightIndex >= 0) {
             if (focusHighlightIndex === nodeData.highlightIndex) {
-              highlightElement(node, nodeData.highlightIndex, parentIframe);
+              collectHighlightGeometry(node, nodeData.highlightIndex, parentIframe);
             }
           } else {
-            highlightElement(node, nodeData.highlightIndex, parentIframe);
+            collectHighlightGeometry(node, nodeData.highlightIndex, parentIframe);
           }
         }
         // Report the assignment regardless of whether an overlay was drawn:
@@ -1721,11 +1731,18 @@ window.buildDomTree = (
       const id = buildDomTree(match);
       if (id) rootIds.push(id);
     }
+    if (doHighlightElements) {
+      renderPendingHighlights();
+    }
     DOM_CACHE.clearCache();
     return { rootId: rootIds[0] ?? null, rootIds, matched: matches.length, map: DOM_HASH_MAP };
   }
 
   const rootId = buildDomTree(document.body);
+
+  if (doHighlightElements) {
+    renderPendingHighlights();
+  }
 
   // Clear the cache before starting
   DOM_CACHE.clearCache();

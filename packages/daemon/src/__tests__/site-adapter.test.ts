@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, unlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1416,6 +1416,183 @@ describe("SiteCatalogCache invalidation and direct lookup", () => {
         findMedianMs < 2,
         `expected fast direct findSite median (<2ms), got ${findMedianMs.toFixed(3)}ms`,
       );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("coalesces 10 concurrent getAllSites calls into a single validation pass", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bb-daemon-coalesce-"));
+    const localDir = join(root, "sites");
+    const communityDir = join(root, "bb-sites");
+    try {
+      await writeSiteFile(
+        communityDir,
+        "hn/top.js",
+        `/* @meta\n{"name":"hn/top","description":"v1","domain":"news.ycombinator.com"}\n*/\nasync function() { return 1; }`,
+      );
+      await writeSiteFile(
+        communityDir,
+        "hn/new.js",
+        `/* @meta\n{"name":"hn/new","description":"v1","domain":"news.ycombinator.com"}\n*/\nasync function() { return 2; }`,
+      );
+
+      let statCalls = 0;
+      let readdirCalls = 0;
+      const countingStat = ((...args: Parameters<typeof stat>) => {
+        statCalls++;
+        return stat(...args);
+      }) as typeof stat;
+      const countingReaddir = ((...args: Parameters<typeof readdir>) => {
+        readdirCalls++;
+        return readdir(...args);
+      }) as typeof readdir;
+
+      const cache = new SiteCatalogCache({
+        freshnessTtlMs: 0,
+        fsOps: { stat: countingStat, readdir: countingReaddir },
+      });
+
+      // Cold scan: 10 concurrent callers should share 1 scan
+      const coldResults = await Promise.all(
+        Array.from({ length: 10 }, () => cache.getAllSites({ localDir, communityDir })),
+      );
+      assert.equal(coldResults[0].length, 2);
+      for (const r of coldResults) {
+        assert.strictEqual(r, coldResults[0]);
+      }
+      // Only 2 dirs exist under communityDir (communityDir, communityDir/hn) -> 2 readdir calls total, not 20
+      assert.equal(readdirCalls, 2, `expected 2 readdir calls for 10 concurrent cold callers, got ${readdirCalls}`);
+
+      // Backdate directory mtimes beyond the 50ms grace window
+      const past = new Date(Date.now() - 5000);
+      await utimes(join(communityDir, "hn"), past, past);
+      await utimes(communityDir, past, past);
+      await cache.getAllSites({ localDir, communityDir });
+
+      // Warm validation: 10 concurrent callers should execute exactly 1 validation pass (3 dirs + 2 files = 5 stats)
+      statCalls = 0;
+      readdirCalls = 0;
+      const warmResults = await Promise.all(
+        Array.from({ length: 10 }, () => cache.getAllSites({ localDir, communityDir })),
+      );
+      for (const r of warmResults) {
+        assert.strictEqual(r, warmResults[0]);
+      }
+      assert.equal(readdirCalls, 0, "warm coalesced validation must skip readdir");
+      assert.equal(statCalls, 5, `expected 5 stat calls (3 tracked dirs + 2 files) for 10 concurrent warm callers, got ${statCalls}`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("re-parses only the edited file in a single stat pass without readdir when directory mtimes are unchanged", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bb-daemon-single-pass-"));
+    const localDir = join(root, "sites");
+    const communityDir = join(root, "bb-sites");
+    try {
+      const fileA = await writeSiteFile(
+        communityDir,
+        "demo/a.js",
+        `/* @meta\n{"name":"demo/a","description":"a-v1","domain":"demo.example"}\n*/\nasync function() { return 1; }`,
+      );
+      await writeSiteFile(
+        communityDir,
+        "demo/b.js",
+        `/* @meta\n{"name":"demo/b","description":"b-v1","domain":"demo.example"}\n*/\nasync function() { return 2; }`,
+      );
+
+      // Age directories outside the 50ms grace window before warming the cache
+      const past = new Date(Date.now() - 5000);
+      await utimes(join(communityDir, "demo"), past, past);
+      await utimes(communityDir, past, past);
+
+      let statCalls = 0;
+      let readdirCalls = 0;
+      const cache = new SiteCatalogCache({
+        freshnessTtlMs: 0,
+        fsOps: {
+          stat: ((...args: Parameters<typeof stat>) => {
+            statCalls++;
+            return stat(...args);
+          }) as typeof stat,
+          readdir: ((...args: Parameters<typeof readdir>) => {
+            readdirCalls++;
+            return readdir(...args);
+          }) as typeof readdir,
+        },
+      });
+
+      const initial = await cache.getAllSites({ localDir, communityDir });
+      assert.equal(initial.find((s) => s.name === "demo/a")?.description, "a-v1");
+
+      // Edit fileA in-place (directory mtimes stay unchanged)
+      await writeFile(
+        fileA,
+        `/* @meta\n{"name":"demo/a","description":"a-v2","domain":"demo.example"}\n*/\nasync function() { return 10; }`,
+        "utf-8",
+      );
+      const future = new Date(Date.now() + 5000);
+      await utimes(fileA, future, future);
+
+      statCalls = 0;
+      readdirCalls = 0;
+      const updated = await cache.getAllSites({ localDir, communityDir });
+      assert.equal(updated.find((s) => s.name === "demo/a")?.description, "a-v2");
+      assert.equal(updated.find((s) => s.name === "demo/b")?.description, "b-v1");
+      assert.equal(readdirCalls, 0, "single-file edit with unchanged dir mtimes must skip readdir");
+      // Exactly 1 validation pass: 3 tracked dirs (communityDir, communityDir/demo, localDir) + 2 tracked files = 5 stats
+      assert.equal(statCalls, 5, `expected single stat pass of 5 calls, got ${statCalls}`);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("serves warm hits with 0 stat calls within freshnessTtlMs and refreshes after expiry", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bb-daemon-ttl-"));
+    const localDir = join(root, "sites");
+    const communityDir = join(root, "bb-sites");
+    try {
+      const filePath = await writeSiteFile(
+        communityDir,
+        "ttl/demo.js",
+        `/* @meta\n{"name":"ttl/demo","description":"v1","domain":"ttl.example"}\n*/\nasync function() { return 1; }`,
+      );
+
+      let statCalls = 0;
+      const cache = new SiteCatalogCache({
+        freshnessTtlMs: 120,
+        fsOps: {
+          stat: ((...args: Parameters<typeof stat>) => {
+            statCalls++;
+            return stat(...args);
+          }) as typeof stat,
+        },
+      });
+
+      const first = await cache.getAllSites({ localDir, communityDir });
+      assert.equal(first[0].description, "v1");
+
+      // Warm hit within TTL: 0 stat calls, same array instance
+      statCalls = 0;
+      const withinTtl = await cache.getAllSites({ localDir, communityDir });
+      assert.strictEqual(withinTtl, first);
+      assert.equal(statCalls, 0, "warm hit within freshnessTtlMs must perform 0 stat calls");
+
+      // Edit file on disk and wait for TTL to expire
+      await writeFile(
+        filePath,
+        `/* @meta\n{"name":"ttl/demo","description":"v2","domain":"ttl.example"}\n*/\nasync function() { return 2; }`,
+        "utf-8",
+      );
+      const future = new Date(Date.now() + 5000);
+      await utimes(filePath, future, future);
+
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      const afterExpiry = await cache.getAllSites({ localDir, communityDir });
+      assert.notStrictEqual(afterExpiry, first);
+      assert.equal(afterExpiry[0].description, "v2");
+      assert.ok(statCalls > 0, "expired TTL must trigger filesystem validation");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

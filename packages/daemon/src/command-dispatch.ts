@@ -30,11 +30,11 @@ import {
   type TraceEntry,
   type TraceStatus,
   type VaultOptions,
-  deleteVaultProfile,
-  getVaultProfile,
-  listVaultProfiles,
+  deleteVaultProfileAsync,
+  getVaultProfileAsync,
+  listVaultProfilesAsync,
   normalizeNavigationUrl,
-  saveVaultProfile,
+  saveVaultProfileAsync,
   validateSessionName,
 } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
@@ -1308,6 +1308,7 @@ async function captureHiddenTabScreenshot(
 
 interface BuildSnapshotOptions {
   highlightOverlays?: boolean;
+  staticHighlightOverlays?: boolean;
   viewportExpansion?: number;
   interactiveOnly?: boolean;
 }
@@ -1334,6 +1335,7 @@ async function buildSnapshot(
     // refs do not depend on them, so snapshots default to false while
     // `screenshot --annotate` opts in explicitly.
     highlightOverlays: options?.highlightOverlays ?? false,
+    staticHighlightOverlays: options?.staticHighlightOverlays ?? false,
   };
   // Scope is resolved in the page with querySelectorAll: only CSS semantics can
   // tell which subtree belongs to the selector (#116).
@@ -1394,76 +1396,6 @@ async function buildSnapshot(
 // ---------------------------------------------------------------------------
 // Ref resolution
 // ---------------------------------------------------------------------------
-
-async function resolveBackendNodeIdByXPath(
-  cdp: CdpConnection,
-  targetId: string,
-  xpath: string,
-  frameTarget?: ActiveFrameTarget,
-): Promise<number> {
-  // Same-origin active iframe: evaluate XPath directly in the frame's execution
-  // context so it cannot accidentally match a node in the top document.
-  if (frameTarget?.active && !frameTarget.isOopif && frameTarget.contextId !== undefined) {
-    const evaluated = await cdp.sessionCommand<{
-      result?: { objectId?: string };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(targetId, "Runtime.evaluate", {
-      expression: `document.evaluate(${JSON.stringify(xpath)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue`,
-      contextId: frameTarget.contextId,
-      returnByValue: false,
-    });
-    const objectId = evaluated?.result?.objectId;
-    if (!objectId) {
-      throw new Error(`Unknown ref xpath: ${xpath}`);
-    }
-    const described = await cdp.sessionCommand<{ node?: { backendNodeId?: number } }>(
-      targetId,
-      "DOM.describeNode",
-      { objectId },
-    );
-    if (typeof described?.node?.backendNodeId === "number") {
-      return described.node.backendNodeId;
-    }
-    throw new Error(`XPath resolved but no backend node id found: ${xpath}`);
-  }
-
-  const sessionId = frameTarget?.isOopif ? frameTarget.sessionId : undefined;
-  await sendOnFrameSession(cdp, targetId, sessionId, "DOM.getDocument", { depth: 0 });
-  const search = await sendOnFrameSession<{ searchId: string; resultCount: number }>(
-    cdp,
-    targetId,
-    sessionId,
-    "DOM.performSearch",
-    { query: xpath, includeUserAgentShadowDOM: true },
-  );
-
-  try {
-    if (!search.resultCount) {
-      throw new Error(`Unknown ref xpath: ${xpath}`);
-    }
-    const { nodeIds } = await sendOnFrameSession<{ nodeIds: number[] }>(
-      cdp,
-      targetId,
-      sessionId,
-      "DOM.getSearchResults",
-      { searchId: search.searchId, fromIndex: 0, toIndex: search.resultCount },
-    );
-
-    for (const nodeId of nodeIds) {
-      const described = await sendOnFrameSession<{
-        node: { backendNodeId?: number };
-      }>(cdp, targetId, sessionId, "DOM.describeNode", { nodeId });
-      if (described.node.backendNodeId) {
-        return described.node.backendNodeId;
-      }
-    }
-    throw new Error(`XPath resolved but no backend node id found: ${xpath}`);
-  } finally {
-    await sendOnFrameSession(cdp, targetId, sessionId, "DOM.discardSearchResults", {
-      searchId: search.searchId,
-    }).catch(() => {});
-  }
-}
 
 /**
  * Resolve a ref that lives behind one or more shadow / frame boundaries.
@@ -1558,21 +1490,13 @@ export async function parseRef(cdp: CdpConnection, targetId: string, tab: TabSta
     return backendDOMNodeId;
   }
   if (found.xpath) {
-    const backendDOMNodeId =
-      frameTarget?.active && !frameTarget.isOopif && frameTarget.contextId !== undefined
-        ? await resolveBackendNodeIdByRootChain(
-            cdp,
-            targetId,
-            ref,
-            [{ path: found.xpath }],
-            frameTarget,
-          )
-        : await resolveBackendNodeIdByXPath(
-            cdp,
-            targetId,
-            found.xpath,
-            frameTarget,
-          );
+    const backendDOMNodeId = await resolveBackendNodeIdByRootChain(
+      cdp,
+      targetId,
+      ref,
+      [{ path: found.xpath }],
+      frameTarget,
+    );
     found.backendDOMNodeId = backendDOMNodeId;
     return backendDOMNodeId;
   }
@@ -2839,7 +2763,7 @@ async function handleAuthLogin(
 
   let profile;
   try {
-    profile = getVaultProfile(profileName, vaultOptions);
+    profile = await getVaultProfileAsync(profileName, vaultOptions);
   } catch (error) {
     return fail(error);
   }
@@ -3239,7 +3163,7 @@ export async function dispatchRequest(
     const authAction = request.action;
     try {
       if (authAction === "list") {
-        const authProfiles = listVaultProfiles(options.vaultOptions);
+        const authProfiles = await listVaultProfilesAsync(options.vaultOptions);
         return ok({ authProfiles });
       }
       if (authAction === "save") {
@@ -3247,7 +3171,7 @@ export async function dispatchRequest(
         if (!request.url) return fail("Missing url for auth save");
         if (!request.username) return fail("Missing username for auth save");
         if (!request.password) return fail("Missing password for auth save");
-        const saved = saveVaultProfile(
+        const saved = await saveVaultProfileAsync(
           {
             name: request.profile,
             url: request.url,
@@ -3269,7 +3193,7 @@ export async function dispatchRequest(
       }
       if (authAction === "delete") {
         if (!request.profile) return fail("Missing profile name for auth delete");
-        const deleted = deleteVaultProfile(request.profile, options.vaultOptions);
+        const deleted = await deleteVaultProfileAsync(request.profile, options.vaultOptions);
         if (!deleted) {
           return fail(`Auth profile "${request.profile}" not found`);
         }
@@ -3749,6 +3673,7 @@ export async function dispatchRequest(
             { ...request, interactive: true },
             {
               highlightOverlays: true,
+              staticHighlightOverlays: true,
               viewportExpansion: request.fullPage ? -1 : 0,
               interactiveOnly: true,
             },
