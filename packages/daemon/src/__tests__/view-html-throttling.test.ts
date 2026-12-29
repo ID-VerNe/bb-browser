@@ -214,11 +214,13 @@ class MockElement {
 interface HarnessOptions {
   withResizeObserver?: boolean;
   initialDebugEnabled?: boolean;
-  onFetch?: (url: string, body: any) => Promise<{ ok: boolean; status?: number; json?: () => Promise<any>; text?: () => Promise<string> }> | null;
+  coarsePointer?: boolean;
+  innerWidth?: number;
+  onFetch?: (url: string, body: any, init?: any) => Promise<{ ok: boolean; status?: number; json?: () => Promise<any>; text?: () => Promise<string> } | null> | null;
 }
 
 function createViewHarness(options: HarnessOptions = {}) {
-  const { withResizeObserver = true, initialDebugEnabled = false, onFetch } = options;
+  const { withResizeObserver = true, initialDebugEnabled = false, coarsePointer = false, innerWidth = 1280, onFetch } = options;
 
   const elements = new Map<string, MockElement>();
   const getEl = (id: string) => {
@@ -314,7 +316,11 @@ function createViewHarness(options: HarnessOptions = {}) {
   };
 
   const windowObj: Record<string, any> = {
-    innerWidth: 1280,
+    innerWidth,
+    matchMedia: (query: string) => ({
+      matches: query.includes("pointer: coarse") ? coarsePointer : false,
+      media: query,
+    }),
     getSelection: () => currentSelection,
     addEventListener: (type: string, fn: (event?: any) => void, opts?: any) => {
       const list = windowListeners.get(type) ?? [];
@@ -357,6 +363,7 @@ function createViewHarness(options: HarnessOptions = {}) {
     Map,
     Error,
     Promise,
+    AbortController,
     console: {
       debug: () => {},
       log: () => {},
@@ -371,7 +378,7 @@ function createViewHarness(options: HarnessOptions = {}) {
       try { body = init?.body ? JSON.parse(init.body) : {}; } catch {}
       apiCalls.push({ url, body });
       if (onFetch) {
-        const custom = await onFetch(url, body);
+        const custom = await onFetch(url, body, init);
         if (custom) return custom;
       }
       if (url === "/api/stream.start") {
@@ -1048,5 +1055,210 @@ describe("web/view.html pointer throttling and debug log ring buffer", () => {
     assert.match(debugCopyStatus.textContent, /failed/i);
     h.advanceTime(2000);
     assert.equal(debugCopyBtn.textContent, "Copy");
+  });
+
+  it("observes layout containers in ResizeObserver and invalidates cachedVideoRect on debug, connection, and status shifts", async () => {
+    const h = createViewHarness({ withResizeObserver: true });
+    await h.connectSession();
+
+    for (const id of ["video", "video-container", "toolbar", "tab-bar", "url-bar", "debug-panel", "status-bar"]) {
+      assert.equal(
+        h.resizeObserverTargets.includes(h.getEl(id)),
+        true,
+        `ResizeObserver must observe #${id}`,
+      );
+    }
+
+    const videoEl = h.getEl("video");
+    const overlay = h.getEl("input-overlay");
+    const debugToggle = h.getEl("debug-toggle");
+    const btnKeyboardCapture = h.getEl("btn-keyboard-capture");
+
+    // Initial read
+    overlay.dispatch("pointermove", { clientX: 200, clientY: 100, buttons: 0 });
+    h.flushRafs();
+    assert.equal(videoEl.getBoundingClientRectCalls, 1);
+
+    // Steady-state move stays cached
+    overlay.dispatch("pointermove", { clientX: 250, clientY: 120, buttons: 0 });
+    h.flushRafs();
+    assert.equal(videoEl.getBoundingClientRectCalls, 1);
+
+    // Opening debug panel shifts video vertically without resizing videoEl -> must invalidate cache
+    videoEl.rect = { left: 0, top: 80, width: 1000, height: 500 };
+    debugToggle.onclick?.();
+    overlay.dispatch("pointermove", { clientX: 200, clientY: 180, buttons: 0 });
+    h.flushRafs();
+    assert.equal(videoEl.getBoundingClientRectCalls, 2, "toggling debug panel must invalidate cachedVideoRect");
+    assert.deepEqual(readMovePackets(h.sentPackets).at(-1), [200, 100]);
+
+    // Toggling keyboard capture updates capture hint / button label -> must invalidate cache
+    videoEl.rect = { left: 0, top: 90, width: 1000, height: 500 };
+    btnKeyboardCapture.dispatch("click");
+    overlay.dispatch("pointermove", { clientX: 200, clientY: 190, buttons: 0 });
+    h.flushRafs();
+    assert.equal(videoEl.getBoundingClientRectCalls, 3, "capture UI text change must invalidate cachedVideoRect");
+    assert.deepEqual(readMovePackets(h.sentPackets).at(-1), [200, 100]);
+
+    // Without ResizeObserver, debug panel toggle still invalidates cache
+    const noRo = createViewHarness({ withResizeObserver: false });
+    await noRo.connectSession();
+    const noRoVideo = noRo.getEl("video");
+    const noRoOverlay = noRo.getEl("input-overlay");
+    noRoOverlay.dispatch("pointermove", { clientX: 100, clientY: 50, buttons: 0 });
+    noRo.flushRafs();
+    assert.equal(noRoVideo.getBoundingClientRectCalls, 1);
+    noRoVideo.rect = { left: 0, top: 40, width: 1000, height: 500 };
+    noRo.getEl("debug-toggle").onclick?.();
+    noRoOverlay.dispatch("pointermove", { clientX: 100, clientY: 90, buttons: 0 });
+    noRo.flushRafs();
+    assert.equal(noRoVideo.getBoundingClientRectCalls, 2);
+    assert.deepEqual(readMovePackets(noRo.sentPackets).at(-1), [100, 50]);
+  });
+
+  it("handles cold-start provisioning phases beyond 15s, dedicated 20s handshake timeout, and AbortSignal on cancel", async () => {
+    let statusPolls = 0;
+    const h = createViewHarness({
+      onFetch: async (url) => {
+        if (url === "/api/stream.status") {
+          statusPolls += 1;
+          if (statusPolls <= 20) {
+            return { ok: true, status: 200, json: async () => ({ state: "downloading" }) };
+          }
+          if (statusPolls <= 25) {
+            return { ok: true, status: 200, json: async () => ({ state: "starting" }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ state: "ready" }) };
+        }
+        return null;
+      },
+    });
+
+    const btnConnect = h.getEl("btn-connect");
+    const overlayMsg = h.getEl("overlay-message");
+    const statusText = h.getEl("status-text");
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+
+    btnConnect.dispatch("click");
+    await flushMicrotasks();
+    assert.equal(overlayMsg.textContent, "Downloading streaming service...");
+    assert.equal(statusText.textContent, "Downloading streaming service...");
+
+    // Advance 20 seconds (> old 15s timeout) while still downloading
+    for (let i = 0; i < 20; i++) {
+      h.advanceTime(1000);
+      await flushMicrotasks();
+    }
+    assert.equal(btnConnect.textContent, "Cancel", "must not time out at 20s during downloading");
+    assert.equal(overlayMsg.textContent, "Starting streaming service...");
+
+    // Finish starting phase -> transitions to Establishing video connection... and calls stream.start
+    for (let i = 0; i < 6; i++) {
+      h.advanceTime(1000);
+      await flushMicrotasks();
+    }
+    assert.ok(h.apiCalls.some((c) => c.url === "/api/stream.start"), "must proceed to stream.start once ready");
+
+    // Warm start with hanging stream.start times out at 20s handshake budget (not 75s)
+    const signals: AbortSignal[] = [];
+    const warm = createViewHarness({
+      onFetch: async (url, _body, init) => {
+        if (url === "/api/stream.status") {
+          return { ok: true, status: 200, json: async () => ({ state: "ready" }) };
+        }
+        if (url === "/api/stream.start") {
+          if (init?.signal) signals.push(init.signal);
+          return new Promise(() => {}); // hang forever
+        }
+        return null;
+      },
+    });
+    warm.getEl("btn-connect").dispatch("click");
+    await flushMicrotasks();
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].aborted, false);
+    warm.advanceTime(20000);
+    await flushMicrotasks();
+    assert.equal(signals[0].aborted, true, "handshake timeout must abort in-flight stream.start");
+    assert.equal(warm.getEl("video-overlay").classList.contains("error"), true);
+
+    // Clicking Cancel during setup aborts active fetch immediately
+    const cancelSignals: AbortSignal[] = [];
+    const cancelHarness = createViewHarness({
+      onFetch: async (url, _body, init) => {
+        if (url === "/api/stream.status") {
+          if (init?.signal) cancelSignals.push(init.signal);
+          return new Promise(() => {});
+        }
+        return null;
+      },
+    });
+    cancelHarness.getEl("btn-connect").dispatch("click");
+    await flushMicrotasks();
+    assert.equal(cancelSignals.length, 1);
+    assert.equal(cancelSignals[0].aborted, false);
+    cancelHarness.getEl("btn-connect").dispatch("click"); // Cancel
+    assert.equal(cancelSignals[0].aborted, true, "Cancel must abort in-flight fetch");
+    assert.equal(cancelHarness.getEl("overlay-message").textContent, "Connection cancelled");
+  });
+
+  it("handles touch scroll, clean taps without keyboard capture, long-press drag, multi-touch safety, and touch capture hints", async () => {
+    const h = createViewHarness({ coarsePointer: true, innerWidth: 390 });
+    await h.connectSession();
+
+    const overlay = h.getEl("input-overlay");
+    const captureHint = h.getEl("capture-hint");
+    const btnKeyboardCapture = h.getEl("btn-keyboard-capture");
+
+    assert.equal(captureHint.textContent.includes("Shift+Escape"), false, "touch viewport must not mention Shift+Escape");
+
+    // 1. Single-finger drag past threshold emits sendScroll (natural direction) and no button down
+    overlay.dispatch("pointerdown", { pointerType: "touch", pointerId: 10, clientX: 200, clientY: 300, button: 0, preventDefault() {} });
+    overlay.dispatch("pointermove", { pointerType: "touch", pointerId: 10, clientX: 200, clientY: 260, buttons: 1 });
+    overlay.dispatch("pointermove", { pointerType: "touch", pointerId: 10, clientX: 200, clientY: 249.4, buttons: 1 });
+    overlay.dispatch("pointermove", { pointerType: "touch", pointerId: 10, clientX: 200, clientY: 248.4, buttons: 1 });
+    overlay.dispatch("pointerup", { pointerType: "touch", pointerId: 10, clientX: 200, clientY: 248.4, button: 0, buttons: 0, preventDefault() {} });
+
+    const scrollPackets = h.sentPackets
+      .filter((p) => p.opcode === 0x02)
+      .map((p) => [p.view.getInt16(3), p.view.getInt16(5)]);
+    assert.deepEqual(scrollPackets, [[0, 40], [0, 10], [0, 1]]);
+    assert.equal(h.sentPackets.some((p) => p.opcode === 0x05), false, "touch scroll must not emit sendButtonDown");
+    assert.equal(btnKeyboardCapture.getAttribute("aria-pressed"), "false", "touch must not capture keyboard");
+
+    // 2. Short single-finger tap emits move + buttonDown(0) + buttonUp(0) and keeps keyboard uncaptured
+    h.sentPackets.length = 0;
+    overlay.dispatch("pointerdown", { pointerType: "touch", pointerId: 11, clientX: 150, clientY: 120, button: 0, preventDefault() {} });
+    overlay.dispatch("pointermove", { pointerType: "touch", pointerId: 11, clientX: 153, clientY: 122, buttons: 1 });
+    overlay.dispatch("pointerup", { pointerType: "touch", pointerId: 11, clientX: 153, clientY: 122, button: 0, buttons: 0, preventDefault() {} });
+    assert.deepEqual(h.sentPackets.map((p) => p.opcode), [0x01, 0x05, 0x06]);
+    assert.equal(btnKeyboardCapture.getAttribute("aria-pressed"), "false", "touch tap must leave keyboardCaptured false");
+
+    // 3. Long-press initiates drag (button 0 down, move, button 0 up on lift)
+    h.sentPackets.length = 0;
+    overlay.dispatch("pointerdown", { pointerType: "touch", pointerId: 12, clientX: 100, clientY: 100, button: 0, preventDefault() {} });
+    h.advanceTime(450);
+    assert.deepEqual(h.sentPackets.map((p) => p.opcode), [0x01, 0x05]);
+    overlay.dispatch("pointermove", { pointerType: "touch", pointerId: 12, clientX: 180, clientY: 140, buttons: 1 });
+    h.flushRafs();
+    overlay.dispatch("pointerup", { pointerType: "touch", pointerId: 12, clientX: 180, clientY: 140, button: 0, buttons: 0, preventDefault() {} });
+    assert.deepEqual(h.sentPackets.map((p) => p.opcode), [0x01, 0x05, 0x01, 0x06]);
+
+    // 4. Multi-touch cancels pending gesture without duplicate buttonDown or stray tap
+    h.sentPackets.length = 0;
+    overlay.dispatch("pointerdown", { pointerType: "touch", pointerId: 20, clientX: 100, clientY: 100, button: 0, preventDefault() {} });
+    overlay.dispatch("pointerdown", { pointerType: "touch", pointerId: 21, clientX: 200, clientY: 200, button: 0, preventDefault() {} });
+    overlay.dispatch("pointerup", { pointerType: "touch", pointerId: 20, clientX: 100, clientY: 100, button: 0, buttons: 0, preventDefault() {} });
+    overlay.dispatch("pointerup", { pointerType: "touch", pointerId: 21, clientX: 200, clientY: 200, button: 0, buttons: 0, preventDefault() {} });
+    assert.equal(h.sentPackets.length, 0, "multi-touch must cancel pending single-finger gesture cleanly");
+
+    // 5. Explicit toolbar keyboard capture shows touch-friendly release hint
+    btnKeyboardCapture.dispatch("click");
+    assert.equal(btnKeyboardCapture.getAttribute("aria-pressed"), "true");
+    assert.match(captureHint.textContent, /Release Keyboard/i);
+    assert.equal(captureHint.textContent.includes("Shift+Escape"), false);
   });
 });
