@@ -20,6 +20,7 @@
  */
 
 import { normalizeCommand } from "./command-alias.js";
+import { BOOLEAN_FLAGS, VALUE_FLAGS } from "./command-registry.js";
 
 export interface ParsedArgs {
   command: string | null;
@@ -119,105 +120,9 @@ export interface ParsedArgs {
   };
 }
 
-interface ValueFlagSpec {
-  field: string;
-  parse?: (raw: string) => number;
-  /** --jq implies --json output. */
-  alsoJson?: boolean;
-  /** Collect all occurrences into an array instead of overwriting. */
-  repeatable?: boolean;
-}
-
-interface BooleanFlagSpec {
-  field: string;
-}
-
-const toInt = (raw: string): number => parseInt(raw, 10);
-
-/** Strict 0-based selector index parser for --nth (#182). */
-function parseNonNegativeIndex(raw: string): number {
-  const value = Number(raw);
-  if (raw.trim() === "" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`--nth must be a non-negative integer, got ${JSON.stringify(raw)}`);
-  }
-  return value;
-}
-
-/** 带值 flag 表：token → 字段映射（保留既有映射）。 */
-const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
-  "--jq": { field: "jq", alsoJson: true },
-  "--port": { field: "port", parse: toInt },
-  "--cdp-host": { field: "cdpHost" },
-  "--depth": { field: "depth", parse: toInt },
-  "-d": { field: "depth", parse: toInt },
-  "--selector": { field: "selector" },
-  "-s": { field: "selector" },
-  "--days": { field: "days", parse: toInt },
-  "--id": { field: "id" },
-  "--tab": { field: "tab" },
-  "--domain": { field: "domain" },
-  "--wait-for": { field: "waitFor" },
-  "--timeout": { field: "timeoutRaw" },
-  "--nth": { field: "nth", parse: parseNonNegativeIndex },
-  "--args": { field: "args" },
-  "--since": { field: "since" },
-  "--method": { field: "method" },
-  "--status": { field: "status" },
-  "--type": { field: "type" },
-  "--filter": { field: "filter" },
-  "--limit": { field: "limit", parse: toInt },
-  "--request-id": { field: "request-id" },
-  "--body": { field: "body" },
-  "--session": { field: "session" },
-  "--isolated-context": { field: "isolatedContext" },
-  "--allowed-domains": { field: "allowedDomains" },
-  "--url": { field: "url" },
-  "--username": { field: "username" },
-  "--password": { field: "password" },
-  "--username-selector": { field: "usernameSelector" },
-  "--password-selector": { field: "passwordSelector" },
-  "--submit-selector": { field: "submitSelector" },
-  "--header": { field: "headers", repeatable: true },
-  "--resource-type": { field: "resourceType" },
-  "--group": { field: "group" },
-  "--llms": { field: "llms" },
-};
-
-/** 布尔 flag 表：token → 字段映射。 */
-const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
-  "--json": { field: "json" },
-  "--raw-envelope": { field: "rawEnvelope" },
-  "--openclaw": { field: "openclaw" },
-  "--help": { field: "help" },
-  "-h": { field: "help" },
-  "--version": { field: "version" },
-  "-v": { field: "version" },
-  "--no-auto-update": { field: "noAutoUpdate" },
-  "--interactive": { field: "interactive" },
-  "-i": { field: "interactive" },
-  "--compact": { field: "compact" },
-  "-c": { field: "compact" },
-  "--full": { field: "full" },
-  "--annotate": { field: "annotate" },
-  "--scoped": { field: "scoped" },
-  "--wait-network-idle": { field: "waitNetworkIdle" },
-  "--exclude-static": { field: "excludeStatic" },
-  "--abort": { field: "abort" },
-  "--with-body": { field: "withBody" },
-  "--clear": { field: "clear" },
-  "--content-boundaries": { field: "contentBoundaries" },
-  "--no-submit": { field: "noSubmit" },
-  "--screenshots": { field: "screenshots" },
-  "--snapshots": { field: "snapshots" },
-  "--cursor": { field: "cursor" },
-  "--stdin": { field: "stdin" },
-  "--continue-on-error": { field: "continueOnError" },
-  "--force": { field: "force" },
-  "--mcp": { field: "mcp" },
-  "--outline": { field: "outline" },
-  "--raw": { field: "raw" },
-  "--require-md": { field: "requireMd" },
-};
+// Flag specs, value/boolean maps, and strict integer parsers are declared in
+// `command-registry.ts` (single source shared with help/validation). The
+// parsing loop below preserves the historical #158 behavior.
 
 /**
  * Parse process.argv-style argv. `commandIndex` stays an absolute index into

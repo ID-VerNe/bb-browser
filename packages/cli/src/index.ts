@@ -42,6 +42,7 @@ import { mcpCommand } from "./commands/mcp.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
+import { isTabRequired, isTabOrDomainCommand } from "./command-registry.js";
 import { setDefaultSession, setJqExpression } from "./client.js";
 import {
   checkForUpdate,
@@ -70,14 +71,9 @@ import { parseArgs, type ParsedArgs } from "./parse-args.js";
 
 const VERSION = BUILD_VERSION;
 
-// Commands that require --tab
-const TAB_REQUIRED_COMMANDS = new Set([
-  "snap", "screenshot", "get", "download", "clipboard",
-  "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
-  "press", "scroll", "back", "forward", "reload", "close",
-  "frame", "dialog", "network", "console", "errors",
-  "goto", "cookies", "source",
-]);
+// Commands requiring --tab are declared as `tab: "required"` in the command
+// registry (see `isTabRequired` in command-registry.ts). `eval` uses a
+// separate --tab|--domain check below; `auth login` validates its own tab.
 
 const HELP_TEXT = `
 bb-browser - AI Agent 浏览器自动化工具
@@ -314,8 +310,8 @@ async function main(): Promise<void> {
       );
     }
 
-    // Enforce --tab for commands that require it
-    if (TAB_REQUIRED_COMMANDS.has(parsed.command) && !globalTabId) {
+    // Enforce --tab for commands that require it (registry `tab: "required"`).
+    if (isTabRequired(parsed.command) && !globalTabId) {
       throw new CliUsageError(
         "Missing --tab. Run 'bb-browser tab list' to see open tabs.",
       );
@@ -559,7 +555,13 @@ async function main(): Promise<void> {
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
           : parseTimeoutMs(parsed.flags.timeoutRaw);
-        if (!globalTabId && !parsed.flags.domain) {
+        // `eval` accepts --tab or --domain (registry `tab: "tab-or-domain"`);
+        // the XOR-style check happens here before any daemon/browser work.
+        if (
+          isTabOrDomainCommand(parsed.command) &&
+          !globalTabId &&
+          !parsed.flags.domain
+        ) {
           throw new CliUsageError(
             "Missing --tab or --domain. Run 'bb-browser tab list' to see open tabs.",
           );

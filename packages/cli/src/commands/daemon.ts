@@ -164,19 +164,24 @@ export async function statusCommand(
     const chrome = status.chrome as
       | {
           managed?: boolean;
+          ownership?: string;
           state?: string;
           launchCommand?: string | null;
           launchAttempts?: number;
           restartAttempts?: number;
           lastError?: string | null;
+          lastExit?: { code: number | null; signal: string | null } | null;
         }
       | undefined;
     const launchCommand = typeof chrome?.launchCommand === "string" ? chrome.launchCommand : null;
+    const intentionalCleanExit =
+      chrome?.lastExit?.code === 0 && chrome.lastExit.signal === null;
     const managedRecovering =
       chrome?.managed === true &&
       (chrome.state === "backoff" || chrome.state === "starting" || chrome.state === "stopping");
-    // The dedicated window was closed on purpose (clean exit) or a detached
-    // CLI-launched profile went away; the daemon deliberately stays stopped.
+    // A clean child exit means the user closed the window. A detached profile
+    // reaching stopped after repeated CDP failures may instead be gone or
+    // simply unreachable, so use neutral wording there.
     const managedClosed = chrome?.managed === true && chrome.state === "stopped";
 
     // Never advise killing the daemon while it is healing itself: it retries on
@@ -191,8 +196,11 @@ export async function statusCommand(
           : `\n⚠️ Chrome 尚未连上，daemon 正在启动专用 Chrome（第 ${attempt} 次），稍等几秒再试`,
       );
     } else if (managedClosed) {
+      const closedCopy = intentionalCleanExit
+        ? "专用 Chrome 窗口已关闭（不会自动重开）"
+        : "专用 Chrome 已关闭或当前不再可达（不会自动重开）";
       console.log(
-        "\n⚠️ 专用 Chrome 窗口已关闭（不会自动重开）；下次执行 bb-browser 命令时会重新启动浏览器。",
+        `\n⚠️ ${closedCopy}；下次执行 bb-browser 命令时会重新启动浏览器。`,
       );
     } else if (chrome?.state === "failed") {
       console.log(
