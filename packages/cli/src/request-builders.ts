@@ -49,6 +49,8 @@ import { buildSelectRequest } from "./commands/select.js";
 import { buildSessionRequest } from "./commands/session.js";
 import { buildSnapshotRequest } from "./commands/snapshot.js";
 import { buildSourceRequest } from "./commands/source.js";
+import { buildStateRequest } from "./commands/state.js";
+import { buildStorageRequest } from "./commands/storage.js";
 import { buildTabRequest } from "./commands/tab.js";
 import { buildTraceRequest } from "./commands/trace.js";
 import { buildTypeRequest } from "./commands/type.js";
@@ -98,6 +100,8 @@ export const COMMAND_REQUEST_BUILDERS: Readonly<Record<string, CommandRequestBui
   trace: buildTraceRequest,
   record: buildRecordRequest,
   cookies: buildCookiesRequest,
+  storage: buildStorageRequest,
+  state: buildStateRequest,
   source: buildSourceRequest,
   auth: buildAuthRequest,
 };

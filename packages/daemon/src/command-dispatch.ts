@@ -83,6 +83,20 @@ import {
   type AddressResolver,
   type InvokeSource,
 } from "./security.js";
+import {
+  buildStateSnapshot,
+  cookieMatchesScope,
+  isMissingStorageAreaError,
+  readStateSnapshotFile,
+  resolveCookieScope,
+  resolveStateSnapshotPath,
+  resolveStorageTarget,
+  stateSnapshotUri,
+  validateCookieWrite,
+  validateStorageKey,
+  validateStorageValue,
+  writeStateSnapshot,
+} from "./browser-state.js";
 import { detectChallengeWarning } from "./challenge-detection.js";
 import {
   DEFAULT_MOBILE_VIEWPORT,
@@ -6943,27 +6957,434 @@ export async function dispatchRequest(
     // Cookies
     // -----------------------------------------------------------------------
     case "cookies": {
-      const seq = tab.recordAction({ action: "cookies" });
-      const { cookies } = await cdp.sessionCommand<{ cookies: any[] }>(target.id, "Network.getCookies", {});
-      let filtered = cookies;
-      if (request.filter) {
-        const f = request.filter.toLowerCase();
-        filtered = cookies.filter((c: any) =>
-          c.name.toLowerCase().includes(f) || c.domain.toLowerCase().includes(f)
+      const currentUrl = tab.lastUrl || target.url;
+      const subAction = request.action ?? "list";
+
+      if (subAction === "list" || subAction === "get") {
+        const seq = tab.recordAction({ action: "cookies_list" });
+        const scope = resolveCookieScope({
+          url: request.url,
+          domain: request.domain,
+          path: request.cookiePath,
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        const urls = scope.url ? [scope.url] : undefined;
+        const { cookies } = await cdp.sessionCommand<{ cookies: any[] }>(
+          target.id,
+          "Network.getCookies",
+          urls ? { urls } : {},
         );
+        const currentHost = scope.url ? new URL(scope.url).hostname : undefined;
+        let filtered = cookies.filter((cookie) =>
+          cookieMatchesScope(cookie, scope, currentHost),
+        );
+        if (request.name) {
+          filtered = filtered.filter((c: any) => c.name === request.name);
+        }
+        if (request.filter) {
+          const f = request.filter.toLowerCase();
+          filtered = filtered.filter((c: any) =>
+            c.name.toLowerCase().includes(f) ||
+            c.domain.toLowerCase().includes(f) ||
+            (typeof c.value === "string" && c.value.toLowerCase().includes(f))
+          );
+        }
+        if (subAction === "get" && filtered.length === 0) {
+          return fail(`Cookie not found: ${request.name ?? request.filter ?? ""}`);
+        }
+        return ok({
+          tab: shortId,
+          seq,
+          cookies: filtered.map((c: any) => ({
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            expires: c.expires,
+            httpOnly: c.httpOnly,
+            secure: c.secure,
+            ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+          })),
+        });
+      }
+
+      if (subAction === "set") {
+        const cookie = validateCookieWrite({
+          name: request.name,
+          value: request.value,
+          url: request.url,
+          domain: request.domain,
+          path: request.cookiePath,
+          expires: request.expires,
+          sameSite: request.sameSite,
+          secure: request.secure,
+          httpOnly: request.httpOnly,
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        const seq = tab.recordAction({ action: "cookies_set", url: cookie.url });
+        const params: Record<string, unknown> = {
+          name: cookie.name,
+          value: cookie.value,
+          ...(cookie.url ? { url: cookie.url } : {}),
+          ...(cookie.domain ? { domain: cookie.domain } : {}),
+          ...(cookie.path ? { path: cookie.path } : {}),
+          ...(cookie.expires !== undefined ? { expires: cookie.expires } : {}),
+          ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+          secure: cookie.secure,
+          httpOnly: cookie.httpOnly,
+        };
+        const result = await cdp.sessionCommand<{ success?: boolean }>(
+          target.id,
+          "Network.setCookie",
+          params,
+        );
+        if (result.success === false) return fail(`Failed to set cookie ${cookie.name}`);
+        return ok({
+          tab: shortId,
+          seq,
+          action: "set",
+          name: cookie.name,
+          domain: cookie.domain,
+          path: cookie.path,
+          success: true,
+        });
+      }
+
+      if (subAction === "delete") {
+        if (!request.name) return fail("Missing cookie name");
+        const scope = resolveCookieScope({
+          url: request.url,
+          domain: request.domain,
+          path: request.cookiePath,
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        const seq = tab.recordAction({ action: "cookies_delete", url: scope.url });
+        await cdp.sessionCommand(target.id, "Network.deleteCookies", {
+          name: request.name,
+          ...(scope.url ? { url: scope.url } : {}),
+          ...(scope.domain ? { domain: scope.domain } : {}),
+          ...(scope.path ? { path: scope.path } : {}),
+        });
+        return ok({
+          tab: shortId,
+          seq,
+          action: "delete",
+          name: request.name,
+          success: true,
+        });
+      }
+
+      if (subAction === "clear") {
+        const seq = tab.recordAction({ action: "cookies_clear" });
+        if (request.all) {
+          await cdp.sessionCommand(target.id, "Network.clearBrowserCookies", {});
+          return ok({ tab: shortId, seq, action: "clear", all: true, count: 0 });
+        }
+
+        const scope = resolveCookieScope({
+          url: request.url,
+          domain: request.domain,
+          path: request.cookiePath,
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        if (!scope.url && !scope.domain) {
+          return fail("Cannot determine cookie scope; provide --url, --domain, or use --all");
+        }
+        // Explicit URLs are matched by CDP and naturally cover only paths
+        // applicable to that URL. Default origin clearing enumerates the
+        // whole context because a root-only URL would omit /app and /api.
+        const enumerationParams = scope.explicitUrl && scope.url
+          ? { urls: [scope.url] }
+          : {};
+        const { cookies } = await cdp.sessionCommand<{ cookies: any[] }>(
+          target.id,
+          "Network.getCookies",
+          enumerationParams,
+        );
+        const currentHost = scope.url ? new URL(scope.url).hostname : undefined;
+        const matchedCookies = cookies.filter((cookie) =>
+          cookieMatchesScope(cookie, scope, currentHost),
+        );
+        let count = 0;
+        for (const cookie of matchedCookies) {
+          await cdp.sessionCommand(target.id, "Network.deleteCookies", {
+            name: cookie.name,
+            domain: cookie.domain,
+            path: cookie.path || "/",
+          });
+          count++;
+        }
+        return ok({ tab: shortId, seq, action: "clear", all: false, count });
+      }
+
+      return fail(`Unknown cookies subcommand: ${subAction}`);
+    }
+
+    // -----------------------------------------------------------------------
+    // Web storage
+    // -----------------------------------------------------------------------
+    case "storage": {
+      const subAction = request.action;
+      if (!["list", "get", "set", "delete", "clear"].includes(subAction ?? "")) {
+        return fail("Unknown storage subcommand. Use list, get, set, delete, or clear");
+      }
+
+      const currentUrl = tab.lastUrl || target.url;
+      const storage = resolveStorageTarget({
+        origin: request.origin,
+        type: request.storageType,
+        currentUrl,
+        allowedDomains: effectiveAllowedDomains,
+      });
+      const storageId = {
+        origin: storage.origin,
+        isLocalStorage: storage.isLocalStorage,
+      };
+      await cdp.sessionCommand(target.id, "Storage.enable", {});
+      const seq = tab.recordAction({ action: `storage_${subAction}`, url: storage.origin });
+
+      if (subAction === "list" || subAction === "get") {
+        const result = await cdp.sessionCommand<{ entries?: Array<{ name: string; value: string }> }>(
+          target.id,
+          "Storage.getDOMStorageItems",
+          { storageId },
+        );
+        let entries = result.entries ?? [];
+        if (request.name) entries = entries.filter((entry) => entry.name === request.name);
+        if (subAction === "get" && entries.length === 0) {
+          return fail(`Storage key not found: ${request.name}`);
+        }
+        return ok({
+          tab: shortId,
+          seq,
+          storageEntries: entries,
+          storageResult: {
+            action: subAction,
+            type: storage.storageType,
+            origin: storage.origin,
+            count: entries.length,
+          },
+        });
+      }
+
+      if (subAction === "set") {
+        const key = validateStorageKey(request.name);
+        const value = validateStorageValue(request.value);
+        await cdp.sessionCommand(target.id, "Storage.setDOMStorageItem", {
+          storageId,
+          key,
+          value,
+        });
+        return ok({
+          tab: shortId,
+          seq,
+          storageResult: {
+            action: "set",
+            type: storage.storageType,
+            origin: storage.origin,
+            count: 1,
+          },
+        });
+      }
+
+      if (subAction === "delete") {
+        const key = validateStorageKey(request.name);
+        await cdp.sessionCommand(target.id, "Storage.removeDOMStorageItem", {
+          storageId,
+          key,
+        });
+        return ok({
+          tab: shortId,
+          seq,
+          storageResult: {
+            action: "delete",
+            type: storage.storageType,
+            origin: storage.origin,
+            count: 1,
+            deleted: true,
+          },
+        });
+      }
+
+      const result = await cdp.sessionCommand<{ entries?: Array<{ name: string; value: string }> }>(
+        target.id,
+        "Storage.getDOMStorageItems",
+        { storageId },
+      );
+      const entries = result.entries ?? [];
+      for (const entry of entries) {
+        await cdp.sessionCommand(target.id, "Storage.removeDOMStorageItem", {
+          storageId,
+          key: entry.name,
+        });
       }
       return ok({
         tab: shortId,
         seq,
-        cookies: filtered.map((c: any) => ({
-          name: c.name,
-          value: c.value,
-          domain: c.domain,
-          path: c.path,
-          expires: c.expires,
-          httpOnly: c.httpOnly,
-          secure: c.secure,
-        })),
+        storageResult: {
+          action: "clear",
+          type: storage.storageType,
+          origin: storage.origin,
+          count: entries.length,
+          cleared: true,
+        },
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // State snapshots
+    // -----------------------------------------------------------------------
+    case "state": {
+      const subAction = request.action;
+      if (subAction !== "save" && subAction !== "load") {
+        return fail("Unknown state subcommand. Use save or load");
+      }
+      const currentUrl = tab.lastUrl || target.url;
+
+      if (subAction === "save") {
+        const storage = resolveStorageTarget({
+          type: "local",
+          currentUrl,
+          allowedDomains: effectiveAllowedDomains,
+        });
+        const filePath = await resolveStateSnapshotPath(request.path, process.env, {
+          createParent: true,
+        });
+        await cdp.sessionCommand(target.id, "Storage.enable", {});
+        const [cookieResult, storageResult] = await Promise.all([
+          cdp.sessionCommand<{ cookies: any[] }>(target.id, "Network.getCookies", {}),
+          cdp.sessionCommand<{ entries?: Array<{ name: string; value: string }> }>(
+            target.id,
+            "Storage.getDOMStorageItems",
+            {
+              storageId: { origin: storage.origin, isLocalStorage: true },
+            },
+          ),
+        ]);
+        const cookies = (cookieResult.cookies ?? []).map((cookie) => ({
+          name: String(cookie.name ?? ""),
+          value: String(cookie.value ?? ""),
+          domain: String(cookie.domain ?? ""),
+          path: String(cookie.path ?? "/"),
+          expires: Number(cookie.expires ?? 0),
+          httpOnly: cookie.httpOnly === true,
+          secure: cookie.secure === true,
+          ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+        }));
+        const localStorage = (storageResult.entries ?? []).map((entry) => ({
+          name: entry.name,
+          value: entry.value,
+        }));
+        const snapshot = buildStateSnapshot({
+          origin: storage.origin,
+          cookies,
+          localStorage,
+        });
+        await writeStateSnapshot(filePath, snapshot);
+        const seq = tab.recordAction({ action: "state_save", url: storage.origin });
+        return ok({
+          tab: shortId,
+          seq,
+          stateResult: {
+            action: "save",
+            path: filePath,
+            uri: stateSnapshotUri(filePath),
+            origin: storage.origin,
+            cookieCount: cookies.length,
+            storageCount: localStorage.length,
+          },
+        });
+      }
+
+      const filePath = await resolveStateSnapshotPath(request.path, process.env);
+      const snapshot = await readStateSnapshotFile(filePath, effectiveAllowedDomains);
+      let restoredCookieCount = 0;
+      let restoredStorageCount = 0;
+      try {
+        for (const cookie of snapshot.cookies) {
+          await cdp.sessionCommand(target.id, "Network.setCookie", {
+            name: cookie.name,
+            value: cookie.value,
+            domain: cookie.domain,
+            path: cookie.path,
+            expires: cookie.expires,
+            httpOnly: cookie.httpOnly,
+            secure: cookie.secure,
+            ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+          });
+          restoredCookieCount++;
+        }
+
+        for (const originEntry of snapshot.origins) {
+          await cdp.sessionCommand(target.id, "Storage.enable", {});
+          const storageId = { origin: originEntry.origin, isLocalStorage: true };
+          let navigatedToCreateStorageArea = false;
+
+          for (const item of originEntry.localStorage) {
+            try {
+              await cdp.sessionCommand(target.id, "Storage.setDOMStorageItem", {
+                storageId,
+                key: item.name,
+                value: item.value,
+              });
+            } catch (error) {
+              if (
+                navigatedToCreateStorageArea ||
+                !isMissingStorageAreaError(error)
+              ) {
+                throw error;
+              }
+
+              // A fresh browser context may not have a storage area for this
+              // origin yet. Navigate once to the validated origin, then retry.
+              const navigationUrl = await guardNavigationUrl(
+                originEntry.origin,
+                source,
+                options.resolveAddresses,
+                effectiveAllowedDomains,
+              );
+              tab.activeFrameId = null;
+              tab.detachedFrameId = null;
+              tab.refs = {};
+              await cdp.pageCommand(target.id, "Page.navigate", { url: navigationUrl });
+              await new Promise((resolve) => setTimeout(resolve, 500));
+              tab.invalidateChallengeCache();
+              await cdp.sessionCommand(target.id, "Storage.enable", {});
+              navigatedToCreateStorageArea = true;
+
+              await cdp.sessionCommand(target.id, "Storage.setDOMStorageItem", {
+                storageId,
+                key: item.name,
+                value: item.value,
+              });
+            }
+            restoredStorageCount++;
+          }
+        }
+      } catch (error) {
+        return fail(
+          `State restore partially failed after ${restoredCookieCount} cookies and ` +
+          `${restoredStorageCount} storage items: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+
+      const seq = tab.recordAction({ action: "state_load" });
+      return ok({
+        tab: shortId,
+        seq,
+        stateResult: {
+          action: "load",
+          path: filePath,
+          uri: stateSnapshotUri(filePath),
+          cookieCount: snapshot.cookies.length,
+          storageCount: snapshot.origins.reduce((sum, originEntry) => sum + originEntry.localStorage.length, 0),
+          restoredCookieCount,
+          restoredStorageCount,
+        },
       });
     }
 

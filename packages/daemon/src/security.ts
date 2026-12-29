@@ -152,6 +152,8 @@ export const REMOTE_SENSITIVE_COMMANDS = [
   "clipboard",
   "auth",
   "record",
+  "storage",
+  "state",
   "dblclick",
   "drag",
   "mouse",
