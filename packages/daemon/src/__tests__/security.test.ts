@@ -299,6 +299,29 @@ describe("assertHubCommandAllowed", () => {
     // coverage lives in command-dispatch.test.ts.
   });
 
+  it("classifies the #294 pdf export as remote-sensitive", () => {
+    // pdf renders page content and writes a file into the daemon data dir
+    // (and may return the base64 bytes), so it joins download/upload in the
+    // remote-sensitive default-deny set. Screenshot stays remote-allowed for
+    // historical / Clip-Web-UI compatibility; see security.ts for the
+    // documented asymmetry.
+    assert.ok(
+      (REMOTE_SENSITIVE_COMMANDS as readonly string[]).includes("pdf"),
+      "pdf must be in REMOTE_SENSITIVE_COMMANDS",
+    );
+    assert.throws(
+      () => assertHubCommandAllowed("pdf", {}),
+      /not available to remote callers/,
+      "pdf must be refused for Hub callers by default",
+    );
+    assert.doesNotThrow(
+      () => assertHubCommandAllowed("pdf", { BB_ALLOW_SENSITIVE_REMOTE: "1" }),
+      "BB_ALLOW_SENSITIVE_REMOTE=1 must opt in",
+    );
+    // The pre-existing screenshot command remains remote-allowed.
+    assert.doesNotThrow(() => assertHubCommandAllowed("screenshot", {}));
+  });
+
   it("denies unknown commands by default", () => {
     assert.throws(() => assertHubCommandAllowed("someFutureCommand", {}), /not classified as remote-safe/);
     assert.throws(() => assertHubCommandAllowed("", {}), /not classified as remote-safe/);

@@ -17,6 +17,7 @@ import { typeCommand } from "./commands/type.js";
 import { closeCommand } from "./commands/close.js";
 import { getCommand, type GetAttribute } from "./commands/get.js";
 import { screenshotCommand } from "./commands/screenshot.js";
+import { pdfCommand } from "./commands/pdf.js";
 import { pressCommand } from "./commands/press.js";
 import { waitCommand } from "./commands/wait.js";
 import { scrollCommand } from "./commands/scroll.js";
@@ -127,7 +128,10 @@ bb-browser - AI Agent 浏览器自动化工具
 页面信息：
   get text|url|title|value|html|attr|count|box [args...]
                                获取页面内容、任意属性、元素数量或边界框 (--tab required)
-  screenshot [path] [--full]   截图 (--tab required；支持 --wait-for/--wait-network-idle)
+  screenshot [path] [--full|--ref <r>] [--format] [--quality]
+                               截图/元素裁剪/整页 (--tab required；支持 --wait-for/--wait-network-idle)
+  pdf [path] [--landscape] [--print-background] [--scale] [--paper-*] [--margin-*]
+                               打印当前页面为 PDF (--tab required)
   download <url|ref> <path>    下载页面图片到本地 (--tab required)
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
   wait <sel|ms> [--state s]   等待元素状态/文本/URL/加载/JS 条件或固定毫秒（纯毫秒无需 --tab）
@@ -202,7 +206,10 @@ Frame / 对话框：
   --request-id <id>    请求 ID（trace body）
   --wait-for <js>      open/goto/snap/click/dblclick/fill/type/press 轮询布尔表达式（异步内容就绪等）
   --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
-  --full               screenshot 截取整页
+  --full               screenshot 截取整页（与 --ref 互斥）
+  --ref <ref>          screenshot 只截取指定元素（与 --full 互斥）
+  --format <png|jpeg|webp>  screenshot 图片格式（默认 png）
+  --quality <0-100>    screenshot jpeg/webp 压缩质量
   --wait-network-idle  open/goto/snap/click/dblclick/fill/type/press/screenshot 等待网络空闲（连续 500ms 无在途请求）
   --state <s>          wait：选择器目标状态 visible|hidden|attached|detached（默认 visible）
   --text <str>         wait：等待可见文本包含子串
@@ -805,10 +812,34 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           tabId: globalTabId,
           full: parsed.flags.full,
+          ref: parsed.flags.ref,
+          format: parsed.flags.format,
+          quality: parsed.flags.quality,
           annotate: parsed.flags.annotate,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
           timeoutMs,
+        });
+        break;
+      }
+
+      case "pdf": {
+        const pdfPath = parsed.args[0];
+        await pdfCommand(pdfPath, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          landscape: parsed.flags.landscape,
+          printBackground: parsed.flags.printBackground,
+          headerFooter: parsed.flags.headerFooter,
+          preferCssPageSize: parsed.flags.preferCssPageSize,
+          scale: parsed.flags.scale,
+          paperWidth: parsed.flags.paperWidth,
+          paperHeight: parsed.flags.paperHeight,
+          marginTop: parsed.flags.marginTop,
+          marginBottom: parsed.flags.marginBottom,
+          marginLeft: parsed.flags.marginLeft,
+          marginRight: parsed.flags.marginRight,
+          pageRanges: parsed.flags.pageRanges,
         });
         break;
       }

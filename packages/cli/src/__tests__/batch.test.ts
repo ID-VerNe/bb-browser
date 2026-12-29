@@ -270,6 +270,7 @@ describe("shared CLI/batch request builder parity contract", () => {
     close: ["close"],
     snap: ["snap", "-i", "-c", "-d", "3", "-s", "#main"],
     screenshot: ["screenshot", "./shot.png", "--full", "--annotate"],
+    pdf: ["pdf", "./out.pdf", "--landscape", "--print-background"],
     get: ["get", "attr", "href", "@5"],
     eval: ["eval", "document.title", "--scoped", "--args", '{"x":1}'],
     click: ["click", "@1"],
