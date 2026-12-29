@@ -62,6 +62,17 @@ describe("buildFindRequest", () => {
     assert.equal(click.findActionArgs, undefined);
   });
 
+  it("preserves the `attr` keyword so the daemon can strip it (B2)", () => {
+    // `find text=X get attr href` -> actionArgs ["attr","href"]; the daemon
+    // removes the literal "attr" before calling getAttribute.
+    const req = build(["find", "text", "X", "get", "attr", "href"]);
+    assert.equal(req.findAction, "get");
+    assert.deepEqual(req.findActionArgs, ["attr", "href"]);
+
+    const bare = build(["find", "css", ".x", "get", "text"]);
+    assert.deepEqual(bare.findActionArgs, ["text"]);
+  });
+
   it("propagates the tab id", () => {
     const parsed = parseArgs(["node", "bb-browser", "find", "css", "#x", "--tab", "abcd"]);
     const req = buildFindRequest(parsed, { mode: "standalone" });

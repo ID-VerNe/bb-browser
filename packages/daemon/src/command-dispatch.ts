@@ -5790,24 +5790,56 @@ export async function dispatchRequest(
     }
 
     case "find": {
-      const kind = request.findKind;
-      const query = request.findQuery;
+      // The Hub clip JSON schema exposes the short field names
+      // (kind/query/name/exact/action/actionArgs/...); the CLI maps them to
+      // find* fields via buildFindRequest. Accept both shapes so a remote
+      // caller using the published schema does not get a Usage error.
+      const short = request as unknown as {
+        kind?: string;
+        name?: string;
+        exact?: boolean;
+        actionArgs?: string[];
+      };
+      const kind = request.findKind ?? short.kind;
+      const query = request.findQuery ?? request.query;
+      const findName = request.findName ?? short.name;
+      const findExact = request.findExact ?? short.exact;
+      const findLimit = request.findLimit ?? request.limit;
+      const action = request.findAction ?? request.action;
+      const actionArgs = Array.isArray(request.findActionArgs)
+        ? request.findActionArgs
+        : Array.isArray(short.actionArgs)
+          ? short.actionArgs
+          : [];
       if (!kind || !query) {
         return fail("Usage: find <role|text|label|testid|css> <query> [action] [action-args...]");
       }
       const locator = `${kind}=${query}`;
 
       // Read-only list mode (no delegated action).
-      if (!request.findAction) {
+      if (!action) {
         try {
           const found = await findMatches(cdp, target.id, tab, locator, {
-            limit: request.findLimit ?? request.limit,
+            limit: findLimit,
             nth: request.nth,
-            exact: request.findExact,
-            name: request.findName,
+            exact: findExact,
+            name: findName,
           });
+          // Wrap visible text/name for untrusted Hub callers when a content
+          // boundary nonce is configured (mirrors the get/snap output).
+          const matches = contentBoundaryNonce
+            ? found.items.map((item) => ({
+                ...item,
+                ...(item.text
+                  ? { text: wrapContentIfEnabled(item.text, contentBoundaryNonce, "find:text", target.url) }
+                  : {}),
+                ...(item.name
+                  ? { name: wrapContentIfEnabled(item.name, contentBoundaryNonce, "find:name", target.url) }
+                  : {}),
+              }))
+            : found.items;
           return ok({
-            matches: found.items,
+            matches,
             matchCount: found.matchCount,
             findLimit: found.limit,
             truncated: found.truncated,
@@ -5821,7 +5853,6 @@ export async function dispatchRequest(
 
       // Action mode: resolve once, then delegate through the same dispatch
       // pipeline (hidden-tab probing, checkbox verification, trace).
-      const action = request.findAction;
       const supported = [
         "click",
         "dblclick",
@@ -5842,14 +5873,11 @@ export async function dispatchRequest(
         const resolved = await resolveElement(cdp, target.id, tab, {
           locator,
           nth: request.nth,
-          exact: request.findExact,
-          name: request.findName,
+          exact: findExact,
+          name: findName,
         });
         if (resolved.warning) rememberLocatorWarning(request, resolved.warning);
 
-        const actionArgs = Array.isArray(request.findActionArgs)
-          ? request.findActionArgs
-          : [];
         const actionRequest: Request = {
           method: action as Request["method"],
           tabId: request.tabId,
@@ -5863,7 +5891,12 @@ export async function dispatchRequest(
         } else if (action === "select") {
           actionRequest.value = actionArgs[0];
         } else if (action === "get") {
-          actionRequest.attribute = actionArgs[0] || "text";
+          // `find text=X get attr href` arrives as ["attr","href"]; the
+          // literal "attr" keyword must be stripped or getAttribute("attr")
+          // silently returns "". Bare `get href`/`get text` use args[0].
+          const attribute =
+            actionArgs[0] === "attr" ? actionArgs[1] : actionArgs[0];
+          actionRequest.attribute = attribute || "text";
         }
 
         const inner = await dispatchRequest(cdp, actionRequest, options);

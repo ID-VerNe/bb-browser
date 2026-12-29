@@ -1194,6 +1194,45 @@ export interface HubBridgeOptions {
   contentBoundaryNonce?: string;
 }
 
+/**
+ * Translate Hub clip JSON-schema field names into the daemon `Request`
+ * fields. Most commands already use matching names; this handles the few
+ * commands whose published schema uses a shorter alias.
+ */
+export function mapBrowserCommandInput(
+  method: string,
+  input: InputObject,
+): Record<string, unknown> {
+  const mapped: Record<string, unknown> = { ...input };
+  if (method === "network" && mapped.httpMethod === undefined && mapped.method !== undefined) {
+    mapped.httpMethod = mapped.method;
+  }
+  if (method === "trace") {
+    if (mapped.traceType === undefined && mapped.type !== undefined) {
+      mapped.traceType = mapped.type;
+    }
+    delete mapped.type;
+  }
+  if (method === "find") {
+    // The generated find schema exposes short names; the daemon reads the
+    // find* request fields. query/limit/nth already match Request directly.
+    const aliases: Array<[string, string]> = [
+      ["kind", "findKind"],
+      ["name", "findName"],
+      ["exact", "findExact"],
+      ["action", "findAction"],
+      ["actionArgs", "findActionArgs"],
+    ];
+    for (const [from, to] of aliases) {
+      if (mapped[from] !== undefined) {
+        mapped[to] = mapped[from];
+        delete mapped[from];
+      }
+    }
+  }
+  return mapped;
+}
+
 export class HubBridge {
   private abortController: AbortController | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1487,16 +1526,7 @@ export class HubBridge {
     await this.ensureCdpConnected();
 
     const { tab, ...rest } = input;
-    const mapped: Record<string, unknown> = { ...rest };
-    if (cmd.method === "network" && mapped.httpMethod === undefined && mapped.method !== undefined) {
-      mapped.httpMethod = mapped.method;
-    }
-    if (cmd.method === "trace") {
-      if (mapped.traceType === undefined && mapped.type !== undefined) {
-        mapped.traceType = mapped.type;
-      }
-      delete mapped.type;
-    }
+    const mapped = mapBrowserCommandInput(cmd.method, rest);
     const request: Request = {
       ...mapped,
       ...(tab !== undefined ? { tabId: tab } : {}),
