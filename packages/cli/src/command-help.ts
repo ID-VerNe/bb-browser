@@ -42,6 +42,18 @@ const DESCRIPTION_EN: Record<string, string> = {
   "等待布尔 JS 表达式为真（导航/渲染完成）": "Wait until a boolean JS expression is true (navigation/render complete)",
   "等待连续 500ms 无在途网络请求": "Wait until no network requests are in flight for 500ms",
   "等待总超时，默认 5000，最大 2147483647": "Total wait timeout; default 5000ms, max 2147483647",
+  "滚动页面、指定 CSS 选择器容器，或将元素滚动到视口中央。":
+    "Scroll the page, a container matched by a CSS selector, or scroll an element into the viewport center.",
+  "滚动方向：up | down | left | right | into-view":
+    "Scroll direction: up | down | left | right | into-view",
+  "滚动像素数（方向滚动）或目标元素 ref/selector（into-view）":
+    "Pixels to scroll (directional) or the target element ref/selector (into-view)",
+  "指定要滚动的容器 CSS 选择器（或 into-view 的目标选择器）":
+    "CSS selector of the container to scroll (or the target selector for into-view)",
+  "默认在视口中心向上查找可滚动容器，并穿透 open shadow root；到边界或没有可滚容器时文本模式输出警告（退出码仍为 0），JSON 中 scrollOffset.scrolled 为 false。":
+    "By default it looks for a scrollable container near the viewport center and pierces open shadow roots; at the boundary or with no scrollable container, text mode prints a warning (exit code stays 0) and JSON reports scrollOffset.scrolled=false.",
+  "方向滚动的 --selector 支持简单选择器命中 shadow root 内容器；跨 shadow 边界的后代组合选择器（如 host main）受 CSS 限制无法匹配。scroll into-view 建议使用 snap 得到的 @N ref 或 text=/role= 等结构化 locator；裸 CSS 选择器不能跨 shadow 边界解析。":
+    "For directional scroll, --selector matches simple selectors inside shadow roots; descendant combinators crossing the shadow boundary (e.g. host main) cannot match because of CSS limits. For scroll into-view prefer a @N ref from snap or a structured locator such as text=/role=; bare CSS selectors cannot resolve across the shadow boundary.",
 };
 
 function translateDescription(description: string, locale: Locale): string {
