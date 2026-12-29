@@ -363,6 +363,37 @@ async function listAllFiles(dir: string, base: string = dir): Promise<string[]> 
   return files.sort();
 }
 
+/**
+ * Like listAllFiles, but returns `null` when `dir` is not an enumerable
+ * directory (a regular file, a broken symlink, or a permission error on
+ * readdir). The install preflight uses this so a non-directory target is
+ * classified as a conflict instead of throwing a raw ENOTDIR and bypassing
+ * the friendly --force prompt.
+ */
+async function listAllFilesOrNull(
+  dir: string,
+  base: string = dir,
+): Promise<string[] | null> {
+  let entries: Dirent[];
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const files: string[] = [];
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const nested = await listAllFilesOrNull(full, base);
+      if (nested === null) return null;
+      files.push(...nested);
+    } else if (entry.isFile()) {
+      files.push(path.relative(base, full).split(path.sep).join("/"));
+    }
+  }
+  return files.sort();
+}
+
 async function pathExists(p: string): Promise<boolean> {
   try {
     await fs.access(p);
@@ -372,23 +403,48 @@ async function pathExists(p: string): Promise<boolean> {
   }
 }
 
+type DestinationKind = "missing" | "directory" | "non-directory";
+
+/**
+ * Lexical destination kind via `lstat`. A symlink is reported as
+ * "non-directory" even when it points at a directory: without --force it is
+ * treated as a conflict, and with --force `fs.rm` removes the link itself
+ * (it does not follow and delete the linked tree).
+ */
+async function getDestinationKind(p: string): Promise<DestinationKind> {
+  try {
+    const st = await fs.lstat(p);
+    return st.isDirectory() ? "directory" : "non-directory";
+  } catch {
+    return "missing";
+  }
+}
+
 /**
  * Whether destination is a byte-identical copy of the source tree.
- * Any missing/extra/different file means "changed" (requires --force).
+ * Any missing/extra/different/unreadable file means "changed" (requires
+ * --force). A non-enumerable destination (regular file, broken symlink) is
+ * not identical rather than throwing ENOTDIR/EACCES.
  */
 async function treesIdentical(src: string, dest: string): Promise<boolean> {
   const srcFiles = await listAllFiles(src);
-  const destFiles = await listAllFiles(dest);
+  const destFiles = await listAllFilesOrNull(dest);
+  if (destFiles === null) return false;
   if (srcFiles.length !== destFiles.length) return false;
 
   const destSet = new Set(destFiles);
   for (const rel of srcFiles) {
     if (!destSet.has(rel)) return false;
-    const [a, b] = await Promise.all([
-      fs.readFile(path.join(src, rel)),
-      fs.readFile(path.join(dest, rel)),
-    ]);
-    if (!a.equals(b)) return false;
+    try {
+      const [a, b] = await Promise.all([
+        fs.readFile(path.join(src, rel)),
+        fs.readFile(path.join(dest, rel)),
+      ]);
+      if (!a.equals(b)) return false;
+    } catch {
+      // An unreadable destination file is a difference; --force can remove it.
+      return false;
+    }
   }
   return true;
 }
@@ -398,6 +454,11 @@ interface PlannedCopy {
   target: InstallTargetRoot["kind"];
   dest: string;
   status: InstallStatus;
+}
+
+interface Conflict {
+  dest: string;
+  reason: string;
 }
 
 export async function installSkills(
@@ -426,31 +487,59 @@ export async function installSkills(
   // without --force aborts the whole install before any write, so a multi
   // target / multi skill run can never leave a half-copied tree.
   const planned: PlannedCopy[] = [];
-  const conflicts: string[] = [];
+  const conflicts: Conflict[] = [];
 
   for (const name of names) {
     const src = skillDirs.get(name)!;
     for (const target of targets) {
       const dest = path.join(target.root, name);
-      if (!(await pathExists(dest))) {
+      const kind = await getDestinationKind(dest);
+      if (kind === "missing") {
         planned.push({ skill: name, target: target.kind, dest, status: "installed" });
         continue;
       }
-      if (await treesIdentical(src, dest)) {
+
+      if (kind === "non-directory") {
+        // A regular file, symlink or other non-directory entry cannot be a
+        // skill tree. Without --force it is a conflict; with --force phase 2
+        // unlinks it (fs.rm works on files/links) and copies the directory.
+        if (force) {
+          planned.push({ skill: name, target: target.kind, dest, status: "replaced" });
+        } else {
+          conflicts.push({
+            dest,
+            reason: "目标已存在且不是目录（可能是普通文件或符号链接）",
+          });
+        }
+        continue;
+      }
+
+      let identical = false;
+      try {
+        identical = await treesIdentical(src, dest);
+      } catch {
+        // Unenumerable / unreadable destination directory: classify as a
+        // conflict instead of letting a raw fs error escape preflight.
+        identical = false;
+      }
+
+      if (identical) {
         planned.push({ skill: name, target: target.kind, dest, status: "unchanged" });
       } else if (force) {
         planned.push({ skill: name, target: target.kind, dest, status: "replaced" });
       } else {
-        conflicts.push(dest);
+        conflicts.push({ dest, reason: "目录内容与内置版本不同" });
       }
     }
   }
 
   if (conflicts.length > 0) {
-    const list = conflicts.map((p) => `  - ${p}`).join("\n");
+    const list = conflicts
+      .map((c) => `  - ${c.dest}（${c.reason}）`)
+      .join("\n");
     throw new CliUsageError(
-      `以下目标已存在且内容与内置版本不同，为避免覆盖你的修改已中止：\n${list}\n` +
-        "确认无需保留后加 --force 覆盖；或先备份/删除对应目录。",
+      `以下目标已存在，为避免覆盖你的修改已中止：\n${list}\n` +
+        "确认无需保留后加 --force 覆盖；或先备份/删除对应目标。",
       USAGE_LINES,
     );
   }

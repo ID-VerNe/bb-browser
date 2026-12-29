@@ -334,6 +334,46 @@ describe("skills install", () => {
     assert.match(await readFile(alphaFile, "utf8"), /body of alpha/);
   });
 
+  it("treats a regular-file destination as a conflict without --force", async () => {
+    const cwd = cwdFor("file-target-no-force");
+    const dest = path.join(cwd, ".agents", "skills", "alpha");
+    await mkdir(path.dirname(dest), { recursive: true });
+    await writeFile(dest, "I am a plain file, not a skill directory\n", "utf8");
+
+    // Preflight must classify the file as a conflict and surface the
+    // --force hint instead of crashing on ENOTDIR from readdir.
+    await assert.rejects(
+      installSkills(skillsRoot, ["alpha"], { cwd }),
+      (e: unknown) =>
+        e instanceof CliUsageError &&
+        /--force/.test(e.message) &&
+        /不是目录/.test(e.message),
+    );
+
+    // The file is left untouched and no skill tree is created underneath it.
+    assert.equal(
+      await readFile(dest, "utf8"),
+      "I am a plain file, not a skill directory\n",
+    );
+    assert.ok(!existsSync(path.join(dest, "SKILL.md")));
+  });
+
+  it("removes a regular-file destination and copies the skill with --force", async () => {
+    const cwd = cwdFor("file-target-force");
+    const dest = path.join(cwd, ".agents", "skills", "alpha");
+    await mkdir(path.dirname(dest), { recursive: true });
+    await writeFile(dest, "I am a plain file\n", "utf8");
+
+    const summary = await installSkills(skillsRoot, ["alpha"], { cwd, force: true });
+    assert.equal(summary.results[0].status, "replaced");
+    assert.equal(summary.replaced, 1);
+
+    const skillFile = path.join(dest, "SKILL.md");
+    assert.ok(existsSync(skillFile), "the file destination is replaced by a directory");
+    assert.match(await readFile(skillFile, "utf8"), /body of alpha/);
+    assert.ok(existsSync(path.join(dest, "references", "one.md")));
+  });
+
   it("installs all skills when name is omitted or 'all'", async () => {
     const cwd = cwdFor("all-arg");
     const out = collectWrites();
