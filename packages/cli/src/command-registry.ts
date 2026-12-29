@@ -159,6 +159,54 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       TAB_OPTION,
     ],
   },
+  dblclick: {
+    usage: [
+      "bb-browser dblclick <ref> [--button left|right|middle] --tab <tabId> [--force] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]",
+    ],
+    summary: "双击快照 ref 对应的元素（默认左键，clickCount 1→2）；触发导航时可等待新文档渲染完成。",
+    args: [["ref", "快照中的元素 ref（如 @3）"]],
+    options: [
+      ["--button <button>", "鼠标按键：left（默认）、right、middle"],
+      ["--force", "跳过可见性、禁用和遮挡等可操作性检查"],
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
+      TAB_OPTION,
+    ],
+  },
+  drag: {
+    usage: ["bb-browser drag <sourceRef> <targetRef> [--button left|right|middle] --tab <tabId>"],
+    summary: "从源元素按下并插值移动到目标元素后释放，用于 HTML5 拖放、滑块、画布等手势。",
+    args: [
+      ["sourceRef", "拖拽起点元素的 ref"],
+      ["targetRef", "拖拽终点元素的 ref"],
+    ],
+    options: [
+      ["--button <button>", "鼠标按键：left（默认）、right、middle"],
+      TAB_OPTION,
+    ],
+  },
+  mouse: {
+    usage: [
+      "bb-browser mouse move <x> <y> --tab <tabId>",
+      "bb-browser mouse down [x] [y] [--button left|right|middle] --tab <tabId>",
+      "bb-browser mouse up [x] [y] [--button left|right|middle] --tab <tabId>",
+      "bb-browser mouse wheel <deltaX> <deltaY> [x] [y] --tab <tabId>",
+    ],
+    summary: "原始鼠标输入：移动、按下、释放或滚轮；省略坐标时复用上一次指针位置。",
+    args: [
+      ["action", "子动作：move | down | up | wheel"],
+      ["x y", "视口坐标（move 必填；down/up 可省略以复用上次位置）"],
+      ["deltaX deltaY", "滚轮增量（wheel 必填）"],
+    ],
+    options: [
+      ["--button <button>", "down/up 使用的按键：left（默认）、right、middle"],
+      TAB_OPTION,
+    ],
+    notes: [
+      "这是不绑定元素 ref 的底层指针原语，远程 Hub 调用默认关闭（敏感命令）；本地 CLI 不受影响。",
+    ],
+  },
   hover: {
     usage: ["bb-browser hover <ref> --tab <tabId>"],
     summary: "悬停在快照 ref 对应的元素上。",
@@ -632,11 +680,13 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
 
 /**
  * Commands that require `--tab` at the top-level dispatch guard. This is the
- * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (27 entries).
+ * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (30 entries after
+ * #288 added dblclick/drag/mouse).
  */
 const TAB_REQUIRED_NAMES = new Set([
   "snap", "screenshot", "get", "download", "clipboard",
-  "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
+  "click", "dblclick", "drag", "mouse", "hover", "fill", "type",
+  "check", "uncheck", "select", "upload",
   "press", "scroll", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
   "goto", "cookies", "source",
@@ -787,6 +837,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--header", field: "headers", kind: "string", repeatable: true },
   { name: "--resource-type", field: "resourceType", kind: "string" },
   { name: "--group", field: "group", kind: "string" },
+  { name: "--button", field: "button", kind: "string" },
   { name: "--llms", field: "llms", kind: "string" },
 
   // Boolean flags (historical `BOOLEAN_FLAGS` order).

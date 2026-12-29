@@ -19,6 +19,9 @@ import {
 import { buildAuthRequest } from "./commands/auth.js";
 import { buildCheckRequest, buildUncheckRequest } from "./commands/check.js";
 import { buildClickRequest } from "./commands/click.js";
+import { buildDblclickRequest } from "./commands/dblclick.js";
+import { buildDragRequest } from "./commands/drag.js";
+import { buildMouseRequest } from "./commands/mouse.js";
 import { buildClipboardRequest } from "./commands/clipboard.js";
 import { buildCloseRequest } from "./commands/close.js";
 import { buildConsoleRequest } from "./commands/console.js";
@@ -67,6 +70,9 @@ export const COMMAND_REQUEST_BUILDERS: Readonly<Record<string, CommandRequestBui
   read: buildReadRequest,
   eval: buildEvalRequest,
   click: buildClickRequest,
+  dblclick: buildDblclickRequest,
+  drag: buildDragRequest,
+  mouse: buildMouseRequest,
   hover: buildHoverRequest,
   fill: buildFillRequest,
   type: buildTypeRequest,

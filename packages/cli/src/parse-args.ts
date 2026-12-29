@@ -105,6 +105,8 @@ export interface ParsedArgs {
     continueOnError?: boolean;
     /** Bypass pre-dispatch actionability checks (click, fill, type). */
     force?: boolean;
+    /** Mouse button for dblclick/drag/mouse (left|right|middle). */
+    button?: string;
     /** Launch native stdio MCP server when no other command is given. */
     mcp?: boolean;
     /** Comma-separated command groups to expose in MCP mode (e.g. navigate,observe,interact,site). */

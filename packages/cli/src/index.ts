@@ -8,6 +8,9 @@ import { batchCommand } from "./commands/batch.js";
 import { gotoCommand } from "./commands/goto.js";
 import { snapshotCommand } from "./commands/snapshot.js";
 import { clickCommand } from "./commands/click.js";
+import { dblclickCommand } from "./commands/dblclick.js";
+import { dragCommand } from "./commands/drag.js";
+import { mouseCommand } from "./commands/mouse.js";
 import { hoverCommand } from "./commands/hover.js";
 import { fillCommand } from "./commands/fill.js";
 import { typeCommand } from "./commands/type.js";
@@ -104,6 +107,9 @@ bb-browser - AI Agent 浏览器自动化工具
   goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文）
   snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot；支持等待选项)
   click <ref>                  点击元素 (--tab required；支持导航后等待选项)
+  dblclick <ref> [--button]    双击元素 (--tab required)
+  drag <src> <target> [--button] 拖拽元素到另一元素 (--tab required)
+  mouse <move|down|up|wheel>  原始鼠标坐标/按键/滚轮事件 (--tab required)
   hover <ref>                  悬停元素 (--tab required)
   fill <ref> <text>            填充输入框 (--tab required)
   type <ref> <text>            逐字符输入 (--tab required)
@@ -409,6 +415,61 @@ async function main(): Promise<void> {
           throw new CliUsageError("错误：缺少 ref 参数");
         }
         await hoverCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
+        break;
+      }
+
+      case "dblclick": {
+        const ref = parsed.args[0];
+        if (!ref) {
+          throw new CliUsageError(
+            "错误：缺少 ref 参数",
+            "用法：bb-browser dblclick <ref> --tab <tabId>",
+          );
+        }
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await dblclickCommand(ref, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          force: parsed.flags.force,
+          timeoutMs,
+          button: parsed.flags.button,
+        });
+        break;
+      }
+
+      case "drag": {
+        const source = parsed.args[0];
+        const target = parsed.args[1];
+        if (!source || !target) {
+          throw new CliUsageError(
+            "错误：缺少源/目标 ref 参数",
+            "用法：bb-browser drag <sourceRef> <targetRef> --tab <tabId>",
+          );
+        }
+        await dragCommand(source, target, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          button: parsed.flags.button,
+        });
+        break;
+      }
+
+      case "mouse": {
+        if (parsed.args.length === 0) {
+          throw new CliUsageError(
+            "错误：缺少 mouse 子动作",
+            "用法：bb-browser mouse <move|down|up|wheel> ... --tab <tabId>",
+          );
+        }
+        await mouseCommand(parsed.args, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          button: parsed.flags.button,
+        });
         break;
       }
 
