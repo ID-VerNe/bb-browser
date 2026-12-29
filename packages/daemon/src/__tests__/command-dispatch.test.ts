@@ -4928,3 +4928,221 @@ describe("dispatchRequest pdf", () => {
     assert.equal(cdp.pdfCalls.length, 0);
   });
 });
+
+describe("dispatchRequest snap snapshot cache and diff", () => {
+  function withPinixHome<T>(run: (home: string) => Promise<T>): Promise<T> {
+    const home = mkdtempSync(path.join(tmpdir(), "bb-snap-diff-test-"));
+    const previous = process.env.PINIX_HOME;
+    process.env.PINIX_HOME = home;
+    return run(home).finally(() => {
+      if (previous === undefined) delete process.env.PINIX_HOME;
+      else process.env.PINIX_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    });
+  }
+
+  function textTree(text: string): Record<string, unknown> {
+    return {
+      rootId: "0",
+      map: {
+        "0": { tagName: "body", children: ["1"] },
+        "1": { type: "TEXT_NODE", text },
+      },
+    };
+  }
+
+  function buttonTree(label: string): Record<string, unknown> {
+    return {
+      rootId: "0",
+      map: {
+        "0": { tagName: "body", children: ["1"] },
+        "1": {
+          tagName: "button",
+          xpath: "/html/body/button",
+          highlightIndex: 0,
+          attributes: { "aria-label": label },
+        },
+      },
+    };
+  }
+
+  it("returns a baseline on first diff, no change on repeat, and a diff after DOM changes", async () => {
+    const cdp = fakeConnection();
+    cdp.buildDomTreeResult = textTree("Before");
+
+    await withPinixHome(async () => {
+      const first = await dispatchRequest(cdp, {
+        method: "snap",
+        diff: true,
+      } satisfies Request);
+      assert.equal(first.error, undefined);
+      const firstData = first.result?.snapshotData;
+      assert.equal(firstData?.revision, "r1");
+      assert.equal(firstData?.changed, true);
+      assert.match(firstData?.fallbackReason ?? "", /No previous snapshot baseline/);
+      assert.match(firstData?.snapshot ?? "", /Before/);
+      assert.equal(firstData?.diff, undefined);
+      assert.equal(cdp.buildDomTreeArgs.length, 1);
+
+      const second = await dispatchRequest(cdp, {
+        method: "snap",
+        diff: true,
+      } satisfies Request);
+      assert.equal(second.error, undefined);
+      const secondData = second.result?.snapshotData;
+      assert.equal(secondData?.revision, "r1");
+      assert.equal(secondData?.baseRevision, "r1");
+      assert.equal(secondData?.changed, false);
+      assert.equal(secondData?.added, 0);
+      assert.equal(secondData?.removed, 0);
+      assert.equal(secondData?.diff, "");
+      assert.equal(secondData?.snapshot, "");
+      assert.equal(cdp.buildDomTreeArgs.length, 2);
+
+      cdp.buildDomTreeResult = textTree("After");
+      const changed = await dispatchRequest(cdp, {
+        method: "snap",
+        diff: true,
+      } satisfies Request);
+      assert.equal(changed.error, undefined);
+      const changedData = changed.result?.snapshotData;
+      assert.equal(changedData?.revision, "r2");
+      assert.equal(changedData?.baseRevision, "r1");
+      assert.equal(changedData?.changed, true);
+      assert.equal(changedData?.added, 2);
+      assert.equal(changedData?.removed, 2);
+      assert.match(changedData?.diff ?? "", /Snapshot changes since r1/);
+      assert.match(changedData?.diff ?? "", /-\s*- text "Before"/);
+      assert.match(changedData?.diff ?? "", /\+\s*- text "After"/);
+      assert.equal(changedData?.snapshot, "");
+      assert.equal(cdp.buildDomTreeArgs.length, 3);
+    });
+  });
+
+  it("falls back when URL or snapshot options change and clears on close", async () => {
+    const cdp = fakeConnection();
+    cdp.buildDomTreeResult = textTree("Before");
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+
+    await withPinixHome(async () => {
+      await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+
+      tab.lastUrl = "https://example.com/other";
+      const urlChanged = await dispatchRequest(cdp, {
+        method: "snap",
+        diff: true,
+      } satisfies Request);
+      assert.equal(urlChanged.error, undefined);
+      const urlData = urlChanged.result?.snapshotData;
+      assert.equal(urlData?.revision, "r2");
+      assert.equal(urlData?.changed, true);
+      assert.match(urlData?.fallbackReason ?? "", /Page URL changed since r1/);
+      assert.match(urlData?.snapshot ?? "", /Before/);
+
+      cdp.buildDomTreeResult = buttonTree("Save");
+      const optionsChanged = await dispatchRequest(cdp, {
+        method: "snap",
+        diff: true,
+        interactive: true,
+      } satisfies Request);
+      assert.equal(optionsChanged.error, undefined);
+      const optionsData = optionsChanged.result?.snapshotData;
+      assert.equal(optionsData?.revision, "r3");
+      assert.match(optionsData?.fallbackReason ?? "", /Snapshot options changed since r2/);
+      assert.match(optionsData?.snapshot ?? "", /button \[ref=0\] "Save"/);
+      assert.ok(optionsData?.refs["0"]);
+
+      const closed = await dispatchRequest(cdp, {
+        method: "close",
+      } satisfies Request);
+      assert.equal(closed.error, undefined);
+      assert.equal(tab.lastSnapshot, null);
+    });
+  });
+
+  it("isolates snapshot baselines by tab", async () => {
+    const cdp = fakeConnection();
+    cdp.buildDomTreeResult = textTree("Before");
+    const secondShortId = cdp.addTarget("target-second", "https://second.example");
+
+    await withPinixHome(async () => {
+      const first = await dispatchRequest(cdp, {
+        method: "snap",
+        diff: true,
+      } satisfies Request);
+      assert.equal(first.result?.snapshotData?.revision, "r1");
+
+      const second = await dispatchRequest(cdp, {
+        method: "snap",
+        diff: true,
+        tabId: secondShortId,
+      } satisfies Request);
+      assert.equal(second.error, undefined);
+      assert.equal(second.result?.snapshotData?.revision, "r1");
+      assert.match(
+        second.result?.snapshotData?.fallbackReason ?? "",
+        /No previous snapshot baseline/,
+      );
+    });
+  });
+
+  it("wraps diff content with the per-process content boundary", async () => {
+    const cdp = fakeConnection();
+    cdp.buildDomTreeResult = textTree("Before");
+
+    await withPinixHome(async () => {
+      await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      cdp.buildDomTreeResult = textTree("After");
+      const response = await dispatchRequest(
+        cdp,
+        { method: "snap", diff: true } satisfies Request,
+        { contentBoundaryNonce: "test-nonce-292" },
+      );
+      assert.equal(response.error, undefined);
+      const diff = response.result?.snapshotData?.diff ?? "";
+      assert.match(diff, /test-nonce-292/);
+      assert.match(diff, /\+\s*- text "After"/);
+    });
+  });
+
+  it("does not cache oversized snapshots and preserves the baseline when snapshot building fails", async () => {
+    const cdp = fakeConnection();
+    cdp.buildDomTreeResult = textTree("Before");
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+
+    await withPinixHome(async () => {
+      await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      assert.equal(tab.lastSnapshot?.revision, "r1");
+
+      cdp.buildDomTreeResult = { rootId: null, map: {}, matched: 0 };
+      const failed = await dispatchRequest(cdp, {
+        method: "snap",
+        diff: true,
+        selector: ".does-not-exist",
+      } satisfies Request);
+      assert.ok(failed.error);
+      assert.equal(tab.lastSnapshot?.revision, "r1");
+
+      const manyChildren: string[] = [];
+      const manyMap: Record<string, unknown> = {
+        "0": { tagName: "body", children: manyChildren },
+      };
+      for (let i = 0; i < 20_000; i++) {
+        const id = String(i + 1);
+        manyChildren.push(id);
+        manyMap[id] = { type: "TEXT_NODE", text: `line ${i} ${ "x".repeat(20) }` };
+      }
+      cdp.buildDomTreeResult = { rootId: "0", map: manyMap };
+      const oversized = await dispatchRequest(cdp, {
+        method: "snap",
+        diff: true,
+      } satisfies Request);
+      assert.equal(oversized.error, undefined);
+      const oversizedData = oversized.result?.snapshotData;
+      assert.equal(oversizedData?.changed, true);
+      assert.match(oversizedData?.fallbackReason ?? "", /cache limit/);
+      assert.ok((oversizedData?.snapshot ?? "").length > 512 * 1024);
+      assert.equal(tab.lastSnapshot, null);
+    });
+  });
+});

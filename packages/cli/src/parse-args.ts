@@ -33,6 +33,8 @@ export interface ParsedArgs {
     version: boolean;
     interactive: boolean;
     compact: boolean;
+    /** Compare the snapshot with the tab's latest compatible baseline. */
+    diff?: boolean;
     depth?: number;
     selector?: string;
     tab?: string;

@@ -152,6 +152,16 @@ describe("parseArgs (#158)", () => {
     assert.deepEqual(parsed.args, []);
   });
 
+  it("parses snap --diff boolean values (#292)", () => {
+    assert.equal(parse("snap", "--diff", "--tab", "t1").flags.diff, true);
+    assert.equal(parse("snap", "--diff=true", "--tab", "t1").flags.diff, true);
+    assert.equal(parse("snap", "--diff=false", "--tab", "t1").flags.diff, false);
+    assert.throws(
+      () => parse("snap", "--diff=maybe", "--tab", "t1"),
+      /Invalid boolean value for --diff/,
+    );
+  });
+
   it("consumes flag-like values for value flags (--timeout -1)", () => {
     const parsed = parse("press", "Enter", "--timeout", "-1", "--tab", "t1");
     assert.equal(parsed.flags.timeoutRaw, "-1");

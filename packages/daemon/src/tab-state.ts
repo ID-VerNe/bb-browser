@@ -125,6 +125,22 @@ export interface ChallengeCacheEntry {
   checkedAt: number;
 }
 
+export interface SnapshotOptionsSignature {
+  interactive: boolean;
+  compact: boolean;
+  maxDepth?: number;
+  selector?: string;
+}
+
+/** Single latest cached snapshot stored per open tab. */
+export interface CachedSnapshot {
+  snapshot: string;
+  revision: string;
+  url: string;
+  options: SnapshotOptionsSignature;
+  optionsKey: string;
+}
+
 /** Mapping from a frameId to its owning CDP session and metadata. */
 export interface FrameSessionMapping {
   frameId: string;
@@ -161,6 +177,12 @@ export class TabState {
 
   /** Element refs from the most recent snapshot. */
   refs: Record<string, RefInfo> = {};
+
+  /** Most recent cached snapshot for incremental `snap --diff` comparisons. */
+  lastSnapshot: CachedSnapshot | null = null;
+
+  /** Per-tab monotonic counter for snapshot revisions (r1, r2, ...). */
+  private snapshotRevisionCounter = 0;
 
   /**
    * Last known pointer position in top-frame viewport coordinates. Raw
@@ -561,10 +583,27 @@ export class TabState {
 
   // --------------- Challenge detection cache ---------------
 
-  /** Advance navigation epoch and drop any cached challenge verdict. */
+  /** Advance navigation epoch and drop navigation-sensitive caches. */
   invalidateChallengeCache(): void {
     this.navigationEpoch += 1;
     this.challengeCache = null;
+    this.clearSnapshotCache();
+  }
+
+  /** Drop the cached snapshot baseline (on tab close or URL navigation). */
+  clearSnapshotCache(): void {
+    this.lastSnapshot = null;
+  }
+
+  /** Replace the tab's single cached snapshot baseline. */
+  setSnapshotCache(entry: CachedSnapshot): void {
+    this.lastSnapshot = entry;
+  }
+
+  /** Return the next tab-local snapshot revision (`r1`, `r2`, ...). */
+  nextSnapshotRevision(): string {
+    this.snapshotRevisionCounter += 1;
+    return `r${this.snapshotRevisionCounter}`;
   }
 
   /**

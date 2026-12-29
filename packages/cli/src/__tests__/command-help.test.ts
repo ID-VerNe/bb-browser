@@ -39,6 +39,12 @@ describe("per-command help", () => {
     }
   });
 
+  it("documents snap --diff and its baseline semantics (#292)", () => {
+    const help = getCommandHelp("snap")!;
+    assert.ok(help.includes("--diff"));
+    assert.match(help, /与该标签页最近一次兼容快照比较/);
+  });
+
   it("documents standalone wait command modes and flags (#290)", () => {
     const help = getCommandHelp("wait")!;
     for (const flag of [
