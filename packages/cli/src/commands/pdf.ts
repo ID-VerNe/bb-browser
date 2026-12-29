@@ -6,9 +6,8 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import type { Request, Response, ResponseData } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliCommandError, CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -145,10 +144,10 @@ export async function pdfCommand(
   // Validate before ensure() so an invalid request never spawns a daemon.
   validatePdfOptions(options);
 
-  const send = options.send ?? sendCommand;
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
-
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const filePath = outputPath ? path.resolve(outputPath) : getDefaultPdfPath();
 
   const request = buildPdfRequest(

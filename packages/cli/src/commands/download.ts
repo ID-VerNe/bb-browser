@@ -10,7 +10,6 @@ import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
@@ -109,15 +108,16 @@ export async function downloadCommand(
     { defaultTabId: options.tabId },
   );
 
-  const ensure = options.ensure ?? ensureDaemon;
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const transportOptions: SendCommandOptions | undefined =
     request.timeoutMs !== undefined
       ? { timeoutMs: request.timeoutMs + 5_000 }
       : undefined;
 
   if (request.action === "list") {
-    await ensure();
     const response = await send(request);
     const result = unwrapCommandResponse(response, "download list failed");
     if (options.json) {
@@ -142,7 +142,6 @@ export async function downloadCommand(
   }
 
   if (request.action === "wait") {
-    await ensure();
     const response = transportOptions ? await send(request, transportOptions) : await send(request);
     const result = unwrapCommandResponse(response, "download wait failed");
     if (options.json) {
@@ -155,8 +154,6 @@ export async function downloadCommand(
     }
     return;
   }
-
-  await ensure();
 
   const response: Response = transportOptions
     ? await send(request, transportOptions)

@@ -4,10 +4,9 @@
  */
 
 import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import { getCliLocale, type Locale } from "../i18n.js";
 import type { ParsedArgs } from "../parse-args.js";
@@ -134,10 +133,10 @@ export async function scrollCommand(
     { defaultTabId: options.tabId },
   );
 
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
-
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   unwrapCommandResponse(response, "scroll failed");
 

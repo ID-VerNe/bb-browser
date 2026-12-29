@@ -12,9 +12,8 @@ import {
   type Response,
   type SessionInfo,
 } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -87,10 +86,10 @@ export async function sessionCommand(
   const subcommand = args[0] ?? "list";
   const request = buildSessionRequest(createParsedArgs("session", args));
 
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
-
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response = await send(request);
   const result = unwrapCommandResponse(response, "session command failed");
 

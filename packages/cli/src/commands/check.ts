@@ -3,9 +3,8 @@
  */
 
 import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
 import {
@@ -49,10 +48,11 @@ export async function checkCommand(ref: string, options: CheckOptions = {}): Pro
   const request = buildCheckRequest(createParsedArgs("check", ref ? [ref] : []), {
     defaultTabId: options.tabId,
   });
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
 
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   unwrapCommandResponse(response, "check failed");
 
@@ -67,10 +67,11 @@ export async function uncheckCommand(ref: string, options: CheckOptions = {}): P
   const request = buildUncheckRequest(createParsedArgs("uncheck", ref ? [ref] : []), {
     defaultTabId: options.tabId,
   });
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
 
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   unwrapCommandResponse(response, "uncheck failed");
 
