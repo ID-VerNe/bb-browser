@@ -13,7 +13,14 @@
  */
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import type { BatchResponse, BatchStepResult, Request, Response, ResponseError } from "@bb-browser/shared";
+import type {
+  BatchResponse,
+  BatchStepResult,
+  DaemonStartupStatus,
+  Request,
+  Response,
+  ResponseError,
+} from "@bb-browser/shared";
 import {
   BUILD_VERSION,
   DAEMON_PORT,
@@ -112,6 +119,8 @@ export interface HttpServerOptions {
   cdpHost?: string;
   cdpPort?: number;
   chromeStatus?: () => ManagedChromeStatus | null;
+  /** Two-phase boot diagnostics (#295); absent on older daemon builds. */
+  startupStatus?: () => DaemonStartupStatus | null;
   onShutdown?: () => void;
   /**
    * Move to a free port when the requested one is taken. Off only when the
@@ -131,9 +140,10 @@ export class HttpServer {
   private port: number;
   private readonly token: string | null;
   private readonly cdp: CdpConnection;
-  private readonly cdpHost: string | null;
-  private readonly cdpPort: number | null;
+  private cdpHost: string | null;
+  private cdpPort: number | null;
   private readonly chromeStatus?: () => ManagedChromeStatus | null;
+  private readonly startupStatus?: () => DaemonStartupStatus | null;
   private readonly onShutdown?: () => void;
   private readonly portFallback: boolean;
   private readonly allowedDomains?: readonly string[];
@@ -148,10 +158,44 @@ export class HttpServer {
     this.cdpHost = options.cdpHost ?? null;
     this.cdpPort = options.cdpPort ?? null;
     this.chromeStatus = options.chromeStatus;
+    this.startupStatus = options.startupStatus;
     this.onShutdown = options.onShutdown;
     this.portFallback = options.portFallback ?? true;
     this.allowedDomains = options.allowedDomains;
     this.contentBoundaryNonce = options.contentBoundaryNonce;
+  }
+
+  /**
+   * Update the CDP endpoint reported by `/status` after delayed managed-Chrome
+   * provisioning resolves the real port (#295). The CdpConnection endpoint is
+   * updated separately via `CdpConnection.updateEndpoint`.
+   */
+  updateEndpoint(host: string, port: number): void {
+    this.cdpHost = host;
+    this.cdpPort = port;
+  }
+
+  /** Extra 503 fields describing a failed boot so the CLI can point at the log. */
+  private startupErrorFields(): Record<string, unknown> {
+    const s = this.startupStatus?.();
+    if (!s) return {};
+    return {
+      startupPhase: s.phase,
+      startupError: s.lastError,
+      logFile: s.logFile,
+    };
+  }
+
+  /** `/status` fields for the two-phase boot state (#295). */
+  private startupFields(): Record<string, unknown> {
+    const s = this.startupStatus?.();
+    if (!s) return {};
+    return {
+      startupPhase: s.phase,
+      lastError: s.lastError,
+      logFile: s.logFile,
+      startupPhaseEnteredAt: s.phaseEnteredAt,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -363,6 +407,7 @@ export class HttpServer {
               connectionState: unavailable.connectionState,
               chromeState: unavailable.chromeState,
               launchCommand: unavailable.launchCommand,
+              ...this.startupErrorFields(),
             },
           });
           return;
@@ -544,6 +589,7 @@ export class HttpServer {
               connectionState: unavailable.connectionState,
               chromeState: unavailable.chromeState,
               launchCommand: unavailable.launchCommand,
+              ...this.startupErrorFields(),
             },
           });
           return;
@@ -701,6 +747,9 @@ export class HttpServer {
       cdpHost: this.cdpHost,
       cdpPort: this.cdpPort,
       chrome: this.chromeStatus?.() ?? null,
+      // Two-phase boot diagnostics (#295). Absent on daemons started before
+      // this field existed; the CLI treats a missing phase as "unknown".
+      ...this.startupFields(),
       uptime: this.uptime,
       currentSeq: this.cdp.tabManager.currentSeq(),
       currentTargetId: this.cdp.currentTargetId,

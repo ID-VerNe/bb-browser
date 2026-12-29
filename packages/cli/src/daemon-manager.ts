@@ -2,7 +2,7 @@
  * Daemon manager - spawn, health-check, and communicate with the daemon process
  */
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { execSync } from "node:child_process";
 import { createServer } from "node:net";
 import { unlink } from "node:fs/promises";
@@ -15,21 +15,32 @@ import {
   COMMAND_TIMEOUT,
   DAEMON_HOST,
   DAEMON_JSON,
+  DAEMON_LOG,
   DAEMON_PORT,
   PROTOCOL_VERSION,
   DaemonHttpError,
   DaemonTimeoutError,
+  isDaemonStartupInProgress,
   type DaemonInfo,
+  type DaemonStartupPhase,
   readDaemonJson,
   isProcessAlive,
   httpJson,
 } from "@bb-browser/shared";
 import {
+  DEFAULT_CDP_PORT,
   discoverCdpPort,
+  getConfiguredCdpEndpoint,
   hasExplicitCdpOverride,
   type CdpEndpoint,
   type DiscoverCdpOptions,
 } from "./cdp-discovery.js";
+import {
+  closeLogFd,
+  openDaemonLogFd,
+  readDaemonLogTail,
+  redactLogLine,
+} from "./daemon-log.js";
 
 // ---------------------------------------------------------------------------
 // Cached state
@@ -314,6 +325,12 @@ export interface ReusableDaemonStatus {
   cdpReconnecting?: boolean;
   /** Informational: a daemon that never connected needs different advice. */
   cdpEverConnected?: boolean;
+  /** Two-phase boot phase (#295); absent on daemons built before this field. */
+  startupPhase?: DaemonStartupPhase | null;
+  /** Terminal boot error (startupPhase === "failed"). */
+  lastError?: string | null;
+  /** Bounded stderr log path reported by the daemon. */
+  logFile?: string | null;
   /** Active domain allowlist enforced by the running daemon. */
   allowedDomains?: string[];
   /** Whether per-process content boundary wrapping is enabled. */
@@ -352,6 +369,239 @@ export function isReusableDaemonStatus(status: ReusableDaemonStatus): boolean {
     status.running &&
     (status.cdpConnected !== false || status.cdpReconnecting === true),
   );
+}
+
+/** Chinese progress labels for the two-phase boot (#295). */
+export const STARTUP_PHASE_LABELS: Record<DaemonStartupPhase, string> = {
+  downloading: "下载 Chrome for Testing",
+  launching: "启动 Chrome",
+  connecting: "连接 Chrome CDP",
+  ready: "就绪",
+  failed: "启动失败",
+};
+
+const STARTUP_POLL_INTERVAL_MS = 200;
+/** Hard backstop for a boot that never reaches a terminal phase. */
+const STARTUP_HARD_TIMEOUT_MS = 600_000;
+/** Per-phase budget; a phase that stalls past it is reported with its log. */
+const STARTUP_PHASE_BUDGET_MS: Record<DaemonStartupPhase, number> = {
+  downloading: 300_000,
+  launching: 90_000,
+  connecting: 90_000,
+  ready: 0,
+  failed: 0,
+};
+const STARTUP_HEARTBEAT_MS = 5_000;
+
+/**
+ * Thrown when a spawned/reused daemon cannot finish startup. Carries the log
+ * path and the redacted tail so the top-level CLI can print root-cause
+ * diagnostics and recovery commands (#295).
+ */
+export class DaemonStartupError extends Error {
+  readonly phase: DaemonStartupPhase | null;
+  readonly logFile: string | null;
+  readonly exitCode: number | null;
+
+  constructor(
+    message: string,
+    options: {
+      phase?: DaemonStartupPhase | null;
+      logFile?: string | null;
+      exitCode?: number | null;
+    } = {},
+  ) {
+    super(message);
+    this.name = "DaemonStartupError";
+    this.phase = options.phase ?? null;
+    this.logFile = options.logFile ?? null;
+    this.exitCode = options.exitCode ?? null;
+  }
+}
+
+export interface WaitForDaemonReadyOptions {
+  /** Existing record when reusing an already-spawning daemon; re-read each loop. */
+  info?: DaemonInfo | null;
+  /** Spawned child for early-exit detection; omitted for an existing daemon. */
+  child?: ChildProcess | null;
+  logFile?: string | null;
+  pollIntervalMs?: number;
+  hardTimeoutMs?: number;
+  phaseBudgets?: Partial<Record<DaemonStartupPhase, number>>;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+function buildStartupFailure(input: {
+  reason: string;
+  phase?: DaemonStartupPhase | null;
+  logFile?: string | null;
+  lastError?: string | null;
+  exitCode?: number | null;
+}): DaemonStartupError {
+  const logFile = input.logFile ?? DAEMON_LOG;
+  const tail = readDaemonLogTail(logFile, { maxLines: 20, maxChars: 3000 });
+  const lines: string[] = [];
+  lines.push(`bb-browser: 守护进程启动失败：${input.reason}`);
+  if (input.lastError) {
+    // Structured daemon error may embed tokens/URL credentials; redact it
+    // the same way as the log tail (#295 review).
+    lines.push(`错误：${redactLogLine(input.lastError)}`);
+  }
+  if (input.phase) {
+    lines.push(`阶段：${STARTUP_PHASE_LABELS[input.phase] ?? input.phase}`);
+  }
+  lines.push("");
+  if (tail.length > 0) {
+    lines.push(`最近日志（${logFile}）：`);
+    for (const line of tail) {
+      lines.push(`  ${line}`);
+    }
+  } else {
+    lines.push(`日志文件：${logFile}（暂无内容或不可读）`);
+  }
+  lines.push("");
+  lines.push("排查命令：bb-browser daemon status");
+  return new DaemonStartupError(lines.join("\n"), {
+    phase: input.phase ?? null,
+    logFile,
+    exitCode: input.exitCode ?? null,
+  });
+}
+
+/**
+ * Poll daemon.json + GET /status through the two-phase boot until the daemon
+ * is serving. Prints concise stderr progress (silenced under --json/MCP),
+ * extends waiting per phase, detects early process exit and terminal
+ * `failed`, and throws a log-backed {@link DaemonStartupError} on timeout.
+ *
+ * Daemons that omit `startupPhase` (pre-#295 builds) keep the historical
+ * behavior: any `running` answer resolves immediately.
+ */
+export async function waitForDaemonReady(
+  options: WaitForDaemonReadyOptions,
+): Promise<DaemonInfo> {
+  const now = options.now ?? Date.now;
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const pollInterval = options.pollIntervalMs ?? STARTUP_POLL_INTERVAL_MS;
+  const hardTimeout = options.hardTimeoutMs ?? STARTUP_HARD_TIMEOUT_MS;
+  const budgets: Record<DaemonStartupPhase, number> = {
+    ...STARTUP_PHASE_BUDGET_MS,
+    ...(options.phaseBudgets ?? {}),
+  };
+  const hardDeadline = now() + hardTimeout;
+
+  let info: DaemonInfo | null = options.info ?? null;
+  let phase: DaemonStartupPhase | null = null;
+  let phaseEnteredAt = now();
+  let lastHeartbeatAt = 0;
+  let lastStatus: ReusableDaemonStatus | null = null;
+  let logFile = options.logFile ?? DAEMON_LOG;
+
+  while (true) {
+    const child = options.child;
+    // A real ChildProcess starts with exitCode/signalCode === null; minimal
+    // test doubles may leave them undefined. Only a concrete number/string
+    // means the process actually terminated (strict `!== null` would wrongly
+    // treat undefined as "exited").
+    const childExited =
+      !!child &&
+      (typeof child.exitCode === "number" || typeof child.signalCode === "string");
+    if (childExited && child) {
+      throw buildStartupFailure({
+        reason: `守护进程已退出（exit=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}）`,
+        phase,
+        logFile,
+        lastError: lastStatus?.lastError ?? null,
+        exitCode: child.exitCode,
+      });
+    }
+
+    if (!info) {
+      info = await readDaemonJson();
+    }
+
+    let status: ReusableDaemonStatus | null = null;
+    if (info) {
+      try {
+        status = await httpJson<ReusableDaemonStatus>(
+          "GET",
+          "/status",
+          info,
+          undefined,
+          2000,
+        );
+      } catch {
+        // HTTP not up yet; keep polling.
+      }
+    }
+    if (status) {
+      lastStatus = status;
+      if (status.logFile) logFile = status.logFile;
+    }
+
+    const currentPhase = status?.startupPhase ?? null;
+
+    if (status?.startupPhase === "failed") {
+      throw buildStartupFailure({
+        reason: "守护进程报告启动失败（startupPhase=failed）",
+        phase: "failed",
+        logFile: status.logFile ?? logFile,
+        lastError: status.lastError ?? null,
+      });
+    }
+
+    if (currentPhase && currentPhase !== phase) {
+      phase = currentPhase;
+      phaseEnteredAt = now();
+      lastHeartbeatAt = now();
+      if (!suppressProtocolWarnings) {
+        console.error(
+          `bb-browser: 正在启动守护进程 — ${STARTUP_PHASE_LABELS[currentPhase] ?? currentPhase}…`,
+        );
+      }
+    } else if (phase && now() - lastHeartbeatAt >= STARTUP_HEARTBEAT_MS) {
+      lastHeartbeatAt = now();
+      if (!suppressProtocolWarnings) {
+        const secs = Math.round((now() - phaseEnteredAt) / 1000);
+        console.error(
+          `bb-browser: ${STARTUP_PHASE_LABELS[phase] ?? phase}中（${secs}s）…`,
+        );
+      }
+    }
+
+    const inProgress = isDaemonStartupInProgress(currentPhase);
+    if (status?.running === true && !inProgress) {
+      if (!info) {
+        throw new Error("bb-browser: daemon responded but daemon.json is missing");
+      }
+      return info;
+    }
+
+    if (inProgress && phase) {
+      const budget = budgets[phase] ?? 0;
+      if (budget > 0 && now() - phaseEnteredAt > budget) {
+        throw buildStartupFailure({
+          reason: `启动阶段「${STARTUP_PHASE_LABELS[phase] ?? phase}」超过 ${Math.round(budget / 1000)}s 仍未完成`,
+          phase,
+          logFile,
+          lastError: status?.lastError ?? null,
+        });
+      }
+    }
+
+    if (now() >= hardDeadline) {
+      throw buildStartupFailure({
+        reason: `守护进程在 ${Math.round(hardTimeout / 1000)}s 内未完成启动`,
+        phase,
+        logFile,
+        lastError: status?.lastError ?? null,
+      });
+    }
+
+    await sleep(pollInterval);
+  }
 }
 
 /**
@@ -619,6 +869,14 @@ export function buildDaemonSpawnSpec(
 export interface EnsureDaemonOptions {
   /** Test-only override for child_process.spawn. */
   spawnFn?: typeof spawn;
+  /** Test-only override for CDP discovery (e.g. force the no-browser path). */
+  discoverCdp?: typeof discoverCdpPort;
+  /** Test-only: poll interval for the two-phase startup wait. */
+  pollIntervalMs?: number;
+  /** Test-only: overall startup hard timeout. */
+  hardTimeoutMs?: number;
+  /** Test-only: per-phase budgets. */
+  phaseBudgetMs?: Partial<Record<DaemonStartupPhase, number>>;
   /** Additional daemon CLI flags forwarded from `bb-browser daemon start`. */
   daemonArgs?: readonly string[];
   /**
@@ -696,16 +954,37 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
     return;
   }
 
-  // Discover CDP port (auto-launches Chrome if needed)
-  const cdpInfo = await discoverCdpPort(defaultCdpOptions);
+  // Probe only explicit endpoints and already-running local CDP endpoints.
+  // The CLI no longer downloads/launches Chrome itself: a cold start with no
+  // browser delegates provisioning to the daemon's two-phase boot (#295).
+  const discoverFn = options.discoverCdp ?? discoverCdpPort;
+  let cdpInfo: CdpEndpoint | null;
+  try {
+    cdpInfo = await discoverFn({
+      ...defaultCdpOptions,
+      launchBrowser: async () => null,
+    });
+  } catch (error) {
+    // An explicit --cdp-host / programmatic host failure must stay hard:
+    // never silently fall back to the daemon's managed browser (#83).
+    if (hasExplicitCdpOverride() || defaultCdpOptions.host) {
+      throw error;
+    }
+    cdpInfo = null;
+  }
+
   if (!cdpInfo) {
-    throw new Error(
-      "bb-browser: Cannot find a Chromium-based browser.\n\n" +
-      "Please do one of the following:\n" +
-      "  1. Install Google Chrome, Edge, or Brave\n" +
-      "  2. Start Chrome with: google-chrome --remote-debugging-port=9222\n" +
-      "  3. Set BB_BROWSER_CDP_URL=http://host:port",
-    );
+    // No live endpoint and no explicit remote target: tell the daemon which
+    // local port to manage (default 9222) and let it download/start Chrome.
+    // An explicit --port / BB_BROWSER_CDP_URL is preserved as the spawn target.
+    const configured = getConfiguredCdpEndpoint(defaultCdpOptions);
+    cdpInfo = {
+      host: configured.host ?? DAEMON_HOST,
+      port: configured.port ?? DEFAULT_CDP_PORT,
+      ...(configured.browserWebSocketUrl
+        ? { browserWebSocketUrl: configured.browserWebSocketUrl }
+        : {}),
+    };
   }
 
   // If existing daemon has wrong CDP endpoint, stop it and respawn.
@@ -728,6 +1007,38 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
       info = null;
     }
     if (status) {
+      // Terminal boot failure and an in-progress boot take precedence over
+      // the reusable/version fast path. A managed Chrome can hit a terminal
+      // failure while the independent CDP reconnect loop still reports
+      // cdpReconnecting:true, which makes isReusableDaemonStatus() true and
+      // would otherwise early-return on a matching version (#295 review).
+      if (status.running && status.startupPhase === "failed") {
+        // Surface the root cause/log instead of stopping and respawning in a
+        // loop. This must run even when cdpReconnecting is true.
+        throw buildStartupFailure({
+          reason: "守护进程启动失败（startupPhase=failed）",
+          phase: "failed",
+          logFile: status.logFile ?? DAEMON_LOG,
+          lastError: status.lastError ?? null,
+        });
+      }
+
+      if (status.running && isDaemonStartupInProgress(status.startupPhase)) {
+        // A daemon still downloading/launching/connecting must not be killed
+        // as a "genuine disconnect" nor restarted on a version mismatch while
+        // it is booting (#295). Poll it to readiness.
+        const readyInfo = await waitForDaemonReady({
+          info: activeInfo,
+          logFile: status.logFile ?? DAEMON_LOG,
+          pollIntervalMs: options.pollIntervalMs,
+          hardTimeoutMs: options.hardTimeoutMs,
+          phaseBudgets: options.phaseBudgetMs,
+        });
+        cachedInfo = readyInfo;
+        daemonReady = true;
+        return;
+      }
+
       if (isReusableDaemonStatus(status)) {
         if (isDaemonVersionMatch(status)) {
           assertDaemonPolicyMatch(status, options.daemonArgs);
@@ -781,39 +1092,39 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
     options.daemonArgs,
   );
 
+  // Redirect the detached daemon's stderr to a bounded, rotated log so an
+  // early crash leaves a root cause the CLI can surface (#295). When the home
+  // dir is unwritable we fall back to ignored stdio and report no log file.
+  const logFd = openDaemonLogFd(DAEMON_LOG);
+  const spawnStdio: ["ignore", "ignore", number] | "ignore" =
+    logFd !== null ? ["ignore", "ignore", logFd] : "ignore";
+
   const spawnChild = options.spawnFn ?? spawn;
   const child = spawnChild(process.execPath, daemonArgs, {
     detached: true,
-    stdio: "ignore",
+    stdio: spawnStdio,
     windowsHide: true,
     env: daemonEnv,
   });
+  if (logFd !== null) {
+    // The child inherited a duplicate; the parent's copy can close now.
+    closeLogFd(logFd);
+  }
   child.unref();
 
-  // Wait for daemon to become healthy (up to 10 seconds — includes Chrome launch time)
-  const deadline = Date.now() + 10000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 200));
-    // Re-read daemon.json each iteration (daemon writes it on startup)
-    info = await readDaemonJson();
-    if (!info) continue;
-    try {
-      const status = await httpJson<{ running?: boolean }>("GET", "/status", info, undefined, 2000);
-      if (status.running) {
-        cachedInfo = info;
-        daemonReady = true;
-        return;
-      }
-    } catch {
-      // Not ready yet
-    }
-  }
-
-  throw new Error(
-    "bb-browser: Daemon did not start in time.\n\n" +
-    "Chrome CDP is reachable, but the daemon process failed to initialize.\n" +
-    "Try: bb-browser daemon status",
-  );
+  // Poll daemon.json + /status through the two-phase boot, with per-phase
+  // budgets and early-exit/failure detection. The historical fixed 10s cap
+  // was too short for Chrome for Testing downloads.
+  const readyInfo = await waitForDaemonReady({
+    info,
+    child,
+    logFile: DAEMON_LOG,
+    pollIntervalMs: options.pollIntervalMs,
+    hardTimeoutMs: options.hardTimeoutMs,
+    phaseBudgets: options.phaseBudgetMs,
+  });
+  cachedInfo = readyInfo;
+  daemonReady = true;
 }
 
 /**
