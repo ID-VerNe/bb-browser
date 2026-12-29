@@ -53,7 +53,7 @@ const EXPECTED_TAB_OPTIONAL = [
   "open", "batch", "tab", "auth", "trace", "record", "site",
 ] as const;
 
-/** All 50 user-facing CLI commands (matches command-help.test.ts). */
+/** All 51 user-facing CLI commands (matches command-help.test.ts). */
 const EXPECTED_COMMAND_NAMES = [
   "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
   "hover", "fill", "type", "get",
@@ -63,13 +63,13 @@ const EXPECTED_COMMAND_NAMES = [
   "wait",
   "daemon", "tab", "session", "auth", "status", "frame", "dialog", "network",
   "console", "errors", "cookies", "source", "trace", "record", "site",
-  "config", "mcp", "skills", "guide", "star",
+  "config", "mcp", "skills", "doctor", "guide", "star",
 ] as const;
 
 describe("command registry coverage", () => {
   it("registers every user-facing CLI command with help metadata", () => {
     assert.deepEqual([...COMMAND_NAMES].sort(), [...EXPECTED_COMMAND_NAMES].sort());
-    assert.equal(COMMAND_NAMES.length, 50);
+    assert.equal(COMMAND_NAMES.length, 51);
 
     for (const name of COMMAND_NAMES) {
       const entry = COMMAND_REGISTRY[name];
@@ -90,6 +90,26 @@ describe("command registry coverage", () => {
     // Fixed-millisecond mode needs neither --tab nor a daemon; other modes
     // self-validate --tab at runtime.
     assert.equal(wait.tab, "none");
+  });
+
+  it("marks doctor as a CLI-only read-only diagnostic with no mandatory tab (#291)", () => {
+    const doctor = COMMAND_REGISTRY.doctor;
+    assert.ok(doctor, "doctor must be registered");
+    assert.equal(doctor.cliOnly, true);
+    assert.equal(doctor.tab, "none");
+    assert.equal(doctor.jq, false);
+    // --cdp-host/--port are doctor-specific help lines; --json is appended by
+    // the renderer's common-options section.
+    for (const flag of ["--cdp-host", "--port"]) {
+      assert.ok(
+        doctor.options?.some(([name]) => name.includes(flag)),
+        `doctor help should mention ${flag}`,
+      );
+    }
+    const rendered = getCommandHelp("doctor");
+    assert.ok(rendered, "doctor help must render");
+    assert.match(rendered!, /--json/);
+    assert.match(rendered!, /只读/);
   });
 
   it("exposes exactly the same help keys as the registry command names", () => {

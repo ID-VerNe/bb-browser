@@ -371,6 +371,29 @@ describe("parseArgs (#158)", () => {
   });
 });
 
+describe("doctor flags (#291)", () => {
+  it("parses --json and the explicit CDP target flags", () => {
+    const parsed = parse(
+      "doctor",
+      "--json",
+      "--cdp-host",
+      "127.0.0.1",
+      "--port",
+      "9222",
+    );
+    assert.equal(parsed.command, "doctor");
+    assert.equal(parsed.flags.json, true);
+    assert.equal(parsed.flags.cdpHost, "127.0.0.1");
+    assert.equal(parsed.flags.port, 9222);
+  });
+
+  it("accepts doctor with no flags", () => {
+    const parsed = parse("doctor");
+    assert.equal(parsed.command, "doctor");
+    assert.equal(parsed.flags.json, false);
+  });
+});
+
 describe("scroll pixel validation (#158)", () => {
   for (const bad of ["-100", "100abc", "0", "3.5", "", "+5", "1e3", "99999999999999999999"]) {
     it(`rejects ${JSON.stringify(bad)} before ensuring the daemon`, async () => {
