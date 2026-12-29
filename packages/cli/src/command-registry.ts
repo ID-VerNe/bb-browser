@@ -539,6 +539,23 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     usage: ["bb-browser status"],
     summary: "查看受管浏览器与 daemon 状态。",
   },
+  doctor: {
+    usage: [
+      "bb-browser doctor [--json] [--cdp-host <host>] [--port <n>]",
+    ],
+    summary:
+      "只读诊断本机 Node、配置目录权限、浏览器/CDP、daemon 与 site adapter；不启动 daemon/Chrome、不写文件。存在 fail 检查项时退出码为 1。",
+    options: [
+      ["--cdp-host <host>", "显式指定待诊断的 Chrome CDP host；不指定时只做本地只读探测"],
+      ["--port <n>", "显式指定待诊断的 CDP 端口（也可由 --cdp-host 配套使用）"],
+    ],
+    notes: [
+      "检查项分为 ok / warn / fail / info；只有 fail 会让退出码为 1，warn 与 info 不影响退出码。",
+      "显式传入 --cdp-host 或 --port 表示指定要诊断的目标，该目标不可达记为 fail；未指定时本地没有存活 CDP 仅为 info（首次浏览器命令仍会按需发现/启动）。",
+      "doctor 不拉起 daemon 或 Chrome、不创建/修改文件、不执行 git 网络操作；daemon 凭证 token 不会出现在输出中。",
+      "远端 CDP 不可达时会给出 --remote-debugging-address=0.0.0.0 与 WSL2 netsh portproxy 修复指引。",
+    ],
+  },
   frame: {
     usage: [
       "bb-browser frame list --tab <tabId>",
@@ -815,9 +832,10 @@ const JQ_SUPPORTED_NAMES = new Set(["site"]);
  * with the daemon / Hub clip / MCP surface. `mcp` is the historical example
  * (#332); `skills` is the offline bundled-skill command (#287); `wait` is the
  * client-side readiness poller (#290) whose conditions reuse existing
- * `eval`/`network` daemon calls but never add a daemon protocol method.
+ * `eval`/`network` daemon calls but never add a daemon protocol method;
+ * `doctor` is a strictly read-only local environment diagnostic (#291).
  */
-const CLI_ONLY_NAMES = new Set(["mcp", "skills", "wait"]);
+const CLI_ONLY_NAMES = new Set(["mcp", "skills", "wait", "doctor"]);
 
 /** Declared subcommands for commands that have them (help/discovery only). */
 const SUBCOMMANDS: Record<string, readonly string[]> = {

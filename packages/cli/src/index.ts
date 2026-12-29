@@ -46,6 +46,7 @@ import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
 import { mcpCommand } from "./commands/mcp.js";
 import { skillsCommand } from "./commands/skills.js";
+import { doctorCommand } from "./commands/doctor.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
@@ -181,6 +182,10 @@ Frame / 对话框：
   config set update-interval <duration>  设置更新检查间隔（30m/6h/1d，范围 1m~30d）
   config unset update-interval 恢复默认 6h
 
+诊断：
+  doctor [--json] [--cdp-host <h>] [--port <n>]
+                               只读检查 Node/目录权限/浏览器/CDP/daemon/site；不启动浏览器、不写文件，有失败项时退出码 1
+
 内置技能（离线可用，无需 daemon/Chrome）：
   skills list [--json]         列出随包发布的 Agent skill（名称、描述、参考文件数）
   skills get <name> [--ref f] 原样输出 SKILL.md 或 references/<file>
@@ -295,7 +300,10 @@ async function main(): Promise<void> {
 
   // Reserve stdout strictly for MCP JSON-RPC frames in MCP mode: never run
   // checkForUpdate() or background self-update hooks when serving stdio MCP.
-  if (!isMcpMode) {
+  // `doctor` is strictly read-only (#291): it must not perform the update
+  // network check or spawn a detached auto-update worker either.
+  const isReadOnlyDoctor = parsed.command === "doctor";
+  if (!isMcpMode && !isReadOnlyDoctor) {
     // Behind the configured update interval (6h default, #199), background
     // refresh and TTY/--json output gates (#38). npm-global installs self-update
     // in a detached worker; --json output stays clean and the foreground command
@@ -955,6 +963,15 @@ async function main(): Promise<void> {
 
       case "status": {
         await statusCommand({ json: parsed.flags.json });
+        break;
+      }
+
+      case "doctor": {
+        await doctorCommand({
+          json: parsed.flags.json,
+          cdpHost: parsed.flags.cdpHost,
+          cdpPort: parsed.flags.port,
+        });
         break;
       }
 
