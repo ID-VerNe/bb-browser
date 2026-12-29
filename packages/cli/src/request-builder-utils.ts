@@ -44,10 +44,12 @@ export function createParsedArgs(
   command: string,
   args: string[] = [],
   flags: Partial<ParsedArgs["flags"]> = {},
+  rawValues?: Record<string, string>,
 ): ParsedArgs {
   return {
     command,
     args,
+    ...(rawValues !== undefined ? { rawValues } : {}),
     flags: {
       json: false,
       help: false,

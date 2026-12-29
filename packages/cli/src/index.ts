@@ -911,6 +911,9 @@ async function main(): Promise<void> {
         const method = parsed.flags.method;
         const statusFilter = parsed.flags.status;
         const excludeStatic = parsed.flags.excludeStatic === true;
+        const filter = parsed.flags.filter;
+        const limit = parsed.flags.limit;
+        const limitRaw = parsed.rawValues?.limit;
         await networkCommand(subCommand, urlOrFilter, {
           json: parsed.flags.json,
           abort,
@@ -923,6 +926,9 @@ async function main(): Promise<void> {
           method,
           status: statusFilter,
           excludeStatic,
+          filter,
+          limit,
+          limitRaw,
         });
         break;
       }
