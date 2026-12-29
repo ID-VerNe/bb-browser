@@ -13,10 +13,9 @@ import {
   type Request,
   type Response,
 } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -107,10 +106,10 @@ export async function evalCommand(
     request.tabId = options.tabId;
   }
 
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
-
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const effectiveTimeoutMs = options.timeoutMs ?? COMMAND_TIMEOUT;
   const transportTimeout = Math.min(
     effectiveTimeoutMs + EVAL_TRANSPORT_GRACE_MS,

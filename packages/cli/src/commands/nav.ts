@@ -3,9 +3,8 @@
  */
 
 import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -48,10 +47,11 @@ export function buildReloadRequest(parsed: ParsedArgs, defaults?: RequestBuildDe
 
 export async function backCommand(options: NavOptions = {}): Promise<void> {
   const request = buildBackRequest(createParsedArgs("back"), { defaultTabId: options.tabId });
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
 
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "back failed");
 
@@ -69,10 +69,11 @@ export async function backCommand(options: NavOptions = {}): Promise<void> {
 
 export async function forwardCommand(options: NavOptions = {}): Promise<void> {
   const request = buildForwardRequest(createParsedArgs("forward"), { defaultTabId: options.tabId });
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
 
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "forward failed");
 
@@ -90,10 +91,11 @@ export async function forwardCommand(options: NavOptions = {}): Promise<void> {
 
 export async function reloadCommand(options: NavOptions = {}): Promise<void> {
   const request = buildReloadRequest(createParsedArgs("reload"), { defaultTabId: options.tabId });
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
 
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "reload failed");
 

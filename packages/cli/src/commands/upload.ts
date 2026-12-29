@@ -6,9 +6,8 @@
 import path from "node:path";
 import { existsSync, statSync } from "node:fs";
 import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
 import {
@@ -115,10 +114,10 @@ export async function uploadCommand(
     }
   }
 
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
-
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "upload failed");
 

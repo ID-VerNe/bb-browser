@@ -13,10 +13,9 @@
  *   bb-browser wait --fn <js> [--timeout <ms>] --tab <tabId>
  */
 
-import { MAX_TIMEOUT_MS } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { MAX_TIMEOUT_MS, type Request } from "@bb-browser/shared";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import {
   resolveWaitTimeout,
   waitForNetworkIdle,
@@ -311,10 +310,10 @@ export async function waitCommand(
     );
   }
 
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
-
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
   const tabId = String(options.tabId);
