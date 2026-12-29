@@ -13,6 +13,11 @@ import {
   type ResponseData,
   type ResponseError,
 } from "@bb-browser/shared";
+import { isJqSupportedCommand } from "./command-registry.js";
+
+// `--jq` 支持的命令集合由 command-registry 的 `jq` 元数据统一维护
+// （当前仅 `site`，#160 §3）。此处保留同名导出供既有调用方与测试使用。
+export { isJqSupportedCommand };
 
 /**
  * 参数校验 / 用法错误。`usage` 是可选的第二行用法提示，文本路径原样打印，
@@ -185,12 +190,8 @@ export function argvWantsJson(argv: string[]): boolean {
   return false;
 }
 
-/** 支持 `--jq` 过滤的命令集合（#160 §3）。 */
-const JQ_SUPPORTED_COMMANDS = new Set(["site"]);
-
-export function isJqSupportedCommand(command: string | null | undefined): boolean {
-  return command !== null && command !== undefined && JQ_SUPPORTED_COMMANDS.has(command);
-}
+// `--jq` 支持判定已迁移到 command-registry.ts（`jq` 元数据），并在文件
+// 顶部 re-export 为同名 isJqSupportedCommand。
 
 /**
  * JSON 错误载荷（沿用 main catch 块 `{ error: { message } }` 形状）。

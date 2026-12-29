@@ -12,6 +12,8 @@
  * 4. 其余 token → 按 adapter meta 里 args 的声明顺序填位置参数
  */
 
+import { SITE_VALUE_FLAGS } from "./command-registry.js";
+
 export interface SiteArgDef {
   required?: boolean;
   description?: string;
@@ -22,28 +24,11 @@ export type SiteArgsMeta = Record<string, SiteArgDef | undefined>;
 /**
  * CLI 层自己消费、且带一个值的全局 flag（site 运行时需要连值一起跳过）。
  *
- * 这份清单必须与 `index.ts` 里 `skipNext = true` 的分支保持同步：漏一个，
- * 那个 flag 的值就会被当成位置参数（`--id 42 FAIL` 曾把 `42` 当成 status）。
+ * 单一事实源是 `command-registry.ts` 的 `SITE_VALUE_FLAGS`（与 parser 的
+ * value-flag 表及 `index.ts` 消费的 flag 保持同步）；这里保留历史导出名
+ * `CLI_VALUE_FLAGS` 供既有调用方/测试使用。
  */
-export const CLI_VALUE_FLAGS = new Set([
-  "jq",
-  "id",
-  "tab",
-  "port",
-  "cdp-host",
-  "days",
-  "depth",
-  "selector",
-  "domain",
-  "args",
-  "since",
-  "method",
-  "status",
-  "type",
-  "filter",
-  "limit",
-  "request-id",
-]);
+export const CLI_VALUE_FLAGS: Set<string> = new Set(SITE_VALUE_FLAGS);
 
 /**
  * Legacy adapter flag aliases mapped to canonical arg names when the adapter
