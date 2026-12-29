@@ -47,7 +47,8 @@ export type ActionType =
   | "session_close"
   | "session_close_all"
   | "auth"
-  | "record";
+  | "record"
+  | "read";
 
 /** 请求类型 */
 export interface Request {
@@ -187,6 +188,14 @@ export interface Request {
   noSubmit?: boolean;
   /** Bypass pre-dispatch actionability checks (click, fill, type) */
   force?: boolean;
+  /** Return only the heading outline tree (read command) */
+  outline?: boolean;
+  /** Return unprocessed Markdown or HTML text (read command) */
+  raw?: boolean;
+  /** Discover nearest-ancestor llms.txt ("index") or llms-full.txt ("full") (read command) */
+  llms?: "index" | "full";
+  /** Fail if Markdown cannot be obtained directly (read command) */
+  requireMd?: boolean;
   // sourceCommand and sourcePattern are declared above with other deprecated aliases
 }
 
@@ -502,6 +511,12 @@ export interface AuthProfileSummary {
   updatedAt: string;
 }
 
+/** Heading entry returned in structured read --outline / --json output */
+export interface ReadOutlineItem {
+  level: number;
+  text: string;
+}
+
 /** 响应数据 */
 export interface ResponseData {
   /** 页面标题 */
@@ -675,6 +690,14 @@ export interface ResponseData {
     submitted?: boolean;
     deleted?: boolean;
   };
+  /** Extracted Markdown, outline, or raw text (read command) */
+  content?: string;
+  /** How readable content was obtained (read command) or site adapter origin (site_info) */
+  source?: "markdown" | "md-fallback" | "llms-index" | "llms-full" | "html" | "tab" | "raw" | "local" | "community";
+  /** Structured heading tree extracted from Markdown (read command) */
+  outline?: ReadOutlineItem[];
+  /** HTTP Content-Type of directly fetched resource (read command) */
+  contentType?: string;
 }
 
 /** 错误信息 */

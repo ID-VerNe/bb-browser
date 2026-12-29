@@ -168,6 +168,22 @@ export const COMMANDS: CommandDef[] = [
       scoped: { type: "boolean", required: false, description: "Run in an isolated function scope so top-level const/let/class/var do not persist in the tab (default shares the page's top-level scope)" },
     },
   },
+  {
+    method: "read", group: "observe",
+    description: "Extract clean readable Markdown from an active tab or fetch a URL directly with Markdown negotiation and llms.txt discovery",
+    requiresTab: false,
+    params: {
+      url: { type: "string", required: false, position: 0, description: "URL to fetch directly without launching Chrome (omit to read active tab)" },
+      tab: { type: "string", required: false, description: "Tab short ID (required when url is omitted)" },
+      outline: { type: "boolean", required: false, description: "Return only the heading tree outline" },
+      filter: { type: "string", required: false, description: "Keep only sections matching pattern" },
+      selector: { type: "string", required: false, description: "CSS selector to scope active-tab extraction" },
+      raw: { type: "boolean", required: false, description: "Return unprocessed Markdown or HTML text" },
+      llms: { type: "string", required: false, description: "Discover nearest-ancestor llms.txt ('index') or llms-full.txt ('full')" },
+      requireMd: { type: "boolean", required: false, description: "Fail cleanly if Markdown cannot be obtained directly" },
+      timeoutMs: { type: "number", required: false, description: "Request timeout in milliseconds for direct URL fetch" },
+    },
+  },
 
   // ---------------------------------------------------------------------------
   // Interact

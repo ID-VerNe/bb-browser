@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 
 const CLI_COMMANDS = [
-  "open", "batch", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
+  "open", "batch", "goto", "snap", "click", "hover", "fill", "type", "get", "read", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "clipboard", "eval", "daemon", "tab", "session", "auth", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "record", "site",
@@ -126,5 +126,14 @@ describe("per-command help", () => {
     const openHelp = getCommandHelp("open")!;
     assert.match(openHelp, /bb-browser open \[url\]/);
     assert.ok(openHelp.includes("about:blank"));
+  });
+
+  it("documents read flags for active-tab and direct-URL modes", () => {
+    const readHelp = getCommandHelp("read")!;
+    assert.match(readHelp, /bb-browser read --tab <tabId>/);
+    assert.match(readHelp, /bb-browser read <url>/);
+    for (const flag of ["--outline", "--filter <pattern>", "--selector <sel>", "--raw", "--llms <index|full>", "--require-md"]) {
+      assert.ok(readHelp.includes(flag), `read help missing ${flag}`);
+    }
   });
 });

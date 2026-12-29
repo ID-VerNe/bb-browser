@@ -13,6 +13,7 @@ import { fillCommand } from "./commands/fill.js";
 import { typeCommand } from "./commands/type.js";
 import { closeCommand } from "./commands/close.js";
 import { getCommand, type GetAttribute } from "./commands/get.js";
+import { readCommand } from "./commands/read.js";
 import { screenshotCommand } from "./commands/screenshot.js";
 import { pressCommand } from "./commands/press.js";
 import { scrollCommand } from "./commands/scroll.js";
@@ -119,6 +120,7 @@ bb-browser - AI Agent 浏览器自动化工具
   scroll into-view <ref|sel>   滚动直到目标元素进入视口 (--tab required)
 
 页面信息：
+  read [url] [options]         提取页面可读 Markdown（活动 tab 需 --tab；传 URL 时直连不启动 Chrome，支持 --llms/--outline/--filter）
   get text|url|title|value|html|attr|count|box [args...]
                                获取页面内容、任意属性、元素数量或边界框 (--tab required)
   screenshot [path] [--full]   截图 (--tab required；支持 --wait-for/--wait-network-idle)
@@ -569,6 +571,33 @@ async function main(): Promise<void> {
           args: parsed.flags.args,
           timeoutMs,
           scoped: parsed.flags.scoped,
+        });
+        break;
+      }
+
+      case "read": {
+        const url = parsed.args[0];
+        if (!url && !globalTabId) {
+          throw new CliUsageError(
+            "Missing --tab or <url>. Run 'bb-browser tab list' to see open tabs, or pass a URL directly.",
+            "用法：bb-browser read [url] [--tab <tabId>] [--outline] [--filter <pattern>] [--selector <sel>] [--raw] [--llms index|full] [--require-md]",
+          );
+        }
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await readCommand(url, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          outline: parsed.flags.outline,
+          filter: parsed.flags.filter,
+          selector: parsed.flags.selector,
+          raw: parsed.flags.raw,
+          llms: parsed.flags.llms,
+          requireMd: parsed.flags.requireMd,
+          timeoutMs,
+          allowedDomains: parsed.flags.allowedDomains,
+          contentBoundaries: parsed.flags.contentBoundaries,
         });
         break;
       }

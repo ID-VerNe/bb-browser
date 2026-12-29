@@ -48,6 +48,7 @@ export const REMOTE_ALLOWED_COMMANDS = [
   "snap",
   "screenshot",
   "get",
+  "read",
   // interaction
   "click",
   "hover",
