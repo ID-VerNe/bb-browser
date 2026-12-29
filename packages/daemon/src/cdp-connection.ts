@@ -298,9 +298,11 @@ export class CdpConnection {
     return view;
   }
 
-  readonly host: string;
-  readonly port: number;
-  readonly browserWebSocketUrl: string | undefined;
+  // Mutable only via `updateEndpoint` for the delayed two-phase boot (#295);
+  // the constructor is the normal assignment site.
+  host: string;
+  port: number;
+  browserWebSocketUrl: string | undefined;
   readonly tabManager: TabStateManager;
   readonly autoDialog: boolean;
   readonly allowedDomains: readonly string[];
@@ -420,6 +422,20 @@ export class CdpConnection {
    */
   get everConnected(): boolean {
     return this.hasEverConnected;
+  }
+
+  /**
+   * Replace the target endpoint after delayed managed-Chrome provisioning
+   * resolves the real CDP port (#295). Only valid before the first successful
+   * `connect()`; the initial attempt uses the placeholder port and is not
+   * connected yet when this runs.
+   */
+  updateEndpoint(host: string, port: number, browserWebSocketUrl?: string): void {
+    this.host = host;
+    this.port = port;
+    if (browserWebSocketUrl !== undefined) {
+      this.browserWebSocketUrl = browserWebSocketUrl;
+    }
   }
 
   /**

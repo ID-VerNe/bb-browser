@@ -80,6 +80,11 @@ export interface ChromeSupervisorDeps {
   cdpFailureThreshold?: number;
   /** Wait for a natural child exit before terminating an unreachable child. */
   childExitGraceMs?: number;
+  /**
+   * After SIGTERM, escalate to SIGKILL if the owned Chrome process has not
+   * exited within this many ms (#295). Defaults to 5000; set to 0 to disable.
+   */
+  killEscalationMs?: number;
   /** A connection that stays healthy for this long resets crash-backoff history. */
   stableResetMs?: number;
   now?: () => number;
@@ -243,6 +248,7 @@ export class ManagedChromeSupervisor {
   private readonly maxBackoffMs: number;
   private readonly cdpFailureThreshold: number;
   private readonly childExitGraceMs: number;
+  private readonly killEscalationMs: number;
   private readonly stableResetMs: number;
   private readonly now: () => number;
   private readonly setTimeoutImpl: (
@@ -259,6 +265,7 @@ export class ManagedChromeSupervisor {
   private waitController: AbortController | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
   private stopRequested = false;
   private launchAttempts = 0;
   private restartAttempts = 0;
@@ -280,6 +287,7 @@ export class ManagedChromeSupervisor {
     this.maxBackoffMs = deps.maxBackoffMs ?? 30_000;
     this.cdpFailureThreshold = deps.cdpFailureThreshold ?? 3;
     this.childExitGraceMs = deps.childExitGraceMs ?? DEFAULT_CHILD_EXIT_GRACE_MS;
+    this.killEscalationMs = deps.killEscalationMs ?? 5_000;
     this.stableResetMs = deps.stableResetMs ?? 30_000;
     this.now = deps.now ?? Date.now;
     this.setTimeoutImpl = deps.setTimeout ?? setTimeout;
@@ -532,6 +540,7 @@ export class ManagedChromeSupervisor {
     if (this.child !== child) return;
     this.child = null;
     this.clearExitGraceTimer();
+    this.clearKillEscalationTimer();
     if (this.waitController === waitController) {
       this.waitController = null;
     }
@@ -566,6 +575,7 @@ export class ManagedChromeSupervisor {
     if (this.child !== child) return;
     this.child = null;
     this.clearExitGraceTimer();
+    this.clearKillEscalationTimer();
     if (this.waitController === waitController) {
       this.waitController = null;
     }
@@ -682,7 +692,39 @@ export class ManagedChromeSupervisor {
     this.timer.unref?.();
   }
 
+  private clearKillEscalationTimer(): void {
+    if (!this.killEscalationTimer) return;
+    // The escalation watchdog uses the real wall-clock timer (not the
+    // injectable deterministic scheduler used for backoff), so clearing it
+    // must use the global clearTimeout.
+    clearTimeout(this.killEscalationTimer);
+    this.killEscalationTimer = null;
+  }
+
   private terminateChild(child: ChildProcess): void {
+    const stillAlive = child.exitCode === null && child.signalCode === null;
+
+    // Escalate SIGTERM -> SIGKILL if the owned process ignores the graceful
+    // signal and has not exited within the budget (#295). Arm the timer on the
+    // first termination attempt even when `child.killed` is already true
+    // (SIGTERM was sent but the process is still alive). This is a wall-clock
+    // watchdog, intentionally independent of the injectable backoff clock so
+    // deterministic timer-count tests are not perturbed.
+    if (stillAlive && this.killEscalationMs > 0 && !this.killEscalationTimer) {
+      const escalation = setTimeout(() => {
+        this.killEscalationTimer = null;
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already gone; the exit event performs cleanup.
+          }
+        }
+      }, this.killEscalationMs);
+      escalation.unref?.();
+      this.killEscalationTimer = escalation;
+    }
+
     if (child.killed) return;
     try {
       child.kill("SIGTERM");

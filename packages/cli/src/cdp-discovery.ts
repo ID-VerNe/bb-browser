@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -17,7 +17,7 @@ import { parseOpenClawJson } from "./openclaw-json.js";
 
 export { type CdpEndpoint, defaultDevToolsActivePortFiles, isLocalHost };
 
-const DEFAULT_CDP_PORT = 9222;
+export const DEFAULT_CDP_PORT = 9222;
 const CACHE_TTL_MS = 30000; // 缓存有效期 30 秒
 const MAX_FUTURE_CLOCK_SKEW_MS = 5000;
 
@@ -61,6 +61,12 @@ export interface DiscoverCdpOptions {
   probeDefaultPort?: () => Promise<boolean>;
   /** Suppress non-error fallback notices (also suppressed automatically under `--json`). */
   quiet?: boolean;
+  /**
+   * Test seam for the PATH gate on automatic OpenClaw detection (#295).
+   * Defaults to checking `openclaw` on PATH; when false and `--openclaw` was
+   * not passed, the npx probe is skipped so a cold start cannot stall ~30s.
+   */
+  openclawAvailable?: () => boolean;
 }
 
 /**
@@ -467,11 +473,87 @@ function readExplicitHost(): string | undefined {
   return raw;
 }
 
+export interface ConfiguredCdpTarget {
+  host?: string;
+  port?: number;
+  browserWebSocketUrl?: string;
+}
+
+/**
+ * Pure parse of the explicitly configured CDP target (no network probes):
+ * programmatic options, `--cdp-host`, `--port`, and `BB_BROWSER_CDP_URL`.
+ *
+ * Used by `ensureDaemon` when discovery finds no live endpoint: the daemon
+ * still needs the configured `--cdp-host/--cdp-port` (or WebSocket URL) to
+ * spawn against, while managed mode keeps provisioning Chrome itself (#295).
+ * Throws on a malformed `--cdp-host`, matching the hard fail-fast path.
+ */
+export function getConfiguredCdpEndpoint(
+  options: { host?: string; port?: number } = {},
+): ConfiguredCdpTarget {
+  let host = options.host ?? readExplicitHost();
+  let port =
+    typeof options.port === "number" && Number.isInteger(options.port) && options.port > 0
+      ? options.port
+      : Number.parseInt(getArgValue("--port") ?? "", 10);
+
+  let browserWebSocketUrl: string | undefined;
+  const envUrl = process.env.BB_BROWSER_CDP_URL?.trim();
+  if (envUrl && !host) {
+    try {
+      const url = new URL(envUrl);
+      if (url.protocol === "ws:" || url.protocol === "wss:") {
+        browserWebSocketUrl = envUrl;
+      }
+      if (!host && url.hostname) {
+        host = url.hostname;
+      }
+      if ((!Number.isInteger(port) || port <= 0) && url.port) {
+        port = Number(url.port);
+      }
+    } catch {
+      // Malformed env URL: ignore; discovery reports the problem elsewhere.
+    }
+  }
+
+  return {
+    ...(host ? { host } : {}),
+    ...(Number.isInteger(port) && port > 0 ? { port } : {}),
+    ...(browserWebSocketUrl ? { browserWebSocketUrl } : {}),
+  };
+}
+
+/**
+ * Whether an `openclaw` executable is already installed on PATH. The POSIX
+ * `which` helper does not resolve `.cmd`/`.exe` on Windows, so use `where`
+ * there. Best-effort: a lookup failure means "not installed" (the auto-npx
+ * probe is then skipped, which is the safe direction for the 30s stall).
+ */
+export function isOpenClawInstalled(
+  platform: NodeJS.Platform = process.platform,
+  exec: (cmd: string, args: string[]) => unknown = (cmd, args) =>
+    execFileSync(cmd, args, { stdio: "ignore" }),
+): boolean {
+  try {
+    if (platform === "win32") {
+      exec("where", ["openclaw"]);
+    } else {
+      whichOnPath("openclaw");
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise<CdpEndpoint | null> {
   const launchBrowser = options.launchBrowser ?? launchManagedBrowser;
   const warn = options.warn ?? ((message: string) => console.error(message));
   const probeDefaultPort =
     options.probeDefaultPort ?? (() => canConnect("127.0.0.1", DEFAULT_CDP_PORT));
+  // Automatic npx OpenClaw discovery is gated on a real PATH install (#295);
+  // the explicit `--openclaw` branch above still runs on user request.
+  const openclawAvailable = options.openclawAvailable ?? (() => isOpenClawInstalled());
 
   // 优先级0: 命令行 --cdp-host —— 显式 host 是最硬的边界，命中即终局：
   // 不再往下走任何本地回退（env / 托管端口文件 / 缓存 / OpenClaw / 拉起浏览器），
@@ -572,8 +654,9 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
     return launched;
   }
 
-  // 优先级6: 自动检测 OpenClaw（不带 --openclaw 参数时）
-  if (!process.argv.includes("--openclaw")) {
+  // 优先级6: 自动检测 OpenClaw（不带 --openclaw 参数且本机已安装时）。
+  // 未安装时跳过 npx 探测，避免冷启动在网络解析/下载上阻塞约 30s (#295)。
+  if (!process.argv.includes("--openclaw") && openclawAvailable()) {
     const detectedOpenClaw = await tryOpenClaw();
     if (detectedOpenClaw && await canConnect(detectedOpenClaw.host, detectedOpenClaw.port)) {
       return detectedOpenClaw;

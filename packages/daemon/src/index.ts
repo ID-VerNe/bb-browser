@@ -20,6 +20,7 @@ import {
   type CdpEndpoint,
   BUILD_VERSION,
   DAEMON_HOST,
+  DAEMON_LOG,
   DAEMON_PORT,
   PROTOCOL_VERSION,
   isLocalHost,
@@ -27,6 +28,7 @@ import {
 } from "@bb-browser/shared";
 import { HttpServer } from "./http-server.js";
 import { CdpConnection } from "./cdp-connection.js";
+import { DaemonStartupState } from "./startup-state.js";
 import { TabStateManager } from "./tab-state.js";
 import { HubBridge } from "./hub-bridge.js";
 import {
@@ -262,10 +264,11 @@ interface DaemonInfo {
 }
 
 function writeDaemonJson(info: DaemonInfo): void {
-  try {
-    mkdirSync(DAEMON_DIR, { recursive: true });
-    writeFileSync(DAEMON_JSON, JSON.stringify(info), { mode: 0o600 });
-  } catch {}
+  // Errors must propagate to main(): a daemon that cannot record its own
+  // endpoint is unusable by the CLI, and silently swallowing the failure left
+  // an HTTP listener with no daemon.json to discover it (#295).
+  mkdirSync(DAEMON_DIR, { recursive: true });
+  writeFileSync(DAEMON_JSON, JSON.stringify(info), { mode: 0o600 });
 }
 
 function cleanupDaemonJson(): void {
@@ -387,18 +390,23 @@ async function main(): Promise<void> {
     binaryPath: manageChrome ? null : findSystemChrome(),
   });
 
-  if (manageChrome) {
-    // Ensure headless-shell binary is available (download if needed)
-    try {
-      await chromeSupervisor.ensureBinary();
-    } catch (error) {
-      console.error(`[Daemon] Failed to get headless-shell: ${error instanceof Error ? error.message : String(error)}`);
-      console.error("[Daemon] Falling back to external Chrome. Use --no-chrome to suppress this.");
-    }
+  // Two-phase startup (#295): only bounded endpoint probes run before the
+  // HTTP surface is bound. The potentially slow Chrome for Testing download
+  // and process launch happen in Phase 2, after daemon.json is written and
+  // /status can report the live phase.
+  let chromeAlreadyRunning = false;
+  let cdpEndpoint: CdpEndpoint;
 
-    // Check if Chrome is already running on the target port. Such a browser is
-    // not owned by the daemon: never kill it or claim its process exit.
-    let chromeAlreadyRunning = false;
+  const placeholderEndpoint = (): CdpEndpoint => ({
+    host: options.cdpHost,
+    port: options.cdpPort,
+    browserWebSocketUrl: options.cdpWsUrl,
+  });
+
+  if (manageChrome) {
+    // Fast liveness probe only — it must not wait for the binary download. A
+    // browser already on the target port is not owned by the daemon: never
+    // kill it or claim its process exit.
     try {
       const resp = await fetch(`http://${options.cdpHost}:${options.cdpPort}/json/version`, {
         signal: AbortSignal.timeout(2000),
@@ -413,39 +421,31 @@ async function main(): Promise<void> {
       } else {
         chromeSupervisor.markExternal();
       }
+      try {
+        cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl);
+      } catch {
+        cdpEndpoint = placeholderEndpoint();
+      }
     } else {
-      // The supervisor keeps retrying in the background if the first launch or
-      // CDP readiness wait fails. HTTP starts below so status/503 stay available.
-      await chromeSupervisor.start();
+      // First boot: the dedicated browser is not up yet. Bind HTTP with the
+      // configured endpoint and let Phase 2 download/launch/connect.
+      cdpEndpoint = placeholderEndpoint();
     }
-  }
-
-  // Create tab state manager and CDP connection
-  const tabManager = new TabStateManager();
-  let cdpEndpoint: CdpEndpoint;
-
-  try {
-    cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl);
-  } catch (error) {
-    if (!manageChrome) {
+  } else {
+    // Explicit remote / external / --no-chrome endpoints preserve fail-fast: an
+    // unreachable initial CDP target exits before the HTTP surface is bound.
+    try {
+      cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl);
+    } catch (error) {
       console.error(
         `[Daemon] ${error instanceof Error ? error.message : String(error)}`,
       );
       process.exit(1);
     }
-
-    // Managed mode keeps the daemon/HTTP surface alive while the supervisor
-    // and CDP reconnect loop recover the dedicated browser.
-    console.error(
-      `[Daemon] Initial CDP discovery failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    console.error("[Daemon] Starting HTTP status/command surface while Chrome recovery continues.");
-    cdpEndpoint = {
-      host: options.cdpHost,
-      port: options.cdpPort,
-      browserWebSocketUrl: options.cdpWsUrl,
-    };
   }
+
+  // Create tab state manager and CDP connection
+  const tabManager = new TabStateManager();
 
   const contentBoundaryNonce = options.contentBoundaries
     ? generateContentBoundaryNonce()
@@ -460,12 +460,22 @@ async function main(): Promise<void> {
   const blockPrivateNetwork =
     Boolean(options.hubUrl) && process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE !== "1";
 
+  // Live two-phase boot state for /status (#295). The initial phase reflects
+  // whether Chrome provisioning (download/launch) still has to run.
+  const startup = new DaemonStartupState(DAEMON_LOG);
+  startup.setPhase(
+    manageChrome && !chromeAlreadyRunning ? "downloading" : "connecting",
+  );
+
   const cdp = new CdpConnection(cdpEndpoint.host, cdpEndpoint.port, tabManager, cdpEndpoint.browserWebSocketUrl, {
     autoDialog: !options.noAutoDialog,
     allowedDomains: options.allowedDomains,
     blockPrivateNetwork,
     chromeStatus: () => chromeSupervisor.status,
-    onConnectionSuccess: () => chromeSupervisor.noteCdpReady(),
+    onConnectionSuccess: () => {
+      startup.markReady();
+      chromeSupervisor.noteCdpReady();
+    },
     onConnectionFailure: (error, everConnected) => {
       chromeSupervisor.noteCdpFailure(error, everConnected);
     },
@@ -504,6 +514,7 @@ async function main(): Promise<void> {
     cdpHost: cdpEndpoint.host,
     cdpPort: cdpEndpoint.port,
     chromeStatus: () => chromeSupervisor.status,
+    startupStatus: () => startup.snapshot,
     onShutdown: shutdown,
     allowedDomains: options.allowedDomains,
     contentBoundaryNonce,
@@ -516,39 +527,117 @@ async function main(): Promise<void> {
   // The bound port, not the requested one: after a fallback these differ, and
   // the CLI discovers the daemon through this file.
   const boundPort = httpServer.boundPort;
-  writeDaemonJson({
-    pid: process.pid,
-    host: options.host,
-    port: boundPort,
-    token: options.token,
-    cdpHost: cdpEndpoint.host,
-    cdpPort: cdpEndpoint.port,
-    cdpWsUrl: cdpEndpoint.browserWebSocketUrl,
-    version: BUILD_VERSION,
-    protocolVersion: PROTOCOL_VERSION,
-  });
+
+  // Phase 1 is complete only once the discovery record is durable. A write
+  // failure (read-only home, disk full, permission) must tear down the HTTP
+  // listener and exit non-zero instead of leaving an orphaned server the CLI
+  // cannot discover (#295).
+  try {
+    writeDaemonJson({
+      pid: process.pid,
+      host: options.host,
+      port: boundPort,
+      token: options.token,
+      cdpHost: cdpEndpoint.host,
+      cdpPort: cdpEndpoint.port,
+      cdpWsUrl: cdpEndpoint.browserWebSocketUrl,
+      version: BUILD_VERSION,
+      protocolVersion: PROTOCOL_VERSION,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[Daemon] Fatal: failed to write ${DAEMON_JSON}: ${message}`);
+    await httpServer.stop().catch(() => {});
+    cleanupDaemonJson();
+    process.exit(1);
+  }
 
   console.error(
     `[Daemon] HTTP server listening on http://${options.host}:${boundPort}`,
   );
   console.error(`[Daemon] Auth token: <redacted> (written to ${DAEMON_JSON})`);
 
-  // Phase 2: Connect to CDP asynchronously
+  // Phase 2: provision the managed browser (download/launch) and connect to
+  // CDP. The HTTP surface and daemon.json are already live, so the CLI polls
+  // startupPhase and shows progress instead of a fixed startup timeout.
+  if (manageChrome && !chromeAlreadyRunning) {
+    startup.setPhase("downloading");
+    try {
+      await chromeSupervisor.ensureBinary();
+    } catch (error) {
+      console.error(`[Daemon] Failed to get headless-shell: ${error instanceof Error ? error.message : String(error)}`);
+      console.error("[Daemon] Falling back to external Chrome. Use --no-chrome to suppress this.");
+    }
+
+    startup.setPhase("launching");
+    // The supervisor keeps retrying in the background if the first launch or
+    // CDP readiness wait fails; start() resolves after the first attempt.
+    await chromeSupervisor.start();
+  }
+
+  // Resolve the real endpoint after launch. The managed port file rescue can
+  // yield a different port than the configured placeholder; update both the
+  // CDP connection and the /status host/port before connecting.
+  startup.setPhase("connecting");
+  try {
+    const resolved = await discoverCdpPort(
+      options.cdpHost,
+      options.cdpPort,
+      options.cdpWsUrl,
+    );
+    if (
+      resolved.host !== cdpEndpoint.host ||
+      resolved.port !== cdpEndpoint.port ||
+      resolved.browserWebSocketUrl !== cdpEndpoint.browserWebSocketUrl
+    ) {
+      cdp.updateEndpoint(resolved.host, resolved.port, resolved.browserWebSocketUrl);
+      httpServer.updateEndpoint(resolved.host, resolved.port);
+      cdpEndpoint = resolved;
+    }
+  } catch (error) {
+    // Managed mode keeps the daemon/HTTP surface alive while the supervisor
+    // and CDP reconnect loop recover the dedicated browser.
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[Daemon] Initial CDP discovery failed: ${message}`);
+    console.error("[Daemon] HTTP server is running; Chrome recovery continues in the background.");
+    if (!cdp.everConnected) {
+      startup.setPhase("connecting", message);
+    }
+  }
+
   console.error(
     `[Daemon] Connecting to Chrome CDP at ${cdpEndpoint.host}:${cdpEndpoint.port}...`,
   );
 
   try {
     await cdp.connect();
+    startup.markReady();
     const tabCount = tabManager.tabCount;
     console.error(
       `[Daemon] CDP connected, monitoring ${tabCount} tab(s)`,
     );
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     console.error(
-      `[Daemon] Failed to connect to CDP: ${error instanceof Error ? error.message : String(error)}`,
+      `[Daemon] Failed to connect to CDP: ${message}`,
     );
     console.error("[Daemon] HTTP server is running, but commands will fail until CDP connects.");
+
+    // A terminal managed-Chrome launch failure (fatal launch error, no retry
+    // scheduled) is reported as `failed` so the CLI can fail fast with the
+    // root cause instead of waiting out its poll budget. Transient recovery
+    // keeps the phase as `connecting`; after a successful boot a lost
+    // connection is represented by cdpReconnecting and never moves phase
+    // backwards.
+    if (
+      manageChrome &&
+      !cdp.everConnected &&
+      chromeSupervisor.status.state === "failed"
+    ) {
+      startup.fail(chromeSupervisor.status.lastError ?? message);
+    } else if (!cdp.everConnected) {
+      startup.setPhase("connecting", message);
+    }
   }
 
   // Phase 3: Start Hub bridge if --hub is set

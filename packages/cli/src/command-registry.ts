@@ -128,10 +128,15 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     ],
   },
   goto: {
-    usage: ["bb-browser goto <url> --tab <tabId>"],
+    usage: ["bb-browser goto <url> --tab <tabId> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
     summary: "在当前标签页导航到新 URL，保留标签页上下文。",
     args: [["url", "目标 URL"]],
-    options: [TAB_OPTION],
+    options: [
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
+      TAB_OPTION,
+    ],
   },
   snap: {
     usage: ["bb-browser snap [options] --tab <tabId>"],
@@ -214,7 +219,7 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     options: [TAB_OPTION],
   },
   fill: {
-    usage: ["bb-browser fill <ref> <text> --tab <tabId> [--force]"],
+    usage: ["bb-browser fill <ref> <text> --tab <tabId> [--force] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
     summary: "清空输入框并填入新文本。",
     args: [
       ["ref", "快照中的元素 ref"],
@@ -222,11 +227,14 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     ],
     options: [
       ["--force", "跳过可见性、禁用、只读等可操作性检查"],
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
       TAB_OPTION,
     ],
   },
   type: {
-    usage: ["bb-browser type <ref> <text> --tab <tabId> [--force]"],
+    usage: ["bb-browser type <ref> <text> --tab <tabId> [--force] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
     summary: "向输入框逐字符输入文本（不清空已有内容）。",
     args: [
       ["ref", "快照中的元素 ref"],
@@ -234,6 +242,9 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     ],
     options: [
       ["--force", "跳过可见性、禁用、只读等可操作性检查"],
+      WAIT_FOR_OPTION,
+      WAIT_NETWORK_IDLE_OPTION,
+      WAIT_TIMEOUT_OPTION,
       TAB_OPTION,
     ],
   },
@@ -298,6 +309,33 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       ["--args <json>", "作为 IIFE 第一个参数传入的 JSON"],
       ["--timeout <ms>", "单条 eval 的执行超时（毫秒），默认 30000；可用 BB_BROWSER_TIMEOUT 修改默认值"],
       ["--scoped", "在独立函数作用域内执行：顶层 const/let/class/var 不持久保留到页面，可重复声明同名变量（默认共享页面顶层作用域）"],
+    ],
+  },
+  wait: {
+    usage: [
+      "bb-browser wait <selector> [--state visible|hidden|attached|detached] [--timeout <ms>] --tab <tabId>",
+      "bb-browser wait <ms>",
+      "bb-browser wait --text <substring> [--timeout <ms>] --tab <tabId>",
+      "bb-browser wait --url <pattern> [--timeout <ms>] --tab <tabId>",
+      "bb-browser wait --load <load|domcontentloaded|networkidle> [--timeout <ms>] --tab <tabId>",
+      'bb-browser wait --fn "<js>" [--timeout <ms>] --tab <tabId>',
+    ],
+    summary: "等待页面元素状态、可见文本、URL 模式、加载状态、布尔 JS 条件或固定毫秒数。六种模式互斥。",
+    args: [
+      ["selector|ms", "CSS 选择器，或纯数字毫秒延迟（非负整数，上限 2147483647）"],
+    ],
+    options: [
+      ["--state <state>", "选择器目标状态：visible（默认）| hidden | attached | detached"],
+      ["--text <str>", "等待页面可见文本（document.body.innerText）包含指定子串"],
+      ["--url <pattern>", "等待 window.location.href 匹配 glob（*、?）或包含子串"],
+      ["--load <state>", "等待文档加载状态：load | domcontentloaded | networkidle"],
+      ["--fn <js>", "轮询布尔 JavaScript 表达式（支持 await Promise）直到为真"],
+      WAIT_TIMEOUT_OPTION,
+      TAB_OPTION,
+    ],
+    notes: [
+      "固定毫秒模式（wait <ms>）为纯本地等待，不需要 --tab，也不会拉起 daemon；其余模式均需 --tab。",
+      "超时默认 5000ms，最大 2147483647ms；超时或条件不满足时退出码为 1。",
     ],
   },
   get: {
@@ -375,7 +413,8 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     ],
     options: [
       ["--wait-for <js>", "发送按键前轮询布尔 JS 表达式，直到为真"],
-      ["--timeout <ms>", "--wait-for 的超时，默认 5000，最大 2147483647"],
+      ["--wait-network-idle", "发送按键前等待网络空闲（连续 500ms 无在途请求）"],
+      ["--timeout <ms>", "--wait-for / --wait-network-idle 的总超时，默认 5000，最大 2147483647"],
       TAB_OPTION,
     ],
   },
@@ -773,9 +812,11 @@ const JQ_SUPPORTED_NAMES = new Set(["site"]);
 /**
  * CLI-only commands: handled entirely in the local CLI and never registered
  * with the daemon / Hub clip / MCP surface. `mcp` is the historical example
- * (#332); `skills` is the offline bundled-skill command (#287).
+ * (#332); `skills` is the offline bundled-skill command (#287); `wait` is the
+ * client-side readiness poller (#290) whose conditions reuse existing
+ * `eval`/`network` daemon calls but never add a daemon protocol method.
  */
-const CLI_ONLY_NAMES = new Set(["mcp", "skills"]);
+const CLI_ONLY_NAMES = new Set(["mcp", "skills", "wait"]);
 
 /** Declared subcommands for commands that have them (help/discovery only). */
 const SUBCOMMANDS: Record<string, readonly string[]> = {
@@ -904,6 +945,11 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--domain", field: "domain", kind: "string" },
   { name: "--wait-for", field: "waitFor", kind: "string" },
   { name: "--timeout", field: "timeoutRaw", kind: "timeout-ms" },
+  // `wait` command condition flags (CLI-only; `--url` is shared with auth).
+  { name: "--state", field: "state", kind: "string" },
+  { name: "--text", field: "text", kind: "string" },
+  { name: "--load", field: "load", kind: "string" },
+  { name: "--fn", field: "fn", kind: "string" },
   { name: "--nth", field: "nth", kind: "nonneg-int" },
   { name: "--args", field: "args", kind: "string" },
   { name: "--since", field: "since", kind: "string" },
