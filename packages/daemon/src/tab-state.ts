@@ -136,7 +136,10 @@ export interface SnapshotOptionsSignature {
 export interface CachedSnapshot {
   snapshot: string;
   revision: string;
+  /** URL of the document represented by the cached snapshot. */
   url: string;
+  /** Active frame scope (`main` for the top-level document, otherwise frameId). */
+  frameScope: string;
   options: SnapshotOptionsSignature;
   optionsKey: string;
 }
@@ -598,6 +601,17 @@ export class TabState {
   /** Replace the tab's single cached snapshot baseline. */
   setSnapshotCache(entry: CachedSnapshot): void {
     this.lastSnapshot = entry;
+  }
+
+  /** Stable scope identifier for the document currently selected by `frame`. */
+  getSnapshotFrameScope(): string {
+    return this.activeFrameId ?? "main";
+  }
+
+  /** URL of the active frame/document, falling back to the top-level page URL. */
+  getSnapshotDocumentUrl(topLevelUrl: string): string {
+    if (!this.activeFrameId) return topLevelUrl;
+    return this.getFrameSession(this.activeFrameId)?.url || topLevelUrl;
   }
 
   /** Return the next tab-local snapshot revision (`r1`, `r2`, ...). */

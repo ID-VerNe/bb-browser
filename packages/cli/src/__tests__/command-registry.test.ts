@@ -195,7 +195,7 @@ describe("jq scope and raw passthrough", () => {
 
 describe("global flag table", () => {
   it("declares every parser token with a unique canonical field mapping", () => {
-    // 57 value tokens + 36 boolean tokens (historical parse-args tables;
+    // 57 value tokens + 37 boolean tokens (historical parse-args tables;
     // #288 added the --button value flag, #287 added --target/--dir/--ref
     // value flags and the --global boolean flag; #289 added
     // --scale/--device/--color-scheme/--reduced-motion/--media value flags

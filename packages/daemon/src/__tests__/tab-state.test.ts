@@ -137,6 +137,7 @@ describe("TabState", () => {
         snapshot: "first",
         revision: r1,
         url: "https://example.com",
+        frameScope: "main",
         options: { interactive: false, compact: false },
         optionsKey: "[]",
       });
@@ -148,6 +149,7 @@ describe("TabState", () => {
         snapshot: "second",
         revision: r2,
         url: "https://example.com",
+        frameScope: "main",
         options: { interactive: false, compact: false },
         optionsKey: "[]",
       });
@@ -162,6 +164,7 @@ describe("TabState", () => {
         snapshot: "first",
         revision: tab.nextSnapshotRevision(),
         url: "https://example.com",
+        frameScope: "main",
         options: { interactive: false, compact: false },
         optionsKey: "[]",
       });
@@ -179,6 +182,7 @@ describe("TabState", () => {
         snapshot: "one",
         revision: "r1",
         url: "https://example.com/one",
+        frameScope: "main",
         options: { interactive: false, compact: false },
         optionsKey: "[]",
       });

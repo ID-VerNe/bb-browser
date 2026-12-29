@@ -1561,7 +1561,7 @@ async function buildSnapshot(
     const title = await evaluateOnFrame<string>(cdp, targetId, frameTarget, "document.title", true);
     const pageUrl = await evaluateOnFrame<string>(cdp, targetId, frameTarget, "location.href", true);
     tab.refs = {};
-    return { snapshot: title || pageUrl, refs: {} };
+    return { snapshot: title || pageUrl || "", refs: {} };
   }
 
   const snapshot = convertBuildDomTreeResult(value, {
@@ -1593,34 +1593,50 @@ function applySnapshotCache(
 ): SnapshotData {
   const { options, optionsKey } = normalizeSnapshotOptions(request);
   const previous = tab.lastSnapshot;
-  const cacheable = current.snapshot.length <= MAX_CACHED_SNAPSHOT_CHARS;
+  // buildSnapshot normally returns a string; normalize defensive CDP/mock
+  // results so a missing title/URL cannot turn into a TypeError.
+  const snapshotText = typeof current.snapshot === "string" ? current.snapshot : "";
+  const frameScope = tab.getSnapshotFrameScope();
+  const documentUrl = tab.getSnapshotDocumentUrl(pageUrl);
+  const cacheable = snapshotText.length <= MAX_CACHED_SNAPSHOT_CHARS;
+
+  const storeBaseline = (revision: string): void => {
+    if (!cacheable) {
+      tab.clearSnapshotCache();
+      return;
+    }
+    tab.setSnapshotCache({
+      snapshot: snapshotText,
+      revision,
+      url: documentUrl,
+      frameScope,
+      options,
+      optionsKey,
+    });
+  };
 
   if (!request.diff) {
     if (!cacheable) {
       tab.clearSnapshotCache();
     } else {
       const unchanged = previous !== null
-        && previous.url === pageUrl
+        && previous.url === documentUrl
+        && previous.frameScope === frameScope
         && previous.optionsKey === optionsKey
-        && areSnapshotsEquivalent(previous.snapshot, current.snapshot);
+        && areSnapshotsEquivalent(previous.snapshot, snapshotText);
       const revision = unchanged ? previous.revision : tab.nextSnapshotRevision();
-      tab.setSnapshotCache({
-        snapshot: current.snapshot,
-        revision,
-        url: pageUrl,
-        options,
-        optionsKey,
-      });
+      storeBaseline(revision);
     }
-    return { snapshot: current.snapshot, refs: current.refs };
+    return { snapshot: snapshotText, refs: current.refs };
   }
 
   let fallbackReason: string | undefined;
   if (!previous) {
     fallbackReason = "No previous snapshot baseline for this tab";
-  } else if (previous.url !== pageUrl) {
-    tab.clearSnapshotCache();
-    fallbackReason = `Page URL changed since ${previous.revision}`;
+  } else if (previous.frameScope !== frameScope) {
+    fallbackReason = `Snapshot frame scope changed since ${previous.revision}`;
+  } else if (previous.url !== documentUrl) {
+    fallbackReason = `${tab.activeFrameId ? "Frame" : "Page"} URL changed since ${previous.revision}`;
   } else if (previous.optionsKey !== optionsKey) {
     fallbackReason = `Snapshot options changed since ${previous.revision}`;
   } else if (!cacheable) {
@@ -1629,36 +1645,21 @@ function applySnapshotCache(
 
   if (fallbackReason || !previous) {
     const revision = tab.nextSnapshotRevision();
-    if (cacheable) {
-      tab.setSnapshotCache({
-        snapshot: current.snapshot,
-        revision,
-        url: pageUrl,
-        options,
-        optionsKey,
-      });
-    } else {
-      tab.clearSnapshotCache();
-    }
+    storeBaseline(revision);
     return {
-      snapshot: current.snapshot,
+      snapshot: snapshotText,
       refs: current.refs,
       revision,
+      baseRevision: previous?.revision,
       changed: true,
       fallbackReason,
     };
   }
 
-  if (areSnapshotsEquivalent(previous.snapshot, current.snapshot)) {
+  if (areSnapshotsEquivalent(previous.snapshot, snapshotText)) {
     // Refresh the raw baseline (including ref numbering) without advancing
     // the content revision when normalized lines are unchanged.
-    tab.setSnapshotCache({
-      snapshot: current.snapshot,
-      revision: previous.revision,
-      url: pageUrl,
-      options,
-      optionsKey,
-    });
+    storeBaseline(previous.revision);
     return {
       snapshot: "",
       refs: current.refs,
@@ -1672,17 +1673,11 @@ function applySnapshotCache(
   }
 
   const nextRevision = tab.nextSnapshotRevision();
-  const diffResult = computeSnapshotDiff(previous.snapshot, current.snapshot, {
+  const diffResult = computeSnapshotDiff(previous.snapshot, snapshotText, {
     baseRevision: previous.revision,
     revision: nextRevision,
   });
-  tab.setSnapshotCache({
-    snapshot: current.snapshot,
-    revision: nextRevision,
-    url: pageUrl,
-    options,
-    optionsKey,
-  });
+  storeBaseline(nextRevision);
 
   return {
     snapshot: "",

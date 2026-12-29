@@ -5145,4 +5145,121 @@ describe("dispatchRequest snap snapshot cache and diff", () => {
       assert.equal(tab.lastSnapshot, null);
     });
   });
+
+  it("normalizes an empty document snapshot when title and URL are unavailable", async () => {
+    const cdp = fakeConnection();
+    cdp.buildDomTreeResult = { rootId: null, map: {} };
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    const originalEvaluate = cdp.evaluate.bind(cdp);
+    cdp.evaluate = (async (targetId: string, expression: string, ...rest: unknown[]) => {
+      if (expression === "document.title" || expression === "location.href") return undefined;
+      return originalEvaluate(targetId, expression, ...rest as never[]);
+    }) as typeof cdp.evaluate;
+
+    await withPinixHome(async () => {
+      const first = await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      assert.equal(first.error, undefined);
+      assert.equal(first.result?.snapshotData?.snapshot, "");
+      assert.equal(first.result?.snapshotData?.revision, "r1");
+      assert.equal(tab.lastSnapshot?.snapshot, "");
+      assert.equal(tab.lastSnapshot?.frameScope, "main");
+
+      const second = await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      assert.equal(second.error, undefined);
+      assert.equal(second.result?.snapshotData?.changed, false);
+      assert.equal(second.result?.snapshotData?.revision, "r1");
+    });
+  });
+
+  it("does not compare a main-frame baseline with an iframe and restores scope after frame_main", async () => {
+    const cdp = fakeConnection();
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    cdp.buildDomTreeResult = textTree("Main document");
+
+    await withPinixHome(async () => {
+      const mainFirst = await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      assert.equal(mainFirst.result?.snapshotData?.revision, "r1");
+      assert.equal(tab.lastSnapshot?.frameScope, "main");
+
+      const switched = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: "#content",
+      } satisfies Request);
+      assert.equal(switched.error, undefined);
+      assert.equal(tab.activeFrameId, "frame-1");
+
+      cdp.buildDomTreeResult = textTree("Iframe document");
+      const iframeSnap = await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      assert.equal(iframeSnap.error, undefined);
+      const iframeData = iframeSnap.result?.snapshotData;
+      assert.equal(iframeData?.changed, true);
+      assert.match(iframeData?.fallbackReason ?? "", /frame scope changed since r1/);
+      assert.equal(iframeData?.baseRevision, "r1");
+      assert.match(iframeData?.snapshot ?? "", /Iframe document/);
+      assert.equal(tab.lastSnapshot?.revision, "r2");
+      assert.equal(tab.lastSnapshot?.frameScope, "frame-1");
+
+      const backToMain = await dispatchRequest(cdp, { method: "frame_main" } satisfies Request);
+      assert.equal(backToMain.error, undefined);
+      assert.equal(tab.activeFrameId, null);
+
+      cdp.buildDomTreeResult = textTree("Main document");
+      const mainAgain = await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      assert.equal(mainAgain.error, undefined);
+      const mainAgainData = mainAgain.result?.snapshotData;
+      assert.equal(mainAgainData?.changed, true);
+      assert.match(mainAgainData?.fallbackReason ?? "", /frame scope changed since r2/);
+      assert.equal(mainAgainData?.revision, "r3");
+      assert.equal(tab.lastSnapshot?.frameScope, "main");
+    });
+  });
+
+  it("resets a detached active OOPIF scope before the next main-frame snapshot", async () => {
+    const cdp = fakeConnection();
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    cdp.buildDomTreeResult = textTree("Main document");
+
+    await withPinixHome(async () => {
+      await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      const switched = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: "#content",
+      } satisfies Request);
+      assert.equal(switched.error, undefined);
+      assert.equal(tab.activeFrameId, "frame-1");
+
+      cdp.buildDomTreeResult = textTree("Iframe document");
+      await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      assert.equal(tab.lastSnapshot?.frameScope, "frame-1");
+
+      tab.setFrameSession({
+        frameId: "frame-1",
+        sessionId: "oopif-session",
+        targetId: cdp.target.id,
+        isOopif: true,
+      });
+      assert.deepEqual(tab.removeSessionsBySessionId("oopif-session"), ["frame-1"]);
+      assert.equal(tab.activeFrameId, null);
+      assert.equal(tab.detachedFrameId, "frame-1");
+
+      const reset = await dispatchRequest(cdp, { method: "frame_main" } satisfies Request);
+      assert.equal(reset.error, undefined);
+      assert.equal(tab.detachedFrameId, null);
+
+      cdp.buildDomTreeResult = textTree("Main document");
+      const afterDetach = await dispatchRequest(cdp, { method: "snap", diff: true } satisfies Request);
+      assert.equal(afterDetach.error, undefined);
+      assert.match(afterDetach.result?.snapshotData?.fallbackReason ?? "", /frame scope changed/);
+      assert.equal(tab.lastSnapshot?.frameScope, "main");
+    });
+  });
+
+  it("keeps non-diff snapshot responses limited to snapshot and refs", async () => {
+    const cdp = fakeConnection();
+    cdp.buildDomTreeResult = textTree("Before");
+
+    const response = await dispatchRequest(cdp, { method: "snap" } satisfies Request);
+    assert.equal(response.error, undefined);
+    assert.deepEqual(Object.keys(response.result?.snapshotData ?? {}).sort(), ["refs", "snapshot"]);
+  });
 });
