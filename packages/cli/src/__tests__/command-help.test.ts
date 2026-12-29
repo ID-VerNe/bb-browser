@@ -87,6 +87,25 @@ describe("per-command help", () => {
     assert.match(help, /--scoped.*独立函数作用域/);
   });
 
+  it("documents eval --file/--stdin/`-` sources and mutual exclusion (#356)", () => {
+    const help = getCommandHelp("eval")!;
+    assert.ok(help.includes("--file <path>"));
+    assert.ok(help.includes("--stdin"));
+    assert.ok(help.includes("eval -"));
+    assert.match(help, /四选一/);
+    assert.match(help, /互斥/);
+    assert.match(help, /batch --stdin/);
+    assert.match(help, /BOM/);
+
+    // New copy has an English overlay; the English help must not leak the
+    // translated Chinese note.
+    const en = getCommandHelp("eval", "en")!;
+    assert.ok(en.includes("--file <path>"));
+    assert.ok(en.includes("--stdin"));
+    assert.match(en, /Exactly one script source/);
+    assert.doesNotMatch(en, /脚本来源四选一/);
+  });
+
   it("documents upload --nth and selector behavior (#182)", () => {
     const help = getCommandHelp("upload")!;
     assert.ok(help.includes("--nth <index>"));

@@ -54,6 +54,19 @@ const DESCRIPTION_EN: Record<string, string> = {
     "By default it looks for a scrollable container near the viewport center and pierces open shadow roots; at the boundary or with no scrollable container, text mode prints a warning (exit code stays 0) and JSON reports scrollOffset.scrolled=false.",
   "方向滚动的 --selector 支持简单选择器命中 shadow root 内容器；跨 shadow 边界的后代组合选择器（如 host main）受 CSS 限制无法匹配。scroll into-view 建议使用 snap 得到的 @N ref 或 text=/role= 等结构化 locator；裸 CSS 选择器不能跨 shadow 边界解析。":
     "For directional scroll, --selector matches simple selectors inside shadow roots; descendant combinators crossing the shadow boundary (e.g. host main) cannot match because of CSS limits. For scroll into-view prefer a @N ref from snap or a structured locator such as text=/role=; bare CSS selectors cannot resolve across the shadow boundary.",
+  // #356 eval script sources
+  "要执行的 JavaScript 源码；传 - 表示从标准输入读取（等价 --stdin）。与 --file/--stdin 互斥":
+    "JavaScript source to execute; pass `-` to read from stdin (equivalent to --stdin). Mutually exclusive with --file/--stdin.",
+  "从 UTF-8 文件读取脚本（自动去除开头 BOM）；与位置参数、--stdin 互斥，文件路径不会发给 daemon":
+    "Read the script from a UTF-8 file (leading BOM stripped); mutually exclusive with a positional script and --stdin. The file path is not sent to the daemon.",
+  "从标准输入读取脚本（与位置参数、--file 互斥）；请用管道传入，TTY 终端下请改用 --file":
+    "Read the script from stdin (mutually exclusive with a positional script and --file); pipe it in. In a TTY use --file instead.",
+  "脚本来源四选一：位置参数、--file、--stdin 或位置参数 -；同时给出多个来源会报用法错误。":
+    "Exactly one script source: a positional argument, --file, --stdin, or positional `-`. Providing more than one is a usage error.",
+  "文件或标准输入为空（或仅含空白）时直接报错，不会执行空脚本；脚本请求体超过 daemon 约 1 MiB 上限时在发送前报错，请拆分脚本。":
+    "An empty or whitespace-only file/stdin input errors instead of running an empty script; a request body over the daemon's ~1 MiB limit errors before sending — split the script.",
+  "--file/--stdin/- 仅用于直接执行的 eval；batch --stdin 读取的是命令流，batch 内的 eval 仍请使用内联脚本。":
+    "--file/--stdin/- apply to a direct `eval`; `batch --stdin` reads a command stream, and eval inside batch still takes an inline script.",
 };
 
 function translateDescription(description: string, locale: Locale): string {

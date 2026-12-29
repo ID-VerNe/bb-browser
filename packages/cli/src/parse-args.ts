@@ -72,6 +72,8 @@ export interface ParsedArgs {
     /** find: exact text/name match (default case-insensitive substring). */
     exact?: boolean;
     args?: string;
+    /** eval: read the JavaScript source from a UTF-8 file (#356). */
+    file?: string;
     /** eval: run in an isolated function scope so top-level declarations do not persist (#181). */
     scoped?: boolean;
     /** --no-auto-update: disable background self-update for this invocation. */
