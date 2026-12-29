@@ -46,6 +46,41 @@ export interface FindSiteOptions extends SiteCatalogDirs {
   getAllSites?: () => Promise<SiteMeta[]>;
 }
 
+/**
+ * Tokenized, order-independent site search (#299).
+ *
+ * The query is split on whitespace; every token must match (case-insensitive
+ * substring) at least one of the site's name, description, domain, or an
+ * argument key/description. Tokens are matched independently of word order,
+ * so `reddit user` and `user reddit` are equivalent. An empty/whitespace query
+ * matches every site.
+ */
+export function matchSiteSearch(
+  site: Pick<SiteMeta, "name" | "description" | "domain" | "args">,
+  query: string,
+): boolean {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+
+  const parts: string[] = [
+    site.name || "",
+    site.description || "",
+    site.domain || "",
+  ];
+  if (site.args && typeof site.args === "object") {
+    for (const [argName, argDef] of Object.entries(site.args)) {
+      parts.push(argName);
+      if (argDef?.description) parts.push(argDef.description);
+    }
+  }
+  const haystack = parts.join(" ").toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
 /** Bound concurrent async file reads during full catalog scans to avoid EMFILE. */
 export const SITE_SCAN_CONCURRENCY = 24;
 

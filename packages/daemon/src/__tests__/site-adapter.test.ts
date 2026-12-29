@@ -16,6 +16,7 @@ import {
   findSite,
   getAllSites,
   isContextLostError,
+  matchSiteSearch,
   resetSiteCatalogCache,
   waitForSiteReady,
   type SiteMeta,
@@ -1596,5 +1597,35 @@ describe("SiteCatalogCache invalidation and direct lookup", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("matchSiteSearch (daemon re-export)", () => {
+  const meta = demoMeta("/tmp/x.js", {
+    name: "bilibili/search",
+    description: "Bilibili video search",
+    domain: "www.bilibili.com",
+    args: {
+      keyword: { required: true, description: "search keyword" },
+      page: { description: "page number" },
+    },
+  });
+
+  it("requires every whitespace token to match, independent of order", () => {
+    assert.equal(matchSiteSearch(meta, "bilibili search"), true);
+    assert.equal(matchSiteSearch(meta, "search bilibili"), true);
+    assert.equal(matchSiteSearch(meta, "video keyword"), true);
+  });
+
+  it("matches argument keys and descriptions case-insensitively", () => {
+    assert.equal(matchSiteSearch(meta, "KEYWORD"), true);
+    assert.equal(matchSiteSearch(meta, "PAGE NUMBER"), true);
+    assert.equal(matchSiteSearch(meta, "bilibili upload"), false);
+  });
+
+  it("returns true for an empty/whitespace query and false when a token is absent", () => {
+    assert.equal(matchSiteSearch(meta, ""), true);
+    assert.equal(matchSiteSearch(meta, "   "), true);
+    assert.equal(matchSiteSearch(meta, "bilibili nonexistent"), false);
   });
 });

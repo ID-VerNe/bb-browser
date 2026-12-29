@@ -60,7 +60,12 @@ import {
   resolveElement,
   takeLocatorWarning,
 } from "./locator-resolver.js";
-import { findSite, getAllSites, executeSiteAdapter } from "./site-adapter.js";
+import {
+  findSite,
+  getAllSites,
+  executeSiteAdapter,
+  matchSiteSearch,
+} from "./site-adapter.js";
 import {
   createRoute,
   normalizeResourceType,
@@ -4407,13 +4412,11 @@ export async function dispatchRequest(
   }
 
   if (request.method === "site_search") {
-    const query = (request.query || "").toLowerCase();
+    const query = request.query || "";
     const sites = await getAllSites();
-    const matches = sites.filter(s =>
-      s.name.toLowerCase().includes(query) ||
-      s.description?.toLowerCase().includes(query) ||
-      s.domain?.toLowerCase().includes(query),
-    );
+    // Tokenized AND matching (all tokens, any order) over name/description/
+    // domain and argument keys/descriptions (#299). Empty query lists all.
+    const matches = sites.filter(s => matchSiteSearch(s, query));
     return ok({
       sites: matches.map(s => ({
         name: s.name, description: s.description, domain: s.domain, source: s.source,

@@ -141,6 +141,7 @@ export {
   parseSiteMeta,
   scanSites,
   getAllSites,
+  matchSiteSearch,
   isValidDirectSiteName,
   resolveDirectSitePath,
   findSite,

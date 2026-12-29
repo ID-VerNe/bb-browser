@@ -11,6 +11,82 @@ import {
   type StopDaemonOptions,
 } from "../daemon-manager.js";
 import { readRecentDaemonErrors, redactLogLine } from "../daemon-log.js";
+import { getCliLocale, type Locale } from "../i18n.js";
+
+interface DaemonStatusMessages {
+  recentLogErrors: (logFile: string) => string;
+  logFileLine: (logFile: string) => string;
+  startHint: string;
+  recoveringRestart: (attempt: number) => string;
+  recoveringStart: (attempt: number) => string;
+  closedWindow: string;
+  closedGone: string;
+  closedSuffix: string;
+  closedNotice: (copy: string) => string;
+  autoRecoverFailed: (lastError: string) => string;
+  reconnecting: string;
+  interrupted: string;
+  neverConnected: string;
+  launchCommand: (command: string) => string;
+  stopHint: string;
+  unknownError: string;
+}
+
+const DAEMON_STATUS_MESSAGES: Record<Locale, DaemonStatusMessages> = {
+  en: {
+    recentLogErrors: (logFile) => `\nRecent log errors (${logFile}):`,
+    logFileLine: (logFile) => `\nLog file: ${logFile}`,
+    startHint:
+      "\n💡 Start: bb-browser daemon start (or run in foreground: bb-browser daemon --foreground)",
+    recoveringRestart: (attempt) =>
+      `\n⚠️ Chrome connection dropped; the managed Chrome is restarting automatically (attempt ${attempt}). Wait a few seconds and retry — no daemon restart needed.`,
+    recoveringStart: (attempt) =>
+      `\n⚠️ Chrome is not connected yet; the daemon is starting the dedicated Chrome (attempt ${attempt}). Wait a few seconds and retry.`,
+    closedWindow: "The dedicated Chrome window was closed (it will not reopen automatically)",
+    closedGone:
+      "The dedicated Chrome was closed or is no longer reachable (it will not reopen automatically)",
+    closedSuffix:
+      "; it will restart when you run a bb-browser command next time.",
+    closedNotice: (copy) => `\n⚠️ ${copy}; it will restart when you run a bb-browser command next time.`,
+    autoRecoverFailed: (lastError) =>
+      `\n⚠️ Chrome is not connected and automatic recovery of the dedicated Chrome failed: ${lastError}`,
+    reconnecting:
+      "\n⚠️ Chrome is not connected. The daemon is reconnecting automatically; wait a few seconds and retry — no daemon restart needed.",
+    interrupted:
+      "\n⚠️ The Chrome connection was interrupted. If Chrome was launched from a temporary shell, it may have exited with that shell session; start Chrome persistently in the background with a separate profile.",
+    neverConnected:
+      "\n⚠️ Chrome has never connected. Make sure Chrome is running and the remote debugging port is open; the daemon keeps trying to recover.",
+    launchCommand: (command) => `\nReady-to-run launch command:\n${command}`,
+    stopHint: "\n💡 Stop: bb-browser daemon shutdown",
+    unknownError: "unknown error",
+  },
+  "zh-CN": {
+    recentLogErrors: (logFile) => `\n最近日志错误（${logFile}）：`,
+    logFileLine: (logFile) => `\n日志文件: ${logFile}`,
+    startHint:
+      "\n\u{1F4A1} 启动: bb-browser daemon start（或前台运行: bb-browser daemon --foreground）",
+    recoveringRestart: (attempt) =>
+      `\n⚠️ Chrome 连接中断，托管 Chrome 正在自动重启（第 ${attempt} 次），稍等几秒再试，无需重启 daemon`,
+    recoveringStart: (attempt) =>
+      `\n⚠️ Chrome 尚未连上，daemon 正在启动专用 Chrome（第 ${attempt} 次），稍等几秒再试`,
+    closedWindow: "专用 Chrome 窗口已关闭（不会自动重开）",
+    closedGone: "专用 Chrome 已关闭或当前不再可达（不会自动重开）",
+    closedSuffix: "；下次执行 bb-browser 命令时会重新启动浏览器。",
+    closedNotice: (copy) =>
+      `\n⚠️ ${copy}；下次执行 bb-browser 命令时会重新启动浏览器。`,
+    autoRecoverFailed: (lastError) =>
+      `\n⚠️ Chrome 未连接，专用 Chrome 自动恢复失败：${lastError}`,
+    reconnecting:
+      "\n⚠️ Chrome 未连接。daemon 正在自动重连，稍等几秒再试，无需重启 daemon",
+    interrupted:
+      "\n⚠️ Chrome 连接已中断。如果 Chrome 是从临时 shell 启动的，它可能已随该 shell 会话退出；请用持久后台方式启动带独立 profile 的 Chrome。",
+    neverConnected:
+      "\n⚠️ Chrome 从未连上。请确认 Chrome 已启动且远程调试端口已开启；daemon 会继续尝试恢复。",
+    launchCommand: (command) => `\n可直接执行的启动命令：\n${command}`,
+    stopHint: "\n\u{1F4A1} 停止: bb-browser daemon shutdown",
+    unknownError: "未知错误",
+  },
+};
 
 export interface DaemonOptions {
   json?: boolean;
@@ -90,6 +166,7 @@ export async function statusCommand(
   const logFile = options.logFile ?? DAEMON_LOG;
   const recentErrors =
     options.readRecentErrors?.(logFile) ?? readRecentDaemonErrors(logFile);
+  const m = DAEMON_STATUS_MESSAGES[getCliLocale()];
 
   if (!status) {
     if (options.json) {
@@ -110,11 +187,11 @@ export async function statusCommand(
     } else {
       console.log("Daemon not running");
       if (recentErrors.length > 0) {
-        console.log(`\n最近日志错误（${logFile}）：`);
+        console.log(m.recentLogErrors(logFile));
         for (const line of recentErrors) console.log(`  ${line}`);
       }
-      console.log(`\n日志文件: ${logFile}`);
-      console.log("\n\u{1F4A1} 启动: bb-browser daemon start（或前台运行: bb-browser daemon --foreground）");
+      console.log(m.logFileLine(logFile));
+      console.log(m.startHint);
     }
     return;
   }
@@ -248,38 +325,29 @@ export async function statusCommand(
         : Math.max(chrome?.launchAttempts ?? 1, 1);
       console.log(
         everConnected
-          ? `\n⚠️ Chrome 连接中断，托管 Chrome 正在自动重启（第 ${attempt} 次），稍等几秒再试，无需重启 daemon`
-          : `\n⚠️ Chrome 尚未连上，daemon 正在启动专用 Chrome（第 ${attempt} 次），稍等几秒再试`,
+          ? m.recoveringRestart(attempt)
+          : m.recoveringStart(attempt),
       );
     } else if (managedClosed) {
-      const closedCopy = intentionalCleanExit
-        ? "专用 Chrome 窗口已关闭（不会自动重开）"
-        : "专用 Chrome 已关闭或当前不再可达（不会自动重开）";
-      console.log(
-        `\n⚠️ ${closedCopy}；下次执行 bb-browser 命令时会重新启动浏览器。`,
-      );
+      const closedCopy = intentionalCleanExit ? m.closedWindow : m.closedGone;
+      console.log(m.closedNotice(closedCopy));
     } else if (chrome?.state === "failed") {
       console.log(
-        `\n⚠️ Chrome 未连接，专用 Chrome 自动恢复失败：${chrome.lastError ?? "未知错误"}`,
+        m.autoRecoverFailed(chrome.lastError ?? m.unknownError),
       );
     } else if (reconnecting) {
-      console.log("\n⚠️ Chrome 未连接。daemon 正在自动重连，稍等几秒再试，无需重启 daemon");
+      console.log(m.reconnecting);
     } else if (everConnected) {
-      console.log(
-        "\n⚠️ Chrome 连接已中断。如果 Chrome 是从临时 shell 启动的，它可能已随该 shell 会话退出；" +
-          "请用持久后台方式启动带独立 profile 的 Chrome。",
-      );
+      console.log(m.interrupted);
     } else {
-      console.log(
-        "\n⚠️ Chrome 从未连上。请确认 Chrome 已启动且远程调试端口已开启；daemon 会继续尝试恢复。",
-      );
+      console.log(m.neverConnected);
     }
 
     if (launchCommand) {
-      console.log(`\n可直接执行的启动命令：\n${launchCommand}`);
+      console.log(m.launchCommand(launchCommand));
     }
   } else {
-    console.log("\n\u{1F4A1} 停止: bb-browser daemon shutdown");
+    console.log(m.stopHint);
   }
 }
 

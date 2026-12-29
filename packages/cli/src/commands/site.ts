@@ -21,12 +21,14 @@ import {
   buildOpenClawAdapterFn,
   findSite,
   getAllSites,
+  matchSiteSearch,
   scanSites,
   unwrapPinixSiteResult,
   type Request,
   type Response,
   type SiteMeta,
 } from "@bb-browser/shared";
+import { getCliLocale, type Locale } from "../i18n.js";
 import { sendCommand } from "../client.js";
 import {
   CliCommandError,
@@ -354,16 +356,28 @@ async function siteList(options: SiteOptions): Promise<void> {
   });
 }
 
+const SITE_SEARCH_MESSAGES: Record<
+  Locale,
+  { noMatch: (query: string) => string; listAll: string }
+> = {
+  en: {
+    noMatch: (query) => `No adapter matched "${query}".`,
+    listAll: "  List all: bb-browser site list",
+  },
+  "zh-CN": {
+    noMatch: (query) => `未找到匹配 "${query}" 的 adapter。`,
+    listAll: "  查看所有: bb-browser site list",
+  },
+};
+
 async function siteSearch(query: string, options: SiteOptions): Promise<void> {
-  const normalizedQuery = query.toLowerCase();
+  const locale = getCliLocale();
+  const messages = SITE_SEARCH_MESSAGES[locale];
   const allSites = await (options.loadSites ?? getAllSites)();
+  // Tokenized AND matching over name/description/domain and argument
+  // keys/descriptions (#299); order-independent and case-insensitive.
   const matches = allSites
-    .filter(
-      (s) =>
-        s.name.toLowerCase().includes(normalizedQuery) ||
-        s.description?.toLowerCase().includes(normalizedQuery) ||
-        s.domain?.toLowerCase().includes(normalizedQuery),
-    )
+    .filter((s) => matchSiteSearch(s, query))
     .map((s) => ({
       name: s.name,
       description: s.description,
@@ -373,8 +387,8 @@ async function siteSearch(query: string, options: SiteOptions): Promise<void> {
 
   emitSiteOutput(matches, options, () => {
     if (matches.length === 0) {
-      console.log(`未找到匹配 "${query}" 的 adapter。`);
-      console.log("  查看所有: bb-browser site list");
+      console.log(messages.noMatch(query));
+      console.log(messages.listAll);
       return;
     }
 
@@ -1164,14 +1178,40 @@ async function siteRun(
 
 // ── 入口 ────────────────────────────────────────────────────────
 
-export async function siteCommand(
-  args: string[],
-  options: SiteOptions = {}
-): Promise<void> {
-  const subCommand = args[0];
+function siteHelpText(locale: Locale): string {
+  if (locale === "en") {
+    return `bb-browser site - manage and run site adapters
 
-  if (!subCommand || subCommand === "--help" || subCommand === "-h") {
-    console.log(`bb-browser site - 网站 CLI 化（管理和运行 site adapter）
+Usage:
+  bb-browser site list                      List all available adapters
+  bb-browser site info <name>               Show adapter metadata
+  bb-browser site recommend                 Recommend adapters from history
+  bb-browser site search <query...>         Search adapters (multi-word AND)
+  bb-browser site <name> [args...]          Run an adapter (shorthand)
+  bb-browser site run <name> [args...]      Run an adapter
+  bb-browser site update                    Update the community adapter repo (git clone / fetch+merge)
+
+Options:
+  --jq <expr>                               Apply a jq filter to adapter JSON output
+  --raw-envelope                            Keep the raw __pinix_site_result carrier metadata (data is unwrapped by default)
+
+Directories:
+  ${LOCAL_SITES_DIR}      Private adapters (preferred)
+  ${COMMUNITY_SITES_DIR}   Community adapters
+
+Examples:
+  bb-browser site update
+  bb-browser site list
+  bb-browser site reddit/thread https://www.reddit.com/r/LocalLLaMA/comments/...
+  bb-browser site twitter/user yan5xu
+  bb-browser site search reddit user
+
+Create a new adapter: bb-browser guide
+Report an issue: gh issue create --repo ${ISSUE_REPO_SLUG} --title "[adapter-name] description"
+         or: bb-browser site github/issue-create ${ISSUE_REPO_SLUG} --title "[adapter-name] description"
+Community: https://github.com/${COMMUNITY_REPO_SLUG}`;
+  }
+  return `bb-browser site - 网站 CLI 化（管理和运行 site adapter）
 
 用法:
   bb-browser site list                      列出所有可用 adapter
@@ -1200,21 +1240,39 @@ export async function siteCommand(
 创建新 adapter: bb-browser guide
 报告问题: gh issue create --repo ${ISSUE_REPO_SLUG} --title "[adapter-name] 描述"
          或: bb-browser site github/issue-create ${ISSUE_REPO_SLUG} --title "[adapter-name] 描述"
-贡献社区: https://github.com/${COMMUNITY_REPO_SLUG}`);
+贡献社区: https://github.com/${COMMUNITY_REPO_SLUG}`;
+}
+
+export async function siteCommand(
+  args: string[],
+  options: SiteOptions = {}
+): Promise<void> {
+  const subCommand = args[0];
+
+  if (!subCommand || subCommand === "--help" || subCommand === "-h") {
+    console.log(siteHelpText(getCliLocale()));
     return;
   }
 
   switch (subCommand) {
     case "list":   await siteList(options); break;
-    case "search":
-      if (!args[1]) {
+    case "search": {
+      // Join all positional words so a multi-word query ("reddit user") is
+      // matched as a tokenized AND query (#299). A whitespace-only query is
+      // treated as missing and rejected at the CLI boundary. Note this is an
+      // intentional layering choice: matchSiteSearch() and the daemon
+      // site_search handler treat an empty query as "list all", while the
+      // interactive `site search` command requires at least one keyword.
+      const query = args.slice(1).join(" ").trim();
+      if (!query) {
         throw new CliUsageError(
-          "site search: <query> is required.",
-          "  Usage: bb-browser site search <query>",
+          "site search: <query> is required (a blank/whitespace-only query is treated as missing).",
+          "  Usage: bb-browser site search <query> [more words...]",
         );
       }
-      await siteSearch(args[1], options);
+      await siteSearch(query, options);
       break;
+    }
     case "info":
       if (!args[1]) {
         throw new CliUsageError(

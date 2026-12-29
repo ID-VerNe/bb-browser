@@ -14,6 +14,7 @@ import {
   type ResponseError,
 } from "@bb-browser/shared";
 import { isJqSupportedCommand } from "./command-registry.js";
+import { getCliLocale, type Locale } from "./i18n.js";
 
 // `--jq` 支持的命令集合由 command-registry 的 `jq` 元数据统一维护
 // （当前仅 `site`，#160 §3）。此处保留同名导出供既有调用方与测试使用。
@@ -221,16 +222,26 @@ export function renderCliUsageText(error: CliUsageError): string[] {
   return error.usage ? [error.message, error.usage] : [error.message];
 }
 
+const FAILURE_PREFIX: Record<Locale, string> = {
+  en: "Error: ",
+  "zh-CN": "错误：",
+};
+
 /**
- * 通用命令失败的文本行：首行保持历史的 `错误：<message>`，随后按需追加
- * `Hint:`、`Launch:`、`Action:`、`Report:` 与 `tab:` 行。
+ * 通用命令失败的文本行：首行按当前语言渲染前缀（历史为 `错误：<message>`），
+ * 随后按需追加 `Hint:`、`Launch:`、`Action:`、`Report:` 与 `tab:` 行。
+ * 结构化恢复标签保持英文，便于脚本与既有快照匹配。
  */
-export function renderCliFailureLines(message: string, context?: CliErrorContext): string[] {
+export function renderCliFailureLines(
+  message: string,
+  context?: CliErrorContext,
+  locale: Locale = getCliLocale(),
+): string[] {
   let displayMessage = message;
   if (context?.hint && displayMessage.endsWith(`\n${context.hint}`)) {
     displayMessage = displayMessage.slice(0, -(context.hint.length + 1));
   }
-  const lines = [`错误：${displayMessage}`];
+  const lines = [`${FAILURE_PREFIX[locale]}${displayMessage}`];
   if (context?.hint) lines.push(`Hint: ${context.hint}`);
   if (context?.launchCommand) lines.push(`Launch: ${context.launchCommand}`);
   if (context?.action) lines.push(`Action: ${context.action}`);
