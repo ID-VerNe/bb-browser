@@ -30,7 +30,7 @@ import { selectCommand } from "./commands/select.js";
 import { uploadCommand } from "./commands/upload.js";
 import { downloadCommand } from "./commands/download.js";
 import { clipboardCommand } from "./commands/clipboard.js";
-import { evalCommand } from "./commands/eval.js";
+import { evalCommand, resolveEvalScript } from "./commands/eval.js";
 import { tabCommand } from "./commands/tab.js";
 import { sessionCommand } from "./commands/session.js";
 import { authCommand } from "./commands/auth.js";
@@ -528,10 +528,15 @@ async function main(): Promise<void> {
       }
 
       case "eval": {
-        const script = parsed.args[0];
+        // Resolve the script from an inline positional, `--file`, `--stdin`,
+        // or positional `-` (stdin) before any daemon/browser work (#356).
+        // Conflict / IO / empty / size errors are thrown here and never
+        // start the daemon.
+        const resolved = await resolveEvalScript(parsed);
+        const script = resolved?.script;
         if (!script) {
           throw new CliUsageError(
-            "用法：bb-browser eval <script> [--tab <tabId>] [--domain <domain>] [--args <json>] [--timeout <ms>] [--scoped]",
+            "用法：bb-browser eval <script> | --file <path> | --stdin | - [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]",
           );
         }
         // Strict parse + range check before evalCommand() can ensure the daemon
