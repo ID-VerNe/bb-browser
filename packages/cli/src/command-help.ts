@@ -499,6 +499,23 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
     options: COMMON_OPTIONS,
   },
+  mcp: {
+    usage: [
+      "bb-browser mcp [--group <groups>] [--session <name>] [--port <n>] [--cdp-host <host>]",
+      "bb-browser --mcp [--group <groups>] [--session <name>] [--port <n>] [--cdp-host <host>]",
+    ],
+    summary: "启动原生 stdio MCP server（JSON-RPC 2.0），供 Claude Code、Cursor 等 MCP 客户端直接调用浏览器与 site 工具。",
+    options: [
+      ["--group <groups>", "仅暴露指定工具组（逗号分隔：navigate,observe,interact,tab,frame,site,debug）"],
+      ["--session <name>", "绑定默认隔离会话名称（也可设 BB_BROWSER_SESSION）"],
+      ["--port <n>", "指定 Chrome CDP 端口"],
+      ["--cdp-host <host>", "指定 Chrome CDP host（默认 127.0.0.1）"],
+    ],
+    notes: [
+      "stdout 严格保留给 MCP JSON-RPC 帧，内部日志与诊断信息输出到 stderr。",
+      "收到 stdin EOF、SIGINT 或 SIGTERM 时干净退出，不会终止后台共享 daemon。",
+    ],
+  },
   guide: {
     usage: ["bb-browser guide"],
     summary: "查看如何把任意网站封装成 site adapter。",

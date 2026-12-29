@@ -22,7 +22,7 @@ import {
   isProcessAlive,
   httpJson,
 } from "@bb-browser/shared";
-import { discoverCdpPort, type CdpEndpoint } from "./cdp-discovery.js";
+import { discoverCdpPort, type CdpEndpoint, type DiscoverCdpOptions } from "./cdp-discovery.js";
 
 // ---------------------------------------------------------------------------
 // Cached state
@@ -30,11 +30,23 @@ import { discoverCdpPort, type CdpEndpoint } from "./cdp-discovery.js";
 
 let cachedInfo: DaemonInfo | null = null;
 let daemonReady = false;
+let defaultCdpOptions: Pick<DiscoverCdpOptions, "host" | "port" | "quiet"> = {};
+
+export function setDefaultCdpOptions(
+  options: Pick<DiscoverCdpOptions, "host" | "port" | "quiet">,
+): void {
+  defaultCdpOptions = { ...options };
+}
+
+export function getDefaultCdpOptions(): Pick<DiscoverCdpOptions, "host" | "port" | "quiet"> {
+  return { ...defaultCdpOptions };
+}
 
 /** Test-only deterministic cold-cache reset. */
 export function resetDaemonCacheForTests(): void {
   cachedInfo = null;
   daemonReady = false;
+  defaultCdpOptions = {};
 }
 
 // ---------------------------------------------------------------------------
@@ -384,7 +396,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
   }
 
   // Discover CDP port (auto-launches Chrome if needed)
-  const cdpInfo = await discoverCdpPort();
+  const cdpInfo = await discoverCdpPort(defaultCdpOptions);
   if (!cdpInfo) {
     throw new Error(
       "bb-browser: Cannot find a Chromium-based browser.\n\n" +

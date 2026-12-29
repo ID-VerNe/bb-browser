@@ -102,6 +102,10 @@ export interface ParsedArgs {
     stdin?: boolean;
     /** batch: continue executing remaining steps after a step fails. */
     continueOnError?: boolean;
+    /** Launch native stdio MCP server when no other command is given. */
+    mcp?: boolean;
+    /** Comma-separated command groups to expose in MCP mode (e.g. navigate,observe,interact,site). */
+    group?: string;
   };
 }
 
@@ -165,6 +169,7 @@ const VALUE_FLAGS: Record<string, ValueFlagSpec> = {
   "--submit-selector": { field: "submitSelector" },
   "--header": { field: "headers", repeatable: true },
   "--resource-type": { field: "resourceType" },
+  "--group": { field: "group" },
 };
 
 /** 布尔 flag 表：token → 字段映射。 */
@@ -196,6 +201,7 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--cursor": { field: "cursor" },
   "--stdin": { field: "stdin" },
   "--continue-on-error": { field: "continueOnError" },
+  "--mcp": { field: "mcp" },
 };
 
 /**

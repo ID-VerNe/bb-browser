@@ -37,6 +37,7 @@ import { cookiesCommand } from "./commands/cookies.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
 import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
+import { mcpCommand } from "./commands/mcp.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
@@ -161,6 +162,7 @@ Frame / 对话框：
   trace status                 查看录制状态
   daemon [start|status|stop|shutdown]  管理 daemon
   daemon --foreground|run [daemon opts] 前台运行 daemon（沙箱/Job Object/进程管理器）
+  mcp [--group <groups>]       启动原生 stdio MCP server（也可直接传 --mcp）
 
 配置：
   config [list]                查看本机配置（更新检查间隔等）
@@ -192,6 +194,8 @@ Frame / 对话框：
   --wait-network-idle  screenshot/snap/open/click 等待网络空闲（连续 500ms 无在途请求）
   --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
   --version, -v        显示版本号
+  --mcp                无其他命令时启动 stdio MCP server（等价于 bb-browser mcp）
+  --group <groups>     MCP 模式限定暴露的工具组（逗号分隔，如 navigate,observe,interact,site）
   --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
 `.trim();
 
@@ -236,8 +240,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (!parsed.command && parsed.flags.mcp) {
+    parsed.command = "mcp";
+  }
+
+  const isMcpMode = parsed.command === "mcp";
+
   setJqExpression(parsed.flags.jq);
-  setProtocolWarningSuppressed(parsed.flags.json);
+  setProtocolWarningSuppressed(parsed.flags.json || isMcpMode);
 
   // Global --tab / --since come from the parser so `--tab=<id>`, `--since=<seq>`
   // and duplicate flags (last wins) behave consistently (#158).
@@ -259,23 +269,27 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Behind the configured update interval (6h default, #199), background
-  // refresh and TTY/--json output gates (#38). npm-global installs self-update
-  // in a detached worker; --json output stays clean and the foreground command
-  // never waits for npm.
-  const autoUpdateAllowed =
-    !parsed.flags.noAutoUpdate && !isAutoUpdateDisabled();
-  checkForUpdate({
-    currentVersion: VERSION,
-    intervalMs: resolveUpdateInterval().ms,
-    ...updateCheckFlags(parsed.flags, process.stderr.isTTY),
-    ...(autoUpdateAllowed
-      ? {
-          onNewer: (latest: string) =>
-            maybeAutoUpdate({ currentVersion: VERSION, latest }),
-        }
-      : {}),
-  });
+  // Reserve stdout strictly for MCP JSON-RPC frames in MCP mode: never run
+  // checkForUpdate() or background self-update hooks when serving stdio MCP.
+  if (!isMcpMode) {
+    // Behind the configured update interval (6h default, #199), background
+    // refresh and TTY/--json output gates (#38). npm-global installs self-update
+    // in a detached worker; --json output stays clean and the foreground command
+    // never waits for npm.
+    const autoUpdateAllowed =
+      !parsed.flags.noAutoUpdate && !isAutoUpdateDisabled();
+    checkForUpdate({
+      currentVersion: VERSION,
+      intervalMs: resolveUpdateInterval().ms,
+      ...updateCheckFlags(parsed.flags, process.stderr.isTTY),
+      ...(autoUpdateAllowed
+        ? {
+            onNewer: (latest: string) =>
+              maybeAutoUpdate({ currentVersion: VERSION, latest }),
+          }
+        : {}),
+    });
+  }
 
   try {
     // Resolve and validate --session / BB_BROWSER_SESSION before contacting daemon.
@@ -895,6 +909,16 @@ async function main(): Promise<void> {
         break;
       }
 
+      case "mcp": {
+        await mcpCommand({
+          groups: parsed.flags.group,
+          session: resolvedSession,
+          port: parsed.flags.port,
+          cdpHost: parsed.flags.cdpHost,
+        });
+        break;
+      }
+
       case "site": {
         await siteCommand(parsed.args, {
           json: parsed.flags.json,
@@ -961,6 +985,12 @@ async function main(): Promise<void> {
       }
     }
   } catch (error) {
+    if (isMcpMode) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`错误：${message}`);
+      process.exitCode = 1;
+      return;
+    }
     if (error instanceof CliExitError) {
       process.exitCode = 1;
       return;
