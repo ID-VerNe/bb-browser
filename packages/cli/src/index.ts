@@ -16,6 +16,7 @@ import { fillCommand } from "./commands/fill.js";
 import { typeCommand } from "./commands/type.js";
 import { closeCommand } from "./commands/close.js";
 import { getCommand, type GetAttribute } from "./commands/get.js";
+import { findCommand } from "./commands/find.js";
 import { screenshotCommand } from "./commands/screenshot.js";
 import { pdfCommand } from "./commands/pdf.js";
 import { pressCommand } from "./commands/press.js";
@@ -755,6 +756,27 @@ async function main(): Promise<void> {
         }
         const ref = parsed.args[1];
         await getCommand(subCommand as GetAttribute, ref, { json: parsed.flags.json, tabId: globalTabId });
+        break;
+      }
+
+      case "find": {
+        const kind = parsed.args[0];
+        const query = parsed.args[1];
+        if (!kind || !query) {
+          throw new CliUsageError(
+            "用法：bb-browser find <role|text|label|testid|css> <query> [action] [action-args...] --tab <tabId>",
+          );
+        }
+        const action = parsed.args[2];
+        const actionArgs = action ? parsed.args.slice(3) : [];
+        await findCommand(kind, query, action, actionArgs, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          name: parsed.flags.name,
+          exact: parsed.flags.exact,
+          nth: parsed.flags.nth,
+          limit: parsed.flags.limit,
+        });
         break;
       }
 

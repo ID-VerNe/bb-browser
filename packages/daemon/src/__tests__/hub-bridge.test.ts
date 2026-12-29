@@ -6,7 +6,7 @@ import {
   type HubMessage,
   type ProviderMessage,
 } from "@pinixai/hub-client";
-import { HubBridge } from "../hub-bridge.js";
+import { HubBridge, mapBrowserCommandInput } from "../hub-bridge.js";
 import type { CdpConnection } from "../cdp-connection.js";
 
 interface Deferred<T> {
@@ -459,6 +459,49 @@ describe("HubBridge handleGetClipWeb byte-range validation and Buffer slab safet
     const partialRes = await sendCmd({ requestId: "req-partial", offset: 1n, length: 3n });
     assert.equal(partialRes.error, undefined);
     assert.equal(Buffer.from(partialRes.content).toString("utf8"), "ELL");
+  });
+});
+
+describe("mapBrowserCommandInput find schema aliases (#298 review B1)", () => {
+  it("maps the Hub short find fields to the daemon find* request fields", () => {
+    const mapped = mapBrowserCommandInput("find", {
+      kind: "text",
+      query: "Submit",
+      name: "Submit button",
+      exact: true,
+      limit: 10,
+      nth: 0,
+      action: "click",
+      actionArgs: ["href"],
+    });
+    assert.deepEqual(mapped, {
+      findKind: "text",
+      query: "Submit",
+      findName: "Submit button",
+      findExact: true,
+      limit: 10,
+      nth: 0,
+      findAction: "click",
+      findActionArgs: ["href"],
+    });
+    const record = mapped as Record<string, unknown>;
+    for (const stale of ["kind", "name", "exact", "action", "actionArgs"]) {
+      assert.equal(record[stale], undefined, `short field "${stale}" must be removed`);
+    }
+  });
+
+  it("leaves read-only list input without an action untouched except kind/name/exact", () => {
+    const mapped = mapBrowserCommandInput("find", { kind: "role", query: "button" });
+    assert.equal(mapped.findKind, "role");
+    assert.equal(mapped.query, "button");
+    assert.equal(mapped.kind, undefined);
+  });
+
+  it("does not remap fields for other commands", () => {
+    const mapped = mapBrowserCommandInput("click", { selector: "#x", nth: 2 });
+    assert.equal(mapped.selector, "#x");
+    assert.equal(mapped.nth, 2);
+    assert.equal(mapped.findKind, undefined);
   });
 });
 

@@ -356,6 +356,32 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       TAB_OPTION,
     ],
   },
+  find: {
+    usage: [
+      "bb-browser find <role|text|label|testid|css> <query> [action] [action-args...] --tab <tabId>",
+      "bb-browser find role <role> [--name <accessible-name>] [--exact] [--nth <i>] [action ...]",
+    ],
+    summary:
+      "按 CSS、文本、ARIA 角色、关联 label 或 test id 查找元素；不带 action 时返回匹配列表，带 action 时对命中元素执行 click/fill/type/check/select/get 等操作。",
+    args: [
+      ["kind", "定位种类：role | text | label | testid | css"],
+      ["query", "查询值（角色名、可见文本、label 文本、test id 或 CSS 选择器）"],
+      ["action", "可选动作：click/dblclick/hover/fill/type/check/uncheck/select/get"],
+      ["action-args", "动作参数（fill/type 的文本、select 的值、get 的属性名）"],
+    ],
+    options: [
+      ["--name <name>", "role 定位的 accessible name 过滤（默认子串、大小写不敏感）"],
+      ["--exact", "文本/名称精确匹配（默认归一化空白后的子串匹配）"],
+      ["--nth <i>", "带 action 时选择第几个匹配（0 起始，默认 0）；不能与快照 ref 同用"],
+      ["--limit <n>", "无 action 时返回的最大条数（默认 50，上限 500）"],
+      TAB_OPTION,
+    ],
+    notes: [
+      "文本匹配默认取最深命中元素；label 定位返回关联的表单控件本身（含包裹式 label）。",
+      "匹配多个且未指定 --nth 时，action 默认作用于第 0 个并在警告中列出候选。",
+      "无匹配时返回成功空列表（matches: []），不报错；非法 CSS 或越界 --nth 才报错。",
+    ],
+  },
   clipboard: {
     usage: [
       "bb-browser clipboard read --tab <tabId>",
@@ -853,11 +879,12 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
 
 /**
  * Commands that require `--tab` at the top-level dispatch guard. This is the
- * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (33 entries after
- * #288 added dblclick/drag/mouse, #289 added resize/emulate and #294 added pdf).
+ * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (34 entries after
+ * #288 added dblclick/drag/mouse, #289 added resize/emulate, #294 added pdf and
+ * #298 added find).
  */
 const TAB_REQUIRED_NAMES = new Set([
-  "snap", "screenshot", "pdf", "get", "download", "clipboard",
+  "snap", "screenshot", "pdf", "get", "find", "download", "clipboard",
   "click", "dblclick", "drag", "mouse", "hover", "fill", "type",
   "check", "uncheck", "select", "upload",
   "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close",
@@ -1040,6 +1067,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--type", field: "type", kind: "string" },
   { name: "--filter", field: "filter", kind: "string" },
   { name: "--limit", field: "limit", kind: "int" },
+  { name: "--name", field: "name", kind: "string" },
   { name: "--request-id", field: "request-id", kind: "string" },
   { name: "--body", field: "body", kind: "string" },
   { name: "--session", field: "session", kind: "string" },
@@ -1118,6 +1146,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--secure", field: "secure", kind: "boolean" },
   { name: "--http-only", field: "httpOnly", kind: "boolean" },
   { name: "--all", field: "all", kind: "boolean" },
+  { name: "--exact", field: "exact", kind: "boolean" },
 ];
 
 export interface ValueFlagSpec {

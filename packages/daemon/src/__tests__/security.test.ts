@@ -256,6 +256,21 @@ describe("assertHubCommandAllowed", () => {
     }
   });
 
+  it("classifies #298 find as remote-allowed read-only locator resolution", () => {
+    // find only evaluates a static matcher against the active frame and
+    // returns structured matches; it accepts no arbitrary JS. When an action
+    // is requested it delegates to already-classified interaction methods.
+    assert.ok(
+      (REMOTE_ALLOWED_COMMANDS as readonly string[]).includes("find"),
+      "find must be in REMOTE_ALLOWED_COMMANDS",
+    );
+    assert.ok(
+      !(REMOTE_SENSITIVE_COMMANDS as readonly string[]).includes("find"),
+      "find must not be classified remote-sensitive",
+    );
+    assert.doesNotThrow(() => assertHubCommandAllowed("find", {}));
+  });
+
   it("classifies the #288 pointer primitives as remote-sensitive", () => {
     // mouse is an unbound coordinate/button/wheel primitive and drag is a
     // multi-step gesture whose target is only a drop point. dblclick is
