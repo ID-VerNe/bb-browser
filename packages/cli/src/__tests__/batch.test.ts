@@ -538,6 +538,7 @@ describe("shared CLI/batch request builder parity contract", () => {
       ["guide"],
       ["star"],
       ["status"],
+      ["wait", "25"],
     ]) {
       assert.throws(
         () => tokensToBatchRequest(tokens),
@@ -551,9 +552,15 @@ describe("shared CLI/batch request builder parity contract", () => {
     for (const tokens of [
       ["open", "https://example.com", "--wait-for", ".ready"],
       ["open", "https://example.com", "--wait-network-idle"],
+      ["goto", "https://example.com", "--wait-for", ".ready"],
+      ["goto", "https://example.com", "--wait-network-idle"],
       ["snap", "-i", "--wait-for", "#app"],
       ["click", "@1", "--wait-network-idle"],
+      ["fill", "@2", "react", "--wait-for", ".option"],
+      ["fill", "@2", "react", "--wait-network-idle"],
+      ["type", "@2", "hello", "--wait-network-idle"],
       ["press", "Enter", "--wait-for", ".done"],
+      ["press", "Enter", "--wait-network-idle"],
       ["screenshot", "./shot.png", "--wait-network-idle"],
       ["snap", "--jq", ".data"],
       ["snap", "--openclaw"],

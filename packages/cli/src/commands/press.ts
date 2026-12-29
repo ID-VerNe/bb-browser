@@ -21,8 +21,7 @@ import {
   resolveTabId,
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
-import { MAX_TIMEOUT_MS } from "../timeout.js";
-import { waitForPredicate } from "../wait-for.js";
+import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 import { printResultWarning } from "../result-warning.js";
 
 export interface PressOptions {
@@ -30,23 +29,13 @@ export interface PressOptions {
   tabId?: string | number;
   /** Boolean JS expression awaited before the key is sent. */
   waitFor?: string;
+  /** Wait for network idle before sending the key (shared budget with --wait-for). */
+  waitNetworkIdle?: boolean;
   timeoutMs?: number;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
 }
-
-const DEFAULT_WAIT_TIMEOUT_MS = 5000;
-
-/**
- * `setTimeout` takes a signed 32-bit delay; anything larger overflows and fires
- * almost immediately (~1ms). A `--timeout` beyond this ceiling cannot be
- * honoured, so it is rejected instead of silently degrading (#31).
- *
- * The ceiling is shared with `parseTimeoutMs()` so the CLI and this command
- * cannot drift apart (#42 review).
- */
-const MAX_TIMER_MS = MAX_TIMEOUT_MS;
 
 /**
  * Split a chord into its main key and canonical modifier names. The shared
@@ -104,22 +93,14 @@ export async function pressCommand(
   const request = buildPressRequest(
     createParsedArgs("press", keyString ? [keyString] : [], {
       waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
     }),
     { defaultTabId: options.tabId },
   );
   const key = request.key ?? "";
   const modifiers = request.modifiers ?? [];
 
-  const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    throw new Error(`--timeout must be a positive number of milliseconds, got ${options.timeoutMs}`);
-  }
-  if (timeoutMs > MAX_TIMER_MS) {
-    throw new Error(
-      `--timeout must be at most ${MAX_TIMER_MS}ms (~24.8 days), got ${timeoutMs}; ` +
-      "larger delays overflow setTimeout and fire immediately",
-    );
-  }
+  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
 
   // Every argument is validated before this point: a request that can never
   // run must not spawn a daemon (and, on first use, a managed Chrome).
@@ -127,8 +108,15 @@ export async function pressCommand(
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
-  if (options.waitFor) {
-    await waitForPredicate(options.waitFor, timeoutMs, options.tabId, send);
+  if (options.waitFor || options.waitNetworkIdle) {
+    await waitForCommandReadiness({
+      tabId: options.tabId,
+      timeoutMs,
+      send,
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+      retryTransientErrors: true,
+    });
   }
 
   const response: Response = await send(request);
