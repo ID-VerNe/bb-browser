@@ -12,6 +12,8 @@ import { createChromeManager, type ChromeManager } from "../chrome.js";
 
 class MockChromeChild extends EventEmitter {
   killed = false;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
 
   kill(_signal?: NodeJS.Signals): boolean {
     this.killed = true;
@@ -96,6 +98,7 @@ function createSupervisor(overrides: Partial<ChromeSupervisorDeps> = {}) {
     initialBackoffMs: 10,
     maxBackoffMs: 30,
     cdpFailureThreshold: 3,
+    childExitGraceMs: 10,
     stableResetMs: 30_000,
     now: () => currentTime,
     setTimeout: scheduler.setTimeoutImpl,
@@ -128,6 +131,72 @@ describe("ManagedChromeSupervisor", () => {
     assert.equal(supervisor.status.lastExit?.code, 0);
     assert.equal(scheduler.timers.size, 0);
     assert.equal(fixtures.launchCount, 1);
+  });
+
+  it("does not reopen after a late clean exit during restart backoff", async () => {
+    const { supervisor, scheduler, fixtures } = createSupervisor();
+    await supervisor.start();
+
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    await scheduler.runNext(); // exit grace expires and restart is scheduled
+
+    assert.equal(fixtures.children[0].killed, true);
+    assert.equal(supervisor.status.state, "backoff");
+    assert.equal(supervisor.status.restartAttempts, 1);
+    assert.equal(scheduler.timers.size, 1);
+
+    // The terminated process finally reports a clean exit before the restart
+    // timer fires. The intentional-close path must cancel that timer.
+    fixtures.children[0].emit("exit", 0, null);
+
+    assert.equal(supervisor.status.state, "stopped");
+    assert.equal(supervisor.status.restartAttempts, 0);
+    assert.equal(supervisor.status.consecutiveCdpFailures, 0);
+    assert.equal(supervisor.status.nextAttemptAt, null);
+    assert.equal(scheduler.timers.size, 0);
+    assert.equal(fixtures.launchCount, 1);
+  });
+
+  it("waits for a slow natural exit before killing an unreachable child", async () => {
+    const { supervisor, scheduler, fixtures } = createSupervisor();
+    await supervisor.start();
+
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+
+    assert.equal(fixtures.children[0].killed, false);
+    assert.equal(supervisor.status.state, "backoff");
+    assert.equal(scheduler.timers.size, 1);
+
+    // The user's window-close sequence reaches the natural exit event inside
+    // the short grace period.
+    fixtures.children[0].emit("exit", 0, null);
+
+    assert.equal(fixtures.children[0].killed, false);
+    assert.equal(supervisor.status.state, "stopped");
+    assert.equal(scheduler.timers.size, 0);
+    assert.equal(fixtures.launchCount, 1);
+  });
+
+  it("resets restart history when a child exits cleanly after earlier crashes", async () => {
+    const { supervisor, scheduler, fixtures } = createSupervisor();
+    await supervisor.start();
+
+    fixtures.children[0].emit("exit", 1, null);
+    assert.equal(supervisor.status.restartAttempts, 1);
+    await scheduler.runNext();
+    assert.equal(fixtures.launchCount, 2);
+    assert.equal(supervisor.status.state, "running");
+
+    fixtures.children[1].emit("exit", 0, null);
+
+    assert.equal(supervisor.status.state, "stopped");
+    assert.equal(supervisor.status.restartAttempts, 0);
+    assert.equal(supervisor.status.consecutiveCdpFailures, 0);
+    assert.equal(scheduler.timers.size, 0);
   });
 
   it("restarts a daemon-owned Chrome after an unclean exit (crash)", async () => {
@@ -258,8 +327,14 @@ describe("ManagedChromeSupervisor", () => {
 
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
     assert.equal(scheduler.timers.size, 1);
+    assert.equal(fixtures.children[0].killed, false);
+    assert.equal(supervisor.status.restartAttempts, 0);
+
+    // The short natural-exit grace expires before the child is killed.
+    await scheduler.runNext();
     assert.equal(fixtures.children[0].killed, true);
     assert.equal(supervisor.status.restartAttempts, 1);
+    assert.equal(scheduler.timers.size, 1);
 
     await scheduler.runNext();
     assert.equal(fixtures.launchCount, 2);
@@ -276,6 +351,7 @@ describe("ManagedChromeSupervisor", () => {
 
     supervisor.noteCdpReady();
     assert.equal(scheduler.timers.size, 0);
+    assert.equal(fixtures.children[0].killed, false);
     assert.equal(supervisor.status.state, "running");
     assert.equal(fixtures.launchCount, 1);
   });
@@ -389,6 +465,7 @@ describe("ManagedChromeSupervisor", () => {
       reconnecting: true,
       chrome: {
         ...supervisor.status,
+        ownership: "child",
         state: "stopped",
         lastExit: { code: 0, signal: null, at: "2026-01-01T00:00:00.000Z" },
       },
@@ -401,6 +478,26 @@ describe("ManagedChromeSupervisor", () => {
     assert.match(closed.hint, /bb-browser open about:blank/);
     assert.match(closed.hint, /To start it manually/);
     assert.match(closed.launchCommand ?? "", /chrome\.exe/);
+
+    const unreachableDetached = describeChromeUnavailable({
+      everConnected: true,
+      reconnecting: false,
+      chrome: {
+        ...supervisor.status,
+        ownership: "detached",
+        state: "stopped",
+        lastExit: null,
+      },
+      host: "127.0.0.1",
+      port: 9222,
+    });
+    assert.equal(unreachableDetached.chromeState, "stopped");
+    assert.match(
+      unreachableDetached.hint,
+      /profile is closed or no longer reachable; the daemon will not reopen it automatically/,
+    );
+    assert.doesNotMatch(unreachableDetached.hint, /window was closed/);
+    assert.match(unreachableDetached.hint, /bb-browser open about:blank/);
 
     const reconnectingLost = describeChromeUnavailable({
       everConnected: true,
@@ -568,6 +665,10 @@ describe("ManagedChromeSupervisor", () => {
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
+    assert.equal(fixtures.children[0].killed, false);
+    assert.equal(scheduler.timers.size, 1);
+
+    await scheduler.runNext();
     assert.equal(fixtures.children[0].killed, true);
     assert.equal(scheduler.timers.size, 1);
 
@@ -600,7 +701,8 @@ describe("ManagedChromeSupervisor", () => {
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
     supervisor.noteCdpFailure(new Error("ECONNREFUSED"), true);
-    await scheduler.runNext();
+    await scheduler.runNext(); // natural-exit grace expires
+    await scheduler.runNext(); // restart backoff fires
     assert.equal(fixtures.launchCount, 2);
     assert.equal(supervisor.status.state, "running");
 
