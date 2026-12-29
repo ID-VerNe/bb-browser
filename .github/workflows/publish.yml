@@ -43,24 +43,28 @@ on:
 permissions:
   contents: read
 
-# Per-job concurrency instead of a single workflow-wide lock (#306):
-#   - `prepare-and-build` (`publish-prepare`), `publish-npm` (`publish-npm`),
-#     and `github-release` (`publish-github-release`) each use a distinct group
-#     with `cancel-in-progress: false` so the fast critical release path (~1m)
-#     is serialized per stage without a newer build evicting an earlier run's
-#     pending publish or release job.
-#   - `promote-latest` (`publish-promote-latest`) uses `cancel-in-progress: true`
-#     so its 20-45m npm registry indexing poll does not block subsequent releases
-#     and newer runs supersede stale polls. A monotonic version guard before
-#     `npm dist-tag add` ensures `latest` never moves backward.
+# Per-job concurrency instead of a single workflow-wide lock:
+#   - `release` (`publish-release`, `cancel-in-progress: false`, `timeout-minutes: 25`)
+#     serializes tag inspection, build/pack, provenance attestation, npm publish,
+#     git tag push, and GitHub Release creation in one job so back-to-back merges
+#     on `main` cannot read stale `v*` tags before the prior run pushes its tag.
+#   - Security tradeoff: consolidating into one job grants `contents: write`,
+#     `id-token: write`, and `attestations: write` to the `release` job while
+#     `pnpm install --frozen-lockfile` and `pnpm build` run on verified `main`
+#     commits (gated by `workflow_run` checks and `git merge-base --is-ancestor`).
+#   - `promote-latest` (`publish-promote-latest`, `cancel-in-progress: true`,
+#     `timeout-minutes: 55`) remains a separate job so its 20-45m npm registry
+#     indexing poll does not block subsequent releases and newer runs supersede
+#     stale polls. A monotonic version guard before `npm dist-tag add` ensures
+#     `latest` never moves backward.
 
 jobs:
-  prepare-and-build:
+  release:
     runs-on: ubuntu-latest
     concurrency:
-      group: publish-prepare
+      group: publish-release
       cancel-in-progress: false
-    timeout-minutes: 15
+    timeout-minutes: 25
     # `workflow_run` fires for failures and fork pull_request CI runs too; only
     # a green `push` CI run on the base repository's `main` branch may ship.
     if: >-
@@ -74,16 +78,12 @@ jobs:
         )
       }}
     permissions:
-      contents: read
+      contents: write
       id-token: write
       attestations: write
     outputs:
-      mode: ${{ steps.prepare.outputs.mode }}
-      skip: ${{ steps.decide.outputs.skip }}
+      published: ${{ steps.publish.outputs.published }}
       version: ${{ steps.prepare.outputs.version || steps.version.outputs.value }}
-      tag: ${{ steps.prepare.outputs.tag || steps.version.outputs.tag }}
-      commit: ${{ steps.pack.outputs.commit }}
-      tarball_name: ${{ steps.pack.outputs.tarball_name }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -156,9 +156,12 @@ jobs:
       - name: Decide whether to publish
         id: decide
         if: steps.prepare.outputs.mode != 'repair'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
           # Manual runs always publish unless asked for a dry run.
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${EVENT_NAME:-}" = "workflow_dispatch" ]; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -180,6 +183,7 @@ jobs:
           # Diff against the last release tag. Anything that can change the
           # tarball counts: package sources, the web UI asset, the bundler
           # config, the manifest, the lockfile (dependency bumps land there).
+          # Non-shipped test and markdown files under `packages/` are excluded.
           BASE="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
           if [ -z "$BASE" ]; then
             echo "No release tag yet; first automated publish."
@@ -192,7 +196,16 @@ jobs:
           CHANGED="$(git diff --name-only "$BASE" HEAD)"
           echo "$CHANGED" | sed 's/^/  changed: /'
 
-          if echo "$CHANGED" | grep -Eq '^(packages/|web/|package\.json|pnpm-lock\.yaml|tsup\.config\.ts|tsconfig\.base\.json)'; then
+          PUBLISHABLE="$(
+            printf '%s\n' "$CHANGED" \
+              | grep -Ev '^packages/(.*/)?__tests__/' \
+              | grep -Ev '^packages/.*\.(test|spec)\.[cm]?[jt]sx?$' \
+              | grep -Ev '^packages/.*\.md$' \
+              | grep -E '^(packages/|web/|(package\.json|pnpm-lock\.yaml|tsup\.config\.ts|tsconfig\.base\.json)$)' \
+              || true
+          )"
+
+          if [ -n "$PUBLISHABLE" ]; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
           else
             echo "Nothing publishable changed since $BASE; skipping release."
@@ -311,55 +324,127 @@ jobs:
         with:
           subject-path: ${{ steps.pack.outputs.asset }}
 
-      - name: Upload tarball artifact
-        if: ${{ steps.prepare.outputs.mode == 'repair' || steps.decide.outputs.skip != 'true' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-tarball
-          path: |
-            ${{ steps.pack.outputs.asset }}
-            ${{ steps.pack.outputs.checksum }}
-          if-no-files-found: error
-
-  publish-npm:
-    needs: prepare-and-build
-    runs-on: ubuntu-latest
-    concurrency:
-      group: publish-npm
-      cancel-in-progress: false
-    timeout-minutes: 10
-    if: ${{ needs.prepare-and-build.outputs.mode == 'normal' && needs.prepare-and-build.outputs.skip != 'true' && inputs.dry_run != true }}
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Set up Node.js
+      - name: Set up Node.js for npm publish
         # Node 24 ships npm >= 11.5.1 required for OIDC trusted publishing.
         # Omit registry-url so setup-node does not write an empty _authToken
         # into .npmrc; package.json publishConfig supplies the registry URL.
+        if: ${{ steps.prepare.outputs.mode == 'normal' && steps.decide.outputs.skip != 'true' && inputs.dry_run != true }}
         uses: actions/setup-node@v7
         with:
           node-version: 24
 
-      - name: Download release tarball
-        uses: actions/download-artifact@v8
-        with:
-          name: release-tarball
-          path: ${{ runner.temp }}/release
-
       - name: Publish to npm
+        id: publish
+        if: ${{ steps.prepare.outputs.mode == 'normal' && steps.decide.outputs.skip != 'true' && inputs.dry_run != true }}
         env:
-          TARBALL_NAME: ${{ needs.prepare-and-build.outputs.tarball_name }}
+          TARBALL: ${{ steps.pack.outputs.asset }}
         run: |
           set -euo pipefail
           npm --version
-          TARBALL="${RUNNER_TEMP}/release/${TARBALL_NAME}"
           if [ ! -f "$TARBALL" ]; then
             echo "::error::expected tarball $TARBALL not found"
-            ls -la "${RUNNER_TEMP}/release"
+            ls -la "${RUNNER_TEMP}"
             exit 1
           fi
           npm publish "$TARBALL" --provenance --access public --tag latest
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Tag the commit
+        if: ${{ steps.prepare.outputs.mode == 'normal' && steps.decide.outputs.skip != 'true' && inputs.dry_run != true }}
+        env:
+          TAG: ${{ steps.prepare.outputs.tag || steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Check the remote, not just the local repo: a fresh checkout has no
+          # tags copied locally unless they were fetched, so `git rev-parse
+          # --verify` would happily let us re-tag something origin already has —
+          # and the push then fails, turning a no-op into a red X (#53).
+          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+            echo "Tag $TAG already exists on origin, nothing to do"
+            exit 0
+          fi
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists locally, nothing to do"
+            exit 0
+          fi
+          git tag "$TAG"
+          # The push is the only step that talks to GitHub, and it can fail for
+          # transient reasons we do not control (`fatal error in commit_refs_rules`
+          # on 2026-12-07 cost us a release that was on npm but never tagged).
+          # Retry with a growing backoff; re-check the remote first, because a
+          # retry that loses a race to someone else's push is a success, not a
+          # failure to report.
+          for attempt in 1 2 3; do
+            if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
+              echo "Tag $TAG reached origin on attempt $attempt (or was already there); done"
+              exit 0
+            fi
+            if git push origin "$TAG"; then
+              echo "Pushed $TAG on attempt $attempt"
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::pushing $TAG failed (attempt $attempt); retrying"
+              sleep $((attempt * 5))
+            fi
+          done
+          echo "::error::could not push tag $TAG after 3 attempts"
+          exit 1
+
+      - name: Create or repair GitHub Release
+        if: >-
+          ${{
+            inputs.dry_run != true &&
+            (
+              steps.prepare.outputs.mode == 'repair' ||
+              (steps.prepare.outputs.mode == 'normal' && steps.decide.outputs.skip != 'true')
+            )
+          }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.prepare.outputs.version || steps.version.outputs.value }}
+          TAG: ${{ steps.prepare.outputs.tag || steps.version.outputs.tag }}
+          COMMIT: ${{ steps.pack.outputs.commit }}
+          TARBALL_NAME: ${{ steps.pack.outputs.tarball_name }}
+          ASSET: ${{ steps.pack.outputs.asset }}
+          CHECKSUM: ${{ steps.pack.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          CHECKSUM_NAME="${TARBALL_NAME}.sha256"
+          if [ ! -f "$ASSET" ] || [ ! -f "$CHECKSUM" ]; then
+            echo "::error::expected release assets not found: $ASSET $CHECKSUM"
+            ls -la "${RUNNER_TEMP}"
+            exit 1
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes-$TAG.md"
+          {
+            echo "## bb-browser $VERSION"
+            echo
+            echo "- Install: \`npm install -g @id-verne/bb-browser@$VERSION\`"
+            echo "- Commit: $COMMIT"
+          } > "$NOTES_FILE"
+
+          # Idempotent: an existing release with both assets attached is a green
+          # no-op; a release missing either asset gets both uploaded with --clobber.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+            ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            if grep -qxF "$TARBALL_NAME" <<< "$ASSETS" && grep -qxF "$CHECKSUM_NAME" <<< "$ASSETS"; then
+              echo "Assets $TARBALL_NAME and $CHECKSUM_NAME already attached; nothing to do"
+              exit 0
+            fi
+            echo "Release exists but assets missing; uploading with --clobber"
+            gh release upload "$TAG" "$ASSET" "$CHECKSUM" --clobber --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
+
+          echo "Creating release $TAG for $COMMIT"
+          gh release create "$TAG" "$ASSET" "$CHECKSUM" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$COMMIT" \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE"
 
   promote-latest:
     # OIDC `npm publish` records the version but does not move `latest` on its
@@ -368,26 +453,26 @@ jobs:
     # Kept as its own job with `cancel-in-progress: true` so a tag-permission
     # failure does not hide the npm version or the GitHub Release that already
     # went out, and newer releases supersede stale registry polling loops.
-    needs: [prepare-and-build, publish-npm]
+    needs: release
     runs-on: ubuntu-latest
     concurrency:
       group: publish-promote-latest
       cancel-in-progress: true
     timeout-minutes: 55
-    if: ${{ needs.publish-npm.result == 'success' }}
+    if: ${{ needs.release.result == 'success' && needs.release.outputs.published == 'true' }}
     permissions:
       contents: read
       id-token: write
     steps:
       - name: Set up Node.js
-        # Same toolchain as publish-npm: OIDC dist-tag needs npm >= 11.21.0.
+        # Same toolchain as Publish to npm: OIDC dist-tag needs npm >= 11.21.0.
         uses: actions/setup-node@v7
         with:
           node-version: 24
 
       - name: Point latest at the published version
         env:
-          VERSION: ${{ needs.prepare-and-build.outputs.version }}
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
           set -euo pipefail
           npm --version
@@ -449,126 +534,3 @@ jobs:
             sleep 10
           done
           npm dist-tag ls "$PKG"
-
-  github-release:
-    needs: [prepare-and-build, publish-npm]
-    runs-on: ubuntu-latest
-    concurrency:
-      group: publish-github-release
-      cancel-in-progress: false
-    timeout-minutes: 10
-    if: >-
-      ${{
-        always() &&
-        !cancelled() &&
-        needs.prepare-and-build.result == 'success' &&
-        inputs.dry_run != true &&
-        (
-          (needs.prepare-and-build.outputs.mode == 'normal' && needs.prepare-and-build.outputs.skip != 'true' && needs.publish-npm.result == 'success') ||
-          needs.prepare-and-build.outputs.mode == 'repair'
-        )
-      }}
-    permissions:
-      contents: write
-    steps:
-      - name: Check out repository
-        if: needs.prepare-and-build.outputs.mode == 'normal'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare-and-build.outputs.commit }}
-          fetch-depth: 1
-
-      - name: Download release tarball
-        uses: actions/download-artifact@v8
-        with:
-          name: release-tarball
-          path: ${{ runner.temp }}/release
-
-      - name: Tag the commit
-        if: needs.prepare-and-build.outputs.mode == 'normal'
-        env:
-          TAG: ${{ needs.prepare-and-build.outputs.tag }}
-        run: |
-          set -euo pipefail
-          # Check the remote, not just the local repo: a fresh checkout has no
-          # tags copied locally unless they were fetched, so `git rev-parse
-          # --verify` would happily let us re-tag something origin already has —
-          # and the push then fails, turning a no-op into a red X (#53).
-          if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
-            echo "Tag $TAG already exists on origin, nothing to do"
-            exit 0
-          fi
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "Tag $TAG already exists locally, nothing to do"
-            exit 0
-          fi
-          git tag "$TAG"
-          # The push is the only step that talks to GitHub, and it can fail for
-          # transient reasons we do not control (`fatal error in commit_refs_rules`
-          # on 2026-12-07 cost us a release that was on npm but never tagged).
-          # Retry with a growing backoff; re-check the remote first, because a
-          # retry that loses a race to someone else's push is a success, not a
-          # failure to report.
-          for attempt in 1 2 3; do
-            if git ls-remote --tags origin "refs/tags/$TAG" | grep -q .; then
-              echo "Tag $TAG reached origin on attempt $attempt (or was already there); done"
-              exit 0
-            fi
-            if git push origin "$TAG"; then
-              echo "Pushed $TAG on attempt $attempt"
-              exit 0
-            fi
-            if [ "$attempt" -lt 3 ]; then
-              echo "::warning::pushing $TAG failed (attempt $attempt); retrying"
-              sleep $((attempt * 5))
-            fi
-          done
-          echo "::error::could not push tag $TAG after 3 attempts"
-          exit 1
-
-      - name: Create or repair GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare-and-build.outputs.version }}
-          TAG: ${{ needs.prepare-and-build.outputs.tag }}
-          COMMIT: ${{ needs.prepare-and-build.outputs.commit }}
-          TARBALL_NAME: ${{ needs.prepare-and-build.outputs.tarball_name }}
-        run: |
-          set -euo pipefail
-          ASSET="${RUNNER_TEMP}/release/${TARBALL_NAME}"
-          CHECKSUM_NAME="${TARBALL_NAME}.sha256"
-          CHECKSUM="${RUNNER_TEMP}/release/${CHECKSUM_NAME}"
-          if [ ! -f "$ASSET" ] || [ ! -f "$CHECKSUM" ]; then
-            echo "::error::expected release assets not found: $ASSET $CHECKSUM"
-            ls -la "${RUNNER_TEMP}/release"
-            exit 1
-          fi
-
-          NOTES_FILE="$RUNNER_TEMP/release-notes-$TAG.md"
-          {
-            echo "## bb-browser $VERSION"
-            echo
-            echo "- Install: \`npm install -g @id-verne/bb-browser@$VERSION\`"
-            echo "- Commit: $COMMIT"
-          } > "$NOTES_FILE"
-
-          # Idempotent: an existing release with both assets attached is a green
-          # no-op; a release missing either asset gets both uploaded with --clobber.
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG already exists"
-            ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
-            if grep -qxF "$TARBALL_NAME" <<< "$ASSETS" && grep -qxF "$CHECKSUM_NAME" <<< "$ASSETS"; then
-              echo "Assets $TARBALL_NAME and $CHECKSUM_NAME already attached; nothing to do"
-              exit 0
-            fi
-            echo "Release exists but assets missing; uploading with --clobber"
-            gh release upload "$TAG" "$ASSET" "$CHECKSUM" --clobber --repo "$GITHUB_REPOSITORY"
-            exit 0
-          fi
-
-          echo "Creating release $TAG for $COMMIT"
-          gh release create "$TAG" "$ASSET" "$CHECKSUM" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$COMMIT" \
-            --title "$TAG" \
-            --notes-file "$NOTES_FILE"
