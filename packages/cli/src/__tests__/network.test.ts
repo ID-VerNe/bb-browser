@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import type { Response } from "@bb-browser/shared";
 import {
   BODY_PREVIEW_CHARS,
+  buildNetworkRequest,
   formatBodyPreview,
   networkCommand,
   type NetworkOptions,
@@ -213,5 +214,46 @@ describe("click and hover typed role and name output", () => {
 
     assert.equal(logs[0], '已点击: button "Submit"');
     assert.equal(logs[1], '已悬停: link "Docs"');
+  });
+});
+
+describe("network requests --filter/--limit forwarding (#355)", () => {
+  const parsed = (args: string[], flags: Record<string, unknown> = {}) =>
+    ({ command: "network", args, flags } as never);
+
+  it("forwards --filter and --limit to the daemon request", () => {
+    const request = buildNetworkRequest(
+      parsed(["requests"], { filter: "dotcom-layout-runtime", limit: 5 }),
+    );
+    assert.equal(request.filter, "dotcom-layout-runtime");
+    assert.equal(request.limit, 5);
+  });
+
+  it("keeps the positional filter working and accepts it alongside --limit", () => {
+    const request = buildNetworkRequest(parsed(["requests", "api"], { limit: 3 }));
+    assert.equal(request.filter, "api");
+    assert.equal(request.limit, 3);
+  });
+
+  it("rejects conflicting positional and --filter values", () => {
+    assert.throws(
+      () => buildNetworkRequest(parsed(["requests", "api"], { filter: "other" })),
+      /Conflicting network filters/,
+    );
+  });
+
+  it("rejects a non-positive or non-integer --limit", () => {
+    for (const limit of [0, -1, 1.5, Number.NaN]) {
+      assert.throws(
+        () => buildNetworkRequest(parsed(["requests"], { limit })),
+        /Invalid --limit/,
+      );
+    }
+  });
+
+  it("does not attach filter/limit to other subcommands", () => {
+    const request = buildNetworkRequest(parsed(["routes"], { filter: "api", limit: 5 }));
+    assert.equal(request.filter, undefined);
+    assert.equal(request.limit, undefined);
   });
 });

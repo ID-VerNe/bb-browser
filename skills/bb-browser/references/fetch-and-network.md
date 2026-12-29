@@ -123,7 +123,7 @@ bb-browser network requests "api" --with-body --json --tab 8c08
 
 可用查询选项（`node dist/cli.js network --help`）：位置参数 `filter`、`--with-body`、`--exclude-static`（跳过 `/_next/static/` 及 js/css/图片/字体/map 等静态扩展名）、`--method <method>`、`--status <code|4xx|5xx>`、`--since <seq|last_action>`。`--json` 返回 `{ result: { networkRequests, pendingRequests, tab, cursor } }`。
 
-> 注：CLI 传给 daemon 的位置参数过滤可用（`bb-browser network requests "api" --tab 8c08`）；全局 `--filter` 和 `--limit` 旗标在 `network requests` 上尚未接入 CLI 分发（`case "network"` 读取位置参数过滤以及 `--abort`/`--body`/`--header`/`--resource-type`/`--method`/`--status`/`--with-body`/`--exclude-static`/`--since`）。过滤请用位置参数。
+> 注：CLI 传给 daemon 的位置参数过滤可用（`bb-browser network requests "api" --tab 8c08`）；`--filter <str>` 与位置参数过滤等价（二者同时给出且不一致时报 usage 错误），`--limit <n>` 限制返回条数（正整数）。
 
 输出格式（文本模式，`packages/cli/src/commands/network.ts`）：
 ```

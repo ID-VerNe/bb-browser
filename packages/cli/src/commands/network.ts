@@ -36,6 +36,8 @@ export interface NetworkOptions {
   method?: string;
   status?: string;
   excludeStatic?: boolean;
+  filter?: string;
+  limit?: number;
   /** Test seam — production uses the daemon client. */
   send?: (request: Request) => Promise<Response>;
 }
@@ -94,6 +96,33 @@ export function buildNetworkRequest(
 
   const since = subCommand === "requests" ? parseSinceValue(parsed.flags.since) : undefined;
 
+  // `--filter`/`--limit` are declared in network help; forward them instead
+  // of silently dropping them (#355). A positional filter and `--filter`
+  // naming different values is ambiguous, so reject it as a usage error.
+  let requestsFilter: string | undefined;
+  let requestsLimit: number | undefined;
+  if (subCommand === "requests") {
+    if (
+      urlOrFilter !== undefined &&
+      parsed.flags.filter !== undefined &&
+      urlOrFilter !== parsed.flags.filter
+    ) {
+      throw new CliUsageError(
+        `Conflicting network filters: positional ${JSON.stringify(urlOrFilter)} and --filter ${JSON.stringify(parsed.flags.filter)}; pass only one`,
+      );
+    }
+    requestsFilter = parsed.flags.filter ?? urlOrFilter;
+    if (parsed.flags.limit !== undefined) {
+      const limit = Number(parsed.flags.limit);
+      if (!Number.isInteger(limit) || limit <= 0) {
+        throw new CliUsageError(
+          `Invalid --limit ${JSON.stringify(parsed.flags.limit)}: expected a positive integer`,
+        );
+      }
+      requestsLimit = limit;
+    }
+  }
+
   // For `route`, --status sets the mock status code instead of filtering.
   const routeStatus =
     subCommand === "route" && parsed.flags.status
@@ -136,7 +165,8 @@ export function buildNetworkRequest(
     ...((subCommand === "route" || subCommand === "unroute") && urlOrFilter !== undefined
       ? { url: urlOrFilter }
       : {}),
-    ...(subCommand === "requests" && urlOrFilter !== undefined ? { filter: urlOrFilter } : {}),
+    ...(requestsFilter !== undefined ? { filter: requestsFilter } : {}),
+    ...(requestsLimit !== undefined ? { limit: requestsLimit } : {}),
     ...(routeOptions !== undefined ? { routeOptions } : {}),
     ...(offline !== undefined ? { offline } : {}),
     ...(subCommand === "requests" && parsed.flags.withBody ? { withBody: true } : {}),
@@ -165,6 +195,8 @@ export async function networkCommand(
       method: options.method,
       status: options.status,
       excludeStatic: options.excludeStatic,
+      filter: options.filter,
+      limit: options.limit,
     }),
     { defaultTabId: options.tabId },
   );
