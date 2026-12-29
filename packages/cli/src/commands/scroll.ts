@@ -9,6 +9,7 @@ import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
 import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
+import { getCliLocale, type Locale } from "../i18n.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
 import {
@@ -21,6 +22,8 @@ export interface ScrollOptions {
   json?: boolean;
   tabId?: string | number;
   selector?: string;
+  /** Test seam: force a locale instead of reading the CLI resolver. */
+  locale?: Locale;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
@@ -30,6 +33,37 @@ export type ScrollDirection = "up" | "down" | "left" | "right" | "into-view";
 
 const VALID_DIRECTIONS: ScrollDirection[] = ["up", "down", "left", "right", "into-view"];
 const DEFAULT_PIXELS = 300;
+
+/**
+ * Text-mode copy for directional scrolls. The daemon reports
+ * `scrollOffset.scrolled === false` when no container moved (no scrollable
+ * box, or already at the boundary); printing an unconditional "已滚动"
+ * would mislead agents into thinking the page moved (#357).
+ */
+const SCROLL_COPY: Record<
+  Locale,
+  {
+    scrolled: (direction: string, pixels: number, suffix: string) => string;
+    noScroll: (direction: string, pixels: number, suffix: string) => string;
+    intoView: (target: string) => string;
+  }
+> = {
+  en: {
+    scrolled: (direction, pixels, suffix) =>
+      `Scrolled ${direction} ${pixels}px${suffix}`,
+    noScroll: (direction, pixels, suffix) =>
+      `Warning: no scroll occurred for ${direction} ${pixels}px${suffix} ` +
+      `(no scrollable container found, or already at the boundary).`,
+    intoView: (target) => `Scrolled to target element: ${target}`,
+  },
+  "zh-CN": {
+    scrolled: (direction, pixels, suffix) =>
+      `已滚动: ${direction} ${pixels}px${suffix}`,
+    noScroll: (direction, pixels, suffix) =>
+      `警告：未发生滚动（可能没有可滚动容器或已到边界）：${direction} ${pixels}px${suffix}`,
+    intoView: (target) => `已滚动到目标元素: ${target}`,
+  },
+};
 
 /** Pure request builder for `scroll <direction> [pixels] [-s sel]` and `scroll into-view <ref|sel>`. */
 export function buildScrollRequest(
@@ -109,13 +143,27 @@ export async function scrollCommand(
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
-  } else if (request.direction === "into-view") {
-    const target = pixelsOrTarget ?? options.selector;
-    console.log(`已滚动到目标元素: ${target}`);
-    printResultWarning(response);
   } else {
-    const suffix = options.selector ? ` (${options.selector})` : "";
-    console.log(`已滚动: ${direction} ${request.pixels}px${suffix}`);
-    printResultWarning(response);
+    const locale = options.locale ?? getCliLocale();
+    const copy = SCROLL_COPY[locale];
+    if (request.direction === "into-view") {
+      const target = pixelsOrTarget ?? options.selector ?? "";
+      console.log(copy.intoView(target));
+      printResultWarning(response, { locale });
+    } else {
+      const suffix = options.selector ? ` (${options.selector})` : "";
+      // Older daemons omit scrollOffset; treat the missing field as success
+      // to preserve the historical text output. Only an explicit `false`
+      // means the request did not move anything.
+      const scrolled = response.result?.scrollOffset?.scrolled;
+      if (scrolled === false) {
+        console.error(
+          copy.noScroll(direction, request.pixels ?? DEFAULT_PIXELS, suffix),
+        );
+      } else {
+        console.log(copy.scrolled(direction, request.pixels ?? DEFAULT_PIXELS, suffix));
+      }
+      printResultWarning(response, { locale });
+    }
   }
 }

@@ -537,34 +537,36 @@ export async function restoreWindowBounds(
  * (some carousels, custom scroll hijacking) are no longer scrolled by this
  * command — `eval "window.scrollBy(...)"` remains available for those.
  */
-export async function scrollByOffset(
-  cdp: CdpConnection,
-  targetId: string,
-  deltaX: number,
-  deltaY: number,
-  selector?: string,
-  frameTarget?: { sessionId?: string; contextId?: number } | number,
-): Promise<{ scrolled: boolean; x: number; y: number }> {
-  const selectorLiteral = selector !== undefined ? JSON.stringify(selector) : "null";
-  const script = `(() => {
+/**
+ * Build the self-contained page script for a directional scroll.
+ *
+ * Container discovery (#357) pierces open shadow roots on both paths:
+ *   - the viewport-centre `elementFromPoint` hit is drilled through each
+ *     host's `shadowRoot.elementFromPoint`, and the ancestor climb crosses a
+ *     shadow boundary via `getRootNode().host`;
+ *   - the fallback scan is an explicit BFS over light children and every
+ *     open `shadowRoot`, with a shared node budget.
+ *
+ * The script is a pure string builder so the discovery branches can be
+ * executed in Node against a minimal fake DOM (see scroll-page.test.ts).
+ */
+export interface ScrollOffsetScriptArgs {
+  selector?: string;
+  deltaX: number;
+  deltaY: number;
+}
+
+export function buildScrollOffsetScript(args: ScrollOffsetScriptArgs): string {
+  const selectorLiteral =
+    args.selector !== undefined ? JSON.stringify(args.selector) : "null";
+  return `(() => {
     const selector = ${selectorLiteral};
-    if (selector !== null) {
-      const target = document.querySelector(selector);
-      if (!target) {
-        return { notFound: true, scrolled: false, x: 0, y: 0 };
-      }
-      const beforeX = target.scrollLeft ?? 0;
-      const beforeY = target.scrollTop ?? 0;
-      target.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: "instant" });
-      const afterX = target.scrollLeft ?? 0;
-      const afterY = target.scrollTop ?? 0;
-      return {
-        notFound: false,
-        scrolled: Math.abs(afterX - beforeX) > 0.5 || Math.abs(afterY - beforeY) > 0.5,
-        x: Math.round(afterX),
-        y: Math.round(afterY),
-      };
-    }
+    const deltaX = ${args.deltaX};
+    const deltaY = ${args.deltaY};
+    const SHADOW_DEPTH_LIMIT = 32;
+    const FALLBACK_NODE_LIMIT = 500;
+    const SELECTOR_NODE_LIMIT = 5000;
+
     const hasOverflow = (el) =>
       !!el && (el.scrollHeight - el.clientHeight > 1 || el.scrollWidth - el.clientWidth > 1);
     const canScrollBox = (el) => {
@@ -574,39 +576,146 @@ export async function scrollByOffset(
       const x = style.overflowX !== "visible" && style.overflowX !== "hidden";
       return x || y;
     };
+    const isShadowRoot = (node) =>
+      !!node && typeof ShadowRoot !== "undefined" && node instanceof ShadowRoot;
+    const enqueueChildren = (queue, root) => {
+      const kids = root && root.children;
+      if (!kids) return;
+      for (let i = 0; i < kids.length; i += 1) queue.push(kids[i]);
+    };
+    // elementFromPoint never returns a node inside an open shadow root;
+    // drill into the hit host's own shadowRoot and repeat for nested roots.
+    const deepElementFromPoint = (x, y) => {
+      let node = document.elementFromPoint(x, y);
+      let depth = 0;
+      while (node && node.shadowRoot && depth < SHADOW_DEPTH_LIMIT) {
+        depth += 1;
+        const inner = node.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === node) break;
+        node = inner;
+      }
+      return node;
+    };
+    // Climb from the hit node to a scrollable ancestor. Inside a shadow root
+    // parentElement is null and the parent is the ShadowRoot, so cross the
+    // boundary through its host and keep climbing in the light tree.
+    const findScrollableAncestor = (start) => {
+      let node = start;
+      let hops = 0;
+      while (node && hops < 2000) {
+        hops += 1;
+        if (node === document.body || node === document.documentElement) break;
+        if (canScrollBox(node)) return node;
+        const parent = node.parentElement;
+        if (parent) {
+          node = parent;
+          continue;
+        }
+        const rootNode = node.getRootNode ? node.getRootNode() : null;
+        if (isShadowRoot(rootNode) && rootNode.host) {
+          node = rootNode.host;
+          continue;
+        }
+        break;
+      }
+      return null;
+    };
+    // BFS over the light tree and every open shadow root. The element budget
+    // is shared across roots so a page with hundreds of shadow roots cannot
+    // force an unbounded number of getComputedStyle calls.
+    const findFirstScrollableInTree = () => {
+      const queue = [];
+      const start = document.body || document.documentElement;
+      if (start) queue.push(start);
+      let visited = 0;
+      while (queue.length) {
+        const node = queue.shift();
+        if (!node) continue;
+        if (node.nodeType === 1) {
+          visited += 1;
+          if (visited > FALLBACK_NODE_LIMIT) break;
+          if (canScrollBox(node)) return node;
+          enqueueChildren(queue, node);
+          if (node.shadowRoot) queue.push(node.shadowRoot);
+        } else {
+          // ShadowRoot (nodeType 11) / document fragment: enqueue its children.
+          enqueueChildren(queue, node);
+        }
+      }
+      return null;
+    };
+    // Explicit CSS selector fallback for elements inside open shadow roots.
+    // querySelector cannot cross the shadow boundary. A selector whose
+    // descendant combinators span the boundary still cannot match (CSS itself
+    // does not pierce shadow roots); only within-root compounds are matched.
+    const findSelectorInShadow = (selectorText) => {
+      const queue = [document.documentElement || document];
+      let visited = 0;
+      while (queue.length) {
+        const node = queue.shift();
+        if (!node) continue;
+        if (node.nodeType === 1) {
+          visited += 1;
+          if (visited > SELECTOR_NODE_LIMIT) break;
+          if (typeof node.matches === "function" && node.matches(selectorText)) {
+            return node;
+          }
+          enqueueChildren(queue, node);
+          if (node.shadowRoot) queue.push(node.shadowRoot);
+        } else {
+          enqueueChildren(queue, node);
+        }
+      }
+      return null;
+    };
+    const scrollTarget = (target, dx, dy) => {
+      const beforeX = target.scrollLeft ?? 0;
+      const beforeY = target.scrollTop ?? 0;
+      target.scrollBy({ left: dx, top: dy, behavior: "instant" });
+      const afterX = target.scrollLeft ?? 0;
+      const afterY = target.scrollTop ?? 0;
+      return {
+        scrolled: Math.abs(afterX - beforeX) > 0.5 || Math.abs(afterY - beforeY) > 0.5,
+        x: Math.round(afterX),
+        y: Math.round(afterY),
+      };
+    };
+
+    if (selector !== null) {
+      let target = document.querySelector(selector);
+      if (!target) target = findSelectorInShadow(selector);
+      if (!target) {
+        return { notFound: true, scrolled: false, x: 0, y: 0 };
+      }
+      return { notFound: false, ...scrollTarget(target, deltaX, deltaY) };
+    }
+
     const root = document.scrollingElement || document.documentElement;
     let target = hasOverflow(root) ? root : null;
     if (!target) {
-      let node = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
-      while (node && node !== document.body && node !== document.documentElement) {
-        if (canScrollBox(node)) { target = node; break; }
-        node = node.parentElement;
-      }
+      target = findScrollableAncestor(
+        deepElementFromPoint(window.innerWidth / 2, window.innerHeight / 2),
+      );
     }
     if (!target) {
-      // Capped: querySelectorAll + getComputedStyle forces layout, and pages can
-      // hold tens of thousands of nodes.
-      const candidates = document.querySelectorAll("body *, body");
-      const limit = Math.min(candidates.length, 500);
-      for (let i = 0; i < limit; i += 1) {
-        const el = candidates[i];
-        if (canScrollBox(el)) { target = el; break; }
-      }
+      target = findFirstScrollableInTree();
     }
     if (!target) {
       return { scrolled: false, x: Math.round(window.scrollX), y: Math.round(window.scrollY) };
     }
-    const beforeX = target.scrollLeft ?? 0;
-    const beforeY = target.scrollTop ?? 0;
-    target.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: "instant" });
-    const afterX = target.scrollLeft ?? 0;
-    const afterY = target.scrollTop ?? 0;
-    return {
-      scrolled: Math.abs(afterX - beforeX) > 0.5 || Math.abs(afterY - beforeY) > 0.5,
-      x: Math.round(afterX),
-      y: Math.round(afterY),
-    };
+    return scrollTarget(target, deltaX, deltaY);
   })()`;
+}
+
+export async function scrollByOffset(
+  cdp: CdpConnection,
+  targetId: string,
+  deltaX: number,
+  deltaY: number,
+  selector?: string,
+  frameTarget?: { sessionId?: string; contextId?: number } | number,
+): Promise<{ scrolled: boolean; x: number; y: number }> {
+  const script = buildScrollOffsetScript({ selector, deltaX, deltaY });
   type ScrollResult = { notFound?: boolean; scrolled: boolean; x: number; y: number };
   const normalizedTarget =
     typeof frameTarget === "number" ? { contextId: frameTarget } : frameTarget;

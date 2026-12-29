@@ -460,6 +460,10 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       ["-s, --selector <sel>", "指定要滚动的容器 CSS 选择器（或 into-view 的目标选择器）"],
       TAB_OPTION,
     ],
+    notes: [
+      "默认在视口中心向上查找可滚动容器，并穿透 open shadow root；到边界或没有可滚容器时文本模式输出警告（退出码仍为 0），JSON 中 scrollOffset.scrolled 为 false。",
+      "方向滚动的 --selector 支持简单选择器命中 shadow root 内容器；跨 shadow 边界的后代组合选择器（如 host main）受 CSS 限制无法匹配。scroll into-view 建议使用 snap 得到的 @N ref 或 text=/role= 等结构化 locator；裸 CSS 选择器不能跨 shadow 边界解析。",
+    ],
   },
   resize: {
     usage: [
