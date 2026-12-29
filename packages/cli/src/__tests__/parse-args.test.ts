@@ -6,6 +6,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { parseArgs } from "../parse-args.js";
+import { buildClickRequest } from "../commands/click.js";
+import { buildFillRequest } from "../commands/fill.js";
+import { buildTypeRequest } from "../commands/type.js";
 import { scrollCommand } from "../commands/scroll.js";
 
 function parse(...tokens: string[]) {
@@ -295,6 +298,42 @@ describe("parseArgs (#158)", () => {
     assert.equal(dialogStatus.command, "dialog");
     assert.deepEqual(dialogStatus.args, ["status"]);
     assert.equal(dialogStatus.flags.json, true);
+  });
+
+  it("parses --force and serializes it on click, fill, and type requests", () => {
+    assert.equal(parse("click", "@1", "--force").flags.force, true);
+    assert.equal(parse("click", "@1", "--force=true").flags.force, true);
+    assert.equal(parse("click", "@1", "--force=false").flags.force, false);
+    assert.throws(
+      () => parse("click", "@1", "--force=maybe"),
+      /Invalid boolean value for --force/,
+    );
+
+    assert.deepEqual(buildClickRequest(parse("click", "@1", "--force", "--tab", "t1")), {
+      method: "click",
+      ref: "1",
+      force: true,
+      tabId: "t1",
+    });
+    assert.deepEqual(buildClickRequest(parse("click", "@1", "--tab", "t1")), {
+      method: "click",
+      ref: "1",
+      tabId: "t1",
+    });
+    assert.deepEqual(buildFillRequest(parse("fill", "@2", "hello", "--force", "--tab", "t1")), {
+      method: "fill",
+      ref: "2",
+      text: "hello",
+      force: true,
+      tabId: "t1",
+    });
+    assert.deepEqual(buildTypeRequest(parse("type", "@3", "world", "--force", "--tab", "t1")), {
+      method: "type",
+      ref: "3",
+      text: "world",
+      force: true,
+      tabId: "t1",
+    });
   });
 });
 

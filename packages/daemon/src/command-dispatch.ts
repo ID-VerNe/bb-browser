@@ -210,12 +210,38 @@ type ExtResponseData = Omit<ResponseData, "tabs" | "frameInfo"> & {
   };
 };
 
+export type ActionabilityErrorCode =
+  | "hidden"
+  | "disabled"
+  | "read_only"
+  | "not_editable"
+  | "covered"
+  | "outside_viewport"
+  | "pointer_events_none";
+
+class ActionabilityError extends Error {
+  readonly code: ActionabilityErrorCode;
+
+  constructor(code: ActionabilityErrorCode, message: string) {
+    super(message);
+    this.name = "ActionabilityError";
+    this.code = code;
+  }
+}
+
 function ok(data?: ExtResponseData): Response {
   return { result: data as ResponseData };
 }
 
-function fail(error: unknown): Response {
-  return { error: { message: buildRequestError(error).message } };
+function fail(error: unknown, code?: string): Response {
+  const err = buildRequestError(error);
+  const resolvedCode = code ?? (error instanceof ActionabilityError ? error.code : undefined);
+  return {
+    error: {
+      message: err.message,
+      ...(resolvedCode ? { code: resolvedCode } : {}),
+    },
+  };
 }
 
 /**
@@ -805,6 +831,7 @@ async function performClickRef(
   targetId: string,
   tab: TabState,
   ref: string,
+  options?: { force?: boolean },
 ): Promise<ResponseData["replay"]> {
   const refInfo = tab.refs[ref];
   // Soft focus first: a hidden renderer drops input, but activating the
@@ -831,6 +858,7 @@ async function performClickRef(
     refInfo?.rootChain ?? [],
     tab,
     frameTarget,
+    { checkActionability: true, force: options?.force },
   );
   // The probe is installed in the ref's own document window (top window,
   // or the same-origin iframe's window reached through its root chain), so
@@ -896,6 +924,7 @@ async function performClickRef(
             refInfo?.rootChain ?? [],
             tab,
             frameTarget,
+            { checkActionability: false },
           ).catch(() => null);
           if (refreshed) {
             replayX = refreshed.x;
@@ -1582,8 +1611,11 @@ async function getInteractablePoint(
   steps: RootChainStep[] = [],
   tab?: TabState,
   frameTarget?: ActiveFrameTarget,
+  options?: { checkActionability?: boolean; force?: boolean },
 ): Promise<{ x: number; y: number; topFrame: boolean; hitIsContent: boolean }> {
   const sessionId = frameTarget?.isOopif ? frameTarget.sessionId : undefined;
+  const checkActionability = options?.checkActionability === true;
+  const force = options?.force === true;
   const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
     cdp,
     targetId,
@@ -1592,44 +1624,218 @@ async function getInteractablePoint(
     { backendNodeId },
   );
   const call = await sendOnFrameSession<{
-    result: { value?: { x?: number; y?: number; topFrame?: boolean; hitIsContent?: boolean } };
+    result: {
+      value?: {
+        x?: number;
+        y?: number;
+        topFrame?: boolean;
+        hitIsContent?: boolean;
+        blocked?: { code: ActionabilityErrorCode; message: string };
+      };
+    };
     exceptionDetails?: { text?: string };
   }>(cdp, targetId, sessionId, "Runtime.callFunctionOn", {
     objectId: resolved.object.objectId,
-    functionDeclaration: `function() {
-      if (!(this instanceof Element)) {
+    functionDeclaration: `function(checkActionability, force) {
+      if (!this || this.nodeType !== 1) {
         throw new Error('Ref does not resolve to an element');
       }
-      this.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+      const describeEl = (el) => {
+        if (!el || !el.tagName) return '<unknown>';
+        const tag = String(el.tagName).toLowerCase();
+        const id = el.id ? '#' + el.id : '';
+        const cls = !id && typeof el.className === 'string' && el.className.trim()
+          ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+          : '';
+        return '<' + tag + id + cls + '>';
+      };
+      const isSelfOrDescendant = (ancestor, node) => {
+        if (!node) return false;
+        if (node === ancestor) return true;
+        if (typeof ancestor.contains === 'function' && ancestor.contains(node)) return true;
+        let cur = node;
+        while (cur) {
+          if (cur === ancestor) return true;
+          cur = cur.parentNode || cur.host || null;
+        }
+        return false;
+      };
+      const isAssociatedLabel = (target, hit) => {
+        if (!hit) return false;
+        if (target.labels && target.labels.length) {
+          for (let i = 0; i < target.labels.length; i++) {
+            if (isSelfOrDescendant(target.labels[i], hit)) return true;
+          }
+        }
+        const label = typeof hit.closest === 'function' ? hit.closest('label') : null;
+        if (label) {
+          if (label.control === target) return true;
+          const htmlFor = typeof label.getAttribute === 'function' ? label.getAttribute('for') : null;
+          if (htmlFor && target.id && htmlFor === target.id) return true;
+        }
+        return false;
+      };
+      const checkDisabledOrInert = (el) => {
+        if (el.disabled === true) return 'element is disabled';
+        if (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true') {
+          return 'element has aria-disabled="true"';
+        }
+        if (typeof el.closest === 'function') {
+          const disabledFieldset = el.closest('fieldset[disabled]');
+          if (disabledFieldset) {
+            const firstLegend = typeof disabledFieldset.querySelector === 'function'
+              ? disabledFieldset.querySelector(':scope > legend')
+              : null;
+            if (!firstLegend || !firstLegend.contains(el)) {
+              return 'element is inside a disabled fieldset';
+            }
+          }
+        }
+        let node = el;
+        while (node) {
+          if (node.inert === true || (typeof node.hasAttribute === 'function' && node.hasAttribute('inert'))) {
+            return 'element is inert';
+          }
+          if (node.parentElement) {
+            node = node.parentElement;
+          } else {
+            const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+            node = root && root.host ? root.host : null;
+          }
+        }
+        return null;
+      };
+
+      if (typeof this.scrollIntoView === 'function') {
+        this.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+      }
+      const doc = this.ownerDocument || document;
+      const win = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+      const style = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(this) : null;
       const rect = this.getBoundingClientRect();
-      if (!rect || rect.width <= 0 || rect.height <= 0) {
+
+      if (checkActionability && !force) {
+        if (style) {
+          if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+            return {
+              blocked: {
+                code: 'hidden',
+                message: 'Element is not visible (' + (style.display === 'none' ? 'display: none' : 'visibility: ' + style.visibility) + ')',
+              },
+            };
+          }
+          if (parseFloat(style.opacity) === 0) {
+            return {
+              blocked: {
+                code: 'hidden',
+                message: 'Element is not visible (opacity: 0)',
+              },
+            };
+          }
+          if (style.pointerEvents === 'none') {
+            return {
+              blocked: {
+                code: 'pointer_events_none',
+                message: 'Element does not receive pointer events (pointer-events: none)',
+              },
+            };
+          }
+        }
+        if (!rect || rect.width <= 0 || rect.height <= 0) {
+          return {
+            blocked: {
+              code: 'hidden',
+              message: 'Element is not visible (zero size)',
+            },
+          };
+        }
+      } else if (!force && (!rect || rect.width <= 0 || rect.height <= 0)) {
         throw new Error('Element is not visible');
       }
-      const x = rect.left + rect.width / 2;
-      const y = rect.top + rect.height / 2;
+
+      const x = rect ? rect.left + rect.width / 2 : 0;
+      const y = rect ? rect.top + rect.height / 2 : 0;
+
+      if (checkActionability && !force) {
+        const vw = (win && win.innerWidth) || (doc && doc.documentElement && doc.documentElement.clientWidth) || 0;
+        const vh = (win && win.innerHeight) || (doc && doc.documentElement && doc.documentElement.clientHeight) || 0;
+        if (
+          vw > 0 &&
+          vh > 0 &&
+          (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh || x < 0 || y < 0 || x >= vw || y >= vh)
+        ) {
+          return {
+            blocked: {
+              code: 'outside_viewport',
+              message: 'Element is outside the viewport',
+            },
+          };
+        }
+        const disabledReason = checkDisabledOrInert(this);
+        if (disabledReason) {
+          return {
+            blocked: {
+              code: 'disabled',
+              message: 'Element is disabled (' + disabledReason + ')',
+            },
+          };
+        }
+      }
+
       // Hit-test in the element's own document (viewport-local coordinates):
       // a ref that is itself a frame owner, or a press covered by a nested
       // frame, routes into the child document and the probe in this window
       // would never see it. An unknown test is treated as a miss — losing a
       // click is acceptable, activating the window is not.
       let hitIsContent = false;
+      let topHit = null;
       try {
-        const hit = this.ownerDocument.elementFromPoint(x, y);
+        topHit = doc.elementFromPoint(x, y);
         // The i flag matters for application/xhtml+xml, where tagName keeps
         // the authored case (a lowercase iframe is still a frame owner there).
-        hitIsContent = !!hit && !/^(iframe|frame|object|embed)$/i.test(hit.tagName);
+        hitIsContent = !!topHit && !/^(iframe|frame|object|embed)$/i.test(topHit.tagName);
       } catch {
         hitIsContent = false;
       }
+
+      if (checkActionability && !force) {
+        let deepHit = topHit;
+        const seen = new Set();
+        while (deepHit && deepHit.shadowRoot && typeof deepHit.shadowRoot.elementFromPoint === 'function') {
+          if (seen.has(deepHit)) break;
+          seen.add(deepHit);
+          const inner = deepHit.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === deepHit) break;
+          deepHit = inner;
+        }
+        if (!deepHit) {
+          return {
+            blocked: {
+              code: 'outside_viewport',
+              message: 'Element is outside the viewport',
+            },
+          };
+        }
+        if (!isSelfOrDescendant(this, deepHit) && !isAssociatedLabel(this, deepHit)) {
+          return {
+            blocked: {
+              code: 'covered',
+              message: 'Element is covered by ' + describeEl(deepHit),
+            },
+          };
+        }
+      }
+
       return {
         x,
         y,
         // Same-origin or cross-origin, a child frame's window is not top.
         // Only the top document can be watched by the top-window probe.
-        topFrame: window === window.top,
+        topFrame: win ? win === win.top : window === window.top,
         hitIsContent,
       };
     }`,
+    arguments: [{ value: checkActionability }, { value: force }],
     returnByValue: true,
   });
 
@@ -1638,6 +1844,9 @@ async function getInteractablePoint(
   }
 
   const point = call.result.value;
+  if (point?.blocked) {
+    throw new ActionabilityError(point.blocked.code, point.blocked.message);
+  }
   if (
     !point ||
     typeof point.x !== "number" ||
@@ -1751,7 +1960,9 @@ async function insertTextIntoNode(
   text: string,
   clearFirst: boolean,
   sessionId?: string,
+  options?: { force?: boolean },
 ): Promise<void> {
+  const force = options?.force === true;
   const resolved = await sendOnFrameSession<{ object: { objectId: string } }>(
     cdp,
     targetId,
@@ -1761,11 +1972,18 @@ async function insertTextIntoNode(
   );
 
   const focusCall = await sendOnFrameSession<{
-    result?: { value?: { focused?: boolean; tag?: string; handled?: boolean } };
+    result?: {
+      value?: {
+        focused?: boolean;
+        tag?: string;
+        handled?: boolean;
+        blocked?: { code: ActionabilityErrorCode; message: string };
+      };
+    };
     exceptionDetails?: { text?: string; exception?: { description?: string } };
   }>(cdp, targetId, sessionId, "Runtime.callFunctionOn", {
     objectId: resolved.object.objectId,
-    functionDeclaration: `function(clearFirst, text) {
+    functionDeclaration: `function(clearFirst, text, force) {
       const describe = (el) => {
         if (!el) return 'unknown';
         const tag = String(el.tagName || el.nodeName || 'unknown').toUpperCase();
@@ -1779,18 +1997,63 @@ async function insertTextIntoNode(
       const tagName = (el) => String(el?.tagName || el?.nodeName || '').toLowerCase();
       const hasAttribute = (el, name) =>
         typeof el?.hasAttribute === 'function' && el.hasAttribute(name);
+      const getAttr = (el, name) =>
+        typeof el?.getAttribute === 'function' ? el.getAttribute(name) : null;
+      const nonTextInputTypes = new Set([
+        'hidden',
+        'checkbox',
+        'radio',
+        'button',
+        'submit',
+        'reset',
+        'image',
+        'file',
+      ]);
       const isTextInput = (el) =>
-        tagName(el) === 'input' && String(el.type || '').toLowerCase() !== 'hidden';
+        tagName(el) === 'input' && !nonTextInputTypes.has(String(el.type || '').toLowerCase());
+      const isContentEditableEl = (el) => {
+        if (el?.isContentEditable === true) return true;
+        const ce = getAttr(el, 'contenteditable');
+        return ce === '' || ce === 'true';
+      };
       const isEditable = (el) =>
         isTextInput(el) ||
         tagName(el) === 'textarea' ||
-        tagName(el) === 'select' ||
-        el?.isContentEditable === true;
+        isContentEditableEl(el);
       const isFocusable = (el) =>
         isEditable(el) ||
+        tagName(el) === 'select' ||
         (tagName(el) === 'a' && hasAttribute(el, 'href')) ||
         tagName(el) === 'button' ||
         hasAttribute(el, 'tabindex');
+      const checkDisabledOrInert = (el) => {
+        if (el.disabled === true) return 'element is disabled';
+        if (getAttr(el, 'aria-disabled') === 'true') return 'element has aria-disabled="true"';
+        if (typeof el.closest === 'function') {
+          const disabledFieldset = el.closest('fieldset[disabled]');
+          if (disabledFieldset) {
+            const firstLegend = typeof disabledFieldset.querySelector === 'function'
+              ? disabledFieldset.querySelector(':scope > legend')
+              : null;
+            if (!firstLegend || !firstLegend.contains(el)) {
+              return 'element is inside a disabled fieldset';
+            }
+          }
+        }
+        let node = el;
+        while (node) {
+          if (node.inert === true || hasAttribute(node, 'inert')) {
+            return 'element is inert';
+          }
+          if (node.parentElement) {
+            node = node.parentElement;
+          } else {
+            const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+            node = root && root.host ? root.host : null;
+          }
+        }
+        return null;
+      };
       // React-Select exposes role=combobox on a non-focusable wrapper; its real
       // <input> lives inside, sometimes behind a shadow root.
       const findEditable = (root, depth) => {
@@ -1798,7 +2061,7 @@ async function insertTextIntoNode(
         const selector = 'input:not([type=hidden]), textarea, [contenteditable="true"]';
         if (typeof root.querySelector === 'function') {
           const direct = root.querySelector(selector);
-          if (direct) return direct;
+          if (direct && isEditable(direct)) return direct;
         }
         if (root.shadowRoot) {
           const shadowMatch = findEditable(root.shadowRoot, depth + 1);
@@ -1815,15 +2078,80 @@ async function insertTextIntoNode(
       };
 
       let target = this;
-      if (!isFocusable(target)) {
+      if (!isEditable(target)) {
         const inner = findEditable(target, 0);
-        if (!inner) return { focused: false, tag: describe(this) };
-        target = inner;
+        if (inner) {
+          target = inner;
+        } else if (!force) {
+          return {
+            blocked: {
+              code: 'not_editable',
+              message: 'Element is not editable: ' + describe(this),
+            },
+          };
+        } else if (!isFocusable(target)) {
+          return { focused: false, tag: describe(this) };
+        }
       }
 
       if (typeof target.scrollIntoView === 'function') {
         target.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
       }
+
+      if (!force) {
+        const doc = target.ownerDocument || (typeof document !== 'undefined' ? document : null);
+        const win = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+        const style = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(target) : null;
+        const rect = typeof target.getBoundingClientRect === 'function' ? target.getBoundingClientRect() : null;
+        if (style) {
+          if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+            return {
+              blocked: {
+                code: 'hidden',
+                message: 'Element is not visible (' + (style.display === 'none' ? 'display: none' : 'visibility: ' + style.visibility) + '): ' + describe(target),
+              },
+            };
+          }
+          if (parseFloat(style.opacity) === 0) {
+            return {
+              blocked: {
+                code: 'hidden',
+                message: 'Element is not visible (opacity: 0): ' + describe(target),
+              },
+            };
+          }
+        }
+        if (rect && (rect.width <= 0 || rect.height <= 0)) {
+          return {
+            blocked: {
+              code: 'hidden',
+              message: 'Element is not visible (zero size): ' + describe(target),
+            },
+          };
+        }
+        const disabledReason = checkDisabledOrInert(target);
+        if (disabledReason) {
+          return {
+            blocked: {
+              code: 'disabled',
+              message: 'Element is disabled (' + disabledReason + '): ' + describe(target),
+            },
+          };
+        }
+        if (
+          target.readOnly === true ||
+          hasAttribute(target, 'readonly') ||
+          getAttr(target, 'aria-readonly') === 'true'
+        ) {
+          return {
+            blocked: {
+              code: 'read_only',
+              message: 'Element is read-only: ' + describe(target),
+            },
+          };
+        }
+      }
+
       if (typeof target.focus === 'function') target.focus();
       const rootNode = typeof target.getRootNode === 'function' ? target.getRootNode() : document;
       const active = (rootNode && rootNode.activeElement) || document.activeElement;
@@ -1872,7 +2200,7 @@ async function insertTextIntoNode(
             // HTML5 input types such as email/number throw InvalidStateError on setSelectionRange.
           }
         }
-      } else if (target.isContentEditable === true) {
+      } else if (isContentEditableEl(target)) {
         if (clearFirst) {
           target.textContent = '';
           target.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1888,7 +2216,7 @@ async function insertTextIntoNode(
       }
       return { focused: true, handled: false };
     }`,
-    arguments: [{ value: clearFirst }, { value: text }],
+    arguments: [{ value: clearFirst }, { value: text }, { value: force }],
     returnByValue: true,
   });
 
@@ -1901,6 +2229,9 @@ async function insertTextIntoNode(
   }
 
   const focusResult = focusCall.result?.value;
+  if (focusResult?.blocked) {
+    throw new ActionabilityError(focusResult.blocked.code, focusResult.blocked.message);
+  }
   if (!focusResult?.focused) {
     const tag = focusResult?.tag ?? "element";
     throw new Error(
@@ -3003,6 +3334,16 @@ const CHECK_APPLY_SCRIPT = `function(desired) {
     return null;
   };
   const before = read();
+  const disabledFieldset = typeof this.closest === 'function' ? this.closest('fieldset[disabled]') : null;
+  const inDisabledFieldset = !!disabledFieldset && !(
+    typeof disabledFieldset.querySelector === 'function' &&
+    disabledFieldset.querySelector(':scope > legend') &&
+    disabledFieldset.querySelector(':scope > legend').contains(this)
+  );
+  const isInert = !!(
+    this.inert === true ||
+    (typeof this.closest === 'function' && this.closest('[inert]'))
+  );
   const result = {
     kind,
     state: before,
@@ -3010,12 +3351,15 @@ const CHECK_APPLY_SCRIPT = `function(desired) {
     type,
     role,
     disabled: !!this.disabled ||
-      !!(this.getAttribute && this.getAttribute('aria-disabled') === 'true'),
+      !!(this.getAttribute && this.getAttribute('aria-disabled') === 'true') ||
+      inDisabledFieldset ||
+      isInert,
     dispatched: false,
   };
   if (before === null) return result;
   const want = desired ? 'true' : 'false';
   if (before === want) return result;
+  if (result.disabled) return result;
   if (kind === 'property' || (isNative && type === 'radio' && !desired)) {
     // Custom checked property, or clearing a radio (a click cannot uncheck one):
     // assign and notify listeners; the daemon verifies the result either way.
@@ -3857,7 +4201,7 @@ export async function dispatchRequest(
           tag: refInfo?.tagName,
         });
         try {
-          await performClickRef(cdp, target.id, tab, request.ref);
+          await performClickRef(cdp, target.id, tab, request.ref, { force: request.force });
           const entry = await cdp.tabManager.waitForDownload({
             sinceSeq,
             timeoutMs,
@@ -3981,15 +4325,24 @@ export async function dispatchRequest(
         });
       }
 
-      const replayStatus = await performClickRef(cdp, target.id, tab, request.ref);
+      try {
+        const replayStatus = await performClickRef(cdp, target.id, tab, request.ref, {
+          force: request.force,
+        });
 
-      return ok({
-        tab: shortId,
-        seq,
-        ...(refInfo?.role ? { role: refInfo.role } : {}),
-        ...(refInfo?.name ? { name: refInfo.name } : {}),
-        ...(replayStatus ? { replay: replayStatus } : {}),
-      });
+        return ok({
+          tab: shortId,
+          seq,
+          ...(refInfo?.role ? { role: refInfo.role } : {}),
+          ...(refInfo?.name ? { name: refInfo.name } : {}),
+          ...(replayStatus ? { replay: replayStatus } : {}),
+        });
+      } catch (error) {
+        if (error instanceof ActionabilityError) {
+          return fail(error);
+        }
+        throw error;
+      }
     }
 
     case "fill":
@@ -4011,14 +4364,22 @@ export async function dispatchRequest(
         ? await resolveActiveFrameTarget(cdp, target.id, tab, fillFrameId)
         : undefined;
       const backendNodeId = await parseRef(cdp, target.id, tab, request.ref);
-      await insertTextIntoNode(
-        cdp,
-        target.id,
-        backendNodeId,
-        request.text,
-        request.method === "fill",
-        fillFrameTarget?.isOopif ? fillFrameTarget.sessionId : undefined,
-      );
+      try {
+        await insertTextIntoNode(
+          cdp,
+          target.id,
+          backendNodeId,
+          request.text,
+          request.method === "fill",
+          fillFrameTarget?.isOopif ? fillFrameTarget.sessionId : undefined,
+          { force: request.force },
+        );
+      } catch (error) {
+        if (error instanceof ActionabilityError) {
+          return fail(error);
+        }
+        throw error;
+      }
       return ok({
         value: request.text,
         tab: shortId,
@@ -4077,6 +4438,13 @@ export async function dispatchRequest(
       const want = desired ? "true" : "false";
       if (probe.state === want) {
         return ok({ tab: shortId, seq, checked: desired });
+      }
+      if (probe.disabled) {
+        return fail(
+          `Failed to ${request.method} ref @${request.ref}: expected checked=${want} but read back ` +
+            `${probe.state} (${describeCheckable(probe)}). Element is disabled.`,
+          "disabled",
+        );
       }
 
       // Read back through CDP (not an in-page setTimeout): hidden tabs throttle

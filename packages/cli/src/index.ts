@@ -399,6 +399,7 @@ async function main(): Promise<void> {
           tabId: globalTabId,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          force: parsed.flags.force,
           timeoutMs,
         });
         break;
@@ -437,7 +438,11 @@ async function main(): Promise<void> {
         if (!ref || text === undefined) {
           throw new CliUsageError("用法：bb-browser fill <ref> <text> --tab <tabId>");
         }
-        await fillCommand(ref, text, { json: parsed.flags.json, tabId: globalTabId });
+        await fillCommand(ref, text, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          force: parsed.flags.force,
+        });
         break;
       }
 
@@ -447,7 +452,11 @@ async function main(): Promise<void> {
         if (!ref || text === undefined) {
           throw new CliUsageError("用法：bb-browser type <ref> <text> --tab <tabId>");
         }
-        await typeCommand(ref, text, { json: parsed.flags.json, tabId: globalTabId });
+        await typeCommand(ref, text, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          force: parsed.flags.force,
+        });
         break;
       }
 

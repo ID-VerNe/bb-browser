@@ -24,6 +24,8 @@ export interface ClickOptions {
   waitFor?: string;
   /** Wait until the tab has no in-flight network requests for a short window. */
   waitNetworkIdle?: boolean;
+  /** Bypass pre-dispatch actionability checks (visibility, disabled, obstruction). */
+  force?: boolean;
   timeoutMs?: number;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
@@ -47,6 +49,7 @@ export function buildClickRequest(
   return {
     method: "click",
     ref: parseRef(ref),
+    ...(parsed.flags.force ? { force: true } : {}),
     ...(tabId !== undefined ? { tabId } : {}),
   };
 }
@@ -68,6 +71,7 @@ export async function clickCommand(
     createParsedArgs("click", ref ? [ref] : [], {
       waitFor: options.waitFor,
       waitNetworkIdle: options.waitNetworkIdle,
+      force: options.force,
     }),
     { defaultTabId: options.tabId },
   );
