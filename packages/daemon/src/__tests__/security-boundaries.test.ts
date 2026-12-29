@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -20,10 +23,18 @@ import {
   parseAllowedDomains,
   wrapWithContentBoundary,
 } from "../security.js";
-import { createRoute, planPausedRequest, toFetchPatterns } from "../network-routes.js";
+import {
+  createRoute,
+  planPausedRequest,
+  syncFetchInterception,
+  toFetchPatterns,
+  type InterceptionState,
+} from "../network-routes.js";
 import { dispatchRequest } from "../command-dispatch.js";
-import type { CdpConnection, CdpTargetInfo } from "../cdp-connection.js";
+import { CdpConnection, type CdpTargetInfo } from "../cdp-connection.js";
 import { TabStateManager } from "../tab-state.js";
+
+const { WebSocketServer } = createRequire(import.meta.url)("ws") as any;
 
 function withTempVault<T>(fn: (vaultDir: string) => T | Promise<T>): Promise<T> {
   const dir = mkdtempSync(path.join(tmpdir(), "bb-vault-test-"));
@@ -442,5 +453,334 @@ describe("--content-boundaries & auth login dispatch", () => {
       assert.equal(JSON.stringify(traceEvents).includes(secretPass), false);
       assert.ok(tabManager.currentSeq() > 0);
     });
+  });
+
+  it("blocks disallowed image URL and <img> ref downloads before invoking fetchImageBytes", async () => {
+    const allowed = parseAllowedDomains("example.com");
+    const tabManager = new TabStateManager();
+    const target: CdpTargetInfo = { id: "t1", type: "page", title: "Home", url: "https://example.com/" };
+    const tab = tabManager.addTab("t1");
+    tab.refs["0"] = {
+      role: "img",
+      name: "tracker",
+      tagName: "img",
+      xpath: "/html/body/img[1]",
+      backendDOMNodeId: 42,
+    };
+
+    const fetchCalls: string[] = [];
+    const cdp = {
+      tabManager,
+      allowedDomains: allowed,
+      currentTargetId: "t1",
+      ensurePageTarget: async () => target,
+      attachAndEnable: async () => "s1",
+      pageCommand: async (_targetId: string, method: string) => {
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "img-obj" } };
+        }
+        if (method === "Runtime.callFunctionOn") {
+          return { result: { value: "https://evil.com/pixel.png" } };
+        }
+        fetchCalls.push(method);
+        return {};
+      },
+      sessionCommand: async (_targetId: string, method: string) => {
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "img-obj" } };
+        }
+        if (method === "Runtime.callFunctionOn") {
+          return { result: { value: "https://evil.com/pixel.png" } };
+        }
+        fetchCalls.push(method);
+        return {};
+      },
+      evaluate: async () => {
+        fetchCalls.push("evaluate");
+        return {};
+      },
+    } as unknown as CdpConnection;
+
+    const outPath = path.join(tmpdir(), `bb-dl-blocked-${Date.now()}.png`);
+
+    // 1. Direct disallowed image URL
+    const directRes = await dispatchRequest(
+      cdp,
+      { method: "download", tabId: "t1", url: "https://evil.com/secret.png", path: outPath } satisfies Request,
+      { source: "cli", allowedDomains: allowed },
+    );
+    assert.match(directRes.error?.message ?? "", /blocked by --allowed-domains/);
+    assert.deepEqual(fetchCalls, []);
+
+    // 2. <img> ref pointing to disallowed host
+    const refRes = await dispatchRequest(
+      cdp,
+      { method: "download", tabId: "t1", ref: "0", path: outPath } satisfies Request,
+      { source: "cli", allowedDomains: allowed },
+    );
+    assert.match(refRes.error?.message ?? "", /blocked by --allowed-domains/);
+    assert.deepEqual(fetchCalls, []);
+  });
+
+  it("decouples per-tab toFetchPatterns and syncFetchInterception from allowedDomains when browserFetchActive is true", async () => {
+    const allowed = parseAllowedDomains("example.com");
+    const route = createRoute("*/api/*", { body: '{"ok":true}', resourceType: "fetch" });
+
+    assert.deepEqual(toFetchPatterns([], allowed, { browserFetchActive: true }), []);
+    assert.deepEqual(toFetchPatterns([route], allowed, { browserFetchActive: true }), [
+      { urlPattern: "**/api/**", resourceType: "Fetch", requestStage: "Request" },
+    ]);
+
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const send = async (method: string, params: Record<string, unknown>) => {
+      calls.push({ method, params });
+      return {};
+    };
+    const tab: InterceptionState = { networkRoutes: [], fetchEnabled: false };
+    await syncFetchInterception(send, tab, allowed, { browserFetchActive: true });
+    assert.deepEqual(calls, []);
+    assert.equal(tab.fetchEnabled, false);
+
+    tab.networkRoutes = [route];
+    await syncFetchInterception(send, tab, allowed, { browserFetchActive: true });
+    assert.deepEqual(calls, [
+      {
+        method: "Fetch.enable",
+        params: { patterns: [{ urlPattern: "**/api/**", resourceType: "Fetch", requestStage: "Request" }] },
+      },
+    ]);
+    assert.equal(tab.fetchEnabled, true);
+  });
+
+  it("creates about:blank, awaits attachAndEnable, and then calls Page.navigate in tab_new and resolveTabByDomain", async () => {
+    const tabManager = new TabStateManager();
+    const order: string[] = [];
+    let createdSeq = 0;
+
+    const cdp = {
+      tabManager,
+      allowedDomains: [],
+      getTargets: async () => [],
+      resolveTargetSession: () => undefined,
+      browserCommand: async (method: string, params: Record<string, unknown>) => {
+        order.push(`${method}:${String(params.url ?? "")}`);
+        if (method === "Target.createTarget") {
+          const targetId = `new-tab-${++createdSeq}`;
+          return { targetId };
+        }
+        return {};
+      },
+      attachAndEnable: async (targetId: string) => {
+        order.push(`attachAndEnable:${targetId}`);
+        tabManager.addTab(targetId);
+        return `sid-${targetId}`;
+      },
+      pageCommand: async (targetId: string, method: string, params: Record<string, unknown>) => {
+        order.push(`${method}:${targetId}:${String(params.url ?? "")}`);
+        return {};
+      },
+      evaluate: async () => 42,
+      evaluateJsonSafe: async () => 42,
+    } as unknown as CdpConnection;
+
+    // 1. tab_new with target URL
+    const tabNewRes = await dispatchRequest(cdp, {
+      method: "tab_new",
+      url: "https://example.com/start",
+    } satisfies Request);
+    assert.equal(tabNewRes.error, undefined);
+    assert.deepEqual(order, [
+      "Target.createTarget:about:blank",
+      "attachAndEnable:new-tab-1",
+      "Page.navigate:new-tab-1:https://example.com/start",
+    ]);
+
+    // 2. tab_new with about:blank skips Page.navigate
+    order.length = 0;
+    const blankRes = await dispatchRequest(cdp, { method: "tab_new" } satisfies Request);
+    assert.equal(blankRes.error, undefined);
+    assert.deepEqual(order, [
+      "Target.createTarget:about:blank",
+      "attachAndEnable:new-tab-2",
+    ]);
+
+    // 3. resolveTabByDomain (eval --domain) creates about:blank -> attachAndEnable -> Page.navigate
+    order.length = 0;
+    const evalDomainRes = await dispatchRequest(cdp, {
+      method: "eval",
+      domain: "example.com",
+      script: "42",
+    } satisfies Request);
+    assert.equal(evalDomainRes.error, undefined);
+    assert.deepEqual(order, [
+      "Target.createTarget:about:blank",
+      "attachAndEnable:new-tab-3",
+      "Page.navigate:new-tab-3:https://example.com",
+    ]);
+  });
+
+  it("enables browser-level Fetch.enable on connect/reconnect, handles Fetch.requestPaused, skips when empty, and awaits reapplyNetworkRoutes", async () => {
+    const receivedCommands: Array<{ method: string; sessionId?: string; params?: Record<string, unknown> }> = [];
+    const sockets = new Set<{ send(data: string): void; terminate(): void }>();
+    let delaySessionFetchEnableMs = 0;
+    let boundPort = 0;
+
+    const httpServer: Server = createServer((req, res) => {
+      if (req.url === "/json/version") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            Browser: "FakeChrome/0.0",
+            webSocketDebuggerUrl: `ws://127.0.0.1:${boundPort}/devtools/browser/fake`,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const wss = new WebSocketServer({ server: httpServer });
+    wss.on("connection", (socket: any) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("message", (raw: any) => {
+        const message = JSON.parse(String(raw));
+        receivedCommands.push({
+          method: message.method,
+          sessionId: message.sessionId,
+          params: message.params,
+        });
+        const reply = (result: Record<string, unknown>) => {
+          socket.send(JSON.stringify({ id: message.id, sessionId: message.sessionId, result }));
+        };
+        if (message.method === "Target.getTargets") {
+          reply({ targetInfos: [{ targetId: "t1", type: "page", title: "", url: "https://example.com/" }] });
+          return;
+        }
+        if (message.method === "Target.attachToTarget") {
+          reply({ sessionId: `sid-${message.params?.targetId ?? "x"}` });
+          return;
+        }
+        if (message.method === "Fetch.enable" && message.sessionId && delaySessionFetchEnableMs > 0) {
+          setTimeout(() => reply({}), delaySessionFetchEnableMs);
+          return;
+        }
+        reply({});
+      });
+    });
+
+    await new Promise<void>((resolve) => {
+      httpServer.listen(0, "127.0.0.1", () => {
+        boundPort = (httpServer.address() as AddressInfo).port;
+        resolve();
+      });
+    });
+
+    try {
+      // 1. Empty allowedDomains -> zero browser-level Fetch.enable calls
+      const cdpEmpty = new CdpConnection("127.0.0.1", boundPort, new TabStateManager(), undefined, {
+        allowedDomains: [],
+        autoReconnect: false,
+      });
+      await cdpEmpty.connect();
+      assert.equal(cdpEmpty.browserFetchEnabled, false);
+      assert.equal(
+        receivedCommands.filter((c) => c.method === "Fetch.enable" && !c.sessionId).length,
+        0,
+      );
+      cdpEmpty.disconnect();
+
+      // 2. Non-empty allowedDomains -> browser-level Fetch.enable on connect AND reconnect
+      receivedCommands.length = 0;
+      const tabManager = new TabStateManager();
+      const cdp = new CdpConnection("127.0.0.1", boundPort, tabManager, undefined, {
+        allowedDomains: parseAllowedDomains("example.com"),
+        reconnectDelaysMs: [20],
+      });
+      try {
+        await cdp.connect();
+        assert.equal(cdp.browserFetchEnabled, true);
+        const browserFetchEnables1 = receivedCommands.filter(
+          (c) => c.method === "Fetch.enable" && !c.sessionId,
+        );
+        assert.equal(browserFetchEnables1.length, 1);
+        assert.deepEqual(browserFetchEnables1[0].params, {
+          patterns: [{ urlPattern: "*", requestStage: "Request" }],
+        });
+        // Per-tab Fetch.enable is NOT called when no user routes exist and browser-level Fetch is active
+        assert.equal(
+          receivedCommands.filter((c) => c.method === "Fetch.enable" && Boolean(c.sessionId)).length,
+          0,
+        );
+
+        // 3. Browser-level Fetch.requestPaused (no sessionId) fails disallowed and continues allowed
+        const activeSocket = Array.from(sockets)[0];
+        assert.ok(activeSocket);
+        activeSocket.send(
+          JSON.stringify({
+            method: "Fetch.requestPaused",
+            params: { requestId: "req-evil", request: { url: "https://evil.com/leak.js" } },
+          }),
+        );
+        activeSocket.send(
+          JSON.stringify({
+            method: "Fetch.requestPaused",
+            params: { requestId: "req-ok", request: { url: "https://example.com/app.js" } },
+          }),
+        );
+        activeSocket.send(
+          JSON.stringify({
+            method: "Fetch.requestPaused",
+            params: { requestId: "req-data", request: { url: "data:text/plain,hi" } },
+          }),
+        );
+
+        // Wait for async browser-level Fetch responses
+        await new Promise((r) => setTimeout(r, 50));
+        const failCmd = receivedCommands.find(
+          (c) => c.method === "Fetch.failRequest" && !c.sessionId && c.params?.requestId === "req-evil",
+        );
+        assert.deepEqual(failCmd?.params, { requestId: "req-evil", errorReason: "BlockedByClient" });
+        const continueOk = receivedCommands.find(
+          (c) => c.method === "Fetch.continueRequest" && !c.sessionId && c.params?.requestId === "req-ok",
+        );
+        assert.deepEqual(continueOk?.params, { requestId: "req-ok" });
+        const continueData = receivedCommands.find(
+          (c) => c.method === "Fetch.continueRequest" && !c.sessionId && c.params?.requestId === "req-data",
+        );
+        assert.deepEqual(continueData?.params, { requestId: "req-data" });
+
+        // 4. Reconnect automatically re-applies browser-level Fetch.enable before waitUntilReady resolves
+        for (const s of sockets) s.terminate();
+        const disconnectDeadline = Date.now() + 2000;
+        while (cdp.connected && Date.now() < disconnectDeadline) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(cdp.connected, false);
+        await cdp.waitUntilReady();
+        assert.equal(cdp.browserFetchEnabled, true);
+        const browserFetchEnables2 = receivedCommands.filter(
+          (c) => c.method === "Fetch.enable" && !c.sessionId,
+        );
+        assert.equal(browserFetchEnables2.length, 2);
+
+        // 5. attachAndEnableNow awaits reapplyNetworkRoutes when tab has a user route
+        const tab = tabManager.addTab("t2");
+        tab.networkRoutes = [createRoute("*/api/*", { abort: true })];
+        delaySessionFetchEnableMs = 60;
+        const started = Date.now();
+        await cdp.attachAndEnable("t2");
+        const elapsed = Date.now() - started;
+        assert.ok(elapsed >= 50, `expected attachAndEnable to await reapplyNetworkRoutes (${elapsed}ms)`);
+        assert.equal(tab.fetchEnabled, true);
+      } finally {
+        cdp.disconnect();
+      }
+    } finally {
+      for (const s of sockets) s.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
   });
 });

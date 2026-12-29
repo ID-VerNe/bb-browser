@@ -169,9 +169,10 @@ Options:
       --no-auto-dialog       Disable auto-accepting unarmed alert/beforeunload dialogs
                              (also honours BB_BROWSER_NO_AUTO_DIALOG=1)
       --allowed-domains <d>  Comma-separated domain allowlist (e.g. "example.com,*.example.com")
-                             enforced on navigation & sub-resource fetches for CLI and Hub
+                             enforced across the connected Chrome instance via browser-level
+                             Fetch (including manual tabs with --no-chrome) for CLI and Hub
                              (also honours BB_ALLOWED_DOMAINS)
-      --content-boundaries   Wrap untrusted page output (snap/get/eval) in per-process
+      --content-boundaries   Wrap untrusted page output (snap/get/eval/site_run) in per-process
                              CSPRNG nonce markers (also honours BB_CONTENT_BOUNDARIES=1)
   -h, --help                 Show this help message
 

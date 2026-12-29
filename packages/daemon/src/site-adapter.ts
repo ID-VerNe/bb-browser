@@ -21,7 +21,15 @@ import {
   type SiteCatalogDirs,
   type SiteMeta,
 } from "@bb-browser/shared";
-import type { CdpConnection } from "./cdp-connection.js";
+import type { CdpConnection, CdpTargetInfo } from "./cdp-connection.js";
+import {
+  assertDomainAllowed,
+  assertNavigableUrl,
+  assertRemoteUrlPublic,
+  wrapWithContentBoundary,
+  type AddressResolver,
+  type InvokeSource,
+} from "./security.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -43,6 +51,16 @@ export interface ExecuteSiteAdapterOptions {
   pollMs?: number;
   /** Preserve raw __pinix_site_result carrier instead of unwrapping `data`. */
   rawEnvelope?: boolean;
+  /** Optional isolated named session scope. */
+  sessionName?: string;
+  /** Invocation source (`cli` local trusted vs `hub` remote untrusted). */
+  source?: InvokeSource;
+  /** Effective `--allowed-domains` allowlist. */
+  allowedDomains?: readonly string[];
+  /** Optional DNS resolver override for remote SSRF checks (tests). */
+  resolveAddresses?: AddressResolver;
+  /** Optional per-process nonce for `--content-boundaries` wrapping. */
+  contentBoundaryNonce?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -608,6 +626,29 @@ async function closeTargetQuietly(cdp: CdpConnection, targetId: string): Promise
   }
 }
 
+async function guardSiteUrl(
+  url: string,
+  source: InvokeSource,
+  allowedDomains?: readonly string[],
+  resolveAddresses?: AddressResolver,
+): Promise<void> {
+  assertNavigableUrl(url, source);
+  assertDomainAllowed(url, allowedDomains);
+  if (source === "hub") {
+    await assertRemoteUrlPublic(url, process.env, resolveAddresses);
+  }
+}
+
+function resolveOriginSafe(url?: string): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    return parsed.origin && parsed.origin !== "null" ? parsed.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Execution
 // ---------------------------------------------------------------------------
@@ -691,15 +732,22 @@ export async function executeSiteAdapter(
   const deadline = Date.now() + (options.readyTimeoutMs ?? siteReadyTimeoutMs());
   const remainingMs = () => Math.max(0, deadline - Date.now());
 
+  const sessionName = options.sessionName;
+  const source: InvokeSource = options.source ?? "cli";
+  const effectiveAllowedDomains = options.allowedDomains ?? cdp.allowedDomains;
+
   // Determine target tab
   let targetId: string | undefined;
   let shortId: string | undefined;
   let expectedDomainOnRetry: string | undefined;
+  let resolvedHref: string | undefined;
+  let createdTargetId: string | undefined;
 
   if (tabId !== undefined) {
-    // User specified a tab — resolve it
+    // User specified a tab — resolve it within the requested session scope
     const target = await cdp.ensurePageTarget(
       typeof tabId === "number" ? String(tabId) : tabId,
+      sessionName,
     );
     targetId = target.id;
     shortId = cdp.tabManager.getTab(target.id)?.shortId;
@@ -712,11 +760,29 @@ export async function executeSiteAdapter(
         `Site tab did not become ready: ${ready.href || targetId}`,
       );
     }
+    resolvedHref = ready.href;
   } else if (site.domain) {
-    // Reuse an existing tab only when it is actually on the adapter's domain.
-    // Target metadata can outlive the document: a failed navigation leaves the
-    // tab on chrome-error:// while Target.getTargets still reports the old URL.
-    const targets = (await cdp.getTargets()).filter(t => t.type === "page");
+    const startUrl = buildSiteStartUrl(site.domain, site.startPath);
+    await guardSiteUrl(
+      startUrl,
+      source,
+      effectiveAllowedDomains,
+      options.resolveAddresses,
+    );
+
+    // Reuse an existing tab in the requested session scope only when it is
+    // actually on the adapter's domain. Target metadata can outlive the
+    // document: a failed navigation leaves the tab on chrome-error:// while
+    // Target.getTargets still reports the old URL.
+    const resolveSession = (t: CdpTargetInfo): string | undefined =>
+      typeof cdp.resolveTargetSession === "function"
+        ? cdp.resolveTargetSession(t)
+        : undefined;
+    const allPageTargets = (await cdp.getTargets()).filter(t => t.type === "page");
+    const targets = sessionName
+      ? allPageTargets.filter(t => resolveSession(t) === sessionName)
+      : allPageTargets.filter(t => resolveSession(t) === undefined);
+
     for (const t of targets) {
       if (!matchTabOrigin(t.url, site.domain)) continue;
       const probe = await probePage(cdp, t.id);
@@ -727,6 +793,7 @@ export async function executeSiteAdapter(
         targetId = t.id;
         shortId = cdp.tabManager.getTab(t.id)?.shortId;
         expectedDomainOnRetry = site.domain;
+        resolvedHref = probe.href;
         break;
       }
       // Tab is still loading: give it a short grace so one stuck tab cannot
@@ -739,18 +806,36 @@ export async function executeSiteAdapter(
         targetId = t.id;
         shortId = cdp.tabManager.getTab(t.id)?.shortId;
         expectedDomainOnRetry = site.domain;
+        resolvedHref = ready.href;
         break;
       }
     }
 
-    // No usable matching tab — create one
+    // No usable matching tab — create one inside the requested session context
     if (!targetId) {
-      const startUrl = buildSiteStartUrl(site.domain, site.startPath);
+      const namedSession = sessionName
+        ? await cdp.ensureSessionContext(sessionName)
+        : undefined;
       const created = await cdp.browserCommand<{ targetId: string }>(
         "Target.createTarget",
-        { url: startUrl, background: true },
+        {
+          url: "about:blank",
+          background: true,
+          ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
+        },
       );
-      await cdp.attachAndEnable(created.targetId);
+      createdTargetId = created.targetId;
+      if (namedSession) {
+        cdp.tabManager.assignTargetToSession(created.targetId, namedSession.name);
+        cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
+      }
+      try {
+        await cdp.attachAndEnable(created.targetId);
+        await cdp.pageCommand(created.targetId, "Page.navigate", { url: startUrl });
+      } catch (error) {
+        await closeTargetQuietly(cdp, created.targetId);
+        throw error;
+      }
       targetId = created.targetId;
       shortId = cdp.tabManager.getTab(created.targetId)?.shortId;
       // The created tab is dedicated to this adapter run. Accept whatever
@@ -767,12 +852,13 @@ export async function executeSiteAdapter(
           (ready.href ? ` (currently ${ready.href})` : ""),
         );
       }
+      resolvedHref = ready.href;
     }
   }
 
-  // If still no target, use the current/first page
+  // If still no target, use the current/first page in the requested session scope
   if (!targetId) {
-    const target = await cdp.ensurePageTarget();
+    const target = await cdp.ensurePageTarget(undefined, sessionName);
     targetId = target.id;
     shortId = cdp.tabManager.getTab(target.id)?.shortId;
     const ready = await waitForSiteReady(cdp, targetId, undefined, {
@@ -783,6 +869,24 @@ export async function executeSiteAdapter(
       throw new Error(
         `Site tab did not become ready: ${ready.href || targetId}`,
       );
+    }
+    resolvedHref = ready.href;
+  }
+
+  // Validate the resolved post-redirect page URL before evaluating adapter JS.
+  if (resolvedHref) {
+    try {
+      await guardSiteUrl(
+        resolvedHref,
+        source,
+        effectiveAllowedDomains,
+        options.resolveAddresses,
+      );
+    } catch (error) {
+      if (createdTargetId) {
+        await closeTargetQuietly(cdp, createdTargetId);
+      }
+      throw error;
     }
   }
 
@@ -823,11 +927,41 @@ export async function executeSiteAdapter(
         { timeoutMs: remainingMs(), pollMs },
       );
       if (!ready.ready) throw error;
+      if (ready.href) {
+        try {
+          await guardSiteUrl(
+            ready.href,
+            source,
+            effectiveAllowedDomains,
+            options.resolveAddresses,
+          );
+        } catch (guardError) {
+          if (createdTargetId) {
+            await closeTargetQuietly(cdp, createdTargetId);
+          }
+          throw guardError;
+        }
+        resolvedHref = ready.href;
+      }
     }
+  }
+
+  const unwrapped = unwrapPinixSiteResult(result, options.rawEnvelope === true);
+  let finalResult: unknown = unwrapped;
+  if (options.contentBoundaryNonce && options.rawEnvelope !== true) {
+    const serialized = typeof unwrapped === "string" ? unwrapped : JSON.stringify(unwrapped);
+    finalResult = wrapWithContentBoundary(
+      serialized ?? "undefined",
+      options.contentBoundaryNonce,
+      {
+        type: "site_run",
+        origin: resolveOriginSafe(resolvedHref),
+      },
+    );
   }
 
   return {
     tab: shortId,
-    result: unwrapPinixSiteResult(result, options.rawEnvelope === true),
+    result: finalResult,
   };
 }

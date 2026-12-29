@@ -15,6 +15,7 @@ import WebSocket from "ws";
 import { COMMAND_TIMEOUT, validateSessionName } from "@bb-browser/shared";
 import { TabStateManager, type NamedSession, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
+import { isSubresourceUrlAllowed } from "./security.js";
 import { serializeRemoteObject, type RawRemoteObject } from "./eval-serialize.js";
 import { ScreencastRecorder } from "./screencast-recorder.js";
 import {
@@ -308,6 +309,7 @@ export class CdpConnection {
 
   private connectionPromise: Promise<void> | null = null;
   private _connected = false;
+  private _browserFetchEnabled = false;
 
   /** Last connection error (for diagnostics in 503 responses). */
   lastError: string | null = null;
@@ -377,6 +379,11 @@ export class CdpConnection {
 
   get connected(): boolean {
     return this._connected && this.socket !== null && this.socket.readyState === WebSocket.OPEN;
+  }
+
+  /** Whether browser-level `Fetch.enable` is active for `--allowed-domains`. */
+  get browserFetchEnabled(): boolean {
+    return this._browserFetchEnabled;
   }
 
   /** A reconnect is scheduled or in flight. */
@@ -535,6 +542,7 @@ export class CdpConnection {
     const socket = this.socket;
     this.socket = null;
     this._connected = false;
+    this._browserFetchEnabled = false;
 
     this.rejectBrowserCommands(socket ?? undefined);
 
@@ -759,6 +767,20 @@ export class CdpConnection {
         eventsEnabled: true,
       }).catch(() => {});
       this.assertAttemptActive(attemptId);
+
+      // Enable browser-level Fetch interception whenever --allowed-domains is
+      // configured so every tab, initial navigation, redirect, sub-resource,
+      // and out-of-process iframe obeys the allowlist from the first request.
+      // When allowedDomains is empty, skip Fetch.enable for zero overhead.
+      if (this.allowedDomains.length > 0) {
+        await this.browserCommand("Fetch.enable", {
+          patterns: [{ urlPattern: "*", requestStage: "Request" }],
+        });
+        this.assertAttemptActive(attemptId);
+        this._browserFetchEnabled = true;
+      } else {
+        this._browserFetchEnabled = false;
+      }
 
       // Discover + auto-attach existing page targets
       await this.browserCommand("Target.setDiscoverTargets", { discover: true });
@@ -1010,7 +1032,7 @@ export class CdpConnection {
             }).catch(() => {});
 
             // Fetch rules and offline emulation do not survive the session, so re-install them
-            this.reapplyNetworkRoutes(targetId);
+            void this.reapplyNetworkRoutes(targetId);
             this.reapplyNetworkConditions(targetId);
 
             // Re-inject human capture if this tab is being traced
@@ -1176,6 +1198,18 @@ export class CdpConnection {
         return;
       }
 
+      // Browser-level Fetch interception (--allowed-domains)
+      if (message.method === "Fetch.requestPaused" && typeof message.sessionId !== "string") {
+        const params = (message.params ?? {}) as JsonObject;
+        const requestId = typeof params.requestId === "string" ? params.requestId : "";
+        const requestObj = (params.request ?? {}) as JsonObject;
+        const url = typeof requestObj.url === "string" ? requestObj.url : "";
+        if (requestId) {
+          this.handleBrowserFetchPaused(requestId, url).catch(() => {});
+        }
+        return;
+      }
+
       // Flat protocol: session events carry sessionId directly
       if (typeof message.sessionId === "string" && typeof message.method === "string") {
         const child = this.childSessions.get(message.sessionId);
@@ -1270,6 +1304,42 @@ export class CdpConnection {
   // ---------------------------------------------------------------------------
 
   /**
+   * Answer a request paused by browser-level `Fetch.enable` (`--allowed-domains`).
+   *
+   * Every paused request must be answered so Chrome does not hang; fail closed
+   * with `Fetch.failRequest` unless the URL is proven allowed.
+   */
+  private async handleBrowserFetchPaused(requestId: string, url: string): Promise<void> {
+    let allowed = false;
+    try {
+      allowed =
+        this.allowedDomains.length === 0 ||
+        isSubresourceUrlAllowed(url, this.allowedDomains);
+      if (!allowed) {
+        await this.browserCommand("Fetch.failRequest", {
+          requestId,
+          errorReason: "BlockedByClient",
+        });
+      } else {
+        await this.browserCommand("Fetch.continueRequest", { requestId });
+      }
+    } catch {
+      try {
+        if (!allowed) {
+          await this.browserCommand("Fetch.failRequest", {
+            requestId,
+            errorReason: "BlockedByClient",
+          });
+        } else {
+          await this.browserCommand("Fetch.continueRequest", { requestId });
+        }
+      } catch {
+        // Request or socket may already be gone.
+      }
+    }
+  }
+
+  /**
    * Answer a request paused by the Fetch domain (`network route`).
    *
    * Delegates the decision to network-routes so the behaviour is unit-testable;
@@ -1324,18 +1394,20 @@ export class CdpConnection {
    * Runs under the same per-tab lock as `route`/`unroute` so it cannot race with
    * a concurrent `unroute` into "Fetch on, zero rules".
    */
-  private reapplyNetworkRoutes(targetId: string, sessionId?: string): void {
+  private reapplyNetworkRoutes(targetId: string, sessionId?: string): Promise<void> {
     const tab = this.tabManager.getTab(targetId);
-    if (!tab) return;
+    if (!tab) return Promise.resolve();
     // When called from attachAndEnableNow, stay on the explicit session so a
     // detach mid-attach cannot bounce back into the in-flight attach promise.
     const send = sessionId
       ? (method: string, params: JsonObject) => this.sendSessionCommand(sessionId, method, params)
       : (method: string, params: JsonObject) => this.sessionCommand(targetId, method, params);
-    void withRouteLock(tab, async () => {
+    return withRouteLock(tab, async () => {
       // A brand-new session never has Fetch enabled.
       tab.fetchEnabled = false;
-      const applied = await syncFetchInterception(send, tab, this.allowedDomains);
+      const applied = await syncFetchInterception(send, tab, this.allowedDomains, {
+        browserFetchActive: this._browserFetchEnabled,
+      });
       if (applied.error) tab.fetchEnabled = false;
     });
   }
@@ -2087,7 +2159,7 @@ export class CdpConnection {
     this.sessions.set(targetId, sessionId);
 
     // Re-attaching creates a new session — restore any `network route` rules and offline state
-    this.reapplyNetworkRoutes(targetId, sessionId);
+    await this.reapplyNetworkRoutes(targetId, sessionId);
     this.reapplyNetworkConditions(targetId, sessionId);
 
     return sessionId;
