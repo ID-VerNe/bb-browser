@@ -19,6 +19,8 @@ import {
 export interface FillOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Bypass pre-dispatch actionability checks (visibility, disabled, read-only). */
+  force?: boolean;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
@@ -38,6 +40,7 @@ export function buildFillRequest(
     method: "fill",
     ref: parseRef(ref),
     text,
+    ...(parsed.flags.force ? { force: true } : {}),
     ...(tabId !== undefined ? { tabId } : {}),
   };
 }
@@ -48,9 +51,10 @@ export async function fillCommand(
   options: FillOptions = {}
 ): Promise<void> {
   const args = text !== undefined && text !== null ? [ref, text] : ref ? [ref] : [];
-  const request = buildFillRequest(createParsedArgs("fill", args), {
-    defaultTabId: options.tabId,
-  });
+  const request = buildFillRequest(
+    createParsedArgs("fill", args, { force: options.force }),
+    { defaultTabId: options.tabId },
+  );
 
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();

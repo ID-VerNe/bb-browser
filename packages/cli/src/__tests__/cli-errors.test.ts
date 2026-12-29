@@ -566,4 +566,88 @@ describe("CLI end-to-end daemon error handling (built artifact only)", () => {
       },
     );
   });
+
+  it("forwards error.code in --json mode and omits it when absent", () => {
+    const withCode = JSON.parse(
+      renderCliErrorJson("Element is covered by <div#consent-banner>", { code: "covered" }),
+    );
+    assert.deepEqual(withCode, {
+      error: {
+        message: "Element is covered by <div#consent-banner>",
+        code: "covered",
+      },
+    });
+
+    assert.throws(
+      () =>
+        unwrapCommandResponse({
+          error: { message: "Element is read-only: INPUT", code: "read_only" },
+        }),
+      (err: unknown) => {
+        const ctx = extractCliErrorContext(err);
+        assert.equal(ctx?.code, "read_only");
+        const rendered = JSON.parse(
+          renderCliErrorJson((err as Error).message, ctx),
+        );
+        assert.deepEqual(rendered, {
+          error: { message: "Element is read-only: INPUT", code: "read_only" },
+        });
+        return true;
+      },
+    );
+  });
+
+  it("outputs error.code in --json mode and sends force: true to the daemon end-to-end", async (t) => {
+    if (!existsSync(entry)) {
+      t.skip("build the CLI to run this end-to-end check");
+      return;
+    }
+
+    const receivedRequests: Array<Record<string, unknown>> = [];
+    await withMockDaemon(
+      (body, res) => {
+        receivedRequests.push(body);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (body.force === true) {
+          res.end(JSON.stringify({ result: { tab: "t1", seq: 1 } }));
+        } else {
+          res.end(
+            JSON.stringify({
+              error: {
+                message: "Element is covered by <div#consent-banner>",
+                code: "covered",
+              },
+            }),
+          );
+        }
+      },
+      async (home) => {
+        const blocked = await spawnCliAsync(["click", "@1", "--tab", "t1", "--json"], home);
+        assert.equal(blocked.status, 1);
+        assert.equal(blocked.stderr.trim(), "");
+        const blockedPayload = JSON.parse(blocked.stdout.trim());
+        assert.deepEqual(blockedPayload, {
+          error: {
+            message: "Element is covered by <div#consent-banner>",
+            code: "covered",
+          },
+        });
+
+        const forcedClick = await spawnCliAsync(["click", "@1", "--force", "--tab", "t1", "--json"], home);
+        assert.equal(forcedClick.status, 0);
+        const forcedFill = await spawnCliAsync(["fill", "@2", "abc", "--force", "--tab", "t1", "--json"], home);
+        assert.equal(forcedFill.status, 0);
+        const forcedType = await spawnCliAsync(["type", "@3", "xyz", "--force", "--tab", "t1", "--json"], home);
+        assert.equal(forcedType.status, 0);
+
+        assert.equal(receivedRequests[0]?.force, undefined);
+        assert.equal(receivedRequests[1]?.method, "click");
+        assert.equal(receivedRequests[1]?.force, true);
+        assert.equal(receivedRequests[2]?.method, "fill");
+        assert.equal(receivedRequests[2]?.force, true);
+        assert.equal(receivedRequests[3]?.method, "type");
+        assert.equal(receivedRequests[3]?.force, true);
+      },
+    );
+  });
 });

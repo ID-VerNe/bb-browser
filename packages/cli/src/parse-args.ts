@@ -102,6 +102,8 @@ export interface ParsedArgs {
     stdin?: boolean;
     /** batch: continue executing remaining steps after a step fails. */
     continueOnError?: boolean;
+    /** Bypass pre-dispatch actionability checks (click, fill, type). */
+    force?: boolean;
     /** Launch native stdio MCP server when no other command is given. */
     mcp?: boolean;
     /** Comma-separated command groups to expose in MCP mode (e.g. navigate,observe,interact,site). */
@@ -201,6 +203,7 @@ const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = {
   "--cursor": { field: "cursor" },
   "--stdin": { field: "stdin" },
   "--continue-on-error": { field: "continueOnError" },
+  "--force": { field: "force" },
   "--mcp": { field: "mcp" },
 };
 

@@ -82,10 +82,11 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     ],
   },
   click: {
-    usage: ["bb-browser click <ref> --tab <tabId> [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
+    usage: ["bb-browser click <ref> --tab <tabId> [--force] [--wait-for <js>] [--wait-network-idle] [--timeout <ms>]"],
     summary: "点击快照 ref 对应的元素；点击触发导航时可等待新文档渲染完成。",
     args: [["ref", "快照中的元素 ref（如 @3）"]],
     options: [
+      ["--force", "跳过可见性、禁用和遮挡等可操作性检查"],
       WAIT_FOR_OPTION,
       WAIT_NETWORK_IDLE_OPTION,
       WAIT_TIMEOUT_OPTION,
@@ -99,22 +100,28 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
     options: [TAB_OPTION],
   },
   fill: {
-    usage: ["bb-browser fill <ref> <text> --tab <tabId>"],
+    usage: ["bb-browser fill <ref> <text> --tab <tabId> [--force]"],
     summary: "清空输入框并填入新文本。",
     args: [
       ["ref", "快照中的元素 ref"],
       ["text", "要填入的文本"],
     ],
-    options: [TAB_OPTION],
+    options: [
+      ["--force", "跳过可见性、禁用、只读等可操作性检查"],
+      TAB_OPTION,
+    ],
   },
   type: {
-    usage: ["bb-browser type <ref> <text> --tab <tabId>"],
+    usage: ["bb-browser type <ref> <text> --tab <tabId> [--force]"],
     summary: "向输入框逐字符输入文本（不清空已有内容）。",
     args: [
       ["ref", "快照中的元素 ref"],
       ["text", "要输入的文本"],
     ],
-    options: [TAB_OPTION],
+    options: [
+      ["--force", "跳过可见性、禁用、只读等可操作性检查"],
+      TAB_OPTION,
+    ],
   },
   check: {
     usage: ["bb-browser check <ref> --tab <tabId>"],

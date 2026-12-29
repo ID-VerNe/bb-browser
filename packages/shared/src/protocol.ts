@@ -185,6 +185,8 @@ export interface Request {
   submitSelector?: string;
   /** Skip auto-submitting the login form during `auth login` */
   noSubmit?: boolean;
+  /** Bypass pre-dispatch actionability checks (click, fill, type) */
+  force?: boolean;
   // sourceCommand and sourcePattern are declared above with other deprecated aliases
 }
 
@@ -679,6 +681,8 @@ export interface ResponseData {
 export interface ResponseError {
   /** 技术原因 */
   message: string;
+  /** 机器可读错误码（如 hidden / disabled / covered / read_only / not_editable） */
+  code?: string;
   /** 人类可读提示 */
   hint?: string;
   /** CDP 连接状态 */

@@ -3567,3 +3567,466 @@ describe("hardened fill, type, and select controls", () => {
     assert.match(throwingRes.error!.message, /select crashed/);
   });
 });
+
+describe("pre-dispatch actionability checks and --force bypass", () => {
+  interface MockElementOptions {
+    tagName?: string;
+    id?: string;
+    className?: string;
+    type?: string;
+    role?: string;
+    value?: string;
+    disabled?: boolean;
+    readOnly?: boolean;
+    inert?: boolean;
+    isContentEditable?: boolean;
+    attrs?: Record<string, string>;
+    style?: Partial<{
+      display: string;
+      visibility: string;
+      opacity: string;
+      pointerEvents: string;
+    }>;
+    rect?: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+    viewport?: { width: number; height: number };
+    hitTarget?: unknown | "self";
+    labels?: unknown[];
+    containsFn?: (node: unknown) => boolean;
+    closestFn?: (selector: string) => unknown;
+    parentElement?: unknown;
+    shadowRoot?: unknown;
+    onFocus?: () => void;
+    onClick?: () => void;
+    checked?: boolean;
+  }
+
+  function makeMockElement(opts: MockElementOptions = {}) {
+    const attrs = new Map<string, string>(Object.entries(opts.attrs ?? {}));
+    if (opts.role) attrs.set("role", opts.role);
+    const rect = opts.rect ?? { left: 10, top: 20, right: 110, bottom: 60, width: 100, height: 40 };
+    const viewport = opts.viewport ?? { width: 1280, height: 720 };
+    const computedStyle = {
+      display: "block",
+      visibility: "visible",
+      opacity: "1",
+      pointerEvents: "auto",
+      ...opts.style,
+    };
+
+    const doc: Record<string, unknown> = {
+      activeElement: null,
+      documentElement: { clientWidth: viewport.width, clientHeight: viewport.height },
+      defaultView: null as unknown,
+      elementFromPoint: (_x: number, _y: number) =>
+        opts.hitTarget === undefined || opts.hitTarget === "self" ? el : opts.hitTarget,
+    };
+    const win: Record<string, unknown> = {
+      innerWidth: viewport.width,
+      innerHeight: viewport.height,
+      getComputedStyle: () => computedStyle,
+    };
+    win.top = win;
+    doc.defaultView = win;
+
+    let currentValue = opts.value ?? "initial";
+    let focusCalled = false;
+    let clickCalled = false;
+
+    const el: Record<string, unknown> = {
+      nodeType: 1,
+      tagName: (opts.tagName ?? "BUTTON").toUpperCase(),
+      id: opts.id ?? "",
+      className: opts.className ?? "",
+      type: opts.type ?? "",
+      disabled: opts.disabled ?? false,
+      readOnly: opts.readOnly ?? false,
+      inert: opts.inert ?? false,
+      checked: opts.checked ?? false,
+      isContentEditable: opts.isContentEditable ?? false,
+      labels: opts.labels ?? [],
+      parentElement: opts.parentElement ?? null,
+      parentNode: opts.parentElement ?? null,
+      shadowRoot: opts.shadowRoot ?? null,
+      ownerDocument: doc,
+      get value() {
+        return currentValue;
+      },
+      set value(v: string) {
+        currentValue = v;
+      },
+      scrollIntoView() {},
+      getBoundingClientRect: () => rect,
+      getAttribute: (name: string) => (attrs.has(name) ? attrs.get(name)! : null),
+      hasAttribute: (name: string) => attrs.has(name),
+      contains: (node: unknown) => (opts.containsFn ? opts.containsFn(node) : node === el),
+      closest: (selector: string) => (opts.closestFn ? opts.closestFn(selector) : null),
+      getRootNode: () => doc,
+      focus() {
+        focusCalled = true;
+        doc.activeElement = el;
+        opts.onFocus?.();
+      },
+      click() {
+        clickCalled = true;
+        opts.onClick?.();
+      },
+      dispatchEvent() {},
+      setSelectionRange() {},
+    };
+
+    return {
+      el,
+      doc,
+      get value() {
+        return currentValue;
+      },
+      get focusCalled() {
+        return focusCalled;
+      },
+      get clickCalled() {
+        return clickCalled;
+      },
+    };
+  }
+
+  function createActionabilityCdp(hostObject: unknown, role = "button", tagName = "button") {
+    const tabManager = new TabStateManager();
+    const target: CdpTargetInfo = {
+      id: "target-actionability",
+      type: "page",
+      title: "Actionability",
+      url: "https://example.com/actionability",
+    };
+    const tab = tabManager.addTab(target.id);
+    tab.refs["1"] = { backendDOMNodeId: 200, role, tagName };
+    const commands: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let lastProbeToken: string | null = null;
+
+    const cdp = {
+      tabManager,
+      ensurePageTarget: async () => target,
+      sessionCommand: async <T = unknown>(
+        _targetId: string,
+        method: string,
+        params: Record<string, unknown> = {},
+      ): Promise<T> => {
+        commands.push({ method, params });
+        if (method === "DOM.resolveNode") {
+          return { object: { objectId: "obj-action" } } as T;
+        }
+        if (method === "Runtime.callFunctionOn") {
+          const fn = new Function(`return (${String(params.functionDeclaration)});`)() as (
+            this: unknown,
+            ...args: unknown[]
+          ) => unknown;
+          const args = Array.isArray(params.arguments)
+            ? (params.arguments as Array<{ value?: unknown }>).map((a) => a.value)
+            : [];
+          return { result: { value: fn.apply(hostObject, args) } } as T;
+        }
+        return {} as T;
+      },
+      evaluate: async <T = unknown>(_targetId: string, expression: string): Promise<T> => {
+        const token = /token: "([^"]+)"/.exec(expression)?.[1] ?? null;
+        if (expression.includes("addEventListener")) {
+          lastProbeToken = token;
+          return true as T;
+        }
+        if (expression.includes("guard.token")) {
+          return { token: lastProbeToken, seen: true, visibility: "visible" } as T;
+        }
+        return undefined as T;
+      },
+    } as unknown as CdpConnection;
+
+    return { cdp, tab, commands };
+  }
+
+  it("blocks click on hidden, zero-opacity, pointer-events:none, and off-viewport elements before mouse dispatch", async () => {
+    const cases: Array<{ name: string; opts: MockElementOptions; expectedCode: string; expectedMsg: RegExp }> = [
+      {
+        name: "display: none",
+        opts: { style: { display: "none" }, rect: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 } },
+        expectedCode: "hidden",
+        expectedMsg: /display: none/,
+      },
+      {
+        name: "visibility: hidden",
+        opts: { style: { visibility: "hidden" } },
+        expectedCode: "hidden",
+        expectedMsg: /visibility: hidden/,
+      },
+      {
+        name: "zero-size rect",
+        opts: { rect: { left: 10, top: 10, right: 10, bottom: 10, width: 0, height: 0 } },
+        expectedCode: "hidden",
+        expectedMsg: /zero size/,
+      },
+      {
+        name: "opacity: 0",
+        opts: { style: { opacity: "0" } },
+        expectedCode: "hidden",
+        expectedMsg: /opacity: 0/,
+      },
+      {
+        name: "pointer-events: none",
+        opts: { style: { pointerEvents: "none" } },
+        expectedCode: "pointer_events_none",
+        expectedMsg: /pointer-events: none/,
+      },
+      {
+        name: "outside viewport",
+        opts: { rect: { left: 1500, top: 20, right: 1600, bottom: 60, width: 100, height: 40 } },
+        expectedCode: "outside_viewport",
+        expectedMsg: /outside the viewport/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const mock = makeMockElement(tc.opts);
+      const { cdp, tab, commands } = createActionabilityCdp(mock.el);
+      const res = await dispatchRequest(cdp, { method: "click", ref: "1", tabId: tab.shortId });
+      assert.ok(res.error, `${tc.name} must fail`);
+      assert.equal(res.error!.code, tc.expectedCode, `${tc.name} error code`);
+      assert.match(res.error!.message, tc.expectedMsg, `${tc.name} error message`);
+      assert.equal(
+        commands.filter((c) => c.method === "Input.dispatchMouseEvent").length,
+        0,
+        `${tc.name} must not dispatch mouse events`,
+      );
+    }
+  });
+
+  it("blocks click on disabled, aria-disabled, inert, and disabled-fieldset elements", async () => {
+    const disabledFieldset = {
+      querySelector: () => null,
+    };
+    const cases: Array<{ name: string; opts: MockElementOptions }> = [
+      { name: "disabled property", opts: { disabled: true } },
+      { name: "aria-disabled=true", opts: { attrs: { "aria-disabled": "true" } } },
+      { name: "inert ancestor", opts: { parentElement: { inert: true, parentElement: null } } },
+      {
+        name: "disabled fieldset",
+        opts: { closestFn: (sel) => (sel === "fieldset[disabled]" ? disabledFieldset : null) },
+      },
+    ];
+
+    for (const tc of cases) {
+      const mock = makeMockElement(tc.opts);
+      const { cdp, tab, commands } = createActionabilityCdp(mock.el);
+      const res = await dispatchRequest(cdp, { method: "click", ref: "1", tabId: tab.shortId });
+      assert.ok(res.error, `${tc.name} must fail`);
+      assert.equal(res.error!.code, "disabled", `${tc.name} error code`);
+      assert.equal(commands.filter((c) => c.method === "Input.dispatchMouseEvent").length, 0);
+    }
+  });
+
+  it("blocks click when covered by another element and names the covering element", async () => {
+    const consentBanner = { nodeType: 1, tagName: "DIV", id: "consent-banner", className: "modal" };
+    const mock = makeMockElement({ hitTarget: consentBanner });
+    const { cdp, tab, commands } = createActionabilityCdp(mock.el);
+
+    const res = await dispatchRequest(cdp, { method: "click", ref: "1", tabId: tab.shortId });
+    assert.ok(res.error);
+    assert.equal(res.error!.code, "covered");
+    assert.match(res.error!.message, /covered by <div#consent-banner>/);
+    assert.equal(commands.filter((c) => c.method === "Input.dispatchMouseEvent").length, 0);
+  });
+
+  it("allows click when hit target is a descendant, open shadow-DOM descendant, or associated label", async () => {
+    // 1. Light-DOM descendant (e.g. <svg> inside <button>)
+    const childIcon = { nodeType: 1, tagName: "SVG", id: "", className: "" };
+    const descendantMock = makeMockElement({
+      hitTarget: childIcon,
+      containsFn: (node) => node === childIcon,
+    });
+    const d1 = createActionabilityCdp(descendantMock.el);
+    const r1 = await dispatchRequest(d1.cdp, { method: "click", ref: "1", tabId: d1.tab.shortId });
+    assert.equal(r1.error, undefined);
+    assert.equal(d1.commands.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params.type === "mousePressed").length, 1);
+
+    // 2. Shadow-DOM descendant hit: elementFromPoint returns shadow host -> shadowRoot.elementFromPoint returns inner target
+    const innerSpan: Record<string, unknown> = { nodeType: 1, tagName: "SPAN", parentNode: null };
+    const shadowRootObj: Record<string, unknown> = {
+      host: null,
+      elementFromPoint: () => innerSpan,
+    };
+    innerSpan.parentNode = shadowRootObj;
+    const shadowHostMock = makeMockElement({ shadowRoot: shadowRootObj });
+    shadowRootObj.host = shadowHostMock.el;
+    const d2 = createActionabilityCdp(shadowHostMock.el);
+    const r2 = await dispatchRequest(d2.cdp, { method: "click", ref: "1", tabId: d2.tab.shortId });
+    assert.equal(r2.error, undefined);
+    assert.equal(d2.commands.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params.type === "mousePressed").length, 1);
+
+    // 3. Associated <label> hit
+    const labelEl = {
+      nodeType: 1,
+      tagName: "LABEL",
+      contains: (node: unknown) => node === labelEl,
+    };
+    const labelMock = makeMockElement({
+      tagName: "INPUT",
+      type: "checkbox",
+      hitTarget: labelEl,
+      labels: [labelEl],
+    });
+    const d3 = createActionabilityCdp(labelMock.el, "checkbox", "input");
+    const r3 = await dispatchRequest(d3.cdp, { method: "click", ref: "1", tabId: d3.tab.shortId });
+    assert.equal(r3.error, undefined);
+    assert.equal(d3.commands.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params.type === "mousePressed").length, 1);
+  });
+
+  it("bypasses click actionability checks when force: true is passed and keeps hover unchanged", async () => {
+    const consentBanner = { nodeType: 1, tagName: "DIV", id: "consent-banner", className: "" };
+    const mock = makeMockElement({
+      disabled: true,
+      style: { opacity: "0", pointerEvents: "none" },
+      hitTarget: consentBanner,
+    });
+    const { cdp, tab, commands } = createActionabilityCdp(mock.el);
+
+    const clickRes = await dispatchRequest(cdp, {
+      method: "click",
+      ref: "1",
+      force: true,
+      tabId: tab.shortId,
+    });
+    assert.equal(clickRes.error, undefined);
+    assert.equal(
+      commands.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params.type === "mousePressed").length,
+      1,
+    );
+
+    // Hover does not run actionability checks even without force
+    const hoverMock = makeMockElement({ disabled: true, hitTarget: consentBanner });
+    const h = createActionabilityCdp(hoverMock.el);
+    const hoverRes = await dispatchRequest(h.cdp, {
+      method: "hover",
+      ref: "1",
+      tabId: h.tab.shortId,
+    });
+    assert.equal(hoverRes.error, undefined);
+    assert.equal(
+      h.commands.filter((c) => c.method === "Input.dispatchMouseEvent" && c.params.type === "mouseMoved").length,
+      1,
+    );
+  });
+
+  it("blocks fill and type on hidden, disabled, read_only, and not_editable elements before focus or value mutation", async () => {
+    const cases: Array<{
+      name: string;
+      method: "fill" | "type";
+      opts: MockElementOptions;
+      expectedCode: string;
+    }> = [
+      {
+        name: "hidden input (display: none)",
+        method: "fill",
+        opts: { tagName: "INPUT", type: "text", style: { display: "none" } },
+        expectedCode: "hidden",
+      },
+      {
+        name: "zero-opacity input",
+        method: "type",
+        opts: { tagName: "INPUT", type: "text", style: { opacity: "0" } },
+        expectedCode: "hidden",
+      },
+      {
+        name: "disabled input",
+        method: "fill",
+        opts: { tagName: "INPUT", type: "text", disabled: true },
+        expectedCode: "disabled",
+      },
+      {
+        name: "aria-disabled input",
+        method: "type",
+        opts: { tagName: "INPUT", type: "text", attrs: { "aria-disabled": "true" } },
+        expectedCode: "disabled",
+      },
+      {
+        name: "readOnly input",
+        method: "fill",
+        opts: { tagName: "INPUT", type: "text", readOnly: true, value: "keep-me" },
+        expectedCode: "read_only",
+      },
+      {
+        name: "aria-readonly textarea",
+        method: "type",
+        opts: { tagName: "TEXTAREA", attrs: { "aria-readonly": "true" }, value: "keep-me" },
+        expectedCode: "read_only",
+      },
+      {
+        name: "non-editable button",
+        method: "fill",
+        opts: { tagName: "BUTTON" },
+        expectedCode: "not_editable",
+      },
+      {
+        name: "non-editable checkbox input",
+        method: "type",
+        opts: { tagName: "INPUT", type: "checkbox" },
+        expectedCode: "not_editable",
+      },
+    ];
+
+    for (const tc of cases) {
+      const mock = makeMockElement(tc.opts);
+      const { cdp, tab, commands } = createActionabilityCdp(mock.el, "textbox", "input");
+      const res = await dispatchRequest(cdp, {
+        method: tc.method,
+        ref: "1",
+        text: "hello",
+        tabId: tab.shortId,
+      });
+      assert.ok(res.error, `${tc.name} must fail`);
+      assert.equal(res.error!.code, tc.expectedCode, `${tc.name} error code`);
+      assert.equal(mock.focusCalled, false, `${tc.name} must not call focus()`);
+      if (tc.opts.value !== undefined) {
+        assert.equal(mock.value, tc.opts.value, `${tc.name} must not mutate value`);
+      }
+      assert.equal(commands.filter((c) => c.method === "Input.insertText").length, 0);
+    }
+  });
+
+  it("bypasses fill and type actionability checks when force: true is passed", async () => {
+    for (const method of ["fill", "type"] as const) {
+      const mock = makeMockElement({
+        tagName: "INPUT",
+        type: "text",
+        readOnly: true,
+        style: { opacity: "0" },
+        value: "old",
+      });
+      const { cdp, tab, commands } = createActionabilityCdp(mock.el, "textbox", "input");
+      const res = await dispatchRequest(cdp, {
+        method,
+        ref: "1",
+        text: "forced",
+        force: true,
+        tabId: tab.shortId,
+      });
+      assert.equal(res.error, undefined, `${method} --force must succeed`);
+      assert.equal(mock.focusCalled, true);
+      assert.equal(commands.filter((c) => c.method === "Input.insertText").length, 1);
+    }
+  });
+
+  it("short-circuits disabled controls in CHECK_APPLY_SCRIPT before dispatching click()", async () => {
+    const mock = makeMockElement({
+      tagName: "INPUT",
+      type: "checkbox",
+      attrs: { type: "checkbox" },
+      disabled: true,
+      checked: false,
+    });
+    const { cdp, tab } = createActionabilityCdp(mock.el, "checkbox", "input");
+
+    const res = await dispatchRequest(cdp, { method: "check", ref: "1", tabId: tab.shortId });
+    assert.ok(res.error);
+    assert.equal(res.error!.code, "disabled");
+    assert.match(res.error!.message, /disabled/);
+    assert.equal(mock.clickCalled, false, "disabled checkbox must not invoke click()");
+  });
+});
+

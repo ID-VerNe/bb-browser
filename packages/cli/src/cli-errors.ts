@@ -38,6 +38,8 @@ export class CliUsageError extends Error {
  * 字段均为可选；空值不输出到 JSON。
  */
 export interface CliErrorContext {
+  /** 机器可读错误码（如 hidden / disabled / covered / read_only / not_editable） */
+  code?: string;
   /** daemon 分配的短标签页 ID（如 `abcd`）。 */
   tab?: string;
   /** 完整 CDP target id，仅在与短 ID 不同且可用时附带。 */
@@ -80,6 +82,7 @@ function nonEmptyString(value: unknown): string | undefined {
 }
 
 function buildCliErrorContext(source: Record<string, unknown>): CliErrorContext | undefined {
+  const code = nonEmptyString(source.code);
   const tab = nonEmptyString(source.tab);
   const tabId = nonEmptyString(source.tabId);
   const hint = nonEmptyString(source.hint);
@@ -91,6 +94,7 @@ function buildCliErrorContext(source: Record<string, unknown>): CliErrorContext 
   const updateMode = nonEmptyString(source.updateMode);
 
   const context: CliErrorContext = {};
+  if (code) context.code = code;
   if (tab) context.tab = tab;
   if (tabId) context.tabId = tabId;
   if (hint) context.hint = hint;
@@ -196,6 +200,7 @@ export function isJqSupportedCommand(command: string | null | undefined): boolea
  */
 export function renderCliErrorJson(message: string, context?: CliErrorContext): string {
   const error: Record<string, unknown> = { message };
+  if (context?.code) error.code = context.code;
   if (context?.tab) error.tab = context.tab;
   // tabId is the full target id; when it duplicates the short id there is no
   // second identifier to expose.
