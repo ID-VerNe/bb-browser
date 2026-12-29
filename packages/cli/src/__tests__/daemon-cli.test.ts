@@ -182,7 +182,7 @@ describe("statusCommand browser mode and CDP output", () => {
     }
   });
 
-  it("explains that a closed dedicated Chrome window stays closed", async () => {
+  it("uses neutral wording when a detached profile is unreachable and stopped", async () => {
     const out = await runStatus({
       running: true,
       cdpConnected: false,
@@ -192,12 +192,52 @@ describe("statusCommand browser mode and CDP output", () => {
         managed: true,
         ownership: "detached",
         state: "stopped",
+        lastExit: null,
+        launchCommand: '& "C:\\chrome\\chrome.exe" --remote-debugging-port=9222',
+      },
+    });
+    assert.match(out, /专用 Chrome 已关闭或当前不再可达（不会自动重开）/);
+    assert.match(out, /下次执行 bb-browser 命令时会重新启动浏览器/);
+    assert.doesNotMatch(out, /窗口已关闭/);
+    assert.doesNotMatch(out, /正在自动重启/);
+  });
+
+  it("explains that a child Chrome closed during startup stays stopped", async () => {
+    const out = await runStatus({
+      running: true,
+      cdpConnected: false,
+      cdpReconnecting: false,
+      cdpEverConnected: false,
+      chrome: {
+        managed: true,
+        ownership: "child",
+        state: "stopped",
+        launchAttempts: 1,
+        lastExit: { code: 0, signal: null },
         launchCommand: '& "C:\\chrome\\chrome.exe" --remote-debugging-port=9222',
       },
     });
     assert.match(out, /专用 Chrome 窗口已关闭（不会自动重开）/);
     assert.match(out, /下次执行 bb-browser 命令时会重新启动浏览器/);
     assert.doesNotMatch(out, /正在自动重启/);
+  });
+
+  it("keeps the explicit window-close wording for a clean child exit", async () => {
+    const out = await runStatus({
+      running: true,
+      cdpConnected: false,
+      cdpReconnecting: false,
+      cdpEverConnected: true,
+      chrome: {
+        managed: true,
+        ownership: "child",
+        state: "stopped",
+        lastExit: { code: 0, signal: null },
+        launchCommand: '& "C:\\chrome\\chrome.exe" --remote-debugging-port=9222',
+      },
+    });
+    assert.match(out, /专用 Chrome 窗口已关闭（不会自动重开）/);
+    assert.match(out, /下次执行 bb-browser 命令时会重新启动浏览器/);
   });
 
   it("prints active allowedDomains and contentBoundaries in statusCommand and startCommand", async () => {

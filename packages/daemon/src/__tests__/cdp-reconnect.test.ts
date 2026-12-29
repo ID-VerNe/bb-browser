@@ -609,6 +609,53 @@ describe("CdpConnection auto-reconnect", () => {
     assert.ok(elapsed < 1000, `command window should be served immediately, took ${elapsed}ms`);
     await second.close();
   });
+
+  it("retries immediately when an in-flight attempt fails while a command waiter is registered", async () => {
+    const first = track(await startFakeCdp(0, [page("target-inflight")]));
+    const port = first.port;
+    const cdp = new CdpConnection("127.0.0.1", port, new TabStateManager(), undefined, {
+      reconnectDelaysMs: [60_000],
+    });
+    connections.push(cdp);
+    await cdp.connect();
+
+    first.killSockets();
+    await until(() => cdp.reconnecting, "a reconnect timer to be scheduled");
+
+    const internals = cdp as unknown as {
+      attemptConnect: () => Promise<void>;
+    };
+    const originalAttempt = internals.attemptConnect.bind(cdp);
+    let rejectFirstAttempt: ((error: Error) => void) | undefined;
+    let attemptCount = 0;
+    internals.attemptConnect = () => {
+      attemptCount += 1;
+      if (attemptCount === 1) {
+        return new Promise<void>((_resolve, reject) => {
+          rejectFirstAttempt = reject;
+        });
+      }
+      return originalAttempt();
+    };
+
+    const started = Date.now();
+    const command = cdp.waitForCommandWindow(3000);
+    await until(() => cdp.waitingRequests === 1, "the command waiter to register");
+    assert.equal(attemptCount, 1);
+
+    rejectFirstAttempt?.(new Error("in-flight reconnect failed"));
+    await command;
+
+    assert.equal(cdp.connected, true);
+    assert.ok(attemptCount >= 2, "a waiter-triggered retry should start immediately");
+    assert.ok(
+      Date.now() - started < 1500,
+      `the failed in-flight attempt should not wait for backoff, took ${Date.now() - started}ms`,
+    );
+
+    cdp.disconnect();
+    await first.close();
+  });
 });
 
 before(async () => {

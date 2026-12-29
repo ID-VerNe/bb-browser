@@ -36,8 +36,10 @@ export type ChromeSupervisorState =
 
 /**
  * `child`: daemon spawned and can terminate the process.
- * `detached`: CLI/older launch path started a dedicated profile detached from
- * the daemon; the daemon may recover it but must not kill the original process.
+ * `detached`: a dedicated profile started outside the daemon (CLI/older launch
+ * path); the daemon does not own or kill that process. After CDP becomes
+ * unreachable it stays stopped until a later command reconnects or launches
+ * a fresh window.
  * `external`/`disabled`: user-provided or explicitly disabled browser.
  */
 export type ChromeOwnership = "child" | "detached" | "external" | "disabled";
@@ -76,6 +78,8 @@ export interface ChromeSupervisorDeps {
   initialBackoffMs?: number;
   maxBackoffMs?: number;
   cdpFailureThreshold?: number;
+  /** Wait for a natural child exit before terminating an unreachable child. */
+  childExitGraceMs?: number;
   /** A connection that stays healthy for this long resets crash-backoff history. */
   stableResetMs?: number;
   now?: () => number;
@@ -137,6 +141,12 @@ function isFatalLaunchError(error: unknown): boolean {
   return code === "ENOENT" || code === "EACCES" || code === "EADDRINUSE";
 }
 
+/**
+ * Give a child that is already closing its window a short chance to emit its
+ * natural exit event before CDP recovery sends SIGTERM and schedules a restart.
+ */
+const DEFAULT_CHILD_EXIT_GRACE_MS = 500;
+
 function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -154,6 +164,8 @@ export function describeChromeUnavailable(input: DescribeChromeUnavailableInput)
   const restartAttempts = chrome?.restartAttempts ?? 0;
   const attempt = input.reconnectAttempts ?? 0;
   const lastError = input.lastError ?? chrome?.lastError ?? null;
+  const intentionalClose =
+    chrome?.lastExit?.code === 0 && chrome.lastExit.signal === null;
 
   const launchCommand =
     chrome?.launchCommand ??
@@ -171,8 +183,11 @@ export function describeChromeUnavailable(input: DescribeChromeUnavailableInput)
       ? `${action} If it does not recover, start it persistently with: ${launchCommand}`
       : action;
   } else if (managed && state === "stopped") {
+    const closedReason = intentionalClose
+      ? "The bb-browser Chrome window was closed"
+      : "The bb-browser Chrome profile is closed or no longer reachable";
     const base =
-      "The bb-browser Chrome window was closed; the daemon will not reopen it automatically. " +
+      `${closedReason}; the daemon will not reopen it automatically. ` +
       "Run any bb-browser command (for example: bb-browser open about:blank) to launch a new window.";
     hint = launchCommand ? `${base} To start it manually: ${launchCommand}` : base;
   } else if (state === "failed") {
@@ -227,6 +242,7 @@ export class ManagedChromeSupervisor {
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly cdpFailureThreshold: number;
+  private readonly childExitGraceMs: number;
   private readonly stableResetMs: number;
   private readonly now: () => number;
   private readonly setTimeoutImpl: (
@@ -242,6 +258,7 @@ export class ManagedChromeSupervisor {
   private child: ChildProcess | null = null;
   private waitController: AbortController | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private stopRequested = false;
   private launchAttempts = 0;
   private restartAttempts = 0;
@@ -262,6 +279,7 @@ export class ManagedChromeSupervisor {
     this.initialBackoffMs = deps.initialBackoffMs ?? 1_000;
     this.maxBackoffMs = deps.maxBackoffMs ?? 30_000;
     this.cdpFailureThreshold = deps.cdpFailureThreshold ?? 3;
+    this.childExitGraceMs = deps.childExitGraceMs ?? DEFAULT_CHILD_EXIT_GRACE_MS;
     this.stableResetMs = deps.stableResetMs ?? 30_000;
     this.now = deps.now ?? Date.now;
     this.setTimeoutImpl = deps.setTimeout ?? setTimeout;
@@ -315,7 +333,7 @@ export class ManagedChromeSupervisor {
 
   /** Mark an already-running CDP Chrome as external so it is never killed. */
   markExternal(): void {
-    if (this.child || this.timer) return;
+    if (this.child || this.timer || this.exitGraceTimer) return;
     this.managed = false;
     this.ownership = "external";
     this.state = "external";
@@ -323,12 +341,13 @@ export class ManagedChromeSupervisor {
   }
 
   /**
-   * Mark a dedicated bb-browser profile launched by the CLI as detached.
-   * The daemon can recover it after ECONNREFUSED, but does not own/kill the
-   * original process because it was spawned outside the daemon.
+   * Mark a dedicated bb-browser profile launched outside the daemon as detached.
+   * The daemon does not own or kill that process. Repeated CDP failures leave
+   * the supervisor stopped until a later command reconnects or launches a
+   * fresh window.
    */
   markDetached(): void {
-    if (this.child || this.timer) return;
+    if (this.child || this.timer || this.exitGraceTimer) return;
     this.managed = true;
     this.ownership = "detached";
     this.state = "running";
@@ -352,6 +371,7 @@ export class ManagedChromeSupervisor {
   noteCdpReady(): void {
     if (this.stopRequested) return;
     this.consecutiveCdpFailures = 0;
+    this.clearExitGraceTimer();
     if ((this.state === "backoff" || this.state === "stopped") && this.timer) {
       this.clearTimeoutImpl(this.timer);
       this.timer = null;
@@ -404,8 +424,11 @@ export class ManagedChromeSupervisor {
     this.resetBackoffAfterStableRun();
     this.log(`[Chrome] CDP remained unavailable; recovering managed Chrome after ${this.cdpFailureThreshold} failures`);
     this.state = "backoff";
-    if (this.child) this.terminateChild(this.child);
-    this.scheduleRestart("cdp-unreachable");
+    if (this.child) {
+      this.scheduleChildExitGrace(this.child);
+    } else {
+      this.scheduleRestart("cdp-unreachable");
+    }
   }
 
   /** Graceful daemon shutdown. The exit listener must not schedule a restart. */
@@ -414,6 +437,7 @@ export class ManagedChromeSupervisor {
     this.state = "stopping";
     this.nextAttemptAt = null;
     this.abortActiveWait("stop");
+    this.clearExitGraceTimer();
     if (this.timer) {
       this.clearTimeoutImpl(this.timer);
       this.timer = null;
@@ -428,6 +452,7 @@ export class ManagedChromeSupervisor {
   private async launchOnce(): Promise<boolean> {
     if (!this.managed || this.stopRequested) return false;
 
+    this.clearExitGraceTimer();
     this.state = "starting";
     this.lastError = null;
     this.nextAttemptAt = null;
@@ -506,6 +531,7 @@ export class ManagedChromeSupervisor {
   ): void {
     if (this.child !== child) return;
     this.child = null;
+    this.clearExitGraceTimer();
     if (this.waitController === waitController) {
       this.waitController = null;
     }
@@ -539,6 +565,7 @@ export class ManagedChromeSupervisor {
   ): void {
     if (this.child !== child) return;
     this.child = null;
+    this.clearExitGraceTimer();
     if (this.waitController === waitController) {
       this.waitController = null;
     }
@@ -548,6 +575,7 @@ export class ManagedChromeSupervisor {
     this.lastExit = { code, signal, at: new Date(this.now()).toISOString() };
 
     if (this.stopRequested || this.state === "stopping") {
+      this.clearRestartTimer();
       this.state = "stopped";
       this.nextAttemptAt = null;
       return;
@@ -556,10 +584,14 @@ export class ManagedChromeSupervisor {
     // A clean exit with no signal means the window was closed on purpose
     // (for example the user closed the dedicated bb-browser Chrome window).
     // Respect that choice and stay stopped: the next bb-browser command (or a
-    // fresh CDP connection) launches a new window. Crashes (non-zero exit or
-    // signal) keep the existing automatic recovery below.
+    // fresh CDP connection) launches a new window. A restart scheduled before
+    // this late exit must be cancelled, otherwise the timer could reopen the
+    // window even though status already says stopped.
     if (code === 0 && signal === null) {
+      this.clearRestartTimer();
       this.consecutiveCdpFailures = 0;
+      this.restartAttempts = 0;
+      this.lastReadyAt = null;
       this.state = "stopped";
       this.nextAttemptAt = null;
       this.log(
@@ -570,7 +602,7 @@ export class ManagedChromeSupervisor {
 
     this.resetBackoffAfterStableRun();
     this.state = "backoff";
-    this.log(`[Chrome] Managed process exited (code=${code}, signal=${signal}); scheduling restart`);
+    this.log(`[Chrome] Managed process exited (code=${code}, signal=${signal})`);
     this.scheduleRestart("process-exit");
   }
 
@@ -583,6 +615,51 @@ export class ManagedChromeSupervisor {
       this.restartAttempts = 0;
       this.consecutiveCdpFailures = 0;
     }
+  }
+
+  private clearRestartTimer(): void {
+    if (this.timer) {
+      this.clearTimeoutImpl(this.timer);
+      this.timer = null;
+    }
+    this.nextAttemptAt = null;
+  }
+
+  private clearExitGraceTimer(): void {
+    if (!this.exitGraceTimer) return;
+    this.clearTimeoutImpl(this.exitGraceTimer);
+    this.exitGraceTimer = null;
+  }
+
+  /**
+   * A user closing the window can take a moment to exit after CDP starts
+   * failing. Wait briefly for that natural exit before sending SIGTERM and
+   * scheduling a replacement.
+   */
+  private scheduleChildExitGrace(child: ChildProcess): void {
+    if (
+      !this.managed ||
+      this.stopRequested ||
+      this.timer ||
+      this.exitGraceTimer ||
+      this.child !== child
+    ) {
+      return;
+    }
+
+    this.state = "backoff";
+    this.exitGraceTimer = this.setTimeoutImpl(() => {
+      this.exitGraceTimer = null;
+      if (this.stopRequested || this.child !== child) return;
+
+      // The process has already exited; its exit event is imminent. Do not
+      // signal it again, but still have a recovery path if the event is delayed.
+      if (child.exitCode === null && child.signalCode === null) {
+        this.terminateChild(child);
+      }
+      this.scheduleRestart("cdp-unreachable");
+    }, this.childExitGraceMs);
+    this.exitGraceTimer.unref?.();
   }
 
   private scheduleRestart(reason: string): void {

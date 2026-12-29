@@ -535,7 +535,11 @@ export class CdpConnection {
       } else {
         this.rejectWaiters(this.lastError);
       }
-      if (this.shouldReconnect()) this.scheduleReconnect();
+      if (this.shouldReconnect()) {
+        // A command waiter is actively waiting for this reconnect to recover.
+        // Do not make it burn its short grace window on the ordinary backoff.
+        this.scheduleReconnect(this.readyWaiters.length > 0 ? 0 : undefined);
+      }
       throw err;
     } finally {
       this.connectionPromise = null;
@@ -757,11 +761,12 @@ export class CdpConnection {
    * timer is unref'd so a daemon that is shutting down is not kept alive by a
    * pending retry.
    */
-  private scheduleReconnect(): void {
+  private scheduleReconnect(delayOverrideMs?: number): void {
     if (!this.shouldReconnect() || this.reconnectTimer !== null || this._connected) return;
 
     this.attemptsSinceConnect += 1;
-    const delay = nextReconnectDelay(this.attemptsSinceConnect, this.reconnectDelays);
+    const delay =
+      delayOverrideMs ?? nextReconnectDelay(this.attemptsSinceConnect, this.reconnectDelays);
     // Log the first few attempts individually, then once every six (~30s at the
     // 5s cap): a daemon waiting for a Chrome that never comes should not fill
     // the log with one line every five seconds.
