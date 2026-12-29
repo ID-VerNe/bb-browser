@@ -38,7 +38,8 @@ import { parseArgs } from "../parse-args.js";
 /** Commands that required `--tab` in the pre-registry `TAB_REQUIRED_COMMANDS`. */
 const EXPECTED_TAB_REQUIRED = [
   "snap", "screenshot", "get", "download", "clipboard",
-  "click", "hover", "fill", "type", "check", "uncheck", "select", "upload",
+  "click", "dblclick", "drag", "mouse", "hover", "fill", "type",
+  "check", "uncheck", "select", "upload",
   "press", "scroll", "back", "forward", "reload", "close",
   "frame", "dialog", "network", "console", "errors",
   "goto", "cookies", "source",
@@ -52,9 +53,10 @@ const EXPECTED_TAB_OPTIONAL = [
   "open", "batch", "tab", "auth", "trace", "record", "site",
 ] as const;
 
-/** All 42 user-facing CLI commands (matches command-help.test.ts). */
+/** All 45 user-facing CLI commands (matches command-help.test.ts). */
 const EXPECTED_COMMAND_NAMES = [
-  "open", "batch", "goto", "snap", "click", "hover", "fill", "type", "get",
+  "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
+  "hover", "fill", "type", "get",
   "screenshot", "press", "scroll", "back", "forward", "reload", "close",
   "check", "uncheck", "select", "upload", "download", "clipboard", "eval",
   "daemon", "tab", "session", "auth", "status", "frame", "dialog", "network",
@@ -65,7 +67,7 @@ const EXPECTED_COMMAND_NAMES = [
 describe("command registry coverage", () => {
   it("registers every user-facing CLI command with help metadata", () => {
     assert.deepEqual([...COMMAND_NAMES].sort(), [...EXPECTED_COMMAND_NAMES].sort());
-    assert.equal(COMMAND_NAMES.length, 42);
+    assert.equal(COMMAND_NAMES.length, 45);
 
     for (const name of COMMAND_NAMES) {
       const entry = COMMAND_REGISTRY[name];
@@ -99,10 +101,10 @@ describe("command registry coverage", () => {
 });
 
 describe("tab semantics equivalence", () => {
-  it("marks exactly the historical 27 required-tab commands", () => {
+  it("marks exactly the historical required-tab commands (plus #288 mouse commands)", () => {
     const required = COMMAND_NAMES.filter((n) => COMMAND_REGISTRY[n].tab === "required");
     assert.deepEqual([...required].sort(), [...EXPECTED_TAB_REQUIRED].sort());
-    assert.equal(required.length, 27);
+    assert.equal(required.length, 30);
 
     for (const name of EXPECTED_TAB_REQUIRED) {
       assert.equal(isTabRequired(name), true, `${name} should require --tab`);
@@ -162,10 +164,11 @@ describe("jq scope and raw passthrough", () => {
 
 describe("global flag table", () => {
   it("declares every parser token with a unique canonical field mapping", () => {
-    // 35 value tokens + 29 boolean tokens (historical parse-args tables).
-    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 35);
+    // 36 value tokens + 29 boolean tokens (historical parse-args tables;
+    // #288 added the --button value flag).
+    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 36);
     assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 29);
-    assert.equal(Object.keys(VALUE_FLAGS).length, 35);
+    assert.equal(Object.keys(VALUE_FLAGS).length, 36);
     assert.equal(Object.keys(BOOLEAN_FLAGS).length, 29);
 
     for (const spec of FLAG_SPECS) {

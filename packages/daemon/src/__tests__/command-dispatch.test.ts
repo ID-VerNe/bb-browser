@@ -99,6 +99,14 @@ class FakeCdp {
   topFrame = true;
   /** Whether elementFromPoint at the click point resolves to ordinary content. */
   hitTopDocument = true;
+  /**
+   * Per-backend-node viewport points for drag (two refs at distinct
+   * coordinates). Nodes without an override fall back to (100, 200).
+   */
+  pointByBackendNodeId: Record<
+    number,
+    { x: number; y: number; topFrame?: boolean; hitIsContent?: boolean }
+  > = {};
   /** Frame id reported by `frame <selector>` (DOM.describeNode). */
   frameIdForSelector = "frame-1";
   /** Frame id -> default execution context id known to the connection double. */
@@ -286,7 +294,12 @@ class FakeCdp {
       }
     }
     if (method === "DOM.resolveNode") {
-      return { object: { objectId: "object-1" } } as T;
+      const backendId = params.backendNodeId as number | undefined;
+      const objectId =
+        backendId !== undefined && this.pointByBackendNodeId[backendId]
+          ? `object-${backendId}`
+          : "object-1";
+      return { object: { objectId } } as T;
     }
     if (method === "Page.captureScreenshot") {
       const callIndex = this.screenshotCalls.length;
@@ -351,6 +364,24 @@ class FakeCdp {
             value: {
               state: this.checkModel.kind === "none" ? null : this.checkModel.state,
               connected: this.checkModel.connected,
+            },
+          },
+        } as T;
+      }
+      const objectId = String(params.objectId ?? "");
+      const idMatch = /^object-(\d+)$/.exec(objectId);
+      const override =
+        idMatch !== null
+          ? this.pointByBackendNodeId[Number(idMatch[1])]
+          : undefined;
+      if (override) {
+        return {
+          result: {
+            value: {
+              x: override.x,
+              y: override.y,
+              topFrame: override.topFrame ?? this.topFrame,
+              hitIsContent: override.hitIsContent ?? this.hitTopDocument,
             },
           },
         } as T;
@@ -4027,6 +4058,308 @@ describe("pre-dispatch actionability checks and --force bypass", () => {
     assert.equal(res.error!.code, "disabled");
     assert.match(res.error!.message, /disabled/);
     assert.equal(mock.clickCalled, false, "disabled checkbox must not invoke click()");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #288: dblclick / drag / raw mouse
+// ---------------------------------------------------------------------------
+
+describe("dispatchRequest dblclick", () => {
+  it("emits two press/release pairs with clickCount 1 then 2", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "dblclick",
+      ref: "1",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.tab, "ound");
+
+    const mouse = cdp.commands.filter((c) => c.method === "Input.dispatchMouseEvent");
+    const moves = mouse.filter((c) => c.params.type === "mouseMoved");
+    const pressed = mouse.filter((c) => c.params.type === "mousePressed");
+    const released = mouse.filter((c) => c.params.type === "mouseReleased");
+
+    // One initial move, then two press/release pairs (the per-click move is
+    // skipped because the pointer is already on the point).
+    assert.equal(moves.length, 1);
+    assert.equal(pressed.length, 2);
+    assert.equal(released.length, 2);
+
+    assert.deepEqual(pressed[0].params, {
+      type: "mousePressed", x: 100, y: 200, button: "left", clickCount: 1,
+    });
+    assert.deepEqual(pressed[1].params, {
+      type: "mousePressed", x: 100, y: 200, button: "left", clickCount: 2,
+    });
+    assert.equal(released[0].params.clickCount, 1);
+    assert.equal(released[1].params.clickCount, 2);
+  });
+
+  it("honours --button right for both pairs", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "dblclick",
+      ref: "1",
+      button: "right",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const pressed = presses(cdp);
+    assert.equal(pressed.length, 2);
+    assert.equal(pressed[0].params.button, "right");
+    assert.equal(pressed[1].params.button, "right");
+    assert.equal(pressed[1].params.clickCount, 2);
+  });
+
+  it("rejects an invalid button before any input is sent", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "dblclick",
+      ref: "1",
+      button: "lefty" as "left",
+    } satisfies Request);
+
+    assert.ok(response.error);
+    assert.match(response.error!.message, /Invalid mouse button/);
+    assert.equal(
+      cdp.commands.filter((c) => c.method === "Input.dispatchMouseEvent").length,
+      0,
+    );
+  });
+
+  it("replays both clicks under focus emulation when the first press is dropped", async () => {
+    const cdp = fakeConnection();
+    cdp.probeQueue = [
+      { seen: false, visibility: "hidden" },
+      { seen: true, visibility: "visible" },
+    ];
+
+    const response = await dispatchRequest(cdp, {
+      method: "dblclick",
+      ref: "1",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.replay, "delivered");
+    // Initial two presses plus two replayed presses.
+    assert.equal(presses(cdp).length, 4);
+    const toggles = emulationToggles(cdp);
+    assert.equal(toggles.length, 2);
+    assert.equal(toggles[0].params.enabled, true);
+    assert.equal(toggles[1].params.enabled, false);
+    assert.equal(activateCalls(cdp).length, 0);
+  });
+});
+
+describe("dispatchRequest drag", () => {
+  function dragCdp(): FakeCdp & CdpConnection {
+    const cdp = fakeConnection();
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.refs["2"] = {
+      backendDOMNodeId: 99,
+      role: "button",
+      name: "Drop Target",
+      tagName: "div",
+    };
+    cdp.pointByBackendNodeId[42] = { x: 10, y: 20 };
+    cdp.pointByBackendNodeId[99] = { x: 300, y: 400 };
+    return cdp;
+  }
+
+  it("presses at the source, interpolates 10 held moves, and releases at target", async () => {
+    const cdp = dragCdp();
+    const response = await dispatchRequest(cdp, {
+      method: "drag",
+      ref: "1",
+      targetRef: "2",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.tab, "ound");
+
+    const mouse = cdp.commands.filter((c) => c.method === "Input.dispatchMouseEvent");
+    const pressed = mouse.filter((c) => c.params.type === "mousePressed");
+    const moved = mouse.filter((c) => c.params.type === "mouseMoved");
+    const released = mouse.filter((c) => c.params.type === "mouseReleased");
+
+    assert.equal(pressed.length, 1);
+    assert.equal(released.length, 1);
+    // One initial pointer move plus ten interpolated moves.
+    assert.equal(moved.length, 11);
+
+    assert.deepEqual(pressed[0].params, {
+      type: "mousePressed", x: 10, y: 20, button: "left", buttons: 1, clickCount: 1,
+    });
+    // The initial move is buttonless; the interpolated moves stay held.
+    assert.equal(moved[0].params.x, 10);
+    assert.equal(moved[0].params.y, 20);
+    assert.equal(moved[0].params.button, "none");
+    const heldMoves = moved.slice(1);
+    assert.equal(heldMoves.length, 10);
+    assert.equal(heldMoves[9].params.x, 300);
+    assert.equal(heldMoves[9].params.y, 400);
+    assert.equal(heldMoves[0].params.buttons, 1);
+    assert.deepEqual(released[0].params, {
+      type: "mouseReleased", x: 300, y: 400, button: "left", buttons: 0, clickCount: 1,
+    });
+  });
+
+  it("uses the right-button bitmask (2)", async () => {
+    const cdp = dragCdp();
+    const response = await dispatchRequest(cdp, {
+      method: "drag",
+      ref: "1",
+      targetRef: "2",
+      button: "right",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const pressed = presses(cdp);
+    assert.equal(pressed[0].params.button, "right");
+    assert.equal(pressed[0].params.buttons, 2);
+    const lastMove = cdp.commands
+      .filter((c) => c.method === "Input.dispatchMouseEvent" && c.params.type === "mouseMoved")
+      .at(-1);
+    assert.equal(lastMove?.params.buttons, 2);
+  });
+
+  it("rejects a missing target ref without input", async () => {
+    const cdp = dragCdp();
+    const response = await dispatchRequest(cdp, {
+      method: "drag",
+      ref: "1",
+    } satisfies Request);
+
+    assert.ok(response.error);
+    assert.match(response.error!.message, /target ref/);
+    assert.equal(
+      cdp.commands.filter((c) => c.method === "Input.dispatchMouseEvent").length,
+      0,
+    );
+  });
+
+  it("replays the full drag under focus emulation when the source press is dropped", async () => {
+    const cdp = dragCdp();
+    cdp.probeQueue = [
+      { seen: false, visibility: "hidden" },
+      { seen: true, visibility: "visible" },
+    ];
+
+    const response = await dispatchRequest(cdp, {
+      method: "drag",
+      ref: "1",
+      targetRef: "2",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(response.result?.replay, "delivered");
+    // Initial drag and replayed drag each have one press.
+    assert.equal(presses(cdp).length, 2);
+    assert.equal(emulationToggles(cdp).length, 2);
+    assert.equal(activateCalls(cdp).length, 0);
+  });
+});
+
+describe("dispatchRequest raw mouse", () => {
+  function mouseEvents(cdp: FakeCdp): RecordedCommand[] {
+    return cdp.commands.filter((c) => c.method === "Input.dispatchMouseEvent");
+  }
+
+  it("moves to explicit coordinates and records the pointer", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "mouse", action: "move", x: 10, y: 20,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const events = mouseEvents(cdp);
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0].params, {
+      type: "mouseMoved", x: 10, y: 20, button: "none",
+    });
+  });
+
+  it("reuses the last pointer for a button-down without coordinates", async () => {
+    const cdp = fakeConnection();
+    await dispatchRequest(cdp, { method: "mouse", action: "move", x: 10, y: 20 } satisfies Request);
+
+    const down = await dispatchRequest(cdp, {
+      method: "mouse", action: "down",
+    } satisfies Request);
+    assert.equal(down.error, undefined);
+
+    const pressed = mouseEvents(cdp).filter((e) => e.params.type === "mousePressed");
+    assert.equal(pressed.length, 1);
+    assert.deepEqual(pressed[0].params, {
+      type: "mousePressed", x: 10, y: 20, button: "left", buttons: 1, clickCount: 1,
+    });
+  });
+
+  it("sends mouseWheel deltas", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "mouse", action: "wheel", x: 50, y: 60, deltaX: 1, deltaY: -2,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const wheel = mouseEvents(cdp).find((e) => e.params.type === "mouseWheel");
+    assert.ok(wheel);
+    assert.deepEqual(wheel!.params, {
+      type: "mouseWheel", x: 50, y: 60, deltaX: 1, deltaY: -2, button: "none",
+    });
+  });
+
+  it("defaults to (0,0) when no pointer position is known", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "mouse", action: "down",
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    const pressed = mouseEvents(cdp).find((e) => e.params.type === "mousePressed");
+    assert.equal(pressed?.params.x, 0);
+    assert.equal(pressed?.params.y, 0);
+  });
+
+  it("rejects an unknown sub-action, an unpaired coordinate, and non-finite values without input", async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { method: "mouse", action: "bogus" },
+      { method: "mouse", action: "move", x: 10 },
+      { method: "mouse", action: "move", x: Number.NaN, y: 20 },
+      { method: "mouse", action: "move", x: 10, y: Number.POSITIVE_INFINITY },
+      { method: "mouse", action: "down", button: "middle-ish" },
+    ];
+    for (const request of cases) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(cdp, request as unknown as Request);
+      assert.ok(response.error, `expected error for ${JSON.stringify(request)}`);
+      assert.equal(
+        mouseEvents(cdp).length,
+        0,
+        `no CDP input may be sent for ${JSON.stringify(request)}`,
+      );
+    }
+  });
+
+  it("never arms a probe or toggles focus emulation for raw coordinates", async () => {
+    const cdp = fakeConnection();
+    cdp.visibilityState = "hidden";
+    const response = await dispatchRequest(cdp, {
+      method: "mouse", action: "down", x: 5, y: 5,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.equal(emulationToggles(cdp).length, 0);
+    assert.equal(activateCalls(cdp).length, 0);
+    // The input lock is still taken, but no page-side probe is installed.
+    assert.equal(
+      cdp.commands.some(
+        (c) => c.method === "Runtime.evaluate" && String(c.params.expression).includes("__bbInputProbe"),
+      ),
+      false,
+    );
   });
 });
 

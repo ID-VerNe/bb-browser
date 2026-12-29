@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 
 const CLI_COMMANDS = [
-  "open", "batch", "goto", "snap", "click", "hover", "fill", "type", "get", "screenshot",
+  "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
+  "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "clipboard", "eval", "daemon", "tab", "session", "auth", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "record", "site",

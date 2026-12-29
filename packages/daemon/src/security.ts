@@ -100,6 +100,25 @@ export const REMOTE_ALLOWED_COMMANDS = [
  * - `upload`    reads an arbitrary local file and hands it to the page
  * - `download`  writes an arbitrary local file with bytes fetched from the browser
  * - `clipboard` reads or writes the host OS clipboard through the browser
+ * - pointer input primitives (#288) — all three default to remote-denied under
+ *   a uniform "new real-input synthesis is sensitive" policy, even though
+ *   their ref-binding differs:
+ *   - `mouse` is the lowest-level primitive: arbitrary viewport coordinates,
+ *     buttons and wheel deltas with no ref, actionability check or input
+ *     probe. A remote caller can synthesize clicks, drags and scrolls at any
+ *     coordinate.
+ *   - `drag` is a multi-step held-move gesture. Its source is ref-bound
+ *     (actionability + probe), but the target is only a drop coordinate, and
+ *     the interpolated move path can drive HTML5 drag-and-drop, sliders and
+ *     canvas interactions.
+ *   - `dblclick` is structurally the same ref-bound action as `click` (same
+ *     actionability check, input probe and focus-emulation replay); it is not
+ *     an unconstrained-coordinate primitive. It is listed here solely because
+ *     it is a newly added real-input command. The pre-existing `click` stays in
+ *     `REMOTE_ALLOWED_COMMANDS` for historical compatibility, so the remote
+ *     policy currently treats the two double-click paths asymmetrically. This
+ *     is deliberate; unifying the policy (moving all three here or aligning
+ *     `click`) is a separate decision.
  */
 export const REMOTE_SENSITIVE_COMMANDS = [
   "eval",
@@ -114,6 +133,9 @@ export const REMOTE_SENSITIVE_COMMANDS = [
   "clipboard",
   "auth",
   "record",
+  "dblclick",
+  "drag",
+  "mouse",
 ] as const;
 
 const REMOTE_ALLOWED = new Set<string>(REMOTE_ALLOWED_COMMANDS);
