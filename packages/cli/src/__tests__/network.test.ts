@@ -8,16 +8,21 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { Response } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
 import {
   BODY_PREVIEW_CHARS,
+  buildNetworkRequest,
   formatBodyPreview,
   networkCommand,
+  parseNetworkLimit,
   type NetworkOptions,
 } from "../commands/network.js";
 import { consoleCommand } from "../commands/console.js";
 import { errorsCommand } from "../commands/errors.js";
 import { clickCommand } from "../commands/click.js";
 import { hoverCommand } from "../commands/hover.js";
+import { parseArgs } from "../parse-args.js";
+import { buildCommandRequest } from "../request-builders.js";
 
 async function run(
   result: Record<string, unknown>,
@@ -213,5 +218,228 @@ describe("click and hover typed role and name output", () => {
 
     assert.equal(logs[0], '已点击: button "Submit"');
     assert.equal(logs[1], '已悬停: link "Docs"');
+  });
+});
+
+describe("network requests --filter/--limit forwarding (#355)", () => {
+  const parsed = (args: string[], flags: Record<string, unknown> = {}) =>
+    ({ command: "network", args, flags }) as never;
+
+  it("forwards --filter and --limit to the daemon request", () => {
+    const request = buildNetworkRequest(
+      parsed(["requests"], { filter: "dotcom-layout-runtime", limit: 5 }),
+    );
+    assert.equal(request.action, "requests");
+    assert.equal(request.filter, "dotcom-layout-runtime");
+    assert.equal(request.limit, 5);
+  });
+
+  it("keeps the positional filter and accepts --limit alongside it", () => {
+    const request = buildNetworkRequest(parsed(["requests", "api"], { limit: 3 }));
+    assert.equal(request.filter, "api");
+    assert.equal(request.limit, 3);
+  });
+
+  it("accepts a positional filter equal to --filter", () => {
+    const request = buildNetworkRequest(
+      parsed(["requests", "api"], { filter: "api" }),
+    );
+    assert.equal(request.filter, "api");
+    assert.equal(request.limit, undefined);
+  });
+
+  it("rejects conflicting positional and --filter values before dispatch", () => {
+    assert.throws(
+      () => buildNetworkRequest(parsed(["requests", "api"], { filter: "other" })),
+      (error: unknown) =>
+        error instanceof CliUsageError && /Conflicting network filters/.test(error.message),
+    );
+  });
+
+  it("passes an explicit empty --filter through (daemon treats it as no filter)", () => {
+    const request = buildNetworkRequest(parsed(["requests"], { filter: "" }));
+    assert.equal(request.filter, "");
+  });
+
+  it("strictly parses raw limit tokens and echoes the original input", () => {
+    assert.equal(parseNetworkLimit("5"), 5);
+    assert.equal(parseNetworkLimit("  12 "), 12);
+    for (const bad of ["0", "-1", "1.5", "5foo", "1e3", "+2", "01", "", "abc"]) {
+      assert.throws(
+        () => parseNetworkLimit(bad),
+        (error: unknown) =>
+          error instanceof CliUsageError &&
+          error.message.includes("Invalid --limit") &&
+          error.message.includes(JSON.stringify(bad)),
+        `raw limit ${JSON.stringify(bad)} must be rejected with the token preserved`,
+      );
+    }
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () => parseNetworkLimit(bad),
+        /Invalid --limit/,
+        `numeric limit ${String(bad)} must be rejected`,
+      );
+    }
+  });
+
+  it("rejects a non-positive-integer --limit before dispatch", () => {
+    for (const limit of [0, -1, 1.5, Number.NaN]) {
+      assert.throws(
+        () => buildNetworkRequest(parsed(["requests"], { limit })),
+        /Invalid --limit/,
+        `limit=${String(limit)} must be rejected`,
+      );
+    }
+  });
+
+  it("does not attach filter/limit to non-requests subcommands", () => {
+    const cases: Array<{ args: string[]; subCommand: string }> = [
+      { args: ["routes"], subCommand: "routes" },
+      { args: ["route", "example.com"], subCommand: "route" },
+      { args: ["unroute", "example.com"], subCommand: "unroute" },
+      { args: ["offline", "on"], subCommand: "offline" },
+      { args: ["clear"], subCommand: "clear" },
+    ];
+    for (const { args, subCommand } of cases) {
+      const request = buildNetworkRequest(parsed(args, { filter: "api", limit: 5 }));
+      assert.equal(request.filter, undefined, subCommand);
+      assert.equal(request.limit, undefined, subCommand);
+    }
+  });
+
+  it("networkCommand forwards filter/limit options through createParsedArgs", async () => {
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...parts: unknown[]) => {
+      logs.push(parts.map(String).join(" "));
+    };
+    let sent: { filter?: string; limit?: number } | undefined;
+    try {
+      await networkCommand("requests", undefined, {
+        tabId: "3ef9",
+        filter: "api",
+        limit: 7,
+        send: async (request) => {
+          sent = request;
+          return { result: { networkRequests: [] } } as unknown as Response;
+        },
+      });
+    } finally {
+      console.log = originalLog;
+    }
+    assert.equal(sent?.filter, "api");
+    assert.equal(sent?.limit, 7);
+    assert.ok(logs.join("\n").includes("没有网络请求记录"));
+  });
+
+  it("networkCommand rejects conflicting filters without sending a request", async () => {
+    let sent = false;
+    await assert.rejects(
+      networkCommand("requests", "api", {
+        tabId: "3ef9",
+        filter: "other",
+        send: async () => {
+          sent = true;
+          return { result: {} } as unknown as Response;
+        },
+      }),
+      /Conflicting network filters/,
+    );
+    assert.equal(sent, false);
+  });
+
+  it("networkCommand validates the raw --limit token even when parseInt truncated it", async () => {
+    let sent = false;
+    await assert.rejects(
+      networkCommand("requests", undefined, {
+        tabId: "3ef9",
+        limit: 1,
+        limitRaw: "1.5",
+        send: async () => {
+          sent = true;
+          return { result: {} } as unknown as Response;
+        },
+      }),
+      /Invalid --limit "1\.5"/,
+    );
+    assert.equal(sent, false);
+  });
+});
+
+describe("network requests argv parsing end-to-end (#355)", () => {
+  it("parses --filter/--limit/--tab and builds the daemon request", () => {
+    const parsed = parseArgs([
+      "node",
+      "bb-browser",
+      "network",
+      "requests",
+      "--filter",
+      "dotcom-layout-runtime",
+      "--limit",
+      "5",
+      "--tab",
+      "3ef9",
+    ]);
+    const request = buildCommandRequest(parsed, { defaultTabId: "3ef9" });
+    assert.equal(request.filter, "dotcom-layout-runtime");
+    assert.equal(request.limit, 5);
+    assert.equal(request.tabId, "3ef9");
+  });
+
+  it("rejects invalid --limit tokens from real argv with the original input", () => {
+    for (const bad of ["0", "-1", "1.5", "5foo", "1e3", "+2", "01", "abc", ""]) {
+      const parsed = parseArgs([
+        "node",
+        "bb-browser",
+        "network",
+        "requests",
+        "--limit",
+        bad,
+        "--tab",
+        "3ef9",
+      ]);
+      assert.throws(
+        () => buildCommandRequest(parsed, { defaultTabId: "3ef9" }),
+        (error: unknown) =>
+          error instanceof CliUsageError &&
+          /Invalid --limit/.test(error.message) &&
+          error.message.includes(JSON.stringify(bad)),
+        `argv --limit ${JSON.stringify(bad)} must be rejected and echoed`,
+      );
+    }
+  });
+
+  it("accepts a strict positive-integer --limit from real argv", () => {
+    const parsed = parseArgs([
+      "node",
+      "bb-browser",
+      "network",
+      "requests",
+      "--limit",
+      "42",
+      "--tab",
+      "3ef9",
+    ]);
+    const request = buildCommandRequest(parsed, { defaultTabId: "3ef9" });
+    assert.equal(request.limit, 42);
+  });
+
+  it("rejects a positional filter conflicting with --filter from real argv", () => {
+    const parsed = parseArgs([
+      "node",
+      "bb-browser",
+      "network",
+      "requests",
+      "api",
+      "--filter",
+      "other",
+      "--tab",
+      "3ef9",
+    ]);
+    assert.throws(
+      () => buildCommandRequest(parsed, { defaultTabId: "3ef9" }),
+      /Conflicting network filters/,
+    );
   });
 });

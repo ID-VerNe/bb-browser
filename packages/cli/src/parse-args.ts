@@ -27,6 +27,14 @@ export interface ParsedArgs {
   /** Absolute index in process.argv of the token that became `command`. */
   commandIndex?: number;
   args: string[];
+  /**
+   * Raw string tokens consumed by value flags, keyed by the parsed field name.
+   * Unlike `flags`, these are never converted (e.g. `--limit 1.5` keeps
+   * `"1.5"` instead of the parseInt-truncated number `1`), so commands can
+   * enforce strict parsing and preserve the original input in errors.
+   * Last occurrence wins for non-repeatable flags.
+   */
+  rawValues?: Record<string, string>;
   flags: {
     json: boolean;
     help: boolean;
@@ -205,6 +213,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
   const result: ParsedArgs = {
     command: null,
     args: [],
+    rawValues: {},
     flags: {
       json: false,
       help: false,
@@ -272,6 +281,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
           raw = args[++i];
         }
         if (raw !== undefined) {
+          // Preserve the original token for strict per-command validation;
+          // the converted value lives in `flags` (e.g. number for `--limit`).
+          result.rawValues![spec.field] = raw;
           const parsedVal = spec.parse ? spec.parse(raw) : raw;
           if (spec.repeatable) {
             const existing = flags[spec.field];
