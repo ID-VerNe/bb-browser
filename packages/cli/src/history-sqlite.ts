@@ -16,11 +16,10 @@ export interface HistoryDomainResult {
 }
 
 /**
- * 读取历史数据库失败的分类。`no_history_file` 是正常的“未安装/无数据”场景，
- * 不会触发 `onError`；其余码对应可向用户展示的脱敏提示。
+ * 读取历史数据库失败的分类。未找到 History 文件属于正常场景，
+ * 直接返回空数组且不触发 `onError`；以下码对应可向用户展示的脱敏提示。
  */
 export type HistoryReadErrorCode =
-  | "no_history_file"
   | "sqlite_unavailable"
   | "copy_failed"
   | "query_failed";
@@ -338,6 +337,8 @@ function queryWithNodeSqlite(dbPath: string, sql: string): string[][] {
  */
 function copyHistoryDatabase(source: string, destination: string): void {
   copyFileSync(source, destination);
+  // 临时副本可能继承源文件/umask 的宽松权限，统一收紧为仅当前用户可读写。
+  chmodSync(destination, 0o600);
 
   for (const suffix of HISTORY_SIDECAR_SUFFIXES) {
     const sideSource = `${source}${suffix}`;
@@ -345,7 +346,9 @@ function copyHistoryDatabase(source: string, destination: string): void {
       continue;
     }
     try {
-      copyFileSync(sideSource, `${destination}${suffix}`);
+      const sideDestination = `${destination}${suffix}`;
+      copyFileSync(sideSource, sideDestination);
+      chmodSync(sideDestination, 0o600);
     } catch {
       // 侧车文件被独占或复制失败不阻断主库读取。
     }

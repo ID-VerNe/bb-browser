@@ -243,6 +243,9 @@ describe("runHistoryQuery temp copy isolation and error classification", () => {
     root = mkdtempSync(join(tmpdir(), "bb-history-unit-"));
     fakeHistoryPath = join(root, "History");
     writeFileSync(fakeHistoryPath, "fake-sqlite-bytes");
+    // WAL 侧车也应被复制并收紧权限。
+    writeFileSync(`${fakeHistoryPath}-wal`, "fake-wal");
+    writeFileSync(`${fakeHistoryPath}-shm`, "fake-shm");
   });
 
   after(() => {
@@ -266,6 +269,16 @@ describe("runHistoryQuery temp copy isolation and error classification", () => {
           if (process.platform !== "win32") {
             observedDirMode = statSync(observedDir).mode & 0o777;
             observedFileMode = statSync(dbPath).mode & 0o777;
+            for (const suffix of ["-wal", "-shm"]) {
+              const sidePath = `${dbPath}${suffix}`;
+              if (existsSync(sidePath)) {
+                assert.equal(
+                  statSync(sidePath).mode & 0o777,
+                  0o600,
+                  `${suffix} sidecar should be 0600`,
+                );
+              }
+            }
           }
           return [
             ["a", "b"],

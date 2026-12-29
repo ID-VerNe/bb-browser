@@ -906,10 +906,7 @@ async function siteRecommend(options: SiteOptions): Promise<void> {
   const days = options.days ?? 30;
   const historyDomains: HistoryDomain[] = getHistoryDomains(days, {
     onError: (info) => {
-      // 未找到 History 文件属于正常情况（无浏览器历史/未安装），不提示。
-      if (info.code === "no_history_file") {
-        return;
-      }
+      // 未找到 History 文件时 runHistoryQuery 静默返回空数组，不会进入这里。
       console.warn(`提示：${info.message}`);
     },
   });
