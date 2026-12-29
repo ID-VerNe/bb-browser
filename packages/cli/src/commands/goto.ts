@@ -17,10 +17,17 @@ import {
   resolveTabId,
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
+import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
 export interface GotoOptions {
   json?: boolean;
   tabId?: string | number;
+  /** Poll a boolean JS expression after navigation completes. */
+  waitFor?: string;
+  /** Wait for network idle after navigation. */
+  waitNetworkIdle?: boolean;
+  /** Shared timeout budget for the wait flags (default 5000ms). */
+  timeoutMs?: number;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
@@ -54,12 +61,24 @@ export async function gotoCommand(
     defaultTabId: options.tabId,
   });
 
+  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "goto failed");
+
+  if (options.waitFor || options.waitNetworkIdle) {
+    await waitForCommandReadiness({
+      tabId: result.tab ?? options.tabId,
+      timeoutMs,
+      send,
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+      retryTransientErrors: true,
+    });
+  }
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });

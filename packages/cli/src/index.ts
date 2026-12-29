@@ -18,6 +18,7 @@ import { closeCommand } from "./commands/close.js";
 import { getCommand, type GetAttribute } from "./commands/get.js";
 import { screenshotCommand } from "./commands/screenshot.js";
 import { pressCommand } from "./commands/press.js";
+import { waitCommand } from "./commands/wait.js";
 import { scrollCommand } from "./commands/scroll.js";
 import { resizeCommand } from "./commands/resize.js";
 import { emulateCommand } from "./commands/emulate.js";
@@ -106,19 +107,19 @@ bb-browser - AI Agent 浏览器自动化工具
 浏览器操作：
   open [url] [--tab]           打开 URL（省略 url 创建 about:blank；新 tab 或指定 tab；支持等待选项）
   batch "<cmd1>" "<cmd2>" ...  单次请求顺序执行多条命令（支持 --stdin / --continue-on-error）
-  goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文）
+  goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文；支持等待选项）
   snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot；支持等待选项)
   click <ref>                  点击元素 (--tab required；支持导航后等待选项)
   dblclick <ref> [--button]    双击元素 (--tab required)
   drag <src> <target> [--button] 拖拽元素到另一元素 (--tab required)
   mouse <move|down|up|wheel>  原始鼠标坐标/按键/滚轮事件 (--tab required)
   hover <ref>                  悬停元素 (--tab required)
-  fill <ref> <text>            填充输入框 (--tab required)
-  type <ref> <text>            逐字符输入 (--tab required)
+  fill <ref> <text>            填充输入框 (--tab required；支持等待选项)
+  type <ref> <text>            逐字符输入 (--tab required；支持等待选项)
   check/uncheck <ref>          勾选/取消复选框 (--tab required)
   select <ref> <val>           下拉框选择 (--tab required)
   upload <ref|sel> <files...>  上传本地文件 (--tab required)
-  press <key>                  发送按键/组合键（Control+a、Ctrl+V；Ctrl+V 不保证原生粘贴）(--tab required)
+  press <key>                  发送按键/组合键（Control+a、Ctrl+V；Ctrl+V 不保证原生粘贴）(--tab required；支持等待选项)
   clipboard <read|write> [txt] 读写页面剪贴板文本 (--tab required)
   scroll <dir> [px] [-s sel]   滚动页面或容器 (--tab required)
   scroll into-view <ref|sel>   滚动直到目标元素进入视口 (--tab required)
@@ -129,6 +130,7 @@ bb-browser - AI Agent 浏览器自动化工具
   screenshot [path] [--full]   截图 (--tab required；支持 --wait-for/--wait-network-idle)
   download <url|ref> <path>    下载页面图片到本地 (--tab required)
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
+  wait <sel|ms> [--state s]   等待元素状态/文本/URL/加载/JS 条件或固定毫秒（纯毫秒无需 --tab）
 
 标签页与会话：
   tab [list|new|select]        管理标签页（tab new --isolated-context <name> [url]）
@@ -198,10 +200,15 @@ Frame / 对话框：
   --exclude-static     排除静态资源（trace events/network requests）
   --limit <n>          限制返回条数
   --request-id <id>    请求 ID（trace body）
-  --wait-for <js>      press/screenshot/snap/open/click 轮询布尔表达式（异步内容就绪等）
+  --wait-for <js>      open/goto/snap/click/dblclick/fill/type/press 轮询布尔表达式（异步内容就绪等）
   --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
   --full               screenshot 截取整页
-  --wait-network-idle  screenshot/snap/open/click 等待网络空闲（连续 500ms 无在途请求）
+  --wait-network-idle  open/goto/snap/click/dblclick/fill/type/press/screenshot 等待网络空闲（连续 500ms 无在途请求）
+  --state <s>          wait：选择器目标状态 visible|hidden|attached|detached（默认 visible）
+  --text <str>         wait：等待可见文本包含子串
+  --url <pattern>      wait：等待 URL 匹配 glob（*、?）或子串
+  --load <s>           wait：等待 load|domcontentloaded|networkidle
+  --fn <js>            wait：轮询布尔 JS 表达式直到为真
   --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
   --version, -v        显示版本号
   --mcp                无其他命令时启动 stdio MCP server（等价于 bb-browser mcp）
@@ -371,7 +378,16 @@ async function main(): Promise<void> {
         if (!gotoUrl) {
           throw new CliUsageError("用法：bb-browser goto <url> --tab <tabId>");
         }
-        await gotoCommand(gotoUrl, { json: parsed.flags.json, tabId: globalTabId });
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await gotoCommand(gotoUrl, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
+        });
         break;
       }
 
@@ -503,10 +519,16 @@ async function main(): Promise<void> {
         if (!ref || text === undefined) {
           throw new CliUsageError("用法：bb-browser fill <ref> <text> --tab <tabId>");
         }
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
         await fillCommand(ref, text, {
           json: parsed.flags.json,
           tabId: globalTabId,
           force: parsed.flags.force,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
         });
         break;
       }
@@ -517,10 +539,16 @@ async function main(): Promise<void> {
         if (!ref || text === undefined) {
           throw new CliUsageError("用法：bb-browser type <ref> <text> --tab <tabId>");
         }
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
         await typeCommand(ref, text, {
           json: parsed.flags.json,
           tabId: globalTabId,
           force: parsed.flags.force,
+          waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
         });
         break;
       }
@@ -800,6 +828,24 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           tabId: globalTabId,
           waitFor: parsed.flags.waitFor,
+          waitNetworkIdle: parsed.flags.waitNetworkIdle,
+          timeoutMs,
+        });
+        break;
+      }
+
+      case "wait": {
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await waitCommand(parsed.args, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          state: parsed.flags.state,
+          text: parsed.flags.text,
+          url: parsed.flags.url,
+          load: parsed.flags.load,
+          fn: parsed.flags.fn,
           timeoutMs,
         });
         break;

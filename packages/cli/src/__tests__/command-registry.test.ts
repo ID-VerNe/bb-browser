@@ -53,13 +53,14 @@ const EXPECTED_TAB_OPTIONAL = [
   "open", "batch", "tab", "auth", "trace", "record", "site",
 ] as const;
 
-/** All 48 user-facing CLI commands (matches command-help.test.ts). */
+/** All 49 user-facing CLI commands (matches command-help.test.ts). */
 const EXPECTED_COMMAND_NAMES = [
   "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
   "hover", "fill", "type", "get",
   "screenshot", "press", "scroll", "resize", "emulate", "back", "forward",
   "reload", "close",
   "check", "uncheck", "select", "upload", "download", "clipboard", "eval",
+  "wait",
   "daemon", "tab", "session", "auth", "status", "frame", "dialog", "network",
   "console", "errors", "cookies", "source", "trace", "record", "site",
   "config", "mcp", "skills", "guide", "star",
@@ -68,7 +69,7 @@ const EXPECTED_COMMAND_NAMES = [
 describe("command registry coverage", () => {
   it("registers every user-facing CLI command with help metadata", () => {
     assert.deepEqual([...COMMAND_NAMES].sort(), [...EXPECTED_COMMAND_NAMES].sort());
-    assert.equal(COMMAND_NAMES.length, 48);
+    assert.equal(COMMAND_NAMES.length, 49);
 
     for (const name of COMMAND_NAMES) {
       const entry = COMMAND_REGISTRY[name];
@@ -80,6 +81,15 @@ describe("command registry coverage", () => {
         assert.ok(line[0].length > 0 && line[1].length > 0, `${name} has an empty help line`);
       }
     }
+  });
+
+  it("marks wait as a CLI-only command with no mandatory tab (#290)", () => {
+    const wait = COMMAND_REGISTRY.wait;
+    assert.ok(wait, "wait must be registered");
+    assert.equal(wait.cliOnly, true);
+    // Fixed-millisecond mode needs neither --tab nor a daemon; other modes
+    // self-validate --tab at runtime.
+    assert.equal(wait.tab, "none");
   });
 
   it("exposes exactly the same help keys as the registry command names", () => {
@@ -165,14 +175,15 @@ describe("jq scope and raw passthrough", () => {
 
 describe("global flag table", () => {
   it("declares every parser token with a unique canonical field mapping", () => {
-    // 44 value tokens + 32 boolean tokens (historical parse-args tables;
+    // 48 value tokens + 32 boolean tokens (historical parse-args tables;
     // #288 added the --button value flag, #287 added --target/--dir/--ref
     // value flags and the --global boolean flag; #289 added
     // --scale/--device/--color-scheme/--reduced-motion/--media value flags
-    // and the --mobile/--reset boolean flags).
-    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 44);
+    // and the --mobile/--reset boolean flags; #290 added --state/--text/
+    // --load/--fn for the standalone wait command; --url already existed).
+    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 48);
     assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 32);
-    assert.equal(Object.keys(VALUE_FLAGS).length, 44);
+    assert.equal(Object.keys(VALUE_FLAGS).length, 48);
     assert.equal(Object.keys(BOOLEAN_FLAGS).length, 32);
 
     for (const spec of FLAG_SPECS) {

@@ -15,12 +15,19 @@ import {
   resolveTabId,
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
+import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
 export interface TypeOptions {
   json?: boolean;
   tabId?: string | number;
   /** Bypass pre-dispatch actionability checks (visibility, disabled, read-only). */
   force?: boolean;
+  /** Poll a boolean JS expression after typing completes (e.g. async search). */
+  waitFor?: string;
+  /** Wait for network idle after typing. */
+  waitNetworkIdle?: boolean;
+  /** Shared timeout budget for the wait flags (default 5000ms). */
+  timeoutMs?: number;
   /** Test seams — production uses the real daemon client and discovery. */
   send?: (request: Request) => Promise<Response>;
   ensure?: () => Promise<void>;
@@ -56,12 +63,24 @@ export async function typeCommand(
     { defaultTabId: options.tabId },
   );
 
+  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
   const ensure = options.ensure ?? ensureDaemon;
   await ensure();
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
-  unwrapCommandResponse(response, "type failed");
+  const result = unwrapCommandResponse(response, "type failed");
+
+  if (options.waitFor || options.waitNetworkIdle) {
+    await waitForCommandReadiness({
+      tabId: result.tab ?? options.tabId,
+      timeoutMs,
+      send,
+      waitFor: options.waitFor,
+      waitNetworkIdle: options.waitNetworkIdle,
+      retryTransientErrors: true,
+    });
+  }
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });

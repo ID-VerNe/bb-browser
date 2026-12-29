@@ -47,6 +47,14 @@ export interface ParsedArgs {
     id?: string;
     /** Boolean JS expression polled before pressing / taking a screenshot. */
     waitFor?: string;
+    /** `wait` selector target state: visible|hidden|attached|detached. */
+    state?: string;
+    /** `wait --text`: visible body text substring. */
+    text?: string;
+    /** `wait --load`: document load state (load|domcontentloaded|networkidle). */
+    load?: string;
+    /** `wait --fn`: boolean JS expression polled until truthy. */
+    fn?: string;
     /** Raw --timeout value; parsed once, before any daemon work (#42). */
     timeoutRaw?: string;
     /** Capture the full scrollable page (screenshot). */

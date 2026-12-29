@@ -6,7 +6,7 @@ const CLI_COMMANDS = [
   "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
   "hover", "fill", "type", "get", "screenshot",
   "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close", "check", "uncheck",
-  "select", "upload", "download", "clipboard", "eval", "daemon", "tab", "session", "auth", "status", "frame",
+  "select", "upload", "download", "clipboard", "eval", "wait", "daemon", "tab", "session", "auth", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "record", "site",
   "config", "mcp", "skills", "guide", "star",
 ];
@@ -30,13 +30,31 @@ describe("per-command help", () => {
     assert.ok(!help.includes("bb-browser - AI Agent 浏览器自动化工具"), "must not print global help");
   });
 
-  it("documents wait flags for navigation and snapshot commands (#201)", () => {
-    for (const command of ["open", "snap", "click"]) {
+  it("documents wait flags for navigation, snapshot, form, and key commands (#201/#290)", () => {
+    for (const command of ["open", "goto", "snap", "click", "dblclick", "fill", "type", "press"]) {
       const help = getCommandHelp(command)!;
       for (const flag of ["--wait-for <js>", "--wait-network-idle", "--timeout <ms>"]) {
         assert.ok(help.includes(flag), `${command} help missing ${flag}`);
       }
     }
+  });
+
+  it("documents standalone wait command modes and flags (#290)", () => {
+    const help = getCommandHelp("wait")!;
+    for (const flag of [
+      "--state <state>",
+      "--text <str>",
+      "--url <pattern>",
+      "--load <state>",
+      "--fn <js>",
+      "--timeout <ms>",
+      "--tab <tabId>",
+    ]) {
+      assert.ok(help.includes(flag), `wait help missing ${flag}`);
+    }
+    assert.ok(help.includes("六种模式互斥"), "wait help should state modes are mutually exclusive");
+    assert.ok(help.includes("固定毫秒"), "wait help should document the fixed-ms mode");
+    assert.ok(help.includes("不需要 --tab"), "wait help should document local ms mode without --tab");
   });
 
   it("documents that an open wait timeout keeps the tab and prints its id (#208)", () => {

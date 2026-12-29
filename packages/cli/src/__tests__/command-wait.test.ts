@@ -12,6 +12,10 @@ import type { Request, Response, ResponseData } from "@bb-browser/shared";
 import { snapshotCommand } from "../commands/snapshot.js";
 import { openCommand } from "../commands/open.js";
 import { clickCommand } from "../commands/click.js";
+import { gotoCommand } from "../commands/goto.js";
+import { fillCommand } from "../commands/fill.js";
+import { typeCommand } from "../commands/type.js";
+import { pressCommand } from "../commands/press.js";
 import { CliCommandError } from "../cli-errors.js";
 import { parseArgs } from "../parse-args.js";
 
@@ -363,14 +367,158 @@ describe("click readiness waits", () => {
   });
 });
 
+describe("goto, fill, type, and press readiness waits (#290)", () => {
+  it("goto polls the predicate after navigating and retries transient errors", async () => {
+    const requests: Request[] = [];
+    let evalIndex = 0;
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "goto") {
+        return { result: { tab: "ab12", url: "https://example.com/dashboard" } };
+      }
+      if (request.method === "eval") {
+        evalIndex += 1;
+        if (evalIndex === 1) {
+          return { error: { message: "Execution context was destroyed" } };
+        }
+        return evalTrue();
+      }
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await gotoCommand("https://example.com/dashboard", {
+      tabId: "ab12",
+      waitFor: "document.querySelector('.ready') !== null",
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.deepEqual(requests.map(r => r.method), ["goto", "eval", "eval"]);
+    assert.equal(requests[1].tabId, "ab12");
+  });
+
+  it("goto validates timeout before ensuring the daemon", async () => {
+    let ensured = 0;
+    await assert.rejects(
+      gotoCommand("https://example.com", {
+        tabId: "ab12",
+        timeoutMs: 0,
+        waitNetworkIdle: true,
+        ensure: async () => { ensured += 1; },
+        send: async () => ({ result: { tab: "ab12", url: "https://example.com" } }),
+      }),
+      /--timeout must be a positive number/,
+    );
+    assert.equal(ensured, 0);
+  });
+
+  it("fill runs predicate then network-idle after filling", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "fill") return { result: { tab: "ab12" } };
+      if (request.method === "eval") return evalTrue();
+      if (request.method === "network") {
+        return { result: { pendingRequests: 0, networkRequests: [], tab: "ab12", cursor: 0 } };
+      }
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await fillCommand("@2", "react", {
+      tabId: "ab12",
+      waitFor: "document.querySelectorAll('[role=option]').length > 0",
+      waitNetworkIdle: true,
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.equal(requests[0].method, "fill");
+    assert.equal(requests[1].method, "eval");
+    assert.ok(requests.slice(2).every(r => r.method === "network"));
+  });
+
+  it("type waits for network idle after typing", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "type") return { result: { tab: "ab12" } };
+      if (request.method === "network") {
+        return { result: { pendingRequests: 0, networkRequests: [], tab: "ab12", cursor: 0 } };
+      }
+      throw new Error(`unexpected request: ${request.method}`);
+    };
+
+    await typeCommand("@2", "hello", {
+      tabId: "ab12",
+      waitNetworkIdle: true,
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.equal(requests[0].method, "type");
+    assert.ok(requests.length > 1 && requests.slice(1).every(r => r.method === "network"));
+  });
+
+  it("press waits for network idle before sending the key", async () => {
+    const requests: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      requests.push(request);
+      if (request.method === "network") {
+        return { result: { pendingRequests: 0, networkRequests: [], tab: "ab12", cursor: 0 } };
+      }
+      return { result: { tab: "ab12" } };
+    };
+
+    await pressCommand("Enter", {
+      tabId: "ab12",
+      waitNetworkIdle: true,
+      timeoutMs: 1000,
+      ensure: noEnsure,
+      send,
+    });
+
+    assert.equal(requests[0].method, "network");
+    assert.equal(requests.at(-1)?.method, "press");
+  });
+
+  it("press validates timeout before ensuring the daemon", async () => {
+    let ensured = 0;
+    await assert.rejects(
+      pressCommand("Enter", {
+        tabId: "ab12",
+        waitNetworkIdle: true,
+        timeoutMs: 0,
+        ensure: async () => { ensured += 1; },
+        send: async () => ({ result: { tab: "ab12" } }),
+      }),
+      /--timeout must be a positive number/,
+    );
+    assert.equal(ensured, 0);
+  });
+});
+
 describe("CLI parsing for new wait flags", () => {
-  for (const command of ["open", "snap", "click"]) {
+  const positionals: Record<string, string[]> = {
+    open: ["https://example.com"],
+    goto: ["https://example.com"],
+    snap: ["3"],
+    click: ["3"],
+    dblclick: ["3"],
+    fill: ["3", "hello"],
+    type: ["3", "hello"],
+    press: ["Enter"],
+  };
+
+  for (const command of Object.keys(positionals)) {
     it(`parses wait options for ${command}`, () => {
       const parsed = parseArgs([
         "node",
         "bb-browser",
         command,
-        ...(command === "open" ? ["https://example.com"] : ["3"]),
+        ...positionals[command],
         "--wait-for",
         "true",
         "--wait-network-idle",
@@ -380,6 +528,7 @@ describe("CLI parsing for new wait flags", () => {
         "ab12",
       ]);
 
+      assert.equal(parsed.command, command);
       assert.equal(parsed.flags.waitFor, "true");
       assert.equal(parsed.flags.waitNetworkIdle, true);
       assert.equal(parsed.flags.timeoutRaw, "2500");
