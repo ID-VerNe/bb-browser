@@ -904,7 +904,15 @@ async function siteInfo(name: string, options: SiteOptions): Promise<void> {
 
 async function siteRecommend(options: SiteOptions): Promise<void> {
   const days = options.days ?? 30;
-  const historyDomains: HistoryDomain[] = getHistoryDomains(days);
+  const historyDomains: HistoryDomain[] = getHistoryDomains(days, {
+    onError: (info) => {
+      // 未找到 History 文件属于正常情况（无浏览器历史/未安装），不提示。
+      if (info.code === "no_history_file") {
+        return;
+      }
+      console.warn(`提示：${info.message}`);
+    },
+  });
   const sites = await getAllSites();
   const sitesByDomain = new Map<string, SiteMeta[]>();
 
