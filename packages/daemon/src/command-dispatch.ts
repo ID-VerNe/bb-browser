@@ -85,6 +85,7 @@ import {
 } from "./security.js";
 import {
   buildStateSnapshot,
+  cookieMatchesScope,
   isMissingStorageAreaError,
   readStateSnapshotFile,
   resolveCookieScope,
@@ -6974,7 +6975,10 @@ export async function dispatchRequest(
           "Network.getCookies",
           urls ? { urls } : {},
         );
-        let filtered = cookies;
+        const currentHost = scope.url ? new URL(scope.url).hostname : undefined;
+        let filtered = cookies.filter((cookie) =>
+          cookieMatchesScope(cookie, scope, currentHost),
+        );
         if (request.name) {
           filtered = filtered.filter((c: any) => c.name === request.name);
         }
@@ -7087,21 +7091,30 @@ export async function dispatchRequest(
           currentUrl,
           allowedDomains: effectiveAllowedDomains,
         });
-        if (!scope.url) {
+        if (!scope.url && !scope.domain) {
           return fail("Cannot determine cookie scope; provide --url, --domain, or use --all");
         }
+        // Explicit URLs are matched by CDP and naturally cover only paths
+        // applicable to that URL. Default origin clearing enumerates the
+        // whole context because a root-only URL would omit /app and /api.
+        const enumerationParams = scope.explicitUrl && scope.url
+          ? { urls: [scope.url] }
+          : {};
         const { cookies } = await cdp.sessionCommand<{ cookies: any[] }>(
           target.id,
           "Network.getCookies",
-          { urls: [scope.url] },
+          enumerationParams,
+        );
+        const currentHost = scope.url ? new URL(scope.url).hostname : undefined;
+        const matchedCookies = cookies.filter((cookie) =>
+          cookieMatchesScope(cookie, scope, currentHost),
         );
         let count = 0;
-        for (const cookie of cookies) {
+        for (const cookie of matchedCookies) {
           await cdp.sessionCommand(target.id, "Network.deleteCookies", {
             name: cookie.name,
-            url: scope.url,
             domain: cookie.domain,
-            path: cookie.path,
+            path: cookie.path || "/",
           });
           count++;
         }

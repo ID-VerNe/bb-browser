@@ -218,7 +218,7 @@ Frame / 对话框：
   --secure             仅 HTTPS 发送 cookie
   --http-only          禁止 JavaScript 读取 cookie
   --all                clear 时清理整个浏览器上下文
-  --origin <o>         storage/state 目标 origin
+  --origin <o>         storage 目标 origin
   --exclude-static     排除静态资源（trace events/network requests）
   --limit <n>          限制返回条数
   --request-id <id>    请求 ID（trace body）

@@ -175,7 +175,7 @@ export interface ParsedArgs {
     expires?: number;
     /** cookies: SameSite policy. */
     sameSite?: string;
-    /** storage/state: target origin. */
+    /** storage: target origin. State snapshots use the active tab origin. */
     origin?: string;
     /** cookies: Secure attribute. */
     secure?: boolean;

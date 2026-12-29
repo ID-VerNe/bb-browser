@@ -195,7 +195,7 @@ describe("jq scope and raw passthrough", () => {
 
 describe("global flag table", () => {
   it("declares every parser token with a unique canonical field mapping", () => {
-    // 61 value tokens + 39 boolean tokens (historical parse-args tables;
+    // 61 value tokens + 40 boolean tokens (historical parse-args tables;
     // #288 added the --button value flag, #287 added --target/--dir/--ref
     // value flags and the --global boolean flag; #289 added
     // --scale/--device/--color-scheme/--reduced-motion/--media value flags
@@ -208,9 +208,9 @@ describe("global flag table", () => {
     // storage --origin value flags plus --secure/--http-only/--all
     // boolean flags.
     assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 61);
-    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 39);
+    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 40);
     assert.equal(Object.keys(VALUE_FLAGS).length, 61);
-    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 39);
+    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 40);
 
     for (const spec of FLAG_SPECS) {
       assert.ok(spec.name.startsWith("--") || spec.name.startsWith("-"), "flag needs dashes");

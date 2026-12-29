@@ -130,10 +130,17 @@ describe("cookie validation and scoping", () => {
     );
   });
 
-  it("defaults delete scope to the current origin and rejects mismatched domains", () => {
-    const scope = resolveCookieScope({ currentUrl: "https://example.com/app" });
-    assert.equal(scope.url, "https://example.com");
+  it("defaults delete scope to the full current URL and rejects mismatched domains", () => {
+    const scope = resolveCookieScope({ currentUrl: "https://example.com/app/dashboard" });
+    assert.equal(scope.url, "https://example.com/app/dashboard");
     assert.equal(scope.origin, "https://example.com");
+    assert.equal(scope.path, undefined);
+
+    const rootWriteScope = resolveCookieScope({
+      currentUrl: "https://example.com/app",
+      defaultPath: true,
+    });
+    assert.equal(rootWriteScope.path, "/");
 
     assert.throws(
       () => resolveCookieScope({
@@ -159,12 +166,15 @@ describe("cookie validation and scoping", () => {
     assert.equal(connection.commands.some((c) => c.method === "Network.setCookie"), false);
   });
 
-  it("maps set/delete/clear CDP calls and scopes clear to current origin", async () => {
+  it("maps set/delete/clear CDP calls and clears every current-origin path", async () => {
     const connection = cdp();
+    (connection.target as { url: string }).url = "https://example.com/app/dashboard";
     connection.handlers.set("Network.getCookies", () => ({
       cookies: [
-        { name: "a", domain: "example.com", path: "/" },
-        { name: "b", domain: "example.com", path: "/app" },
+        { name: "root", domain: "example.com", path: "/" },
+        { name: "app", domain: "example.com", path: "/app" },
+        { name: "api", domain: ".example.com", path: "/api" },
+        { name: "other", domain: "other.example", path: "/" },
       ],
     }));
 
@@ -174,25 +184,93 @@ describe("cookie validation and scoping", () => {
     } satisfies Request);
     assert.equal(set.error, undefined);
     assert.deepEqual(connection.commands.at(-1)?.params, {
-      name: "a", value: "v", url: "https://example.com/",
+      name: "a", value: "v", url: "https://example.com/", path: "/",
       sameSite: "Lax", secure: true, httpOnly: true,
     });
 
+    const deleteCookie = await dispatch(connection, {
+      method: "cookies", action: "delete", name: "app",
+    } satisfies Request);
+    assert.equal(deleteCookie.error, undefined);
+    assert.deepEqual(connection.commands.at(-1)?.params, {
+      name: "app",
+      url: "https://example.com/app/dashboard",
+    });
+
+    connection.commands.length = 0;
     const clear = await dispatch(connection, {
       method: "cookies", action: "clear",
     } satisfies Request);
     assert.equal(clear.error, undefined);
+    assert.equal((clear.result as { count: number }).count, 3);
     const deletes = connection.commands.filter((c) => c.method === "Network.deleteCookies");
-    assert.equal(deletes.length, 2);
-    assert.deepEqual(deletes[0]?.params, {
-      name: "a", url: "https://example.com", domain: "example.com", path: "/",
-    });
+    assert.deepEqual(deletes.map((c) => c.params), [
+      { name: "root", domain: "example.com", path: "/" },
+      { name: "app", domain: "example.com", path: "/app" },
+      { name: "api", domain: ".example.com", path: "/api" },
+    ]);
+    assert.ok(!deletes.some((c) => c.params.url === "https://example.com/app/dashboard"));
 
     const all = await dispatch(connection, {
       method: "cookies", action: "clear", all: true,
     } satisfies Request);
     assert.equal(all.error, undefined);
     assert.ok(connection.commands.some((c) => c.method === "Network.clearBrowserCookies"));
+  });
+
+  it("uses the full current URL and explicit domain/path filters for list/get", async () => {
+    const connection = cdp();
+    (connection.target as { url: string }).url = "https://example.com/app/dashboard";
+    let listParams: Record<string, unknown> | undefined;
+    const allCookies = [
+      { name: "sid", value: "current", domain: "example.com", path: "/app" },
+      { name: "sid", value: "root", domain: "example.com", path: "/" },
+      { name: "sid", value: "other-domain", domain: "other.example", path: "/app" },
+      { name: "api", value: "api", domain: "example.com", path: "/api" },
+    ];
+    connection.handlers.set("Network.getCookies", (params) => {
+      listParams = params;
+      const urls = Array.isArray(params.urls) ? params.urls as string[] : undefined;
+      if (!urls) return { cookies: allCookies };
+      return {
+        cookies: allCookies.filter((cookie) => urls.some((url) => {
+          const parsed = new URL(url);
+          const domain = cookie.domain.replace(/^\./, "");
+          const domainMatches = parsed.hostname === domain
+            || parsed.hostname.endsWith(`.${domain}`);
+          return domainMatches && parsed.pathname.startsWith(cookie.path);
+        })),
+      };
+    });
+
+    const list = await dispatch(connection, {
+      method: "cookies", action: "list",
+    } satisfies Request);
+    assert.equal(list.error, undefined);
+    assert.deepEqual(listParams, { urls: ["https://example.com/app/dashboard"] });
+    assert.deepEqual(
+      (list.result as { cookies: Array<{ value: string }> }).cookies.map((c) => c.value),
+      ["current", "root"],
+    );
+
+    const domainFiltered = await dispatch(connection, {
+      method: "cookies", action: "list", name: "sid", domain: "example.com",
+    } satisfies Request);
+    assert.equal(domainFiltered.error, undefined);
+    assert.deepEqual(
+      (domainFiltered.result as { cookies: Array<{ value: string }> }).cookies.map((c) => c.value),
+      ["current", "root"],
+    );
+
+    const pathFiltered = await dispatch(connection, {
+      method: "cookies", action: "get", name: "sid",
+      domain: "example.com", cookiePath: "/app",
+    } satisfies Request);
+    assert.equal(pathFiltered.error, undefined);
+    assert.deepEqual(
+      (pathFiltered.result as { cookies: Array<{ value: string }> }).cookies.map((c) => c.value),
+      ["current"],
+    );
   });
 });
 
@@ -282,6 +360,18 @@ describe("state snapshots", () => {
         ["example.com"],
       ),
       /allowed|domain/i,
+    );
+
+    const insecureSameSite = {
+      ...snapshot,
+      cookies: [{
+        name: "sid", value: "secret", domain: "example.com", path: "/",
+        expires: 0, httpOnly: false, secure: false, sameSite: "None",
+      }],
+    };
+    assert.throws(
+      () => parseStateSnapshot(JSON.stringify(insecureSameSite), ["example.com"]),
+      /sameSite=None requires secure/i,
     );
   });
 

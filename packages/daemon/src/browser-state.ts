@@ -37,6 +37,7 @@ export interface CookieScope {
   url?: string;
   domain?: string;
   path?: string;
+  explicitUrl?: boolean;
 }
 
 export interface ValidatedCookieWrite extends CookieScope {
@@ -124,8 +125,13 @@ export function normalizeCookieDomain(rawDomain: unknown): string {
   return domain;
 }
 
-export function normalizeCookiePath(rawPath: unknown): string {
-  if (rawPath === undefined || rawPath === null || rawPath === "") return "/";
+export function normalizeCookiePath(
+  rawPath: unknown,
+  options: { defaultRoot?: boolean } = {},
+): string | undefined {
+  if (rawPath === undefined || rawPath === null || rawPath === "") {
+    return options.defaultRoot === false ? undefined : "/";
+  }
   if (typeof rawPath !== "string") invalid("path must be a string");
   const p = rawPath.trim();
   if (!p.startsWith("/") || /[\r\n\0]/.test(p)) {
@@ -154,14 +160,46 @@ export function normalizeSameSite(
   invalid(`sameSite must be one of strict, lax, none; got ${String(rawSameSite)}`);
 }
 
+export function normalizeCookieDomainForMatch(domain: string): string {
+  return normalizeCookieDomain(domain).replace(/^\./, "");
+}
+
+export function cookieDomainMatchesHost(cookieDomain: string, host: string): boolean {
+  const normalizedDomain = normalizeCookieDomainForMatch(cookieDomain);
+  const normalizedHost = host.toLowerCase();
+  return normalizedHost === normalizedDomain
+    || normalizedHost.endsWith(`.${normalizedDomain}`);
+}
+
+export function cookieDomainMatchesExact(cookieDomain: string, expectedDomain: string): boolean {
+  return normalizeCookieDomainForMatch(cookieDomain)
+    === normalizeCookieDomainForMatch(expectedDomain);
+}
+
 function domainMatchesUrlHost(domain: string, host: string): boolean {
-  const normalizedDomain = domain.toLowerCase().replace(/^\./, "");
-  return host === normalizedDomain || host.endsWith(`.${normalizedDomain}`);
+  return cookieDomainMatchesHost(domain, host);
+}
+
+export function cookieMatchesScope(
+  cookie: CookieInfo,
+  scope: CookieScope,
+  currentHost?: string,
+): boolean {
+  if (scope.domain) {
+    if (!cookieDomainMatchesExact(cookie.domain, scope.domain)) return false;
+  } else if (currentHost) {
+    if (!cookieDomainMatchesHost(cookie.domain, currentHost)) return false;
+  }
+
+  if (scope.path !== undefined && cookie.path !== scope.path) return false;
+  return true;
 }
 
 /**
  * Resolve the explicit or current-origin scope for cookie delete/clear.
  * `currentUrl` is only used when the caller did not supply a URL/domain.
+ * Read/delete operations preserve the full current URL and do not invent a
+ * root path; path normalization to "/" is only appropriate when writing.
  */
 export function resolveCookieScope(input: {
   url?: unknown;
@@ -169,39 +207,47 @@ export function resolveCookieScope(input: {
   path?: unknown;
   currentUrl?: unknown;
   allowedDomains?: readonly string[];
+  defaultPath?: boolean;
 }): CookieScope & { origin?: string } {
   let url: string | undefined;
   let domain: string | undefined;
   let cookiePath: string | undefined;
   let origin: string | undefined;
+  let explicitUrl = false;
 
   if (input.url !== undefined && input.url !== "") {
     url = normalizeHttpUrl(input.url);
     assertDomainAllowed(url, input.allowedDomains);
     const parsed = new URL(url);
     origin = parsed.origin;
+    explicitUrl = true;
     if (input.domain !== undefined && input.domain !== "") {
       domain = normalizeCookieDomain(input.domain);
       if (!domainMatchesUrlHost(domain, parsed.hostname)) {
         invalid(`Cookie domain ${domain} does not match URL host ${parsed.hostname}`);
       }
     }
-    if (input.path !== undefined && input.path !== "") {
-      cookiePath = normalizeCookiePath(input.path);
-    }
+    cookiePath = normalizeCookiePath(input.path, {
+      defaultRoot: input.defaultPath === true,
+    });
   } else if (input.domain !== undefined && input.domain !== "") {
     domain = normalizeCookieDomain(input.domain);
     assertDomainAllowed(`https://${domain.replace(/^\./, "")}`, input.allowedDomains);
-    cookiePath = normalizeCookiePath(input.path);
+    cookiePath = normalizeCookiePath(input.path, {
+      defaultRoot: input.defaultPath === true,
+    });
   } else {
-    // Scoped delete/clear defaults to the current tab origin.
-    origin = currentHttpOrigin(input.currentUrl);
+    // Origin-scoped operations still use the full current page URL. CDP's
+    // URL matching includes cookies whose path is a prefix of this URL.
+    url = normalizeHttpUrl(input.currentUrl);
+    origin = new URL(url).origin;
     assertAllowedHttpOrigin(origin, input.allowedDomains);
-    url = origin;
-    cookiePath = normalizeCookiePath(input.path);
+    cookiePath = normalizeCookiePath(input.path, {
+      defaultRoot: input.defaultPath === true,
+    });
   }
 
-  return { url, domain, path: cookiePath, origin };
+  return { url, domain, path: cookiePath, origin, explicitUrl };
 }
 
 export function validateCookieWrite(input: {
@@ -235,6 +281,7 @@ export function validateCookieWrite(input: {
     path: input.path,
     currentUrl: input.currentUrl,
     allowedDomains: input.allowedDomains,
+    defaultPath: true,
   });
 
   const sameSite = normalizeSameSite(input.sameSite);
@@ -353,9 +400,12 @@ function validateSnapshotCookie(raw: unknown, index: number): CookieInfo {
   const name = normalizeText(raw.name, `cookies[${index}].name`);
   if (typeof raw.value !== "string") invalid(`cookies[${index}].value must be a string`);
   const domain = normalizeCookieDomain(raw.domain);
-  const cookiePath = normalizeCookiePath(raw.path);
+  const cookiePath = normalizeCookiePath(raw.path) ?? "/";
   const expires = normalizeCookieExpires(raw.expires) ?? 0;
   const sameSite = normalizeSameSite(raw.sameSite);
+  if (sameSite === "None" && raw.secure !== true) {
+    invalid(`cookies[${index}].sameSite=None requires secure=true`);
+  }
   return {
     name,
     value: raw.value,
