@@ -120,6 +120,26 @@ describe("per-command help", () => {
     assert.match(help, /--json/);
   });
 
+  it("documents the post-navigation bodyError limitation in zh and en (#358)", () => {
+    const zh = getCommandHelp("network")!;
+    assert.ok(zh.includes("--with-body"));
+    assert.match(zh, /导航前查询/);
+    assert.match(zh, /bodyError/);
+    assert.match(zh, /No resource with given identifier found/);
+    assert.match(zh, /Network.getResponseBody/);
+
+    const en = getCommandHelp("network", "en")!;
+    assert.match(
+      en,
+      /query immediately after the request completes and before navigation/i,
+    );
+    assert.match(en, /bodyError/);
+    assert.match(en, /Network.getResponseBody/);
+    // The translated option and note must not leak the Chinese source copy.
+    assert.doesNotMatch(en, /响应体在查询时实时获取/);
+    assert.doesNotMatch(en, /请在提交\/请求完成后/);
+  });
+
   it("documents daemon foreground mode and forwarded daemon options", () => {
     const help = getCommandHelp("daemon")!;
     assert.match(help, /daemon --foreground/);

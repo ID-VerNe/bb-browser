@@ -109,6 +109,7 @@ bb-browser network --tab 8c08
 bb-browser network requests "api" --tab 8c08
 
 # 包含请求/响应体（文本模式仅预览前 200 字符；完整内容加 --json）
+# 响应体在查询时实时获取，reload/导航后可能只剩 bodyError，需在导航前查询
 bb-browser network requests --with-body --tab 8c08
 
 # 排除静态资源 + 增量
@@ -138,11 +139,37 @@ GET https://api.example.com/data
 cursor: 42
 ```
 HTTP/2 响应若没有 reason phrase，`statusText` 为空，同理实际只显示 `200 `（代码为 `${req.status} ${req.statusText || ''}`）。
-`--with-body` 文本模式下，请求体/响应体超过 200 字符会被截断并标注 `…（已截断，共 N 字符，用 --json 查看完整内容）`（`BODY_PREVIEW_CHARS = 200` / `formatBodyPreview`，见 `packages/cli/src/commands/network.ts:9-17`）。
+`--with-body` 文本模式下，请求体/响应体超过 200 字符会被截断并标注 `…（已截断，共 N 字符，用 --json 查看完整内容）`（`BODY_PREVIEW_CHARS = 200` / `formatBodyPreview`，见 `packages/cli/src/commands/network.ts`）。
+
+当某条请求取响应体失败（`bodyError` 非空）时，文本模式不再只打印一行 `Body错误: ...`，而是输出多行醒目警告：保留原始 CDP 错误，并针对「reload/导航后资源被回收」（`No resource with given identifier found`）给出原因和「导航前立即查询/先保存」的建议；英文环境输出对应英文。`--json` 不受影响，仍返回原始 `bodyError` 字符串。
 
 说明：
 - 状态值为 `pending`（未完成）、`FAILED (<reason>)`（失败）或 `<status> <statusText>`。
 - 无记录时输出 `没有网络请求记录` 并提示使用 `network requests` 会自动开始监控。
+
+#### 响应体丢失（bodyError）与导航时序
+
+`--with-body` 不是在请求完成时缓存响应体，而是在**查询时**才调用 CDP `Network.getResponseBody`。响应资源只在 CDP 仍持有该请求时可取；如果请求完成后发生过 `reload`、页面跳转或新的导航，浏览器可能已经回收旧请求的响应资源，此时状态码、URL 等元数据仍在，但 `responseBody` 缺失，只返回：
+
+```json
+{
+  "url": "https://example.com/submit",
+  "method": "POST",
+  "status": 200,
+  "bodyError": "Network.getResponseBody: No resource with given identifier found"
+}
+```
+
+文本模式会把它显示为醒目的多行警告（含可能原因与建议）；`--json` 仍原样保留 `bodyError` 字段，不会因为取 body 失败而让整条请求报错或改变字段。
+
+应对：
+
+- **在请求完成后、reload/导航前立即查询**：提交表单、点击触发 POST 后，先执行 `bb-browser network requests "<filter>" --with-body --json --tab <id>`，再做刷新或跳转。
+- **必然跳转时先落盘**：如果提交后页面一定会导航，在跳转前把响应体重定向保存（`... --json > submit.json`），或在跳转前用 `eval` 读取/转发需要的数据。
+- **导航后才发现没存**：旧响应体通常无法通过 `network requests --with-body` 或 `trace body` 补取（二者底层都是查询时的 `getResponseBody`）；可尝试用 `eval`/`fetch` 重新请求，或从服务端日志/业务页面找回。
+- 若错误不是 `No resource with given identifier found`（例如响应体过大、请求尚未完成），文本警告会给出通用原因；可先确认请求已完成（状态非 `pending`）并缩小过滤范围后重试。
+
+> 注意：`network clear` 只清空 daemon 的请求记录，**不会**释放或缓存响应体；`reload` 后新页面的请求是独立记录，旧的提交 POST 仍可能在列表里但 body 已不可取。
 
 ### network route 详解
 
@@ -208,6 +235,8 @@ bb-browser reload --tab 8c08
 
 # 3. 查看 API 请求（过滤 + 完整体）
 bb-browser network requests "api" --with-body --json --tab 8c08
+#    注意：若目标是提交类 POST，且提交后会 reload/跳转，务必在导航前执行本命令；
+#    导航后旧响应体可能只剩 bodyError（见上文「响应体丢失」）。
 
 # 4. 找到目标 API 后，用 eval + fetch 验证
 bb-browser eval "fetch('/api/discovered-endpoint').then(r=>r.json())" --tab 8c08
