@@ -704,6 +704,8 @@ export class HttpServer {
       uptime: this.uptime,
       currentSeq: this.cdp.tabManager.currentSeq(),
       currentTargetId: this.cdp.currentTargetId,
+      allowedDomains: this.allowedDomains ? [...this.allowedDomains] : [],
+      contentBoundaries: Boolean(this.contentBoundaryNonce),
       tabs,
     };
 

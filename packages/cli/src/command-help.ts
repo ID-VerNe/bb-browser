@@ -459,14 +459,15 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
   },
   daemon: {
     usage: [
-      "bb-browser daemon start",
+      "bb-browser daemon start [daemon options]",
       "bb-browser daemon status",
       "bb-browser daemon stop | shutdown",
       "bb-browser daemon --foreground [daemon options]",
       "bb-browser daemon run [daemon options]",
     ],
     summary:
-      "管理后台 daemon。--foreground / run 在当前终端前台运行（日志直接输出），" +
+      "管理后台 daemon。daemon start 会将安全与连接选项透传给新启动的后台 daemon；" +
+      "--foreground / run 在当前终端前台运行（日志直接输出），" +
       "适用于会清理后台子进程的沙箱 / Windows Job Object，或交给进程管理器托管。",
     options: [
       ["--foreground", "前台运行 daemon（等同 daemon run）"],
@@ -481,6 +482,10 @@ export const COMMAND_HELP: Record<string, CommandHelpEntry> = {
       ["--hub-token <token>", "Hub 认证 token（透传 daemon）"],
       ["--allowed-domains <list>", "逗号分隔的允许域名白名单（如 example.com,*.example.com，也可设 BB_ALLOWED_DOMAINS）"],
       ["--content-boundaries", "使用每进程随机 nonce 边界包裹 snap/get/eval 返回的页面内容（也可设 BB_CONTENT_BOUNDARIES=1）"],
+    ],
+    notes: [
+      "不带额外参数调用 daemon start 会复用已运行的健康 daemon。",
+      "若运行中的 daemon 与请求的 --allowed-domains 或 --content-boundaries 策略不一致，daemon start 会失败退出；需先执行 bb-browser daemon stop 再重新启动以切换安全策略。",
     ],
   },
   config: {

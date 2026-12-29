@@ -7,7 +7,7 @@
  * cli/cdp-monitor.ts (persistent connection + event listening).
  */
 
-import { mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -309,6 +309,9 @@ export class CdpConnection {
   /** In-flight named session context creations (coalesces concurrent calls). */
   private creatingSessions = new Map<string, Promise<NamedSession>>();
 
+  /** Monotonic counter incremented on every socket teardown to invalidate in-flight session creation. */
+  private socketGeneration = 0;
+
   /** Current (most recently selected) target ID. */
   currentTargetId: string | undefined;
 
@@ -556,6 +559,7 @@ export class CdpConnection {
     this.socket = null;
     this._connected = false;
     this._browserFetchEnabled = false;
+    this.socketGeneration += 1;
 
     this.rejectBrowserCommands(socket ?? undefined);
 
@@ -574,6 +578,8 @@ export class CdpConnection {
     this.childSessionEnabling.clear();
     this.attaching.clear();
     this.sessionFrameContexts.clear();
+    this.creatingSessions.clear();
+    this.tabManager.clearNamedSessions();
     this.currentTargetId = undefined;
 
     // Fail any in-flight download waiters immediately instead of hanging.
@@ -591,6 +597,28 @@ export class CdpConnection {
       this.downloadStagingDir = mkdtempSync(path.join(os.tmpdir(), "bb-browser-downloads-"));
     }
     return this.downloadStagingDir;
+  }
+
+  /** Return a dedicated download staging subdirectory for a named session (or root dir for default). */
+  ensureSessionDownloadStagingDir(sessionName?: string): string {
+    const root = this.ensureDownloadStagingDir();
+    if (!sessionName) return root;
+    const validName = validateSessionName(sessionName);
+    const sessionDir = path.join(root, "sessions", validName);
+    mkdirSync(sessionDir, { recursive: true });
+    return sessionDir;
+  }
+
+  /** Remove a named session's download staging subdirectory. */
+  cleanupSessionDownloadStagingDir(sessionName: string): void {
+    if (!this.downloadStagingDir) return;
+    const validName = validateSessionName(sessionName);
+    const sessionDir = path.join(this.downloadStagingDir, "sessions", validName);
+    try {
+      rmSync(sessionDir, { recursive: true, force: true });
+    } catch {
+      // best effort cleanup
+    }
   }
 
   /** Remove the staging directory and any leftover temporary downloads. */
@@ -828,6 +856,25 @@ export class CdpConnection {
       const liveIds = new Set(pages.map((page) => page.targetId));
       for (const tab of this.tabManager.allTabs()) {
         if (!liveIds.has(tab.targetId)) this.tabManager.removeTab(tab.targetId);
+      }
+
+      // Reconcile named sessions so no cached session can reference a disposed
+      // browserContextId after a reconnect.
+      if (this.tabManager.allSessions().length > 0) {
+        const contextsRes = await this.browserCommand<{ browserContextIds?: string[] }>(
+          "Target.getBrowserContexts",
+        ).catch(() => null);
+        this.assertAttemptActive(attemptId);
+        if (contextsRes && Array.isArray(contextsRes.browserContextIds)) {
+          const liveContexts = new Set(contextsRes.browserContextIds);
+          for (const s of this.tabManager.allSessions()) {
+            if (!liveContexts.has(s.browserContextId)) {
+              this.tabManager.removeSession(s.name);
+            }
+          }
+        } else {
+          this.tabManager.clearNamedSessions();
+        }
       }
 
       // Notify any waiters that CDP is ready
@@ -1109,14 +1156,20 @@ export class CdpConnection {
           }
           this.attachAndEnable(newTargetId).catch(() => {});
 
-          // Auto-join trace session if opener is being traced
-          const session = this.tabManager.traceSession;
-          if (session?.active && openerId && session.tracedTabs.has(openerId)) {
-            session.tracedTabs.add(newTargetId);
-            // Enable human capture on the new tab (delay to let attach complete)
-            setTimeout(() => {
-              this.enableHumanCapture(newTargetId).catch(() => {});
-            }, 500);
+          // Auto-join trace session only when the opener belongs to the same session.
+          const newSessionName = this.tabManager.getSessionForTarget(newTargetId);
+          const openerSessionName = openerId
+            ? this.tabManager.getSessionForTarget(openerId)
+            : undefined;
+          if (openerId && newSessionName === openerSessionName) {
+            const trace = this.tabManager.getTraceSession(newSessionName);
+            if (trace?.active && trace.tracedTabs.has(openerId)) {
+              trace.tracedTabs.add(newTargetId);
+              // Enable human capture on the new tab (delay to let attach complete)
+              setTimeout(() => {
+                this.enableHumanCapture(newTargetId).catch(() => {});
+              }, 500);
+            }
           }
         }
         return;
@@ -1163,18 +1216,37 @@ export class CdpConnection {
           const url = typeof params.url === "string" ? params.url : "";
           const suggestedFilename =
             typeof params.suggestedFilename === "string" ? params.suggestedFilename : "";
-          const stagingPath = this.downloadStagingDir
-            ? path.join(this.downloadStagingDir, guid)
-            : undefined;
-          const tabShortId = this.currentTargetId
-            ? this.tabManager.getTabShortId(this.currentTargetId)
-            : undefined;
+          const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+          const ownerTargetId = frameId ? this.resolveTargetIdForFrame(frameId) : undefined;
+          const fallbackDefaultTargetId =
+            !frameId &&
+            this.tabManager.allSessions().length === 0 &&
+            this.currentTargetId &&
+            !this.tabManager.getSessionForTarget(this.currentTargetId)
+              ? this.currentTargetId
+              : undefined;
+          const attributedTargetId = ownerTargetId ?? fallbackDefaultTargetId;
+          // Fail closed: unattributable downloads (unknown frameId, or missing
+          // frameId when named sessions are active) are never recorded into any
+          // session's or the default profile's download store.
+          if (!attributedTargetId) {
+            return;
+          }
+          const ownerSession = this.tabManager.getSessionForTarget(attributedTargetId);
+          const stagingBase = ownerSession
+            ? this.downloadStagingDir
+              ? this.ensureSessionDownloadStagingDir(ownerSession)
+              : undefined
+            : this.downloadStagingDir ?? undefined;
+          const stagingPath = stagingBase ? path.join(stagingBase, guid) : undefined;
+          const tabShortId = this.tabManager.getTabShortId(attributedTargetId);
           this.tabManager.recordDownloadWillBegin({
             guid,
             url,
             suggestedFilename,
             tab: tabShortId,
             stagingPath,
+            session: ownerSession,
           });
         }
         return;
@@ -1788,14 +1860,17 @@ export class CdpConnection {
         const prevUrl = tab.lastUrl;
         if (nextUrl) tab.lastUrl = nextUrl;
         if (nextUrl && this.tabManager.isTraced(targetId)) {
-          this.tabManager.tracePush({
-            seq: this.tabManager.nextSeq(),
-            ts: Date.now(),
-            tab: tab.shortId,
-            type: "navigation",
-            url: nextUrl,
-            ...(prevUrl ? { from: prevUrl } : {}),
-          });
+          this.tabManager.tracePush(
+            {
+              seq: this.tabManager.nextSeq(),
+              ts: Date.now(),
+              tab: tab.shortId,
+              type: "navigation",
+              url: nextUrl,
+              ...(prevUrl ? { from: prevUrl } : {}),
+            },
+            this.tabManager.getSessionForTarget(targetId),
+          );
         }
       }
       return;
@@ -1829,14 +1904,17 @@ export class CdpConnection {
       const prevUrl = tab.lastUrl;
       if (nextUrl) tab.lastUrl = nextUrl;
       if (nextUrl && this.tabManager.isTraced(targetId)) {
-        this.tabManager.tracePush({
-          seq: this.tabManager.nextSeq(),
-          ts: Date.now(),
-          tab: tab.shortId,
-          type: "navigation",
-          url: nextUrl,
-          ...(prevUrl ? { from: prevUrl } : {}),
-        });
+        this.tabManager.tracePush(
+          {
+            seq: this.tabManager.nextSeq(),
+            ts: Date.now(),
+            tab: tab.shortId,
+            type: "navigation",
+            url: nextUrl,
+            ...(prevUrl ? { from: prevUrl } : {}),
+          },
+          this.tabManager.getSessionForTarget(targetId),
+        );
       }
       return;
     }
@@ -1904,19 +1982,23 @@ export class CdpConnection {
       // Push to trace timeline
       if (this.tabManager.isTraced(targetId)) {
         const now = Date.now();
-        this.tabManager.tracePush({
-          seq: this.tabManager.nextSeq(),
-          ts: now,
-          tab: tab.shortId,
-          type: 'request',
-          requestId,
-          method: reqMethod,
-          url,
-          resourceType,
-          headers,
-          body,
-          triggerSeq: this.tabManager.inferTriggerSeq(now),
-        });
+        const ownerSession = this.tabManager.getSessionForTarget(targetId);
+        this.tabManager.tracePush(
+          {
+            seq: this.tabManager.nextSeq(),
+            ts: now,
+            tab: tab.shortId,
+            type: 'request',
+            requestId,
+            method: reqMethod,
+            url,
+            resourceType,
+            headers,
+            body,
+            triggerSeq: this.tabManager.inferTriggerSeq(now, ownerSession),
+          },
+          ownerSession,
+        );
       }
       return;
     }
@@ -1935,15 +2017,18 @@ export class CdpConnection {
       });
       // Push to trace timeline
       if (this.tabManager.isTraced(targetId)) {
-        this.tabManager.tracePush({
-          seq: this.tabManager.nextSeq(),
-          ts: Date.now(),
-          tab: tab.shortId,
-          type: 'response',
-          requestId,
-          status,
-          mimeType,
-        });
+        this.tabManager.tracePush(
+          {
+            seq: this.tabManager.nextSeq(),
+            ts: Date.now(),
+            tab: tab.shortId,
+            type: 'response',
+            requestId,
+            status,
+            mimeType,
+          },
+          this.tabManager.getSessionForTarget(targetId),
+        );
       }
       return;
     }
@@ -2001,16 +2086,19 @@ export class CdpConnection {
         lineNumber: consoleLine,
       });
       if (this.tabManager.isTraced(targetId)) {
-        this.tabManager.tracePush({
-          seq: this.tabManager.nextSeq(),
-          ts: Date.now(),
-          tab: tab.shortId,
-          type: "console",
-          level,
-          text,
-          ...(consoleUrl ? { url: consoleUrl } : {}),
-          ...(consoleLine !== undefined ? { lineNumber: consoleLine } : {}),
-        });
+        this.tabManager.tracePush(
+          {
+            seq: this.tabManager.nextSeq(),
+            ts: Date.now(),
+            tab: tab.shortId,
+            type: "console",
+            level,
+            text,
+            ...(consoleUrl ? { url: consoleUrl } : {}),
+            ...(consoleLine !== undefined ? { lineNumber: consoleLine } : {}),
+          },
+          this.tabManager.getSessionForTarget(targetId),
+        );
       }
       return;
     }
@@ -2056,17 +2144,20 @@ export class CdpConnection {
         timestamp: Date.now(),
       });
       if (this.tabManager.isTraced(targetId)) {
-        this.tabManager.tracePush({
-          seq: this.tabManager.nextSeq(),
-          ts: Date.now(),
-          tab: tab.shortId,
-          type: "error",
-          message: errMessage,
-          ...(errUrl ? { url: errUrl } : {}),
-          ...(errLine !== undefined ? { lineNumber: errLine } : {}),
-          ...(errCol !== undefined ? { columnNumber: errCol } : {}),
-          ...(errStack ? { stackTrace: errStack } : {}),
-        });
+        this.tabManager.tracePush(
+          {
+            seq: this.tabManager.nextSeq(),
+            ts: Date.now(),
+            tab: tab.shortId,
+            type: "error",
+            message: errMessage,
+            ...(errUrl ? { url: errUrl } : {}),
+            ...(errLine !== undefined ? { lineNumber: errLine } : {}),
+            ...(errCol !== undefined ? { columnNumber: errCol } : {}),
+            ...(errStack ? { stackTrace: errStack } : {}),
+          },
+          this.tabManager.getSessionForTarget(targetId),
+        );
       }
     }
 
@@ -2077,20 +2168,23 @@ export class CdpConnection {
       if (name === "__bb_trace" && typeof payload === "string" && this.tabManager.isTraced(targetId)) {
         try {
           const data = JSON.parse(payload) as Record<string, unknown>;
-          this.tabManager.tracePush({
-            seq: this.tabManager.nextSeq(),
-            ts: Date.now(),
-            tab: tab.shortId,
-            type: 'action',
-            source: 'human',
-            action: String(data.action ?? 'unknown'),
-            selector: typeof data.selector === 'string' ? data.selector : undefined,
-            text: typeof data.text === 'string' ? data.text : undefined,
-            role: typeof data.role === 'string' ? data.role : undefined,
-            tag: typeof data.tag === 'string' ? data.tag : undefined,
-            value: typeof data.value === 'string' ? data.value : undefined,
-            key: typeof data.key === 'string' ? data.key : undefined,
-          });
+          this.tabManager.tracePush(
+            {
+              seq: this.tabManager.nextSeq(),
+              ts: Date.now(),
+              tab: tab.shortId,
+              type: 'action',
+              source: 'human',
+              action: String(data.action ?? 'unknown'),
+              selector: typeof data.selector === 'string' ? data.selector : undefined,
+              text: typeof data.text === 'string' ? data.text : undefined,
+              role: typeof data.role === 'string' ? data.role : undefined,
+              tag: typeof data.tag === 'string' ? data.tag : undefined,
+              value: typeof data.value === 'string' ? data.value : undefined,
+              key: typeof data.key === 'string' ? data.key : undefined,
+            },
+            this.tabManager.getSessionForTarget(targetId),
+          );
         } catch {}
       }
     }
@@ -2299,9 +2393,42 @@ export class CdpConnection {
   }
 
   /**
+   * Resolve a CDP `frameId` (main frame, same-origin subframe, or OOPIF child frame)
+   * to the owning page `targetId`.
+   */
+  resolveTargetIdForFrame(frameId: string): string | undefined {
+    for (const [targetId, sessionId] of this.sessions) {
+      if (this.sessionFrameContexts.get(sessionId)?.has(frameId)) {
+        return targetId;
+      }
+    }
+    for (const child of this.childSessions.values()) {
+      if (
+        child.frameIds.has(frameId) ||
+        this.sessionFrameContexts.get(child.sessionId)?.has(frameId)
+      ) {
+        return child.parentTabTargetId;
+      }
+    }
+    for (const tab of this.tabManager.allTabs()) {
+      if (tab.targetId === frameId || tab.getFrameSession(frameId)) {
+        return tab.targetId;
+      }
+    }
+    return undefined;
+  }
+
+  private static isMissingBrowserContextError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error ?? "");
+    return /browser\s*context.*not\s*found|failed\s+to\s+find\s+(?:browser\s+)?context|invalid\s+browser\s*context|no\s+browser\s*context|cannot\s+find\s+(?:browser\s+)?context|context\s+was\s+already\s+disposed/i.test(
+      message,
+    );
+  }
+
+  /**
    * Ensure a named isolated CDP browser context exists, creating it on demand
    * with `disposeOnDetach: true`. Concurrent calls for the same session name
-   * share one creation promise.
+   * share one creation promise, bound to the active socket generation.
    */
   async ensureSessionContext(sessionName: string): Promise<NamedSession> {
     const validName = validateSessionName(sessionName);
@@ -2311,27 +2438,51 @@ export class CdpConnection {
     const inflight = this.creatingSessions.get(validName);
     if (inflight) return inflight;
 
+    const generation = this.socketGeneration;
     const promise = (async () => {
       const created = await this.browserCommand<{ browserContextId: string }>(
         "Target.createBrowserContext",
         { disposeOnDetach: true },
       );
+      if (this.socketGeneration !== generation) {
+        throw new Error(`CDP connection closed while creating session "${validName}"`);
+      }
+
+      const sessionStagingDir = this.ensureSessionDownloadStagingDir(validName);
+      await this.browserCommand("Browser.setDownloadBehavior", {
+        behavior: "allowAndName",
+        browserContextId: created.browserContextId,
+        downloadPath: sessionStagingDir,
+        eventsEnabled: true,
+      }).catch(() => {});
+
+      if (this.socketGeneration !== generation) {
+        throw new Error(`CDP connection closed while configuring session "${validName}"`);
+      }
+
       return this.tabManager.registerSession(validName, created.browserContextId);
     })();
     this.creatingSessions.set(validName, promise);
     try {
       return await promise;
     } finally {
-      this.creatingSessions.delete(validName);
+      if (this.creatingSessions.get(validName) === promise) {
+        this.creatingSessions.delete(validName);
+      }
     }
   }
 
   /**
    * Dispose a named session's CDP browser context and clean up all tracked
-   * tabs/sessions owned by it.
+   * tabs, trace files, download staging, and recordings owned by it.
    */
   async disposeSession(sessionName: string): Promise<{ existed: boolean; closedTabs: number }> {
     const validName = validateSessionName(sessionName);
+    const inflight = this.creatingSessions.get(validName);
+    if (inflight) {
+      await inflight.catch(() => {});
+    }
+
     const session = this.tabManager.getSession(validName);
     if (!session) {
       return { existed: false, closedTabs: 0 };
@@ -2343,6 +2494,10 @@ export class CdpConnection {
       await this.browserCommand("Target.disposeBrowserContext", {
         browserContextId: session.browserContextId,
       });
+    } catch (error) {
+      if (!CdpConnection.isMissingBrowserContextError(error)) {
+        throw error;
+      }
     } finally {
       for (const targetId of ownedTargetIds) {
         const sid = this.sessions.get(targetId);
@@ -2365,6 +2520,10 @@ export class CdpConnection {
           this.currentTargetId = undefined;
         }
       }
+      this.tabManager.cleanupTraceSession(validName);
+      this.tabManager.cleanupSessionDownloads(validName, `Session "${validName}" closed`);
+      this.cleanupSessionDownloadStagingDir(validName);
+      await this.recorder?.stopForSession(validName, this).catch(() => {});
     }
 
     return { existed: true, closedTabs: ownedTargetIds.length };

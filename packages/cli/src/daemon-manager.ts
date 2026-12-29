@@ -181,6 +181,10 @@ export interface ReusableDaemonStatus {
   cdpReconnecting?: boolean;
   /** Informational: a daemon that never connected needs different advice. */
   cdpEverConnected?: boolean;
+  /** Active domain allowlist enforced by the running daemon. */
+  allowedDomains?: string[];
+  /** Whether per-process content boundary wrapping is enabled. */
+  contentBoundaries?: boolean;
 }
 
 /**
@@ -316,6 +320,114 @@ export interface DaemonSpawnSpec {
   env: NodeJS.ProcessEnv;
 }
 
+export interface RequestedContainmentPolicy {
+  allowedDomains?: string[];
+  contentBoundaries?: boolean;
+}
+
+function normalizeDomainList(values: readonly string[]): string[] {
+  const unique = new Set<string>();
+  for (const raw of values) {
+    for (const part of raw.split(",")) {
+      const normalized = part.trim().toLowerCase();
+      if (normalized) unique.add(normalized);
+    }
+  }
+  return Array.from(unique).sort();
+}
+
+/**
+ * Extract containment flags explicitly requested via `daemon start` args.
+ */
+export function extractRequestedContainmentPolicy(
+  daemonArgs: readonly string[] = [],
+): RequestedContainmentPolicy {
+  let allowedDomains: string[] | undefined;
+  let contentBoundaries: boolean | undefined;
+  for (let i = 0; i < daemonArgs.length; i += 1) {
+    const arg = daemonArgs[i];
+    if (arg === "--allowed-domains") {
+      const next = daemonArgs[i + 1];
+      if (next !== undefined) {
+        allowedDomains = normalizeDomainList([next]);
+        i += 1;
+      } else {
+        allowedDomains = [];
+      }
+      continue;
+    }
+    if (arg.startsWith("--allowed-domains=")) {
+      allowedDomains = normalizeDomainList([arg.slice("--allowed-domains=".length)]);
+      continue;
+    }
+    if (arg === "--content-boundaries") {
+      contentBoundaries = true;
+    }
+  }
+  return {
+    ...(allowedDomains !== undefined ? { allowedDomains } : {}),
+    ...(contentBoundaries !== undefined ? { contentBoundaries } : {}),
+  };
+}
+
+/**
+ * Fail closed when `daemon start` requests containment flags that conflict
+ * with an already-running daemon's active policy.
+ */
+export function assertDaemonPolicyMatch(
+  status: ReusableDaemonStatus,
+  daemonArgs?: readonly string[],
+): void {
+  if (!daemonArgs || daemonArgs.length === 0) return;
+  const requested = extractRequestedContainmentPolicy(daemonArgs);
+  if (requested.allowedDomains === undefined && requested.contentBoundaries === undefined) {
+    return;
+  }
+
+  const mismatches: string[] = [];
+  if (requested.allowedDomains !== undefined) {
+    const activeDomains = Array.isArray(status.allowedDomains)
+      ? normalizeDomainList(status.allowedDomains)
+      : null;
+    const sameDomains =
+      activeDomains !== null &&
+      activeDomains.length === requested.allowedDomains.length &&
+      activeDomains.every((domain, index) => domain === requested.allowedDomains![index]);
+    if (!sameDomains) {
+      const activeLabel =
+        activeDomains === null
+          ? "unknown (older daemon)"
+          : activeDomains.length > 0
+            ? activeDomains.join(", ")
+            : "(unrestricted)";
+      const requestedLabel =
+        requested.allowedDomains.length > 0
+          ? requested.allowedDomains.join(", ")
+          : "(unrestricted)";
+      mismatches.push(`allowedDomains (running: ${activeLabel}, requested: ${requestedLabel})`);
+    }
+  }
+
+  if (requested.contentBoundaries === true && status.contentBoundaries !== true) {
+    const activeLabel =
+      typeof status.contentBoundaries === "boolean"
+        ? status.contentBoundaries
+          ? "enabled"
+          : "disabled"
+        : "unknown (older daemon)";
+    mismatches.push(`contentBoundaries (running: ${activeLabel}, requested: enabled)`);
+  }
+
+  if (mismatches.length > 0) {
+    throw new Error(
+      `bb-browser: running daemon has a different security policy: ${mismatches.join("; ")}.\n` +
+        "Stop the running daemon first and restart with the desired flags:\n" +
+        "  bb-browser daemon stop\n" +
+        `  bb-browser daemon start ${daemonArgs.join(" ")}`,
+    );
+  }
+}
+
 /**
  * Build the arguments and environment for spawning the detached daemon.
  * Hub tokens are passed via BB_BROWSER_HUB_TOKEN in child env rather than
@@ -325,6 +437,7 @@ export function buildDaemonSpawnSpec(
   daemonPath: string,
   cdpInfo: CdpEndpoint,
   env: NodeJS.ProcessEnv = process.env,
+  daemonArgs: readonly string[] = [],
 ): DaemonSpawnSpec {
   const args = [daemonPath, "--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port)];
   if (cdpInfo.browserWebSocketUrl) {
@@ -345,12 +458,36 @@ export function buildDaemonSpawnSpec(
     }
   }
 
+  for (let i = 0; i < daemonArgs.length; i += 1) {
+    const arg = daemonArgs[i];
+    if (arg === "--hub-token") {
+      const tokenValue = daemonArgs[i + 1];
+      if (tokenValue !== undefined) {
+        if (tokenValue.trim()) {
+          childEnv.BB_BROWSER_HUB_TOKEN = tokenValue.trim();
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith("--hub-token=")) {
+      const tokenValue = arg.slice("--hub-token=".length).trim();
+      if (tokenValue) {
+        childEnv.BB_BROWSER_HUB_TOKEN = tokenValue;
+      }
+      continue;
+    }
+    args.push(arg);
+  }
+
   return { args, env: childEnv };
 }
 
 export interface EnsureDaemonOptions {
   /** Test-only override for child_process.spawn. */
   spawnFn?: typeof spawn;
+  /** Additional daemon CLI flags forwarded from `bb-browser daemon start`. */
+  daemonArgs?: readonly string[];
 }
 
 /**
@@ -372,6 +509,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
 
     if (status && isReusableDaemonStatus(status)) {
       if (isDaemonVersionMatch(status)) {
+        assertDaemonPolicyMatch(status, options.daemonArgs);
         // Warn only when we actually keep it — a daemon about to be stopped
         // would make the "still in use" advice false.
         warnIfProtocolMismatch(status);
@@ -418,10 +556,18 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
   // If existing daemon is alive and healthy, reuse it
   if (info) {
     const activeInfo = info;
+    let status: ReusableDaemonStatus | null = null;
     try {
-      const status = await httpJson<ReusableDaemonStatus>("GET", "/status", activeInfo, undefined, 2000);
+      status = await httpJson<ReusableDaemonStatus>("GET", "/status", activeInfo, undefined, 2000);
+    } catch {
+      // Daemon process exists but HTTP not responding — stop and respawn
+      await stopExistingDaemon(activeInfo.pid);
+      info = null;
+    }
+    if (status) {
       if (isReusableDaemonStatus(status)) {
         if (isDaemonVersionMatch(status)) {
+          assertDaemonPolicyMatch(status, options.daemonArgs);
           warnIfProtocolMismatch(status);
           cachedInfo = activeInfo;
           daemonReady = true;
@@ -434,10 +580,6 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
         await stopExistingDaemon(activeInfo.pid);
         info = null;
       }
-    } catch {
-      // Daemon process exists but HTTP not responding — stop and respawn
-      await stopExistingDaemon(activeInfo.pid);
-      info = null;
     }
   }
 
@@ -469,7 +611,12 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
   }
 
   const daemonPath = getDaemonPath();
-  const { args: daemonArgs, env: daemonEnv } = buildDaemonSpawnSpec(daemonPath, cdpInfo, process.env);
+  const { args: daemonArgs, env: daemonEnv } = buildDaemonSpawnSpec(
+    daemonPath,
+    cdpInfo,
+    process.env,
+    options.daemonArgs,
+  );
 
   const spawnChild = options.spawnFn ?? spawn;
   const child = spawnChild(process.execPath, daemonArgs, {

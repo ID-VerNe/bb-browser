@@ -114,4 +114,46 @@ describe("Chrome recovery HTTP diagnostics", () => {
       await server.stop();
     }
   });
+
+  it("exposes allowedDomains and contentBoundaries boolean without leaking contentBoundaryNonce in /status", async () => {
+    const cdp = {
+      connected: true,
+      tabManager: { allTabs: () => [], currentSeq: () => 0 },
+    } as unknown as CdpConnection;
+
+    const serverWithPolicy = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      cdp,
+      portFallback: false,
+      allowedDomains: ["example.com", "*.github.com"],
+      contentBoundaryNonce: "super-secret-boundary-nonce",
+    });
+    await serverWithPolicy.start();
+
+    const serverDefault = new HttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      cdp,
+      portFallback: false,
+    });
+    await serverDefault.start();
+
+    try {
+      const policyStatus = await getJson(serverWithPolicy.boundPort, "/status");
+      assert.equal(policyStatus.status, 200);
+      assert.deepEqual(policyStatus.body.allowedDomains, ["example.com", "*.github.com"]);
+      assert.equal(policyStatus.body.contentBoundaries, true);
+      assert.equal("contentBoundaryNonce" in policyStatus.body, false);
+      assert.equal(JSON.stringify(policyStatus.body).includes("super-secret-boundary-nonce"), false);
+
+      const defaultStatus = await getJson(serverDefault.boundPort, "/status");
+      assert.equal(defaultStatus.status, 200);
+      assert.deepEqual(defaultStatus.body.allowedDomains, []);
+      assert.equal(defaultStatus.body.contentBoundaries, false);
+    } finally {
+      await serverWithPolicy.stop();
+      await serverDefault.stop();
+    }
+  });
 });

@@ -542,14 +542,23 @@ async function tryResolveImageRef(
 ): Promise<string | null> {
   const cleanRef = ref.startsWith("@") ? ref.slice(1) : ref;
   const backendNodeId = await parseRef(cdp, targetId, tab, cleanRef);
-  const resolved = await cdp.sessionCommand<{ object?: { objectId?: string } }>(
+  const refFrameId = tab.refs[cleanRef]?.frameId ?? tab.activeFrameId;
+  const frameTarget = refFrameId
+    ? await resolveActiveFrameTarget(cdp, targetId, tab, refFrameId)
+    : null;
+  const frameSessionId = frameTarget?.isOopif ? frameTarget.sessionId : undefined;
+  const resolved = await sendOnFrameSession<{ object?: { objectId?: string } }>(
+    cdp,
     targetId,
+    frameSessionId,
     "DOM.resolveNode",
     { backendNodeId },
   );
   if (!resolved?.object?.objectId) throw new Error("Cannot resolve element to a DOM object");
-  const evaluated = await cdp.sessionCommand<{ result: { value?: string } }>(
+  const evaluated = await sendOnFrameSession<{ result: { value?: string } }>(
+    cdp,
     targetId,
+    frameSessionId,
     "Runtime.callFunctionOn",
     {
       objectId: resolved.object.objectId,
@@ -744,7 +753,8 @@ async function maybeCaptureTraceStepAssets(
   tab: TabState,
   seq: number,
 ): Promise<void> {
-  const session = cdp.tabManager.traceSession;
+  const ownerSession = cdp.tabManager.getSessionForTarget(targetId);
+  const session = cdp.tabManager.getTraceSession(ownerSession);
   if (!session || !session.active) return;
   if (!session.screenshots && !session.snapshots) return;
   if (!cdp.tabManager.isTraced(targetId)) return;
@@ -3203,13 +3213,22 @@ export async function dispatchRequest(
   if (request.method === "session_close_all") {
     const active = cdp.tabManager.allSessions();
     const closedSessions: string[] = [];
+    const errors: string[] = [];
     for (const s of active) {
       try {
         await cdp.disposeSession(s.name);
         closedSessions.push(s.name);
       } catch (error) {
-        return fail(error);
+        const msg = error instanceof Error ? error.message : String(error);
+        errors.push(`${s.name}: ${msg}`);
       }
+    }
+    if (errors.length > 0) {
+      const closedNote =
+        closedSessions.length > 0 ? ` (closed: ${closedSessions.join(", ")})` : "";
+      return fail(
+        `Failed to close some sessions${closedNote}: ${errors.join("; ")}`,
+      );
     }
     return ok({ closedSessions });
   }
@@ -3795,7 +3814,10 @@ export async function dispatchRequest(
             : typeof since === "number"
               ? since
               : undefined;
-        const { items, cursor } = cdp.tabManager.getDownloads({ since: sinceSeq });
+        const { items, cursor } = cdp.tabManager.getDownloads({
+          since: sinceSeq,
+          session: sessionName,
+        });
         return ok({ downloads: items, cursor, tab: shortId });
       }
 
@@ -3829,11 +3851,29 @@ export async function dispatchRequest(
               ? since
               : tab.lastActionSeq;
         try {
-          const entry = await cdp.tabManager.waitForDownload({ sinceSeq, timeoutMs });
+          const entry = await cdp.tabManager.waitForDownload({
+            sinceSeq,
+            timeoutMs,
+            session: sessionName,
+          });
           if (!entry.stagingPath) {
+            cdp.tabManager.releaseDownloadClaim(entry.guid);
             throw new Error(`Download ${entry.guid} completed without a staged file path`);
           }
-          const bytes = await moveFileAtomic(entry.stagingPath, absolutePath, source);
+          let bytes: number;
+          try {
+            bytes = await moveFileAtomic(entry.stagingPath, absolutePath, source);
+          } catch (moveError) {
+            const stillExists = await access(entry.stagingPath).then(
+              () => true,
+              () => false,
+            );
+            if (stillExists) {
+              cdp.tabManager.releaseDownloadClaim(entry.guid);
+            }
+            throw moveError;
+          }
+          cdp.tabManager.completeDownloadConsumption(entry.guid);
           return ok({
             downloadedFile: {
               path: absolutePath,
@@ -3893,11 +3933,29 @@ export async function dispatchRequest(
         });
         try {
           await performClickRef(cdp, target.id, tab, request.ref);
-          const entry = await cdp.tabManager.waitForDownload({ sinceSeq, timeoutMs });
+          const entry = await cdp.tabManager.waitForDownload({
+            sinceSeq,
+            timeoutMs,
+            session: sessionName,
+          });
           if (!entry.stagingPath) {
+            cdp.tabManager.releaseDownloadClaim(entry.guid);
             throw new Error(`Download ${entry.guid} completed without a staged file path`);
           }
-          const bytes = await moveFileAtomic(entry.stagingPath, absolutePath, source);
+          let bytes: number;
+          try {
+            bytes = await moveFileAtomic(entry.stagingPath, absolutePath, source);
+          } catch (moveError) {
+            const stillExists = await access(entry.stagingPath).then(
+              () => true,
+              () => false,
+            );
+            if (stillExists) {
+              cdp.tabManager.releaseDownloadClaim(entry.guid);
+            }
+            throw moveError;
+          }
+          cdp.tabManager.completeDownloadConsumption(entry.guid);
           return ok({
             downloadedFile: {
               path: absolutePath,
@@ -5411,10 +5469,14 @@ export async function dispatchRequest(
           if (tabRef !== undefined) {
             traceTargetId = target.id;
           }
-          const session = tm.traceStart(traceTargetId, {
-            screenshots: Boolean(request.screenshots),
-            snapshots: Boolean(request.snapshots),
-          });
+          const session = tm.traceStart(
+            traceTargetId,
+            {
+              screenshots: Boolean(request.screenshots),
+              snapshots: Boolean(request.snapshots),
+            },
+            sessionName,
+          );
           // Enable human action capture on traced tabs
           for (const tid of session.tracedTabs) {
             cdp.enableHumanCapture(tid).catch(() => {});
@@ -5434,8 +5496,8 @@ export async function dispatchRequest(
           });
         }
         case "stop": {
-          const session = tm.traceSession;
-          tm.traceStop();
+          const session = tm.getTraceSession(sessionName);
+          tm.traceStop(sessionName);
           const tracedShortIds = session
             ? (Array.from(session.tracedTabs).map(tid => tm.getTabShortId(tid)).filter(Boolean) as string[])
             : [];
@@ -5468,7 +5530,7 @@ export async function dispatchRequest(
           });
         }
         case "export": {
-          const session = tm.traceSession;
+          const session = tm.getTraceSession(sessionName);
           if (!session) return fail("No trace session");
           const tracedShortIds = Array.from(session.tracedTabs)
             .map(tid => tm.getTabShortId(tid))
@@ -5498,7 +5560,7 @@ export async function dispatchRequest(
           }
         }
         case "status": {
-          const session = tm.traceSession;
+          const session = tm.getTraceSession(sessionName);
           return ok({
             traceStatus: {
               recording: session?.active ?? false,
@@ -5511,7 +5573,7 @@ export async function dispatchRequest(
           });
         }
         case "events": {
-          const session = tm.traceSession;
+          const session = tm.getTraceSession(sessionName);
           if (!session) return ok({ traceEvents: [], cursor: 0, tab: shortId });
 
           let events: TraceEntry[] = [...session.timeline];
@@ -5574,7 +5636,7 @@ export async function dispatchRequest(
         }
         case "body": {
           if (!request.requestId) return fail("Missing requestId parameter");
-          const session = tm.traceSession;
+          const session = tm.getTraceSession(sessionName);
           if (!session) return fail("No trace session");
 
           // Find the request entry to get its tab
@@ -5583,10 +5645,13 @@ export async function dispatchRequest(
           );
           if (!reqEntry || reqEntry.type !== 'request') return fail(`Request ${request.requestId} not found in trace`);
 
-          // Resolve the tab's targetId to fetch the body
+          // Resolve the tab's targetId to fetch the body, verifying session ownership
           const reqTabShortId = reqEntry.tab;
           const reqTargetId = tm.resolveShortId(reqTabShortId);
           if (!reqTargetId) return fail(`Tab ${reqTabShortId} no longer exists`);
+          if (tm.getSessionForTarget(reqTargetId) !== sessionName) {
+            return fail(`Request ${request.requestId} not found in trace`);
+          }
 
           try {
             const body = await cdp.sessionCommand<{ body: string; base64Encoded: boolean }>(
@@ -5798,6 +5863,7 @@ export async function dispatchRequest(
               fps: request.fps,
               maxWidth: request.maxWidth,
               maxHeight: request.maxHeight,
+              sessionName,
             });
             return ok({ recordStatus, tab: shortId });
           } catch (error) {
@@ -5806,14 +5872,14 @@ export async function dispatchRequest(
         }
         case "stop": {
           try {
-            const recordStatus = await cdp.recorder.stop(cdp);
+            const recordStatus = await cdp.recorder.stop(cdp, sessionName);
             return ok({ recordStatus, tab: shortId });
           } catch (error) {
             return fail(error);
           }
         }
         case "status": {
-          return ok({ recordStatus: cdp.recorder.getStatus(), tab: shortId });
+          return ok({ recordStatus: cdp.recorder.getStatus(sessionName), tab: shortId });
         }
         default:
           return fail(`Unknown record subcommand: ${subCommand}`);

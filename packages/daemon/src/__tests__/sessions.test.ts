@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import type { Request } from "@bb-browser/shared";
 import { dispatchRequest } from "../command-dispatch.js";
 import { CdpConnection, type CdpTargetInfo } from "../cdp-connection.js";
@@ -31,8 +32,24 @@ function createSessionMockCdp(initialTargets: CdpTargetInfo[] = []) {
 
   Object.defineProperty(cdp, "tabManager", { value: tabManager, enumerable: true });
   Object.defineProperty(cdp, "allowedDomains", { value: [], writable: true, enumerable: true });
+  Object.defineProperty(cdp, "socketGeneration", { value: 0, writable: true });
+  Object.defineProperty(cdp, "pending", { value: new Map(), writable: true });
+  Object.defineProperty(cdp, "sessionPending", { value: new Map(), writable: true });
   Object.defineProperty(cdp, "creatingSessions", { value: new Map(), writable: true });
   Object.defineProperty(cdp, "sessions", { value: new Map(), writable: true });
+  Object.defineProperty(cdp, "attachedTargets", { value: new Map(), writable: true });
+  Object.defineProperty(cdp, "childSessions", { value: new Map(), writable: true });
+  Object.defineProperty(cdp, "childSessionByTarget", { value: new Map(), writable: true });
+  Object.defineProperty(cdp, "childSessionEnabling", { value: new Map(), writable: true });
+  Object.defineProperty(cdp, "attaching", { value: new Map(), writable: true });
+  Object.defineProperty(cdp, "sessionFrameContexts", { value: new Map(), writable: true });
+  Object.defineProperty(cdp, "recorder", {
+    value: {
+      shutdown: async () => {},
+      stopForSession: async () => {},
+    },
+    writable: true,
+  });
   cdp._currentTargetId = targets[0]?.id ?? null;
   Object.defineProperty(cdp, "currentTargetId", {
     get() { return cdp._currentTargetId; },
@@ -327,5 +344,235 @@ describe("Isolated named sessions via CDP browser contexts", () => {
       session: "../escape",
     } satisfies Request);
     assert.match(res.error?.message ?? "", /Invalid session name/);
+  });
+
+  it("configures per-session Browser.setDownloadBehavior, clears sessions on disconnect, and recreates cleanly after reconnect", async () => {
+    const cdp = createSessionMockCdp();
+    Object.defineProperty(cdp, "socketGeneration", { value: 0, writable: true });
+    Object.defineProperty(cdp, "pending", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "sessionPending", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "attachedTargets", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "childSessions", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "sessionFrameContexts", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "pendingChildReady", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "downloadStagingDir", { value: "/tmp/bb-test-dl-staging", writable: true });
+
+    const first = await cdp.ensureSessionContext("alpha");
+    assert.equal(first.browserContextId, "ctx-1");
+
+    const dlCalls = cdp._browserCalls.filter((c) => c.method === "Browser.setDownloadBehavior");
+    assert.equal(dlCalls.length, 1);
+    assert.equal(dlCalls[0].params?.browserContextId, "ctx-1");
+    assert.equal(dlCalls[0].params?.behavior, "allowAndName");
+    assert.equal(dlCalls[0].params?.eventsEnabled, true);
+    assert.match(String(dlCalls[0].params?.downloadPath), /sessions\/alpha$/);
+
+    // Simulate CDP socket disconnect via teardownSocket()
+    (cdp as unknown as { teardownSocket(): void }).teardownSocket();
+    assert.equal(cdp.tabManager.getSession("alpha"), undefined);
+    assert.deepEqual(cdp.tabManager.allSessions(), []);
+
+    // Re-using "alpha" after reconnect creates a fresh browser context
+    const second = await cdp.ensureSessionContext("alpha");
+    assert.equal(second.browserContextId, "ctx-2");
+    assert.notEqual(second.browserContextId, first.browserContextId);
+  });
+
+  it("rejects in-flight ensureSessionContext when socket disconnects mid-creation (generation guard)", async () => {
+    const cdp = createSessionMockCdp();
+    Object.defineProperty(cdp, "socketGeneration", { value: 1, writable: true });
+    Object.defineProperty(cdp, "pending", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "sessionPending", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "attachedTargets", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "childSessions", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "sessionFrameContexts", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "pendingChildReady", { value: new Map(), writable: true });
+
+    let resolveCreate!: (val: { browserContextId: string }) => void;
+    const origBrowserCommand = cdp.browserCommand;
+    cdp.browserCommand = (async (method: string, params?: Record<string, unknown>) => {
+      if (method === "Target.createBrowserContext") {
+        return new Promise<{ browserContextId: string }>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      return origBrowserCommand(method, params);
+    }) as CdpConnection["browserCommand"];
+
+    const creating = cdp.ensureSessionContext("alpha");
+    // Disconnect happens while Target.createBrowserContext is in flight
+    (cdp as unknown as { teardownSocket(): void }).teardownSocket();
+    resolveCreate({ browserContextId: "ctx-stale" });
+
+    await assert.rejects(creating, /CDP connection closed while creating session "alpha"/);
+    assert.equal(cdp.tabManager.getSession("alpha"), undefined);
+  });
+
+  it("awaits in-flight session creation during concurrent disposeSession and disposes the created context", async () => {
+    const cdp = createSessionMockCdp();
+    Object.defineProperty(cdp, "socketGeneration", { value: 1, writable: true });
+    Object.defineProperty(cdp, "attachedTargets", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "childSessions", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "sessionFrameContexts", { value: new Map(), writable: true });
+
+    let resolveCreate!: (val: { browserContextId: string }) => void;
+    const origBrowserCommand = cdp.browserCommand;
+    cdp.browserCommand = (async (method: string, params?: Record<string, unknown>) => {
+      if (method === "Target.createBrowserContext") {
+        return new Promise<{ browserContextId: string }>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      return origBrowserCommand(method, params);
+    }) as CdpConnection["browserCommand"];
+
+    const creating = cdp.ensureSessionContext("race");
+    const disposing = cdp.disposeSession("race");
+
+    resolveCreate({ browserContextId: "ctx-race" });
+    await creating;
+    const disposed = await disposing;
+
+    assert.equal(disposed.existed, true);
+    assert.equal(cdp.tabManager.getSession("race"), undefined);
+    assert.ok(
+      cdp._browserCalls.some(
+        (c) => c.method === "Target.disposeBrowserContext" && c.params?.browserContextId === "ctx-race",
+      ),
+    );
+  });
+
+  it("makes session_close_all resilient when a browser context is already missing/disposed", async () => {
+    const cdp = createSessionMockCdp();
+    Object.defineProperty(cdp, "socketGeneration", { value: 1, writable: true });
+    Object.defineProperty(cdp, "attachedTargets", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "childSessions", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "sessionFrameContexts", { value: new Map(), writable: true });
+
+    await dispatchRequest(cdp, { method: "open", url: "https://a.example/", session: "alpha" } satisfies Request);
+    await dispatchRequest(cdp, { method: "open", url: "https://b.example/", session: "beta" } satisfies Request);
+
+    const alphaCtxId = cdp.tabManager.getSession("alpha")!.browserContextId;
+    const origBrowserCommand = cdp.browserCommand;
+    cdp.browserCommand = (async (method: string, params?: Record<string, unknown>) => {
+      if (method === "Target.disposeBrowserContext" && params?.browserContextId === alphaCtxId) {
+        throw new Error(`Failed to find browser context with id ${alphaCtxId}`);
+      }
+      return origBrowserCommand(method, params);
+    }) as CdpConnection["browserCommand"];
+
+    const res = await dispatchRequest(cdp, { method: "session_close_all" } satisfies Request);
+    assert.equal(res.error, undefined);
+    assert.deepEqual(res.result?.closedSessions?.sort(), ["alpha", "beta"]);
+    assert.deepEqual(cdp.tabManager.allSessions(), []);
+  });
+
+  it("attributes Browser.downloadWillBegin by frameId, isolates downloads and traces per session, and fails closed on unknown frames", async () => {
+    const cdp = createSessionMockCdp([
+      { id: "default-1", type: "page", title: "Default", url: "https://default.example/" },
+    ]);
+    Object.defineProperty(cdp, "socketGeneration", { value: 1, writable: true });
+    Object.defineProperty(cdp, "attachedTargets", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "childSessions", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "sessionFrameContexts", { value: new Map(), writable: true });
+    Object.defineProperty(cdp, "downloadStagingDir", { value: "/tmp/bb-test-dl-iso", writable: true });
+
+    const openAlpha = await dispatchRequest(cdp, {
+      method: "open",
+      url: "https://alpha.example/",
+      session: "alpha",
+    } satisfies Request);
+    const alphaTargetId = String(openAlpha.result?.tabId);
+
+    // Wire frameId -> targetId lookup via sessions + sessionFrameContexts
+    const sessions = (cdp as unknown as { sessions: Map<string, string> }).sessions;
+    const frameCtx = (cdp as unknown as { sessionFrameContexts: Map<string, Map<string, number>> }).sessionFrameContexts;
+    sessions.set(alphaTargetId, "sid-alpha");
+    sessions.set("default-1", "sid-default");
+    frameCtx.set("sid-alpha", new Map([["frame-alpha", 1]]));
+    frameCtx.set("sid-default", new Map([["frame-default", 2]]));
+
+    const fakeWs = new EventEmitter();
+    Object.defineProperty(cdp, "socket", { value: fakeWs, writable: true });
+    (cdp as unknown as { setupListeners(ws: EventEmitter): void }).setupListeners(fakeWs);
+    const emitCdp = (msg: Record<string, unknown>) => {
+      fakeWs.emit("message", Buffer.from(JSON.stringify(msg)));
+    };
+
+    // 1. Download from alpha's frame lands only in alpha's store
+    emitCdp({
+      method: "Browser.downloadWillBegin",
+      params: { guid: "g-alpha", url: "https://alpha.example/a.pdf", suggestedFilename: "a.pdf", frameId: "frame-alpha" },
+    });
+    // 2. Download from default's frame lands only in default's store
+    emitCdp({
+      method: "Browser.downloadWillBegin",
+      params: { guid: "g-default", url: "https://default.example/d.pdf", suggestedFilename: "d.pdf", frameId: "frame-default" },
+    });
+    // 3. Download from unknown frameId fails closed (neither default nor alpha sees it)
+    emitCdp({
+      method: "Browser.downloadWillBegin",
+      params: { guid: "g-unknown", url: "https://evil.example/x.pdf", suggestedFilename: "x.pdf", frameId: "frame-unknown" },
+    });
+    // 4. Download with missing frameId while named sessions are active also fails closed
+    emitCdp({
+      method: "Browser.downloadWillBegin",
+      params: { guid: "g-noframe", url: "https://evil.example/y.pdf", suggestedFilename: "y.pdf" },
+    });
+
+    const alphaDownloads = await dispatchRequest(cdp, {
+      method: "download",
+      action: "list",
+      session: "alpha",
+    } satisfies Request);
+    assert.deepEqual(alphaDownloads.result?.downloads?.map((d) => d.guid), ["g-alpha"]);
+
+    const defaultDownloads = await dispatchRequest(cdp, {
+      method: "download",
+      action: "list",
+    } satisfies Request);
+    assert.deepEqual(defaultDownloads.result?.downloads?.map((d) => d.guid), ["g-default"]);
+
+    // Trace isolation + trace body cross-session ownership check
+    const defaultTrace = cdp.tabManager.traceStart("default-1");
+    const alphaTrace = cdp.tabManager.traceStart(alphaTargetId, {}, "alpha");
+    assert.notEqual(defaultTrace, alphaTrace);
+
+    cdp.tabManager.getTab("default-1")!.addNetworkRequest("req-default-1", {
+      url: "https://default.example/api",
+      method: "GET",
+      type: "XHR",
+      timestamp: Date.now(),
+    });
+    const bodyCrossSession = await dispatchRequest(cdp, {
+      method: "trace",
+      action: "body",
+      requestId: "req-default-1",
+      session: "alpha",
+    } satisfies Request);
+    assert.ok(bodyCrossSession.error);
+    assert.match(bodyCrossSession.error.message, /not found/i);
+
+    // disposeSession cleans up trace, downloads, and stops session recording
+    const stoppedSessions: string[] = [];
+    Object.defineProperty(cdp, "recorder", {
+      value: {
+        stopForSession: async (name: string) => {
+          stoppedSessions.push(name);
+        },
+      },
+      writable: true,
+    });
+
+    const closeRes = await dispatchRequest(cdp, { method: "session_close", session: "alpha" } satisfies Request);
+    assert.equal(closeRes.error, undefined);
+    assert.equal(cdp.tabManager.getTraceSession("alpha"), null);
+    assert.deepEqual(cdp.tabManager.getDownloads({ session: "alpha" }).items, []);
+    assert.deepEqual(stoppedSessions, ["alpha"]);
+    // Default session trace and downloads remain intact
+    assert.ok(cdp.tabManager.getTraceSession() !== null);
+    assert.deepEqual(cdp.tabManager.getDownloads().items.map((d) => d.guid), ["g-default"]);
+
+    cdp.tabManager.cleanupTraceTempDir();
   });
 });
