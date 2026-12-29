@@ -69,7 +69,7 @@ export interface CommandDefinition extends CommandHelpEntry {
 }
 
 /** Value type of a global parser flag. */
-export type FlagKind = "string" | "int" | "nonneg-int" | "positive-number" | "timeout-ms" | "boolean";
+export type FlagKind = "string" | "int" | "nonneg-int" | "positive-number" | "nonnegative-number" | "timeout-ms" | "boolean";
 
 /**
  * One parser token. Short aliases (`-d`, `-s`, `-h`, ...) are separate specs
@@ -146,6 +146,7 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       ["-c, --compact", "移除空结构节点"],
       ["-d, --depth <n>", "限制树深度"],
       ["-s, --selector <sel>", "限定 CSS 选择器范围"],
+      ["--diff", "与该标签页最近一次兼容快照比较，只输出新增/删除/变化行"],
       WAIT_FOR_OPTION,
       WAIT_NETWORK_IDLE_OPTION,
       WAIT_TIMEOUT_OPTION,
@@ -391,14 +392,37 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
   },
   screenshot: {
     usage: ["bb-browser screenshot [path] [options] --tab <tabId>"],
-    summary: "截取当前页面并保存为 PNG。",
-    args: [["path", "输出文件路径（默认写入系统临时目录）"]],
+    summary: "截取当前页面、指定元素或整页并保存为图片（默认 PNG）。",
+    args: [["path", "输出文件路径（默认写入系统临时目录，扩展名随 --format）"]],
     options: [
-      ["--full", "截取整页（包含视口外内容）"],
+      ["--full", "截取整页（包含视口外内容）；与 --ref 互斥"],
+      ["--ref <ref>", "只截取指定元素（snapshot 中的编号，可带 @ 前缀）；与 --full 互斥"],
+      ["--format <png|jpeg|webp>", "输出图片格式，默认 png（jpeg 也接受 jpg 别名）"],
+      ["--quality <0-100>", "JPEG/WebP 压缩质量；PNG 无损，不支持该选项"],
       ["--annotate", "在截图上叠加可交互元素编号并输出 ref 图例"],
       ["--wait-for <js>", "截图前轮询布尔 JS 表达式，直到为真"],
       ["--wait-network-idle", "截图前等待网络空闲（连续 500ms 无在途请求）"],
       ["--timeout <ms>", "--wait-for / --wait-network-idle 的总超时，默认 5000，最大 2147483647"],
+      TAB_OPTION,
+    ],
+  },
+  pdf: {
+    usage: ["bb-browser pdf [path] [options] --tab <tabId>"],
+    summary: "把当前页面打印为 PDF 并保存到本地（远程 Hub 默认禁用）。",
+    args: [["path", "输出 PDF 文件路径（默认写入系统临时目录）"]],
+    options: [
+      ["--landscape", "横向排版（默认纵向）"],
+      ["--print-background", "打印背景色与图片（默认不打印）"],
+      ["--header-footer", "输出页眉页脚（默认不输出）"],
+      ["--prefer-css-page-size", "优先使用页面 CSS @page 尺寸（忽略纸张宽高）"],
+      ["--scale <n>", "打印缩放比例（正数，默认 1）"],
+      ["--paper-width <in>", "纸张宽度（英寸，正数）"],
+      ["--paper-height <in>", "纸张高度（英寸，正数）"],
+      ["--margin-top <in>", "上页边距（英寸，非负数）"],
+      ["--margin-bottom <in>", "下页边距（英寸，非负数）"],
+      ["--margin-left <in>", "左页边距（英寸，非负数）"],
+      ["--margin-right <in>", "右页边距（英寸，非负数）"],
+      ["--page-ranges <ranges>", "打印页码范围，如 1-3,5"],
       TAB_OPTION,
     ],
   },
@@ -537,6 +561,23 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
   status: {
     usage: ["bb-browser status"],
     summary: "查看受管浏览器与 daemon 状态。",
+  },
+  doctor: {
+    usage: [
+      "bb-browser doctor [--json] [--cdp-host <host>] [--port <n>]",
+    ],
+    summary:
+      "只读诊断本机 Node、配置目录权限、浏览器/CDP、daemon 与 site adapter；不启动 daemon/Chrome、不写文件。存在 fail 检查项时退出码为 1。",
+    options: [
+      ["--cdp-host <host>", "显式指定待诊断的 Chrome CDP host；不指定时只做本地只读探测"],
+      ["--port <n>", "显式指定待诊断的 CDP 端口（也可由 --cdp-host 配套使用）"],
+    ],
+    notes: [
+      "检查项分为 ok / warn / fail / info；只有 fail 会让退出码为 1，warn 与 info 不影响退出码。",
+      "显式传入 --cdp-host 或 --port 表示指定要诊断的目标，该目标不可达记为 fail；未指定时本地没有存活 CDP 仅为 info（首次浏览器命令仍会按需发现/启动）。",
+      "doctor 不拉起 daemon 或 Chrome、不创建/修改文件、不执行 git 网络操作；daemon 凭证 token 不会出现在输出中。",
+      "远端 CDP 不可达时会给出 --remote-debugging-address=0.0.0.0 与 WSL2 netsh portproxy 修复指引。",
+    ],
   },
   frame: {
     usage: [
@@ -783,11 +824,11 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
 
 /**
  * Commands that require `--tab` at the top-level dispatch guard. This is the
- * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (32 entries after
- * #288 added dblclick/drag/mouse and #289 added resize/emulate).
+ * historical `TAB_REQUIRED_COMMANDS` set in `index.ts` (33 entries after
+ * #288 added dblclick/drag/mouse, #289 added resize/emulate and #294 added pdf).
  */
 const TAB_REQUIRED_NAMES = new Set([
-  "snap", "screenshot", "get", "download", "clipboard",
+  "snap", "screenshot", "pdf", "get", "download", "clipboard",
   "click", "dblclick", "drag", "mouse", "hover", "fill", "type",
   "check", "uncheck", "select", "upload",
   "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close",
@@ -814,9 +855,10 @@ const JQ_SUPPORTED_NAMES = new Set(["site"]);
  * with the daemon / Hub clip / MCP surface. `mcp` is the historical example
  * (#332); `skills` is the offline bundled-skill command (#287); `wait` is the
  * client-side readiness poller (#290) whose conditions reuse existing
- * `eval`/`network` daemon calls but never add a daemon protocol method.
+ * `eval`/`network` daemon calls but never add a daemon protocol method;
+ * `doctor` is a strictly read-only local environment diagnostic (#291).
  */
-const CLI_ONLY_NAMES = new Set(["mcp", "skills", "wait"]);
+const CLI_ONLY_NAMES = new Set(["mcp", "skills", "wait", "doctor"]);
 
 /** Declared subcommands for commands that have them (help/discovery only). */
 const SUBCOMMANDS: Record<string, readonly string[]> = {
@@ -924,6 +966,17 @@ export function parsePositiveNumber(raw: string): number {
   return value;
 }
 
+/** Non-negative finite fractional number parser for PDF margins (0 is allowed). */
+export function parseNonNegativeNumber(raw: string): number {
+  const value = Number(raw);
+  if (raw.trim() === "" || !Number.isFinite(value) || value < 0) {
+    throw new Error(
+      `expected a non-negative number, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return value;
+}
+
 /**
  * Flat declaration of every global parser token. Short aliases (`-d`, `-s`,
  * `-h`, ...) are separate entries sharing the same `field`. `timeout-ms`
@@ -982,6 +1035,15 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--color-scheme", field: "colorScheme", kind: "string" },
   { name: "--reduced-motion", field: "reducedMotion", kind: "string" },
   { name: "--media", field: "media", kind: "string" },
+  { name: "--format", field: "format", kind: "string" },
+  { name: "--quality", field: "quality", kind: "int" },
+  { name: "--paper-width", field: "paperWidth", kind: "positive-number" },
+  { name: "--paper-height", field: "paperHeight", kind: "positive-number" },
+  { name: "--margin-top", field: "marginTop", kind: "nonnegative-number" },
+  { name: "--margin-bottom", field: "marginBottom", kind: "nonnegative-number" },
+  { name: "--margin-left", field: "marginLeft", kind: "nonnegative-number" },
+  { name: "--margin-right", field: "marginRight", kind: "nonnegative-number" },
+  { name: "--page-ranges", field: "pageRanges", kind: "string" },
 
   // Boolean flags (historical `BOOLEAN_FLAGS` order).
   { name: "--json", field: "json", kind: "boolean" },
@@ -996,6 +1058,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "-i", field: "interactive", kind: "boolean" },
   { name: "--compact", field: "compact", kind: "boolean" },
   { name: "-c", field: "compact", kind: "boolean" },
+  { name: "--diff", field: "diff", kind: "boolean" },
   { name: "--full", field: "full", kind: "boolean" },
   { name: "--annotate", field: "annotate", kind: "boolean" },
   { name: "--scoped", field: "scoped", kind: "boolean" },
@@ -1019,6 +1082,10 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--require-md", field: "requireMd", kind: "boolean" },
   { name: "--mobile", field: "mobile", kind: "boolean" },
   { name: "--reset", field: "reset", kind: "boolean" },
+  { name: "--landscape", field: "landscape", kind: "boolean" },
+  { name: "--print-background", field: "printBackground", kind: "boolean" },
+  { name: "--header-footer", field: "headerFooter", kind: "boolean" },
+  { name: "--prefer-css-page-size", field: "preferCssPageSize", kind: "boolean" },
 ];
 
 export interface ValueFlagSpec {
@@ -1043,6 +1110,7 @@ function buildValueFlags(): Record<string, ValueFlagSpec> {
       ...(spec.kind === "int" ? { parse: toInt } : {}),
       ...(spec.kind === "nonneg-int" ? { parse: parseNonNegativeIndex } : {}),
       ...(spec.kind === "positive-number" ? { parse: parsePositiveNumber } : {}),
+      ...(spec.kind === "nonnegative-number" ? { parse: parseNonNegativeNumber } : {}),
       ...(spec.alsoJson ? { alsoJson: true } : {}),
       ...(spec.repeatable ? { repeatable: true } : {}),
     };

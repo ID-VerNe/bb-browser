@@ -28,6 +28,8 @@ export interface SnapshotOptions {
   maxDepth?: number;
   /** CSS 选择器范围 */
   selector?: string;
+  /** 与最近一次兼容快照比较并输出增量 */
+  diff?: boolean;
   tabId?: string | number;
   /** Boolean JS expression polled before the snapshot is taken. */
   waitFor?: string;
@@ -52,6 +54,7 @@ export function buildSnapshotRequest(
     ...(parsed.flags.compact ? { compact: true } : {}),
     ...(parsed.flags.depth !== undefined ? { maxDepth: parsed.flags.depth } : {}),
     ...(parsed.flags.selector !== undefined ? { selector: parsed.flags.selector } : {}),
+    ...(parsed.flags.diff ? { diff: true } : {}),
     ...(tabId !== undefined ? { tabId } : {}),
   };
 }
@@ -65,6 +68,7 @@ export async function snapshotCommand(
       compact: options.compact,
       depth: options.maxDepth,
       selector: options.selector,
+      diff: options.diff,
       waitFor: options.waitFor,
       waitNetworkIdle: options.waitNetworkIdle,
     }),
@@ -101,10 +105,34 @@ export async function snapshotCommand(
   } else {
     console.log(`标题: ${result.title ?? "(无标题)"}`);
     console.log(`URL: ${result.url ?? "(未知)"}`);
-    // 输出 snapshot 文本
-    if (result.snapshotData?.snapshot) {
+
+    const snapshotData = result.snapshotData;
+    if (options.diff) {
+      if (snapshotData?.fallbackReason) {
+        console.log("");
+        console.log(
+          `Note: ${snapshotData.fallbackReason} (returning full snapshot as ${snapshotData.revision ?? "r1"})`,
+        );
+        if (snapshotData.snapshot) {
+          console.log("");
+          console.log(snapshotData.snapshot);
+        }
+      } else if (snapshotData?.changed === false) {
+        console.log("");
+        console.log(
+          `No changes since ${snapshotData.baseRevision ?? snapshotData.revision ?? "previous snapshot"}`,
+        );
+      } else if (snapshotData?.diff !== undefined) {
+        console.log("");
+        console.log(snapshotData.diff);
+      } else if (snapshotData?.snapshot) {
+        console.log("");
+        console.log(snapshotData.snapshot);
+      }
+    } else if (snapshotData?.snapshot) {
+      // 输出 snapshot 文本
       console.log("");
-      console.log(result.snapshotData.snapshot);
+      console.log(snapshotData.snapshot);
     }
     printResultWarning(response);
   }

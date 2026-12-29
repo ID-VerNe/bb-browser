@@ -18,6 +18,7 @@ import { closeCommand } from "./commands/close.js";
 import { getCommand, type GetAttribute } from "./commands/get.js";
 import { readCommand } from "./commands/read.js";
 import { screenshotCommand } from "./commands/screenshot.js";
+import { pdfCommand } from "./commands/pdf.js";
 import { pressCommand } from "./commands/press.js";
 import { waitCommand } from "./commands/wait.js";
 import { scrollCommand } from "./commands/scroll.js";
@@ -46,6 +47,7 @@ import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
 import { mcpCommand } from "./commands/mcp.js";
 import { skillsCommand } from "./commands/skills.js";
+import { doctorCommand } from "./commands/doctor.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
@@ -109,7 +111,7 @@ bb-browser - AI Agent 浏览器自动化工具
   open [url] [--tab]           打开 URL（省略 url 创建 about:blank；新 tab 或指定 tab；支持等待选项）
   batch "<cmd1>" "<cmd2>" ...  单次请求顺序执行多条命令（支持 --stdin / --continue-on-error）
   goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文；支持等待选项）
-  snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot；支持等待选项)
+  snap [-i] [-c] [-d <n>] [--diff] 获取页面快照 (--tab required；别名 snapshot；支持等待选项)
   click <ref>                  点击元素 (--tab required；支持导航后等待选项)
   dblclick <ref> [--button]    双击元素 (--tab required)
   drag <src> <target> [--button] 拖拽元素到另一元素 (--tab required)
@@ -129,7 +131,10 @@ bb-browser - AI Agent 浏览器自动化工具
   read [url] [options]         提取页面可读 Markdown（活动 tab 需 --tab；传 URL 时直连不启动 Chrome，支持 --llms/--outline/--filter）
   get text|url|title|value|html|attr|count|box [args...]
                                获取页面内容、任意属性、元素数量或边界框 (--tab required)
-  screenshot [path] [--full]   截图 (--tab required；支持 --wait-for/--wait-network-idle)
+  screenshot [path] [--full|--ref <r>] [--format] [--quality]
+                               截图/元素裁剪/整页 (--tab required；支持 --wait-for/--wait-network-idle)
+  pdf [path] [--landscape] [--print-background] [--scale] [--paper-*] [--margin-*]
+                               打印当前页面为 PDF (--tab required)
   download <url|ref> <path>    下载页面图片到本地 (--tab required)
   eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
   wait <sel|ms> [--state s]   等待元素状态/文本/URL/加载/JS 条件或固定毫秒（纯毫秒无需 --tab）
@@ -179,6 +184,10 @@ Frame / 对话框：
   config set update-interval <duration>  设置更新检查间隔（30m/6h/1d，范围 1m~30d）
   config unset update-interval 恢复默认 6h
 
+诊断：
+  doctor [--json] [--cdp-host <h>] [--port <n>]
+                               只读检查 Node/目录权限/浏览器/CDP/daemon/site；不启动浏览器、不写文件，有失败项时退出码 1
+
 内置技能（离线可用，无需 daemon/Chrome）：
   skills list [--json]         列出随包发布的 Agent skill（名称、描述、参考文件数）
   skills get <name> [--ref f] 原样输出 SKILL.md 或 references/<file>
@@ -194,6 +203,7 @@ Frame / 对话框：
   -c, --compact        移除空结构节点（snap 命令）
   -d, --depth <n>      限制树深度（snap 命令）
   -s, --selector <sel> 限定 CSS 选择器范围（snap 命令）
+      --diff           与该标签页最近一次兼容快照比较（snap 命令）
   --tab <tabId>        指定操作的标签页 ID
   --session <name>     使用隔离的命名会话（也可设 BB_BROWSER_SESSION）
   --since <seq>        增量查询（network/console/errors/trace events）
@@ -204,7 +214,10 @@ Frame / 对话框：
   --request-id <id>    请求 ID（trace body）
   --wait-for <js>      open/goto/snap/click/dblclick/fill/type/press 轮询布尔表达式（异步内容就绪等）
   --timeout <ms>       --wait-for/--wait-network-idle 超时（默认 5000），或 eval 单条执行超时（默认 30000；上限 2147483647）
-  --full               screenshot 截取整页
+  --full               screenshot 截取整页（与 --ref 互斥）
+  --ref <ref>          screenshot 只截取指定元素（与 --full 互斥）
+  --format <png|jpeg|webp>  screenshot 图片格式（默认 png）
+  --quality <0-100>    screenshot jpeg/webp 压缩质量
   --wait-network-idle  open/goto/snap/click/dblclick/fill/type/press/screenshot 等待网络空闲（连续 500ms 无在途请求）
   --state <s>          wait：选择器目标状态 visible|hidden|attached|detached（默认 visible）
   --text <str>         wait：等待可见文本包含子串
@@ -290,7 +303,10 @@ async function main(): Promise<void> {
 
   // Reserve stdout strictly for MCP JSON-RPC frames in MCP mode: never run
   // checkForUpdate() or background self-update hooks when serving stdio MCP.
-  if (!isMcpMode) {
+  // `doctor` is strictly read-only (#291): it must not perform the update
+  // network check or spawn a detached auto-update worker either.
+  const isReadOnlyDoctor = parsed.command === "doctor";
+  if (!isMcpMode && !isReadOnlyDoctor) {
     // Behind the configured update interval (6h default, #199), background
     // refresh and TTY/--json output gates (#38). npm-global installs self-update
     // in a detached worker; --json output stays clean and the foreground command
@@ -401,6 +417,7 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           interactive: parsed.flags.interactive,
           compact: parsed.flags.compact,
+          diff: parsed.flags.diff,
           maxDepth: parsed.flags.depth,
           selector: parsed.flags.selector,
           tabId: globalTabId,
@@ -834,10 +851,34 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           tabId: globalTabId,
           full: parsed.flags.full,
+          ref: parsed.flags.ref,
+          format: parsed.flags.format,
+          quality: parsed.flags.quality,
           annotate: parsed.flags.annotate,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
           timeoutMs,
+        });
+        break;
+      }
+
+      case "pdf": {
+        const pdfPath = parsed.args[0];
+        await pdfCommand(pdfPath, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          landscape: parsed.flags.landscape,
+          printBackground: parsed.flags.printBackground,
+          headerFooter: parsed.flags.headerFooter,
+          preferCssPageSize: parsed.flags.preferCssPageSize,
+          scale: parsed.flags.scale,
+          paperWidth: parsed.flags.paperWidth,
+          paperHeight: parsed.flags.paperHeight,
+          marginTop: parsed.flags.marginTop,
+          marginBottom: parsed.flags.marginBottom,
+          marginLeft: parsed.flags.marginLeft,
+          marginRight: parsed.flags.marginRight,
+          pageRanges: parsed.flags.pageRanges,
         });
         break;
       }
@@ -953,6 +994,15 @@ async function main(): Promise<void> {
 
       case "status": {
         await statusCommand({ json: parsed.flags.json });
+        break;
+      }
+
+      case "doctor": {
+        await doctorCommand({
+          json: parsed.flags.json,
+          cdpHost: parsed.flags.cdpHost,
+          cdpPort: parsed.flags.port,
+        });
         break;
       }
 

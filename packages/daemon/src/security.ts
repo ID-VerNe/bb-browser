@@ -100,6 +100,14 @@ export const REMOTE_ALLOWED_COMMANDS = [
  * - `errors`    page JS errors, including stack traces and captured values
  * - `upload`    reads an arbitrary local file and hands it to the page
  * - `download`  writes an arbitrary local file with bytes fetched from the browser
+ * - `pdf`       exports the current page to a PDF document (page content, incl.
+ *               anything rendered into it) and the CLI writes those bytes to a
+ *               user-selected local path. It is a newly added file-export command,
+ *               so it defaults to remote-denied like `download`. The pre-existing
+ *               `screenshot` stays remote-allowed: it only writes into the
+ *               daemon-managed data directory (no caller-chosen host path) and
+ *               the Clip Web UI relies on live screenshots. This asymmetry is
+ *               deliberate; aligning the two is a separate decision.
  * - `clipboard` reads or writes the host OS clipboard through the browser
  * - pointer input primitives (#288) — all three default to remote-denied under
  *   a uniform "new real-input synthesis is sensitive" policy, even though
@@ -141,6 +149,7 @@ export const REMOTE_SENSITIVE_COMMANDS = [
   "errors",
   "upload",
   "download",
+  "pdf",
   "clipboard",
   "auth",
   "record",

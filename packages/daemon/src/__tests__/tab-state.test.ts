@@ -126,6 +126,75 @@ describe("TabState", () => {
     });
   });
 
+  describe("snapshot cache", () => {
+    it("keeps one latest baseline and monotonic revisions", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+
+      const r1 = tab.nextSnapshotRevision();
+      assert.equal(r1, "r1");
+      tab.setSnapshotCache({
+        snapshot: "first",
+        revision: r1,
+        url: "https://example.com",
+        frameScope: "main",
+        options: { interactive: false, compact: false },
+        optionsKey: "[]",
+      });
+      assert.equal(tab.lastSnapshot?.snapshot, "first");
+
+      const r2 = tab.nextSnapshotRevision();
+      assert.equal(r2, "r2");
+      tab.setSnapshotCache({
+        snapshot: "second",
+        revision: r2,
+        url: "https://example.com",
+        frameScope: "main",
+        options: { interactive: false, compact: false },
+        optionsKey: "[]",
+      });
+      assert.equal(tab.lastSnapshot?.snapshot, "second");
+      assert.equal(tab.lastSnapshot?.revision, "r2");
+    });
+
+    it("clears the baseline on navigation invalidation but keeps revision monotonic", () => {
+      const mgr = makeManager();
+      const tab = makeTab(mgr);
+      tab.setSnapshotCache({
+        snapshot: "first",
+        revision: tab.nextSnapshotRevision(),
+        url: "https://example.com",
+        frameScope: "main",
+        options: { interactive: false, compact: false },
+        optionsKey: "[]",
+      });
+
+      tab.invalidateChallengeCache();
+      assert.equal(tab.lastSnapshot, null);
+      assert.equal(tab.nextSnapshotRevision(), "r2");
+    });
+
+    it("isolates baselines between tabs", () => {
+      const mgr = makeManager();
+      const first = makeTab(mgr, "TAB_ONE");
+      const second = makeTab(mgr, "TAB_TWO");
+      first.setSnapshotCache({
+        snapshot: "one",
+        revision: "r1",
+        url: "https://example.com/one",
+        frameScope: "main",
+        options: { interactive: false, compact: false },
+        optionsKey: "[]",
+      });
+
+      assert.equal(first.lastSnapshot?.snapshot, "one");
+      assert.equal(second.lastSnapshot, null);
+      mgr.removeTab(first.targetId);
+      assert.equal(mgr.getTab(first.targetId), undefined);
+      assert.equal(second.lastSnapshot, null);
+    });
+  });
+
   describe("network events", () => {
     it("addNetworkRequest stores entry with seq", () => {
       const mgr = makeManager();

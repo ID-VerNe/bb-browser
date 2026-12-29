@@ -152,6 +152,16 @@ describe("parseArgs (#158)", () => {
     assert.deepEqual(parsed.args, []);
   });
 
+  it("parses snap --diff boolean values (#292)", () => {
+    assert.equal(parse("snap", "--diff", "--tab", "t1").flags.diff, true);
+    assert.equal(parse("snap", "--diff=true", "--tab", "t1").flags.diff, true);
+    assert.equal(parse("snap", "--diff=false", "--tab", "t1").flags.diff, false);
+    assert.throws(
+      () => parse("snap", "--diff=maybe", "--tab", "t1"),
+      /Invalid boolean value for --diff/,
+    );
+  });
+
   it("consumes flag-like values for value flags (--timeout -1)", () => {
     const parsed = parse("press", "Enter", "--timeout", "-1", "--tab", "t1");
     assert.equal(parsed.flags.timeoutRaw, "-1");
@@ -368,6 +378,29 @@ describe("parseArgs (#158)", () => {
 
     const equals = parse("skills", "install", "bb-browser", "--target=claude");
     assert.equal(equals.flags.target, "claude");
+  });
+});
+
+describe("doctor flags (#291)", () => {
+  it("parses --json and the explicit CDP target flags", () => {
+    const parsed = parse(
+      "doctor",
+      "--json",
+      "--cdp-host",
+      "127.0.0.1",
+      "--port",
+      "9222",
+    );
+    assert.equal(parsed.command, "doctor");
+    assert.equal(parsed.flags.json, true);
+    assert.equal(parsed.flags.cdpHost, "127.0.0.1");
+    assert.equal(parsed.flags.port, 9222);
+  });
+
+  it("accepts doctor with no flags", () => {
+    const parsed = parse("doctor");
+    assert.equal(parsed.command, "doctor");
+    assert.equal(parsed.flags.json, false);
   });
 });
 

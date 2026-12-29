@@ -4,11 +4,11 @@ import { getCommandHelp, CLI_COMMAND_HELP_KEYS } from "../command-help.js";
 
 const CLI_COMMANDS = [
   "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
-  "hover", "fill", "type", "get", "read", "screenshot",
+  "hover", "fill", "type", "get", "read", "screenshot", "pdf",
   "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "clipboard", "eval", "wait", "daemon", "tab", "session", "auth", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "source", "trace", "record", "site",
-  "config", "mcp", "skills", "guide", "star",
+  "config", "mcp", "skills", "doctor", "guide", "star",
 ];
 
 describe("per-command help", () => {
@@ -37,6 +37,12 @@ describe("per-command help", () => {
         assert.ok(help.includes(flag), `${command} help missing ${flag}`);
       }
     }
+  });
+
+  it("documents snap --diff and its baseline semantics (#292)", () => {
+    const help = getCommandHelp("snap")!;
+    assert.ok(help.includes("--diff"));
+    assert.match(help, /与该标签页最近一次兼容快照比较/);
   });
 
   it("documents standalone wait command modes and flags (#290)", () => {

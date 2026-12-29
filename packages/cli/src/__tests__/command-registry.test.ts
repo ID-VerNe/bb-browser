@@ -37,7 +37,7 @@ import { parseArgs } from "../parse-args.js";
 
 /** Commands that required `--tab` in the pre-registry `TAB_REQUIRED_COMMANDS`. */
 const EXPECTED_TAB_REQUIRED = [
-  "snap", "screenshot", "get", "download", "clipboard",
+  "snap", "screenshot", "pdf", "get", "download", "clipboard",
   "click", "dblclick", "drag", "mouse", "hover", "fill", "type",
   "check", "uncheck", "select", "upload",
   "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close",
@@ -53,23 +53,23 @@ const EXPECTED_TAB_OPTIONAL = [
   "open", "batch", "read", "tab", "auth", "trace", "record", "site",
 ] as const;
 
-/** All 50 user-facing CLI commands (matches command-help.test.ts). */
+/** All 52 user-facing CLI commands (matches command-help.test.ts). */
 const EXPECTED_COMMAND_NAMES = [
   "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
   "hover", "fill", "type", "get", "read",
-  "screenshot", "press", "scroll", "resize", "emulate", "back", "forward",
+  "screenshot", "pdf", "press", "scroll", "resize", "emulate", "back", "forward",
   "reload", "close",
   "check", "uncheck", "select", "upload", "download", "clipboard", "eval",
   "wait",
   "daemon", "tab", "session", "auth", "status", "frame", "dialog", "network",
   "console", "errors", "cookies", "source", "trace", "record", "site",
-  "config", "mcp", "skills", "guide", "star",
+  "config", "mcp", "skills", "doctor", "guide", "star",
 ] as const;
 
 describe("command registry coverage", () => {
   it("registers every user-facing CLI command with help metadata", () => {
     assert.deepEqual([...COMMAND_NAMES].sort(), [...EXPECTED_COMMAND_NAMES].sort());
-    assert.equal(COMMAND_NAMES.length, 50);
+    assert.equal(COMMAND_NAMES.length, 52);
 
     for (const name of COMMAND_NAMES) {
       const entry = COMMAND_REGISTRY[name];
@@ -90,6 +90,26 @@ describe("command registry coverage", () => {
     // Fixed-millisecond mode needs neither --tab nor a daemon; other modes
     // self-validate --tab at runtime.
     assert.equal(wait.tab, "none");
+  });
+
+  it("marks doctor as a CLI-only read-only diagnostic with no mandatory tab (#291)", () => {
+    const doctor = COMMAND_REGISTRY.doctor;
+    assert.ok(doctor, "doctor must be registered");
+    assert.equal(doctor.cliOnly, true);
+    assert.equal(doctor.tab, "none");
+    assert.equal(doctor.jq, false);
+    // --cdp-host/--port are doctor-specific help lines; --json is appended by
+    // the renderer's common-options section.
+    for (const flag of ["--cdp-host", "--port"]) {
+      assert.ok(
+        doctor.options?.some(([name]) => name.includes(flag)),
+        `doctor help should mention ${flag}`,
+      );
+    }
+    const rendered = getCommandHelp("doctor");
+    assert.ok(rendered, "doctor help must render");
+    assert.match(rendered!, /--json/);
+    assert.match(rendered!, /只读/);
   });
 
   it("exposes exactly the same help keys as the registry command names", () => {
@@ -115,7 +135,7 @@ describe("tab semantics equivalence", () => {
   it("marks exactly the historical required-tab commands (plus #288 mouse and #289 emulation commands)", () => {
     const required = COMMAND_NAMES.filter((n) => COMMAND_REGISTRY[n].tab === "required");
     assert.deepEqual([...required].sort(), [...EXPECTED_TAB_REQUIRED].sort());
-    assert.equal(required.length, 32);
+    assert.equal(required.length, 33);
 
     for (const name of EXPECTED_TAB_REQUIRED) {
       assert.equal(isTabRequired(name), true, `${name} should require --tab`);
@@ -175,18 +195,21 @@ describe("jq scope and raw passthrough", () => {
 
 describe("global flag table", () => {
   it("declares every parser token with a unique canonical field mapping", () => {
-    // 49 value tokens + 35 boolean tokens (historical parse-args tables;
+    // 58 value tokens + 40 boolean tokens (historical parse-args tables;
     // #288 added the --button value flag, #287 added --target/--dir/--ref
     // value flags and the --global boolean flag; #289 added
     // --scale/--device/--color-scheme/--reduced-motion/--media value flags
     // and the --mobile/--reset boolean flags; #290 added --state/--text/
-    // --load/--fn for the standalone wait command; --url already existed;
-    // read added --llms value flag and --outline/--raw/--require-md boolean
-    // flags).
-    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 49);
-    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 35);
-    assert.equal(Object.keys(VALUE_FLAGS).length, 49);
-    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 35);
+    // --load/--fn for the standalone wait command (--url already existed);
+    // #294 added screenshot --format/--quality and PDF paper/margin/
+    // page-range value flags plus --landscape/--print-background/
+    // --header-footer/--prefer-css-page-size boolean flags; #292 added
+    // snap --diff; read added --llms value flag and --outline/--raw/
+    // --require-md boolean flags).
+    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 58);
+    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 40);
+    assert.equal(Object.keys(VALUE_FLAGS).length, 58);
+    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 40);
 
     for (const spec of FLAG_SPECS) {
       assert.ok(spec.name.startsWith("--") || spec.name.startsWith("-"), "flag needs dashes");

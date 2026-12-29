@@ -69,6 +69,12 @@ import {
   spillTraceAsset,
 } from "./trace-export.js";
 import {
+  areSnapshotsEquivalent,
+  computeSnapshotDiff,
+  MAX_CACHED_SNAPSHOT_CHARS,
+  normalizeSnapshotOptions,
+} from "./snapshot-diff.js";
+import {
   assertDomainAllowed,
   assertHubCommandAllowed,
   assertNavigableUrl,
@@ -1558,7 +1564,7 @@ async function buildSnapshot(
     const title = await evaluateOnFrame<string>(cdp, targetId, frameTarget, "document.title", true);
     const pageUrl = await evaluateOnFrame<string>(cdp, targetId, frameTarget, "location.href", true);
     tab.refs = {};
-    return { snapshot: title || pageUrl, refs: {} };
+    return { snapshot: title || pageUrl || "", refs: {} };
   }
 
   const snapshot = convertBuildDomTreeResult(value, {
@@ -1573,6 +1579,119 @@ async function buildSnapshot(
   }
   tab.refs = snapshot.refs || {};
   return snapshot;
+}
+
+/**
+ * Apply the tab-local snapshot baseline and optional diff mode.
+ *
+ * Non-diff responses keep the historical `{ snapshot, refs }` shape. Diff
+ * responses intentionally replace `snapshot` with the current tree only on a
+ * fallback; ordinary increments are returned through `diff`.
+ */
+function applySnapshotCache(
+  tab: TabState,
+  request: Request,
+  current: SnapshotData,
+  pageUrl: string,
+): SnapshotData {
+  const { options, optionsKey } = normalizeSnapshotOptions(request);
+  const previous = tab.lastSnapshot;
+  // buildSnapshot normally returns a string; normalize defensive CDP/mock
+  // results so a missing title/URL cannot turn into a TypeError.
+  const snapshotText = typeof current.snapshot === "string" ? current.snapshot : "";
+  const frameScope = tab.getSnapshotFrameScope();
+  const documentUrl = tab.getSnapshotDocumentUrl(pageUrl);
+  const cacheable = snapshotText.length <= MAX_CACHED_SNAPSHOT_CHARS;
+
+  const storeBaseline = (revision: string): void => {
+    if (!cacheable) {
+      tab.clearSnapshotCache();
+      return;
+    }
+    tab.setSnapshotCache({
+      snapshot: snapshotText,
+      revision,
+      url: documentUrl,
+      frameScope,
+      options,
+      optionsKey,
+    });
+  };
+
+  if (!request.diff) {
+    if (!cacheable) {
+      tab.clearSnapshotCache();
+    } else {
+      const unchanged = previous !== null
+        && previous.url === documentUrl
+        && previous.frameScope === frameScope
+        && previous.optionsKey === optionsKey
+        && areSnapshotsEquivalent(previous.snapshot, snapshotText);
+      const revision = unchanged ? previous.revision : tab.nextSnapshotRevision();
+      storeBaseline(revision);
+    }
+    return { snapshot: snapshotText, refs: current.refs };
+  }
+
+  let fallbackReason: string | undefined;
+  if (!previous) {
+    fallbackReason = "No previous snapshot baseline for this tab";
+  } else if (previous.frameScope !== frameScope) {
+    fallbackReason = `Snapshot frame scope changed since ${previous.revision}`;
+  } else if (previous.url !== documentUrl) {
+    fallbackReason = `${tab.activeFrameId ? "Frame" : "Page"} URL changed since ${previous.revision}`;
+  } else if (previous.optionsKey !== optionsKey) {
+    fallbackReason = `Snapshot options changed since ${previous.revision}`;
+  } else if (!cacheable) {
+    fallbackReason = `Snapshot exceeds the ${MAX_CACHED_SNAPSHOT_CHARS}-character cache limit; full snapshot returned`;
+  }
+
+  if (fallbackReason || !previous) {
+    const revision = tab.nextSnapshotRevision();
+    storeBaseline(revision);
+    return {
+      snapshot: snapshotText,
+      refs: current.refs,
+      revision,
+      baseRevision: previous?.revision,
+      changed: true,
+      fallbackReason,
+    };
+  }
+
+  if (areSnapshotsEquivalent(previous.snapshot, snapshotText)) {
+    // Refresh the raw baseline (including ref numbering) without advancing
+    // the content revision when normalized lines are unchanged.
+    storeBaseline(previous.revision);
+    return {
+      snapshot: "",
+      refs: current.refs,
+      revision: previous.revision,
+      baseRevision: previous.revision,
+      diff: "",
+      changed: false,
+      added: 0,
+      removed: 0,
+    };
+  }
+
+  const nextRevision = tab.nextSnapshotRevision();
+  const diffResult = computeSnapshotDiff(previous.snapshot, snapshotText, {
+    baseRevision: previous.revision,
+    revision: nextRevision,
+  });
+  storeBaseline(nextRevision);
+
+  return {
+    snapshot: "",
+    refs: current.refs,
+    revision: nextRevision,
+    baseRevision: previous.revision,
+    diff: diffResult.diff,
+    changed: diffResult.changed,
+    added: diffResult.added,
+    removed: diffResult.removed,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3635,6 +3754,186 @@ function describeCheckable(probe: CheckableSnapshot): string {
   return parts.join(", ");
 }
 
+const SCREENSHOT_FORMATS = new Set(["png", "jpeg", "webp"]);
+
+/** Normalize a caller-supplied screenshot format (accepts the common `jpg` alias). */
+function normalizeScreenshotFormat(value: unknown): "png" | "jpeg" | "webp" {
+  if (value === undefined || value === null || value === "") return "png";
+  const fmt = String(value).toLowerCase();
+  if (fmt === "jpg") return "jpeg";
+  if (SCREENSHOT_FORMATS.has(fmt)) return fmt as "png" | "jpeg" | "webp";
+  throw new Error(
+    `Unsupported screenshot format "${String(value)}": expected png, jpeg, or webp.`,
+  );
+}
+
+/** Validate JPEG/WebP quality; PNG is lossless and must not carry a quality value. */
+function validateScreenshotQuality(
+  format: "png" | "jpeg" | "webp",
+  quality: unknown,
+): number | undefined {
+  if (quality === undefined || quality === null || quality === "") return undefined;
+  if (format === "png") {
+    throw new Error("--quality is only supported for jpeg/webp screenshots (PNG is lossless).");
+  }
+  const q = Number(quality);
+  if (!Number.isFinite(q) || q < 0 || q > 100) {
+    throw new Error(`Invalid --quality ${String(quality)}: expected a number between 0 and 100.`);
+  }
+  return q;
+}
+
+/** Build the CDP `Page.printToPDF` params from a request, validating numeric ranges. */
+function buildPdfPrintParams(request: Request): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  const booleanFields: Array<[string, unknown]> = [
+    ["landscape", request.landscape],
+    ["displayHeaderFooter", request.displayHeaderFooter],
+    ["printBackground", request.printBackground],
+    ["preferCSSPageSize", request.preferCSSPageSize],
+  ];
+  for (const [key, value] of booleanFields) {
+    if (value === true) params[key] = true;
+  }
+
+  const requirePositive = (key: string, value: unknown): void => {
+    if (value === undefined || value === null || value === "") return;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) {
+      throw new Error(`Invalid PDF ${key} "${String(value)}": expected a positive number.`);
+    }
+    params[key] = n;
+  };
+  const requireNonNegative = (key: string, value: unknown): void => {
+    if (value === undefined || value === null || value === "") return;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new Error(`Invalid PDF ${key} "${String(value)}": expected a non-negative number.`);
+    }
+    params[key] = n;
+  };
+
+  requirePositive("scale", request.scale);
+  requirePositive("paperWidth", request.paperWidth);
+  requirePositive("paperHeight", request.paperHeight);
+  requireNonNegative("marginTop", request.marginTop);
+  requireNonNegative("marginBottom", request.marginBottom);
+  requireNonNegative("marginLeft", request.marginLeft);
+  requireNonNegative("marginRight", request.marginRight);
+
+  if (request.pageRanges !== undefined) {
+    const ranges = String(request.pageRanges).trim();
+    if (ranges) params.pageRanges = ranges;
+  }
+  return params;
+}
+
+const ELEMENT_CLIP_RECT_FUNCTION = `function() {
+  // __bb_element_clip_rect__
+  if (typeof this.getBoundingClientRect !== "function") return null;
+  const r = this.getBoundingClientRect();
+  return { left: r.left, top: r.top, width: r.width, height: r.height };
+}`;
+
+/**
+ * Resolve a ref's element to page-layout coordinates for `Page.captureScreenshot`
+ * `clip` + `captureBeyondViewport`.
+ *
+ * The element's own rect is viewport-relative inside its frame. For an iframe we
+ * add the frame's offset in the top viewport and the top document scroll so the
+ * clip is expressed in top-page coordinates. The element's internal iframe
+ * scroll is already reflected by `getBoundingClientRect`, so it is not added
+ * again. We deliberately do not scroll the element into view: captureBeyondViewport
+ * renders the full layout and scrolling would mutate the page.
+ */
+async function resolveElementClip(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  rawRef: string,
+): Promise<{ x: number; y: number; width: number; height: number }> {
+  const cleanRef = String(rawRef).replace(/^@/, "");
+  if (!cleanRef) throw new Error("Missing element ref for a clipped screenshot.");
+
+  const refInfo = tab.refs[cleanRef];
+  const frameId = refInfo?.frameId ?? tab.activeFrameId;
+  const frameTarget = frameId
+    ? await resolveActiveFrameTarget(cdp, targetId, tab, frameId)
+    : await resolveActiveFrameTarget(cdp, targetId, tab);
+  const sessionId = frameTarget?.isOopif ? frameTarget.sessionId : undefined;
+
+  const backendNodeId = await parseRef(cdp, targetId, tab, cleanRef);
+  const resolved = await sendOnFrameSession<{ object?: { objectId?: string } }>(
+    cdp,
+    targetId,
+    sessionId,
+    "DOM.resolveNode",
+    { backendNodeId },
+  );
+  const objectId = resolved.object?.objectId;
+  if (!objectId) {
+    throw new Error(`Unknown ref ${cleanRef}: could not resolve the element node. Run snapshot first.`);
+  }
+
+  const call = await sendOnFrameSession<{
+    result?: {
+      value?: { left: number; top: number; width: number; height: number } | null;
+    };
+  }>(cdp, targetId, sessionId, "Runtime.callFunctionOn", {
+    objectId,
+    functionDeclaration: ELEMENT_CLIP_RECT_FUNCTION,
+    returnByValue: true,
+  });
+  const rect = call.result?.value;
+  if (
+    !rect ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  ) {
+    throw new Error(
+      `Element ref ${cleanRef} has no visible bounding box (it may be hidden or display:none).`,
+    );
+  }
+
+  const topScroll = await cdp
+    .evaluate<{ x: number; y: number }>(
+      targetId,
+      "({ x: window.scrollX || window.pageXOffset || 0, y: window.scrollY || window.pageYOffset || 0 })",
+      true,
+    )
+    .catch(() => ({ x: 0, y: 0 }));
+
+  let offset = { x: 0, y: 0 };
+  if (refInfo?.rootChain?.some((step) => step.kind === "frame")) {
+    const rootOffset = await frameViewportOffset(cdp, targetId, refInfo.rootChain);
+    if (!rootOffset) {
+      throw new Error(
+        `Could not resolve the iframe position for ref ${cleanRef}. Try 'frame main' or re-run snapshot.`,
+      );
+    }
+    offset = rootOffset;
+  } else if (frameId) {
+    try {
+      offset = await computeFrameViewportOffset(cdp, targetId, tab, frameId);
+    } catch {
+      offset = { x: 0, y: 0 };
+    }
+  }
+
+  const x = rect.left + offset.x + (topScroll?.x ?? 0);
+  const y = rect.top + offset.y + (topScroll?.y ?? 0);
+
+  if (rect.width > MAX_SCREENSHOT_DIMENSION || rect.height > MAX_SCREENSHOT_DIMENSION) {
+    throw screenshotTooLargeError({
+      width: Math.ceil(rect.width),
+      height: Math.ceil(rect.height),
+    });
+  }
+  return { x, y, width: rect.width, height: rect.height };
+}
+
 /**
  * Dispatch a command request. This is the core function that handles all
  * browser automation commands via CDP.
@@ -4181,6 +4480,7 @@ export async function dispatchRequest(
       const seq = tab.recordAction({ action: 'close' });
       await cdp.browserCommand("Target.closeTarget", { targetId: target.id });
       tab.refs = {};
+      tab.clearSnapshotCache();
       return ok({ tab: shortId, seq });
     }
 
@@ -4200,7 +4500,9 @@ export async function dispatchRequest(
       }
       let snapshotData: SnapshotData;
       try {
-        snapshotData = await buildSnapshot(cdp, target.id, tab, request);
+        const rawSnapshot = await buildSnapshot(cdp, target.id, tab, request);
+        const pageUrl = tab.lastUrl || target.url;
+        snapshotData = applySnapshotCache(tab, request, rawSnapshot, pageUrl);
       } catch (error) {
         // Includes "Selector matched no elements: <sel>" and an unparsable
         // selector, both of which must not fall back to the whole page.
@@ -4215,6 +4517,16 @@ export async function dispatchRequest(
             "snapshot",
             target.url,
           ),
+          ...(snapshotData.diff !== undefined
+            ? {
+                diff: wrapContentIfEnabled(
+                  snapshotData.diff,
+                  contentBoundaryNonce,
+                  "snapshot-diff",
+                  target.url,
+                ),
+              }
+            : {}),
         };
       }
       return ok(await withChallengeWarning(cdp, target.id, {
@@ -4236,10 +4548,25 @@ export async function dispatchRequest(
       } catch (error) {
         return fail(error);
       }
+      let imageFormat: "png" | "jpeg" | "webp";
+      let imageQuality: number | undefined;
+      try {
+        imageFormat = normalizeScreenshotFormat(request.format);
+        imageQuality = validateScreenshotQuality(imageFormat, request.quality);
+        if (request.fullPage && request.ref) {
+          throw new Error(
+            "--full and --ref are mutually exclusive: use --ref to clip a single element, or --full for the whole page.",
+          );
+        }
+      } catch (error) {
+        return fail(error);
+      }
+
       const visibilityState = await cdp
         .evaluate<string>(target.id, CLEANUP_HIGHLIGHTS_SCRIPT, true)
         .catch(() => undefined);
-      const captureParams: Record<string, unknown> = { format: "png", fromSurface: true };
+      const captureParams: Record<string, unknown> = { format: imageFormat, fromSurface: true };
+      if (imageQuality !== undefined) captureParams.quality = imageQuality;
       let clipSize: ScreenshotClipSize | undefined;
       if (request.fullPage) {
         const metrics = await cdp.sessionCommand<{
@@ -4262,6 +4589,22 @@ export async function dispatchRequest(
           captureParams.captureBeyondViewport = true;
           captureParams.clip = { x: 0, y: 0, width, height, scale: 1 };
           clipSize = { width, height };
+        }
+      } else if (request.ref) {
+        // Element clip is mutually exclusive with fullPage (validated above).
+        try {
+          const clip = await resolveElementClip(cdp, target.id, tab, request.ref);
+          captureParams.captureBeyondViewport = true;
+          captureParams.clip = {
+            x: clip.x,
+            y: clip.y,
+            width: clip.width,
+            height: clip.height,
+            scale: 1,
+          };
+          clipSize = { width: clip.width, height: clip.height };
+        } catch (error) {
+          return fail(error);
         }
       }
       let snapshotData: SnapshotData | undefined;
@@ -4304,11 +4647,14 @@ export async function dispatchRequest(
       }
       const dataDir = path.join(process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"), "data", "browser", "screenshots");
       await mkdir(dataDir, { recursive: true });
-      const filename = `${Date.now()}.png`;
+      const fileExt = imageFormat === "jpeg" ? "jpg" : imageFormat;
+      const filename = `${Date.now()}.${fileExt}`;
       await writeFile(path.join(dataDir, filename), Buffer.from(result.data, "base64"));
+      const mimeType = imageFormat === "jpeg" ? "image/jpeg" : `image/${imageFormat}`;
       const data: Record<string, unknown> = {
         path: `pinix://browser/screenshots/${filename}`,
         fullPage: Boolean(request.fullPage),
+        format: imageFormat,
         tab: shortId,
       };
       if (request.annotate) {
@@ -4316,9 +4662,63 @@ export async function dispatchRequest(
         data.snapshotData = snapshotData;
       }
       if (request.includeBase64) {
-        data.dataUrl = `data:image/png;base64,${result.data}`;
+        data.dataUrl = `data:${mimeType};base64,${result.data}`;
       }
       return ok(data);
+    }
+
+    case "pdf": {
+      try {
+        await guardRemotePageUrl(
+          tab.lastUrl || target.url,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      } catch (error) {
+        return fail(error);
+      }
+
+      let printParams: Record<string, unknown>;
+      try {
+        printParams = buildPdfPrintParams(request);
+      } catch (error) {
+        return fail(error);
+      }
+
+      let pdfResult: { data: string };
+      try {
+        pdfResult = await cdp.sessionCommand<{ data: string }>(
+          target.id,
+          "Page.printToPDF",
+          printParams,
+        );
+      } catch (error) {
+        return fail(error);
+      }
+      if (!pdfResult?.data) {
+        return fail("Page.printToPDF returned no PDF data.");
+      }
+
+      const pdfDir = path.join(
+        process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"),
+        "data",
+        "browser",
+        "pdfs",
+      );
+      await mkdir(pdfDir, { recursive: true });
+      const pdfFilename = `${Date.now()}.pdf`;
+      await writeFile(path.join(pdfDir, pdfFilename), Buffer.from(pdfResult.data, "base64"));
+
+      const pdfData: Record<string, unknown> = {
+        path: `pinix://browser/pdfs/${pdfFilename}`,
+        format: "pdf",
+        tab: shortId,
+      };
+      if (request.includeBase64) {
+        pdfData.dataUrl = `data:application/pdf;base64,${pdfResult.data}`;
+      }
+      return ok(pdfData);
     }
 
     case "download": {

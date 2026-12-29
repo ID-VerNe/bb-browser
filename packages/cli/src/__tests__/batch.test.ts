@@ -95,6 +95,13 @@ describe("tokensToBatchRequest & parseBatchInput", () => {
     ]);
   });
 
+  it("forwards snap --diff through batch token parsing (#292)", () => {
+    const commands = parseBatchInput(["snap --diff --tab t1"]);
+    assert.deepEqual(commands, [
+      { method: "snap", diff: true, tabId: "t1" },
+    ]);
+  });
+
   it("rejects nested batch and daemon lifecycle commands", () => {
     assert.throws(() => tokensToBatchRequest(["batch", "open"]), /不支持 "batch"/);
     assert.throws(() => tokensToBatchRequest(["daemon", "stop"]), /不支持 "daemon"/);
@@ -270,6 +277,7 @@ describe("shared CLI/batch request builder parity contract", () => {
     close: ["close"],
     snap: ["snap", "-i", "-c", "-d", "3", "-s", "#main"],
     screenshot: ["screenshot", "./shot.png", "--full", "--annotate"],
+    pdf: ["pdf", "./out.pdf", "--landscape", "--print-background"],
     get: ["get", "attr", "href", "@5"],
     read: ["read", "https://example.com", "--outline", "--filter", "intro"],
     eval: ["eval", "document.title", "--scoped", "--args", '{"x":1}'],

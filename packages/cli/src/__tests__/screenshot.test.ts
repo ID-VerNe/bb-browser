@@ -10,7 +10,13 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Request, Response } from "@bb-browser/shared";
-import { screenshotCommand } from "../commands/screenshot.js";
+import {
+  buildScreenshotRequest,
+  normalizeScreenshotFormat,
+  screenshotCommand,
+  validateScreenshotOptions,
+} from "../commands/screenshot.js";
+import { CliUsageError } from "../cli-errors.js";
 import { parseArgs } from "../parse-args.js";
 import { countInFlightRequests, waitForNetworkIdle } from "../wait-for.js";
 
@@ -589,5 +595,92 @@ describe("screenshot command", () => {
       assert.equal(existsSync(outputPath), false, "must not save an unannotated image");
     });
     assert.equal(requests[0].annotate, true);
+  });
+
+  describe("buildScreenshotRequest element clip / format / quality", () => {
+    function parsed(args: string[]) {
+      return parseArgs(["node", "bb-browser", "screenshot", ...args]);
+    }
+
+    it("strips a leading @ from --ref and forwards format/quality", () => {
+      const request = buildScreenshotRequest(
+        parsed(["--ref", "@3", "--format", "jpg", "--quality", "80", "--tab", "ab12"]),
+        { defaultTabId: "ab12" },
+      );
+      assert.equal(request.method, "screenshot");
+      assert.equal(request.ref, "3");
+      assert.equal(request.format, "jpeg");
+      assert.equal(request.quality, 80);
+      assert.equal(request.includeBase64, true);
+      assert.equal(request.fullPage, undefined);
+    });
+
+    it("forwards --full as fullPage without a ref", () => {
+      const request = buildScreenshotRequest(
+        parsed(["--full", "--tab", "ab12"]),
+        { defaultTabId: "ab12" },
+      );
+      assert.equal(request.fullPage, true);
+      assert.equal(request.ref, undefined);
+    });
+
+    it("rejects --full together with --ref", () => {
+      assert.throws(
+        () =>
+          buildScreenshotRequest(
+            parsed(["--full", "--ref", "1", "--tab", "ab12"]),
+            { defaultTabId: "ab12" },
+          ),
+        /mutually exclusive|互斥/,
+      );
+    });
+
+    it("rejects quality for PNG and out-of-range quality", () => {
+      assert.throws(
+        () => validateScreenshotOptions({ format: "png", quality: 50 }),
+        /仅适用于 jpeg\/webp/,
+      );
+      assert.throws(
+        () => validateScreenshotOptions({ format: "jpeg", quality: 120 }),
+        /0-100/,
+      );
+      assert.throws(
+        () => validateScreenshotOptions({ format: "webp", quality: -1 }),
+        /0-100/,
+      );
+    });
+
+    it("normalizes jpg alias and rejects unsupported formats", () => {
+      assert.equal(normalizeScreenshotFormat("JPG"), "jpeg");
+      assert.equal(normalizeScreenshotFormat("webp"), "webp");
+      assert.equal(normalizeScreenshotFormat(undefined), "png");
+      assert.throws(
+        () => normalizeScreenshotFormat("gif"),
+        (error: unknown) => error instanceof CliUsageError,
+      );
+    });
+
+    it("validates before ensure and does not send when --full/--ref conflict", async () => {
+      const requests: Request[] = [];
+      let ensured = 0;
+      const send = async (request: Request): Promise<Response> => {
+        requests.push(request);
+        return screenshotResponse();
+      };
+      await assert.rejects(
+        screenshotCommand(undefined, {
+          tabId: "ab12",
+          full: true,
+          ref: "1",
+          ensure: async () => {
+            ensured += 1;
+          },
+          send,
+        }),
+        /互斥/,
+      );
+      assert.equal(ensured, 0);
+      assert.deepEqual(requests, []);
+    });
   });
 });

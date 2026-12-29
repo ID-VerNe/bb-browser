@@ -33,6 +33,8 @@ export interface ParsedArgs {
     version: boolean;
     interactive: boolean;
     compact: boolean;
+    /** Compare the snapshot with the tab's latest compatible baseline. */
+    diff?: boolean;
     depth?: number;
     selector?: string;
     tab?: string;
@@ -149,6 +151,32 @@ export interface ParsedArgs {
     mobile?: boolean;
     /** emulate: clear all active overrides. */
     reset?: boolean;
+    /** screenshot: image format (png/jpeg/webp). */
+    format?: string;
+    /** screenshot: JPEG/WebP quality 0-100. */
+    quality?: number;
+    /** pdf: landscape orientation. */
+    landscape?: boolean;
+    /** pdf: print background graphics. */
+    printBackground?: boolean;
+    /** pdf: print header/footer. */
+    headerFooter?: boolean;
+    /** pdf: prefer the page's CSS @page size. */
+    preferCssPageSize?: boolean;
+    /** pdf: paper width in inches. */
+    paperWidth?: number;
+    /** pdf: paper height in inches. */
+    paperHeight?: number;
+    /** pdf: top margin in inches. */
+    marginTop?: number;
+    /** pdf: bottom margin in inches. */
+    marginBottom?: number;
+    /** pdf: left margin in inches. */
+    marginLeft?: number;
+    /** pdf: right margin in inches. */
+    marginRight?: number;
+    /** pdf: page ranges, e.g. "1-3,5". */
+    pageRanges?: string;
   };
 }
 
