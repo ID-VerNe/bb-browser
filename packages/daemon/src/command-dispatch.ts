@@ -871,10 +871,31 @@ async function performClickRef(
     return await replayWithFocusEmulation(
       cdp,
       targetId,
-      () =>
+      async () => {
+        let replayX = point.x;
+        let replayY = point.y;
+        if (frameTarget?.active && frameTarget.isOopif) {
+          // Focus emulation just made a hidden tab visible. Wait for the top
+          // document to commit a compositor frame (updating Viz's OOPIF
+          // HitTestRegion after any async scrollIntoView) and refresh the
+          // viewport coordinates before replaying the click.
+          const refreshed = await getInteractablePoint(
+            cdp,
+            targetId,
+            backendNodeId,
+            refInfo?.rootChain ?? [],
+            tab,
+            frameTarget,
+          ).catch(() => null);
+          if (refreshed) {
+            replayX = refreshed.x;
+            replayY = refreshed.y;
+          }
+        }
         // Probe said nothing arrived in the target document, so replaying
         // cannot click twice there.
-        mouseClick(cdp, targetId, point.x, point.y),
+        await mouseClick(cdp, targetId, replayX, replayY);
+      },
       probeScope,
       probeFrameTarget,
     );
@@ -1586,6 +1607,40 @@ async function frameViewportOffset(
   return { x: value.x, y: value.y };
 }
 
+/**
+ * After `scrollIntoView` inside an OOPIF, Chromium propagates the scroll to
+ * the embedding document asynchronously across processes and only updates Viz's
+ * OOPIF hit-test regions on a subsequent compositor frame. When the top
+ * document is visible (including during focus-emulation replay), waiting two
+ * animation frames ensures both the parent scroll and hit-test commit have
+ * settled before computing viewport coordinates or dispatching mouse input.
+ */
+async function waitForOopifHitTestSync(
+  cdp: CdpConnection,
+  targetId: string,
+): Promise<void> {
+  if (typeof cdp.evaluate !== "function") return;
+  try {
+    await cdp.evaluate<boolean>(
+      targetId,
+      `(() => {
+        if (document.visibilityState !== "visible") return false;
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(true), 150);
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              clearTimeout(timer);
+              resolve(true);
+            });
+          });
+        });
+      })()`,
+    );
+  } catch {
+    // Best-effort sync: mock CDP connections or navigating pages may not support this eval.
+  }
+}
+
 async function getInteractablePoint(
   cdp: CdpConnection,
   targetId: string,
@@ -1661,6 +1716,9 @@ async function getInteractablePoint(
 
   const topFrame = point.topFrame === true;
   if (frameTarget?.active && frameTarget.frameId && tab) {
+    if (frameTarget.isOopif) {
+      await waitForOopifHitTestSync(cdp, targetId);
+    }
     const offset = await computeFrameViewportOffset(cdp, targetId, tab, frameTarget.frameId);
     return {
       x: point.x + offset.x,
