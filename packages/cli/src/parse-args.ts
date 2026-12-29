@@ -111,6 +111,14 @@ export interface ParsedArgs {
     mcp?: boolean;
     /** Comma-separated command groups to expose in MCP mode (e.g. navigate,observe,interact,site). */
     group?: string;
+    /** skills install: target agent set (agents|claude|all). */
+    target?: string;
+    /** skills install: custom skills parent directory. */
+    dir?: string;
+    /** skills get: reference file under references/. */
+    ref?: string;
+    /** skills install: install into the user home directory. */
+    global?: boolean;
   };
 }
 

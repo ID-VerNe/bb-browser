@@ -172,6 +172,27 @@ bb-browser click '@3' --tab 8c08       # 点击元素（PowerShell 下 @ref 需�
 > 带 `@` 的 ref 必须用单引号包裹，例如 `bb-browser click '@3' --tab 8c08`；
 > 直接写 `@3` 会报「缺少 ref 参数」（bash/zsh/cmd 无需加引号）。
 
+### 内置 Agent skills（离线）
+
+npm 包随附 `skills/` 目录（`bb-browser` 与 `bb-browser-openclaw`），可离线查看或安装到各 Agent 的 skills 目录，**不需要启动 daemon 或 Chrome**：
+
+```bash
+bb-browser skills list                 # 列出内置 skill（名称、描述、参考文件数）
+bb-browser skills get bb-browser       # 原样输出 SKILL.md
+bb-browser skills get bb-browser --ref site-system.md   # 输出 references/ 下的参考文件
+bb-browser skills install all          # 安装到当前项目 .agents/skills/<name>
+bb-browser skills install bb-browser --target claude   # 安装到 .claude/skills/<name>
+bb-browser skills install all --target all             # 同时安装 agents 与 claude 目录
+bb-browser skills install bb-browser --global          # 安装到 ~/.agents/skills（或 ~/.claude/skills）
+bb-browser skills install bb-browser --dir ./vendor/skills   # 自定义 skills 父目录
+bb-browser skills install all --force  # 目标有本地修改时先覆盖（默认预检冲突并整体中止）
+```
+
+- 默认目标是项目级 `.agents/skills`；`--target claude` 写 `.claude/skills`，`all` 两者都写。
+- 重复安装且内容一致时记为 `unchanged`（幂等）；目标已存在且内容不同、又未加 `--force` 时，会在写入前整体中止，避免半写或覆盖本地修改。
+- 加 `--json` 可得到结构化输出（list/get/install 的字段见命令帮助 `bb-browser skills --help`）。
+- `skill` 是 `skills` 的别名。
+
 ## 社区 site adapter
 
 社区驱动，通过 [bb-sites](https://github.com/ID-VerNe/bb-sites) 维护。每个命令对应一个 JS

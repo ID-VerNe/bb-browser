@@ -642,6 +642,30 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       "收到 stdin EOF、SIGINT 或 SIGTERM 时干净退出，不会终止后台共享 daemon。",
     ],
   },
+  skills: {
+    usage: [
+      "bb-browser skills [list] [--json]",
+      "bb-browser skills get <name> [--ref <file>] [--json]",
+      "bb-browser skills install [name|all] [--target agents|claude|all] [--global] [--dir <path>] [--force] [--json]",
+    ],
+    summary: "查看随 npm 包内置的 Agent skill 文档，并离线安装到各 Agent 的 skills 目录；无需启动 daemon 或 Chrome。",
+    args: [
+      ["subcommand", "list（默认）| get | install"],
+      ["name", "skill 名称（list/get 必需；install 可省略或传 all 安装全部）"],
+      ["file", "get 时读取的 references/ 下文件名，如 site-system.md（省略则输出 SKILL.md）"],
+    ],
+    options: [
+      ["--ref <file>", "get：读取 references/ 下的指定参考文件（禁止路径穿越）"],
+      ["--target <agents|claude|all>", "install：安装目标，默认 agents；agents 写 .agents/skills，claude 写 .claude/skills，all 两者都写"],
+      ["--global", "install：安装到用户主目录（~/.agents/skills、~/.claude/skills），默认安装到当前项目"],
+      ["--dir <path>", "install：自定义 skills 父目录（最终写入 <dir>/<name>）；不能与 --target/--global 同时使用"],
+      ["--force", "install：目标已存在且内容不同时先删除再覆盖；默认预检冲突并整体中止"],
+    ],
+    notes: [
+      "install 会先预检全部目标：内容一致记为 unchanged（幂等成功），存在差异且未加 --force 时整体中止、不产生半写。",
+      "skill 随 npm 包发布；源码仓库中位于 skills/ 目录。别名 skill 等价于 skills。",
+    ],
+  },
   guide: {
     usage: ["bb-browser guide"],
     summary: "查看如何把任意网站封装成 site adapter。",
@@ -684,6 +708,18 @@ const OPTIONAL_TAB_NAMES = new Set([
 /** Commands supporting `--jq` output filtering (currently only `site`). */
 const JQ_SUPPORTED_NAMES = new Set(["site"]);
 
+/**
+ * CLI-only commands: handled entirely in the local CLI and never registered
+ * with the daemon / Hub clip / MCP surface. `mcp` is the historical example
+ * (#332); `skills` is the offline bundled-skill command (#287).
+ */
+const CLI_ONLY_NAMES = new Set(["mcp", "skills"]);
+
+/** Declared subcommands for commands that have them (help/discovery only). */
+const SUBCOMMANDS: Record<string, readonly string[]> = {
+  skills: ["list", "get", "install"],
+};
+
 /** Commands whose argv after the command token is forwarded verbatim. */
 const RAW_PASSTHROUGH: Record<string, "site" | "daemon"> = {
   site: "site",
@@ -710,6 +746,8 @@ export const COMMAND_REGISTRY: Record<string, CommandDefinition> =
         ...help,
         tab: tabRequirementFor(name),
         jq: JQ_SUPPORTED_NAMES.has(name),
+        ...(CLI_ONLY_NAMES.has(name) ? { cliOnly: true } : {}),
+        ...(SUBCOMMANDS[name] ? { subcommands: SUBCOMMANDS[name] } : {}),
         ...(RAW_PASSTHROUGH[name]
           ? { passthrough: RAW_PASSTHROUGH[name] }
           : {}),
@@ -816,6 +854,9 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--resource-type", field: "resourceType", kind: "string" },
   { name: "--group", field: "group", kind: "string" },
   { name: "--button", field: "button", kind: "string" },
+  { name: "--target", field: "target", kind: "string" },
+  { name: "--dir", field: "dir", kind: "string" },
+  { name: "--ref", field: "ref", kind: "string" },
 
   // Boolean flags (historical `BOOLEAN_FLAGS` order).
   { name: "--json", field: "json", kind: "boolean" },
@@ -846,6 +887,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--stdin", field: "stdin", kind: "boolean" },
   { name: "--continue-on-error", field: "continueOnError", kind: "boolean" },
   { name: "--force", field: "force", kind: "boolean" },
+  { name: "--global", field: "global", kind: "boolean" },
   { name: "--mcp", field: "mcp", kind: "boolean" },
 ];
 

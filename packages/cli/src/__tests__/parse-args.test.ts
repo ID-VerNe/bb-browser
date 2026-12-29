@@ -335,6 +335,40 @@ describe("parseArgs (#158)", () => {
       tabId: "t1",
     });
   });
+
+  it("parses skills flags and normalizes the skill alias (#287)", () => {
+    const list = parse("skill", "list", "--json");
+    assert.equal(list.command, "skills");
+    assert.deepEqual(list.args, ["list"]);
+    assert.equal(list.flags.json, true);
+
+    const get = parse("skills", "get", "bb-browser", "--ref", "site-system.md");
+    assert.equal(get.command, "skills");
+    assert.deepEqual(get.args, ["get", "bb-browser"]);
+    assert.equal(get.flags.ref, "site-system.md");
+
+    const install = parse(
+      "skills",
+      "install",
+      "all",
+      "--target",
+      "all",
+      "--global",
+      "--dir",
+      "/tmp/skills",
+      "--force",
+      "--json",
+    );
+    assert.equal(install.args[0], "install");
+    assert.equal(install.flags.target, "all");
+    assert.equal(install.flags.dir, "/tmp/skills");
+    assert.equal(install.flags.global, true);
+    assert.equal(install.flags.force, true);
+    assert.equal(install.flags.json, true);
+
+    const equals = parse("skills", "install", "bb-browser", "--target=claude");
+    assert.equal(equals.flags.target, "claude");
+  });
 });
 
 describe("scroll pixel validation (#158)", () => {
