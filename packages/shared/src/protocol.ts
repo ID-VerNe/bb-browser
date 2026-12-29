@@ -21,6 +21,7 @@ export type ActionType =
   | "select"
   | "get"
   | "screenshot"
+  | "pdf"
   | "close"
   | "press"
   | "scroll"
@@ -197,6 +198,34 @@ export interface Request {
   fullPage?: boolean;
   /** 是否在截图上叠加交互元素编号标注并返回 ref 列表（screenshot 命令使用） */
   annotate?: boolean;
+  /** 截图格式：png（默认）/ jpeg / webp（screenshot 命令使用） */
+  format?: "png" | "jpeg" | "webp";
+  /** 有损压缩质量 0-100，仅对 jpeg/webp 生效（screenshot 命令使用） */
+  quality?: number;
+  /** PDF 横向排版（pdf 命令使用，默认 false） */
+  landscape?: boolean;
+  /** 输出页眉页脚（pdf 命令使用，默认 false） */
+  displayHeaderFooter?: boolean;
+  /** 打印背景色与图片（pdf 命令使用，默认 false） */
+  printBackground?: boolean;
+  /** 遵循页面 CSS 的 @page 尺寸（pdf 命令使用，默认 false） */
+  preferCSSPageSize?: boolean;
+  /** 打印缩放比例（pdf 命令使用，默认 1） */
+  scale?: number;
+  /** 纸张宽度（英寸，pdf 命令使用） */
+  paperWidth?: number;
+  /** 纸张高度（英寸，pdf 命令使用） */
+  paperHeight?: number;
+  /** 上页边距（英寸，pdf 命令使用） */
+  marginTop?: number;
+  /** 下页边距（英寸，pdf 命令使用） */
+  marginBottom?: number;
+  /** 左页边距（英寸，pdf 命令使用） */
+  marginLeft?: number;
+  /** 右页边距（英寸，pdf 命令使用） */
+  marginRight?: number;
+  /** 打印页码范围，如 "1-3,5"（pdf 命令使用） */
+  pageRanges?: string;
   /** 排除静态资源（trace events / network requests 使用） */
   excludeStatic?: boolean;
   /** 本地文件物理绝对路径列表（upload 操作时使用，支持数组、逗号分隔字符串或单个路径） */
@@ -573,7 +602,9 @@ export interface ResponseData {
   checked?: boolean;
   /** 截图路径（screenshot 操作返回） */
   screenshotPath?: string;
-  /** 截图在 pinix 数据区的 URI（screenshot 操作返回，`pinix://…`） */
+  /** 本地保存的 PDF 路径（pdf 命令的 CLI JSON 输出） */
+  pdfPath?: string;
+  /** 截图在 pinix 数据区的 URI（screenshot/pdf 操作返回，`pinix://…`） */
   path?: string;
   /** 截图 data URL（screenshot 操作返回） */
   dataUrl?: string;
@@ -581,6 +612,8 @@ export interface ResponseData {
   fullPage?: boolean;
   /** 是否已绘制交互元素编号标注（screenshot 操作返回；供 --annotate 检测旧 daemon） */
   annotated?: boolean;
+  /** 实际输出格式：截图为 png/jpeg/webp（默认 png），pdf 命令为 pdf */
+  format?: "png" | "jpeg" | "webp" | "pdf";
   /** eval 执行结果 */
   result?: unknown;
   /** 标签页列表（tab_list 命令返回） */

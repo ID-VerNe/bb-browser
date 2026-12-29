@@ -128,6 +128,19 @@ class FakeCdp {
     params: Record<string, unknown>,
     callIndex: number,
   ) => Promise<{ data: string }>;
+  /** Canned getBoundingClientRect result for element-clip screenshots. */
+  elementRect: { left: number; top: number; width: number; height: number } | null = {
+    left: 12,
+    top: 34,
+    width: 200,
+    height: 80,
+  };
+  /** Every Page.printToPDF request, in call order. */
+  readonly pdfCalls: Array<Record<string, unknown>> = [];
+  /** Raw base64 returned by Page.printToPDF. */
+  pdfData = "PDFDATA";
+  /** Optional Page.printToPDF override. */
+  pdfHandler?: (params: Record<string, unknown>) => Promise<{ data: string }>;
   /** Result returned by Page.getLayoutMetrics. */
   layoutMetrics: Record<string, unknown> = {};
   /** Result returned by Page.getResourceTree. */
@@ -309,6 +322,13 @@ class FakeCdp {
       }
       return { data: this.screenshotData } as T;
     }
+    if (method === "Page.printToPDF") {
+      this.pdfCalls.push(params);
+      if (this.pdfHandler) {
+        return (await this.pdfHandler(params)) as T;
+      }
+      return { data: this.pdfData } as T;
+    }
     if (method === "Page.getLayoutMetrics") {
       return this.layoutMetrics as T;
     }
@@ -323,6 +343,9 @@ class FakeCdp {
     }
     if (method === "Runtime.callFunctionOn") {
       const fn = String(params.functionDeclaration ?? "");
+      if (fn.includes("__bb_element_clip_rect__")) {
+        return { result: { value: this.elementRect } } as T;
+      }
       if (fn.includes("focused:")) {
         return { result: { value: this.focusResult } } as T;
       }
@@ -4706,5 +4729,202 @@ describe("dispatchRequest resize/emulate", () => {
     assert.deepEqual(media.params.features, [
       { name: "prefers-color-scheme", value: "dark" },
     ]);
+  });
+});
+
+describe("dispatchRequest screenshot element clip and format", () => {
+  function withPinixHome<T>(run: (home: string) => Promise<T>): Promise<T> {
+    const home = mkdtempSync(path.join(tmpdir(), "bb-clip-test-"));
+    const previous = process.env.PINIX_HOME;
+    process.env.PINIX_HOME = home;
+    return run(home).finally(() => {
+      if (previous === undefined) delete process.env.PINIX_HOME;
+      else process.env.PINIX_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    });
+  }
+
+  it("clips to the resolved element ref and forwards format/quality", async () => {
+    const cdp = fakeConnection();
+    cdp.elementRect = { left: 12, top: 34, width: 200, height: 80 };
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        includeBase64: true,
+        ref: "1",
+        format: "jpeg",
+        quality: 80,
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(response.result?.format, "jpeg");
+      assert.match(response.result?.dataUrl ?? "", /^data:image\/jpeg;base64,/);
+
+      const capture = cdp.commands.find((cmd) => cmd.method === "Page.captureScreenshot");
+      assert.deepEqual(capture?.params, {
+        format: "jpeg",
+        fromSurface: true,
+        quality: 80,
+        captureBeyondViewport: true,
+        clip: { x: 12, y: 34, width: 200, height: 80, scale: 1 },
+      });
+      // Element clip must not go through the full-page layout-metrics path.
+      assert.equal(
+        cdp.commands.some((cmd) => cmd.method === "Page.getLayoutMetrics"),
+        false,
+      );
+    });
+  });
+
+  it("strips a leading @ from the ref before resolving", async () => {
+    const cdp = fakeConnection();
+    cdp.elementRect = { left: 0, top: 0, width: 10, height: 10 };
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "screenshot",
+        ref: "@1",
+      } satisfies Request);
+      assert.equal(response.error, undefined);
+      const capture = cdp.commands.find((cmd) => cmd.method === "Page.captureScreenshot");
+      assert.ok((capture?.params as { clip?: unknown }).clip);
+    });
+  });
+
+  it("rejects --full together with --ref without capturing", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(cdp, {
+      method: "screenshot",
+      fullPage: true,
+      ref: "1",
+    } satisfies Request);
+
+    assert.ok(response.error);
+    assert.match(response.error?.message ?? "", /mutually exclusive/);
+    assert.equal(cdp.screenshotCalls.length, 0);
+  });
+
+  it("rejects png quality, out-of-range quality, and unsupported format", async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { method: "screenshot", format: "png", quality: 50 },
+      { method: "screenshot", format: "jpeg", quality: 120 },
+      { method: "screenshot", format: "webp", quality: -1 },
+      { method: "screenshot", format: "gif" },
+    ];
+    for (const request of cases) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(cdp, request as unknown as Request);
+      assert.ok(response.error, `expected rejection for ${JSON.stringify(request)}`);
+      assert.equal(cdp.screenshotCalls.length, 0);
+    }
+  });
+
+  it("rejects a zero-size element box", async () => {
+    const cdp = fakeConnection();
+    cdp.elementRect = { left: 0, top: 0, width: 0, height: 0 };
+    const response = await dispatchRequest(cdp, {
+      method: "screenshot",
+      ref: "1",
+    } satisfies Request);
+    assert.ok(response.error);
+    assert.match(response.error?.message ?? "", /no visible bounding box/);
+    assert.equal(cdp.screenshotCalls.length, 0);
+  });
+});
+
+describe("dispatchRequest pdf", () => {
+  function withPinixHome<T>(run: (home: string) => Promise<T>): Promise<T> {
+    const home = mkdtempSync(path.join(tmpdir(), "bb-pdf-test-"));
+    const previous = process.env.PINIX_HOME;
+    process.env.PINIX_HOME = home;
+    return run(home).finally(() => {
+      if (previous === undefined) delete process.env.PINIX_HOME;
+      else process.env.PINIX_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    });
+  }
+
+  it("forwards print options to Page.printToPDF and returns a data URL", async () => {
+    const cdp = fakeConnection();
+    await withPinixHome(async (home) => {
+      const response = await dispatchRequest(cdp, {
+        method: "pdf",
+        includeBase64: true,
+        landscape: true,
+        printBackground: true,
+        displayHeaderFooter: true,
+        preferCSSPageSize: true,
+        scale: 1.5,
+        paperWidth: 8.27,
+        paperHeight: 11.69,
+        marginTop: 0.5,
+        marginBottom: 0.5,
+        marginLeft: 0.4,
+        marginRight: 0.4,
+        pageRanges: "1-2",
+      } satisfies Request);
+
+      assert.equal(response.error, undefined);
+      assert.equal(response.result?.format, "pdf");
+      assert.match(response.result?.dataUrl ?? "", /^data:application\/pdf;base64,/);
+      assert.ok(existsSync(path.join(home, "data", "browser", "pdfs")));
+
+      assert.deepEqual(cdp.pdfCalls, [
+        {
+          landscape: true,
+          printBackground: true,
+          displayHeaderFooter: true,
+          preferCSSPageSize: true,
+          scale: 1.5,
+          paperWidth: 8.27,
+          paperHeight: 11.69,
+          marginTop: 0.5,
+          marginBottom: 0.5,
+          marginLeft: 0.4,
+          marginRight: 0.4,
+          pageRanges: "1-2",
+        },
+      ]);
+    });
+  });
+
+  it("omits unset options and does not send booleans that are false", async () => {
+    const cdp = fakeConnection();
+    await withPinixHome(async () => {
+      const response = await dispatchRequest(cdp, {
+        method: "pdf",
+        includeBase64: true,
+        landscape: false,
+        pageRanges: "  ",
+      } satisfies Request);
+      assert.equal(response.error, undefined);
+      assert.deepEqual(cdp.pdfCalls, [{}]);
+    });
+  });
+
+  it("validates numeric print options before calling CDP", async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { method: "pdf", scale: 0 },
+      { method: "pdf", paperWidth: -1 },
+      { method: "pdf", paperHeight: NaN },
+      { method: "pdf", marginTop: -0.1 },
+    ];
+    for (const request of cases) {
+      const cdp = fakeConnection();
+      const response = await dispatchRequest(cdp, request as unknown as Request);
+      assert.ok(response.error, `expected rejection for ${JSON.stringify(request)}`);
+      assert.equal(cdp.pdfCalls.length, 0);
+    }
+  });
+
+  it("is refused for remote Hub callers by the sensitive-command policy", async () => {
+    const cdp = fakeConnection();
+    const response = await dispatchRequest(
+      cdp,
+      { method: "pdf", includeBase64: true } satisfies Request,
+      { source: "hub" },
+    );
+    assert.ok(response.error);
+    assert.match(response.error?.message ?? "", /not available to remote callers/);
+    assert.equal(cdp.pdfCalls.length, 0);
   });
 });
