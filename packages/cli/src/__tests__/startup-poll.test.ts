@@ -139,6 +139,18 @@ describe("waitForDaemonReady phase transitions", () => {
     );
   });
 
+  it("does not treat an undefined exitCode/signalCode (minimal spawn stub) as an exit", async () => {
+    // Test doubles for spawn() may return an object without exit fields; only
+    // a concrete number/string means the process terminated.
+    bodies = [{ running: true, startupPhase: "ready", cdpConnected: true }];
+    const child = { unref() {} } as unknown as NonNullable<
+      Parameters<typeof waitForDaemonReady>[0]["child"]
+    >;
+    const result = await waitForDaemonReady({ info: info(), child, ...fast });
+    assert.equal(result.port, port);
+    assert.equal(requestCount, 1);
+  });
+
   it("enforces a per-phase budget and reports the stalled phase", async () => {
     fallbackBody = { running: true, startupPhase: "downloading" };
     let t = 0;

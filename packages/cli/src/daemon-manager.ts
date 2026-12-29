@@ -498,7 +498,14 @@ export async function waitForDaemonReady(
 
   while (true) {
     const child = options.child;
-    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+    // A real ChildProcess starts with exitCode/signalCode === null; minimal
+    // test doubles may leave them undefined. Only a concrete number/string
+    // means the process actually terminated (strict `!== null` would wrongly
+    // treat undefined as "exited").
+    const childExited =
+      !!child &&
+      (typeof child.exitCode === "number" || typeof child.signalCode === "string");
+    if (childExited && child) {
       throw buildStartupFailure({
         reason: `守护进程已退出（exit=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}）`,
         phase,
