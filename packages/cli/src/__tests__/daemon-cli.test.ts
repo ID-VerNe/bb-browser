@@ -279,3 +279,122 @@ describe("statusCommand browser mode and CDP output", () => {
     assert.match(startOut, /Content boundaries:\s+enabled/);
   });
 });
+
+describe("statusCommand two-phase startup diagnostics (#295)", () => {
+  async function run(
+    status: Record<string, unknown> | null,
+    opts: {
+      json?: boolean;
+      errors?: string[];
+      logFile?: string;
+    } = {},
+  ): Promise<{ text: string; parsed?: unknown }> {
+    const logs: string[] = [];
+    const originalLog = console.log;
+    let parsed: unknown;
+    console.log = (...parts: unknown[]) => {
+      const line = parts.map(String).join(" ");
+      logs.push(line);
+      if (opts.json) {
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          // non-JSON line
+        }
+      }
+    };
+    try {
+      await statusCommand({
+        json: opts.json,
+        getStatus: async () => status as never,
+        readDaemonInfo: async () => ({ host: "127.0.0.1", port: 19824 }),
+        logFile: opts.logFile ?? "/tmp/daemon.log",
+        readRecentErrors: () => opts.errors ?? [],
+      });
+    } finally {
+      console.log = originalLog;
+    }
+    return { text: logs.join("\n"), parsed };
+  }
+
+  it("shows the Chinese startup phase and log path while booting", async () => {
+    const { text } = await run({
+      running: true,
+      cdpConnected: false,
+      cdpReconnecting: false,
+      startupPhase: "downloading",
+      logFile: "/tmp/daemon.log",
+    });
+    assert.match(text, /Startup phase:\s+下载 Chrome for Testing/);
+    assert.match(text, /Log file:\s+\/tmp\/daemon\.log/);
+  });
+
+  it("shows the terminal error for a failed boot", async () => {
+    const { text } = await run({
+      running: true,
+      cdpConnected: false,
+      startupPhase: "failed",
+      lastError: "Chrome launch failed: ENOENT",
+      logFile: "/tmp/daemon.log",
+    });
+    assert.match(text, /Startup phase:\s+启动失败/);
+    assert.match(text, /Startup error:\s+Chrome launch failed: ENOENT/);
+  });
+
+  it("does not print a startup phase once ready", async () => {
+    const { text } = await run({
+      running: true,
+      cdpConnected: true,
+      startupPhase: "ready",
+    });
+    assert.doesNotMatch(text, /Startup phase:/);
+  });
+
+  it("includes startup fields in --json output for a running daemon", async () => {
+    const { parsed } = await run(
+      {
+        running: true,
+        cdpConnected: false,
+        startupPhase: "connecting",
+        lastError: "retrying",
+        logFile: "/tmp/daemon.log",
+      },
+      { json: true },
+    );
+    const obj = parsed as Record<string, unknown>;
+    assert.equal(obj.startupPhase, "connecting");
+    assert.equal(obj.lastError, "retrying");
+    assert.equal(obj.logFile, "/tmp/daemon.log");
+  });
+
+  it("surfaces recent errors and log path when the daemon is not running", async () => {
+    const { text } = await run(null, {
+      errors: ["ERROR: cannot connect to CDP"],
+      logFile: "/tmp/daemon.log",
+    });
+    assert.match(text, /Daemon not running/);
+    assert.match(text, /cannot connect to CDP/);
+    assert.match(text, /日志文件:\s+\/tmp\/daemon\.log/);
+  });
+
+  it("adds log/error fields to not-running --json while keeping running:false", async () => {
+    const { parsed } = await run(null, {
+      json: true,
+      errors: ["fatal: boom"],
+      logFile: "/tmp/daemon.log",
+    });
+    const obj = parsed as Record<string, unknown>;
+    assert.equal(obj.running, false);
+    assert.equal(obj.logFile, "/tmp/daemon.log");
+    assert.equal(obj.lastError, "fatal: boom");
+    assert.deepEqual(obj.recentErrors, ["fatal: boom"]);
+  });
+
+  it("keeps the minimal not-running JSON shape when there are no errors", async () => {
+    const { parsed } = await run(null, { json: true, errors: [] });
+    const obj = parsed as Record<string, unknown>;
+    assert.equal(obj.running, false);
+    assert.equal(obj.lastError, undefined);
+    assert.equal(obj.recentErrors, undefined);
+  });
+});

@@ -16,10 +16,56 @@ import { join } from "node:path";
 
 export const DAEMON_DIR = process.env.BB_BROWSER_HOME || join(homedir(), ".bb-browser");
 export const DAEMON_JSON = join(DAEMON_DIR, "daemon.json");
+/**
+ * Bounded stderr log for the detached daemon (#295). The CLI rotates it
+ * (`daemon.log.1`) and truncates it on each spawn; the daemon also exposes the
+ * path via `/status` so `bb-browser daemon status` can surface it.
+ */
+export const DAEMON_LOG = join(DAEMON_DIR, "daemon.log");
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+/**
+ * Two-phase daemon boot phase (#295). HTTP/daemon.json are available before
+ * Chrome provisioning; `ready` means the first CDP connection succeeded.
+ * `failed` is terminal for the current boot (fatal launch error or an
+ * explicit non-managed endpoint that cannot be reached); transient CDP
+ * reconnects after a successful boot are reported via `cdpReconnecting`
+ * instead of moving the phase backwards.
+ */
+export type DaemonStartupPhase =
+  | "downloading"
+  | "launching"
+  | "connecting"
+  | "ready"
+  | "failed";
+
+/** Phase values while Chrome is still being provisioned. */
+export const DAEMON_STARTUP_IN_PROGRESS: readonly DaemonStartupPhase[] = [
+  "downloading",
+  "launching",
+  "connecting",
+];
+
+/** True for phases that still need the CLI to keep polling rather than fail. */
+export function isDaemonStartupInProgress(phase: unknown): phase is DaemonStartupPhase {
+  return (
+    typeof phase === "string" &&
+    (DAEMON_STARTUP_IN_PROGRESS as readonly string[]).includes(phase)
+  );
+}
+
+/** Startup diagnostics exposed by `GET /status` (#295). */
+export interface DaemonStartupStatus {
+  phase: DaemonStartupPhase | null;
+  /** Fatal boot error (terminal); null for transient recovery. */
+  lastError: string | null;
+  logFile: string | null;
+  /** Epoch ms when the current phase was entered. */
+  phaseEnteredAt: number | null;
+}
 
 export interface DaemonInfo {
   pid: number;

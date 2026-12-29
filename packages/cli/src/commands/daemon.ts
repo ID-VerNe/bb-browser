@@ -1,10 +1,16 @@
-import { readDaemonJson } from "@bb-browser/shared";
+import {
+  DAEMON_LOG,
+  readDaemonJson,
+  type DaemonStartupPhase,
+} from "@bb-browser/shared";
 import {
   ensureDaemon,
   getDaemonStatus,
+  STARTUP_PHASE_LABELS,
   stopDaemonDetailed,
   type StopDaemonOptions,
 } from "../daemon-manager.js";
+import { readRecentDaemonErrors } from "../daemon-log.js";
 
 export interface DaemonOptions {
   json?: boolean;
@@ -14,6 +20,10 @@ export interface DaemonOptions {
   getStatus?: () => Promise<Record<string, unknown> | null>;
   readDaemonInfo?: () => Promise<{ host: string; port: number } | null>;
   ensureDaemonFn?: typeof ensureDaemon;
+  /** Test seam for the bounded daemon log path. */
+  logFile?: string;
+  /** Test seam for recent-error extraction. */
+  readRecentErrors?: (file: string) => string[];
 }
 
 export type DaemonCliAction =
@@ -77,12 +87,33 @@ export async function statusCommand(
   options: DaemonOptions = {}
 ): Promise<void> {
   const status = await (options.getStatus ?? getDaemonStatus)();
+  const logFile = options.logFile ?? DAEMON_LOG;
+  const recentErrors =
+    options.readRecentErrors?.(logFile) ?? readRecentDaemonErrors(logFile);
 
   if (!status) {
     if (options.json) {
-      console.log(JSON.stringify({ running: false }));
+      // Additive diagnostics (#295): the historical `{ running: false }`
+      // shape is preserved; log fields are only populated when available.
+      console.log(
+        JSON.stringify({
+          running: false,
+          logFile,
+          ...(recentErrors.length > 0
+            ? {
+                lastError: recentErrors[recentErrors.length - 1],
+                recentErrors,
+              }
+            : {}),
+        }),
+      );
     } else {
       console.log("Daemon not running");
+      if (recentErrors.length > 0) {
+        console.log(`\n最近日志错误（${logFile}）：`);
+        for (const line of recentErrors) console.log(`  ${line}`);
+      }
+      console.log(`\n日志文件: ${logFile}`);
       console.log("\n\u{1F4A1} 启动: bb-browser daemon start（或前台运行: bb-browser daemon --foreground）");
     }
     return;
@@ -101,6 +132,24 @@ export async function statusCommand(
   // Human-readable output
   console.log(`Daemon running: ${status.running ? "yes" : "no"}`);
   console.log(`Address:        ${address ?? "unknown"}`);
+
+  // Two-phase boot progress / terminal failure (#295). A ready daemon with a
+  // later CDP disconnect is handled by the reconnect block below, so only
+  // surface the boot phase while it is genuinely in progress or failed.
+  const startupPhase =
+    typeof status.startupPhase === "string" ? status.startupPhase : null;
+  if (startupPhase && startupPhase !== "ready") {
+    const label =
+      STARTUP_PHASE_LABELS[startupPhase as DaemonStartupPhase] ?? startupPhase;
+    console.log(`Startup phase:  ${label}`);
+    if (typeof status.lastError === "string" && status.lastError) {
+      console.log(`Startup error:  ${status.lastError}`);
+    }
+    if (typeof status.logFile === "string" && status.logFile) {
+      console.log(`Log file:       ${status.logFile}`);
+    }
+  }
+
   console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
   if (status.cdpConnected) {
     const cdpHost = typeof status.cdpHost === "string" ? status.cdpHost : undefined;
