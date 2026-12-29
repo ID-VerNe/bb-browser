@@ -815,7 +815,7 @@ describe("dispatchRequest url policy", () => {
         ["open", { method: "open", url, tabId: "targ" }],
         ["goto", { method: "goto", url, tabId: "targ" }],
         ["tab_new", { method: "tab_new", url }],
-        ["download", { method: "download", url, path: "/tmp/blocked-download.bin", tabId: "targ" }],
+        ["download", { method: "download", url, path: "blocked-download.bin", tabId: "targ" }],
       ];
       for (const [label, request] of requests) {
         const cdp = fakeConnection();
@@ -836,7 +836,7 @@ describe("dispatchRequest url policy", () => {
       const cdp = fakeConnection();
       const response = await dispatchRequest(
         cdp,
-        { method: "download", url: "http://internal-target.example/marker", path: "/tmp/ssrf-download.bin", tabId: "targ" } as Request,
+        { method: "download", url: "http://internal-target.example/marker", path: "ssrf-download.bin", tabId: "targ" } as Request,
         { source: "hub", resolveAddresses: async () => resolved },
       );
       assert.ok(response.error, `hub download accepted hostname resolving to ${resolved.join(",")}`);

@@ -11,6 +11,7 @@ import { access, copyFile, mkdir, realpath, rename, rmdir, stat, unlink, writeFi
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import {
   COMMAND_TIMEOUT,
   MAX_TIMEOUT_MS,
@@ -58,6 +59,7 @@ import {
   withRouteLock,
 } from "./network-routes.js";
 import {
+  defaultArtifactDir,
   exportTraceBundle,
   resolveSafeArtifactPath,
   spillTraceAsset,
@@ -69,6 +71,7 @@ import {
   assertRemoteUrlPublic,
   isPathInside,
   resolveWithExistingAncestorAsync,
+  resolveWithinRootAsync,
   wrapWithContentBoundary,
   type AddressResolver,
   type InvokeSource,
@@ -557,39 +560,135 @@ async function tryResolveImageRef(
   return evaluated.result?.value || null;
 }
 
-/** Validate a download output path and enforce the BB_BROWSER_HOME write guard. */
-async function assertDownloadOutputPath(rawPath: unknown): Promise<string> {
+/** Validate a download output path and enforce Hub root + BB_BROWSER_HOME guards. */
+async function assertDownloadOutputPath(
+  rawPath: unknown,
+  source: InvokeSource = "cli",
+): Promise<string> {
   if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
     throw new Error(
       `Invalid path: expected a non-empty string, got ${describeInvalidValue(rawPath)}`,
     );
   }
-  const absolutePath = path.resolve(rawPath);
-  try {
-    if ((await stat(absolutePath)).isDirectory()) {
-      throw new Error(`Output path is a directory: ${absolutePath}`);
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT" && code !== "ENOTDIR") {
-      throw err;
+  return resolveSafeArtifactPath(rawPath, "downloads", "download.bin", source);
+}
+
+/**
+ * Re-verify containment after `mkdir` so a symlink swap between initial
+ * validation and write/rename cannot escape into `BB_BROWSER_HOME` or outside
+ * the Hub downloads directory.
+ */
+async function assertPostMkdirDownloadContainment(
+  resolvedParent: string,
+  destPath: string,
+  source: InvokeSource,
+): Promise<void> {
+  const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
+  const currentCanonicalHome = await resolveWithExistingAncestorAsync(browserHome);
+  const resolvedDest = path.join(resolvedParent, path.basename(destPath));
+  if (
+    isPathInside(currentCanonicalHome, resolvedParent) ||
+    isPathInside(currentCanonicalHome, resolvedDest)
+  ) {
+    throw new Error(`Refusing to write inside daemon home: ${destPath}`);
+  }
+  if (source === "hub") {
+    const canonicalDownloadsRoot = await resolveWithExistingAncestorAsync(
+      defaultArtifactDir("downloads"),
+    );
+    if (
+      !isPathInside(canonicalDownloadsRoot, resolvedParent) ||
+      !isPathInside(canonicalDownloadsRoot, resolvedDest)
+    ) {
+      throw new Error(`Path escapes download root: ${destPath}`);
     }
   }
+}
+
+/**
+ * Validate and canonicalize a file path for `upload`.
+ *
+ * - Remote Hub callers (`source === "hub"`) may only supply relative paths
+ *   inside `PINIX_HOME/data/browser/uploads`.
+ * - Both local CLI and Hub callers are blocked from reading files inside
+ *   `BB_BROWSER_HOME` (including through symlinks).
+ * - Resolves the final symlink target with `realpath` before handing the path
+ *   to `DOM.setFileInputFiles`.
+ */
+async function resolveUploadFilePath(
+  rawFile: string,
+  source: InvokeSource,
+): Promise<string> {
+  if (rawFile.trim().length === 0) {
+    throw new Error("Missing files parameter");
+  }
+  const uploadRoot = defaultArtifactDir("uploads");
+  let candidate: string;
+  if (source === "hub") {
+    if (path.isAbsolute(rawFile)) {
+      throw new Error(`Absolute upload paths are not allowed for remote callers: ${rawFile}`);
+    }
+    candidate = await resolveWithinRootAsync(uploadRoot, rawFile);
+  } else {
+    candidate = path.resolve(rawFile);
+  }
+
   const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
   const canonicalHome = await resolveWithExistingAncestorAsync(browserHome);
-  const canonicalOutput = await resolveWithExistingAncestorAsync(absolutePath);
-  if (isPathInside(canonicalHome, canonicalOutput)) {
-    throw new Error(`Refusing to write inside daemon home: ${absolutePath}`);
+  const canonicalCandidate = await resolveWithExistingAncestorAsync(candidate);
+  if (isPathInside(canonicalHome, canonicalCandidate)) {
+    throw new Error(`Refusing to read inside daemon home: ${candidate}`);
   }
-  return absolutePath;
+
+  let realTarget: string;
+  try {
+    realTarget = await realpath(candidate);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new Error(`File not found: ${candidate}`);
+    }
+    throw new Error(`Cannot access file: ${candidate}`);
+  }
+
+  if (isPathInside(canonicalHome, realTarget)) {
+    throw new Error(`Refusing to read inside daemon home: ${candidate}`);
+  }
+
+  if (source === "hub") {
+    const canonicalUploadRoot = await resolveWithExistingAncestorAsync(uploadRoot);
+    if (!isPathInside(canonicalUploadRoot, realTarget)) {
+      throw new Error(`Path escapes upload root via symlink: "${rawFile}"`);
+    }
+  }
+
+  try {
+    if ((await stat(realTarget)).isDirectory()) {
+      throw new Error(`Path is a directory, not a file: ${realTarget}`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Path is a directory")) {
+      throw err;
+    }
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new Error(`File not found: ${candidate}`);
+    }
+    throw new Error(`Cannot access file: ${candidate}`);
+  }
+
+  return realTarget;
 }
 
 /**
  * Atomically move a staged download file to `destPath`, handling cross-device
  * `EXDEV` by copying to a temp sibling in the destination directory first.
  */
-async function moveFileAtomic(srcPath: string, destPath: string): Promise<number> {
-  const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
+async function moveFileAtomic(
+  srcPath: string,
+  destPath: string,
+  source: InvokeSource = "cli",
+): Promise<number> {
   const parent = path.dirname(destPath);
   let createdDirectory = false;
   const tempPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
@@ -599,13 +698,7 @@ async function moveFileAtomic(srcPath: string, destPath: string): Promise<number
       createdDirectory = true;
     }
     const resolvedParent = await realpath(parent);
-    const currentCanonicalHome = await resolveWithExistingAncestorAsync(browserHome);
-    if (
-      isPathInside(currentCanonicalHome, resolvedParent) ||
-      isPathInside(currentCanonicalHome, path.join(resolvedParent, path.basename(destPath)))
-    ) {
-      throw new Error(`Refusing to write inside daemon home: ${destPath}`);
-    }
+    await assertPostMkdirDownloadContainment(resolvedParent, destPath, source);
     try {
       await rename(srcPath, destPath);
     } catch (err) {
@@ -778,10 +871,31 @@ async function performClickRef(
     return await replayWithFocusEmulation(
       cdp,
       targetId,
-      () =>
+      async () => {
+        let replayX = point.x;
+        let replayY = point.y;
+        if (frameTarget?.active && frameTarget.isOopif) {
+          // Focus emulation just made a hidden tab visible. Wait for the top
+          // document to commit a compositor frame (updating Viz's OOPIF
+          // HitTestRegion after any async scrollIntoView) and refresh the
+          // viewport coordinates before replaying the click.
+          const refreshed = await getInteractablePoint(
+            cdp,
+            targetId,
+            backendNodeId,
+            refInfo?.rootChain ?? [],
+            tab,
+            frameTarget,
+          ).catch(() => null);
+          if (refreshed) {
+            replayX = refreshed.x;
+            replayY = refreshed.y;
+          }
+        }
         // Probe said nothing arrived in the target document, so replaying
         // cannot click twice there.
-        mouseClick(cdp, targetId, point.x, point.y),
+        await mouseClick(cdp, targetId, replayX, replayY);
+      },
       probeScope,
       probeFrameTarget,
     );
@@ -1493,6 +1607,40 @@ async function frameViewportOffset(
   return { x: value.x, y: value.y };
 }
 
+/**
+ * After `scrollIntoView` inside an OOPIF, Chromium propagates the scroll to
+ * the embedding document asynchronously across processes and only updates Viz's
+ * OOPIF hit-test regions on a subsequent compositor frame. When the top
+ * document is visible (including during focus-emulation replay), waiting two
+ * animation frames ensures both the parent scroll and hit-test commit have
+ * settled before computing viewport coordinates or dispatching mouse input.
+ */
+async function waitForOopifHitTestSync(
+  cdp: CdpConnection,
+  targetId: string,
+): Promise<void> {
+  if (typeof cdp.evaluate !== "function") return;
+  try {
+    await cdp.evaluate<boolean>(
+      targetId,
+      `(() => {
+        if (document.visibilityState !== "visible") return false;
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(true), 150);
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              clearTimeout(timer);
+              resolve(true);
+            });
+          });
+        });
+      })()`,
+    );
+  } catch {
+    // Best-effort sync: mock CDP connections or navigating pages may not support this eval.
+  }
+}
+
 async function getInteractablePoint(
   cdp: CdpConnection,
   targetId: string,
@@ -1568,6 +1716,9 @@ async function getInteractablePoint(
 
   const topFrame = point.topFrame === true;
   if (frameTarget?.active && frameTarget.frameId && tab) {
+    if (frameTarget.isOopif) {
+      await waitForOopifHitTestSync(cdp, targetId);
+    }
     const offset = await computeFrameViewportOffset(cdp, targetId, tab, frameTarget.frameId);
     return {
       x: point.x + offset.x,
@@ -2269,6 +2420,297 @@ async function guardNavigationUrl(
   if (source !== "hub" || typeof url !== "string") return url as string;
   await assertRemoteUrlPublic(url, process.env, resolveAddresses);
   return url;
+}
+
+/**
+ * Validate the current or target page URL for remote Hub callers before
+ * executing history or observation commands (`back`, `forward`, `reload`,
+ * `snap`, `get`, `screenshot`).
+ */
+async function guardRemotePageUrl(
+  url: string | undefined,
+  source: InvokeSource,
+  resolveAddresses?: AddressResolver,
+  allowedDomains?: readonly string[],
+): Promise<void> {
+  if (source !== "hub") return;
+  const trimmed = url?.trim() ?? "";
+  if (!trimmed || /^about:blank([?#].*)?$/i.test(trimmed)) return;
+  assertNavigableUrl(trimmed, source);
+  assertDomainAllowed(trimmed, allowedDomains);
+  await assertRemoteUrlPublic(trimmed, process.env, resolveAddresses);
+}
+
+/**
+ * Validate the destination history entry URL via `Page.getNavigationHistory`
+ * before executing `back` or `forward` for remote Hub callers.
+ */
+async function guardHistoryNavigation(
+  cdp: CdpConnection,
+  targetId: string,
+  direction: "back" | "forward",
+  source: InvokeSource,
+  resolveAddresses?: AddressResolver,
+  allowedDomains?: readonly string[],
+): Promise<void> {
+  if (source !== "hub") return;
+  const history = await cdp.sessionCommand<{
+    currentIndex?: number;
+    entries?: Array<{ id?: number; url?: string }>;
+  }>(targetId, "Page.getNavigationHistory", {});
+  const currentIndex = typeof history?.currentIndex === "number" ? history.currentIndex : -1;
+  const entries = Array.isArray(history?.entries) ? history.entries : [];
+  const targetIndex = direction === "back" ? currentIndex - 1 : currentIndex + 1;
+  if (targetIndex >= 0 && targetIndex < entries.length) {
+    await guardRemotePageUrl(entries[targetIndex]?.url, source, resolveAddresses, allowedDomains);
+  }
+}
+
+const MAX_SOURCE_GREP_PATTERN_LENGTH = 256;
+const MAX_SOURCE_GREP_SCRIPT_BYTES = 2 * 1024 * 1024;
+const MAX_SOURCE_GREP_LINE_CHUNK = 8192;
+const MAX_SOURCE_GREP_MATCHES_PER_SCRIPT = 100;
+const MAX_SOURCE_GREP_TOTAL_MATCHES = 500;
+const SOURCE_GREP_WORKER_TIMEOUT_MS = 500;
+
+const REGEX_META_PATTERN = /[\\^$.|?*+()[\]{}]/;
+
+function isLiteralSourceGrepPattern(pattern: string): boolean {
+  return !REGEX_META_PATTERN.test(pattern);
+}
+
+/**
+ * Linear-time static check rejecting regex constructs prone to catastrophic
+ * backtracking (nested quantifiers such as `(a+)+`, `(a*)*`, `(a|aa)+`, and
+ * backreferences `\1`..`\9`).
+ */
+function hasUnsafeSourceGrepRegex(pattern: string): boolean {
+  interface GroupFrame {
+    hasQuantifier: boolean;
+    hasAlternation: boolean;
+  }
+  const stack: GroupFrame[] = [{ hasQuantifier: false, hasAlternation: false }];
+  let inCharClass = false;
+  let lastClosedGroup: GroupFrame | null = null;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (next && next >= "1" && next <= "9" && !inCharClass) {
+        return true; // Backreference
+      }
+      i++;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      lastClosedGroup = null;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      lastClosedGroup = null;
+      continue;
+    }
+    if (ch === ")") {
+      if (stack.length > 1) {
+        lastClosedGroup = stack.pop()!;
+        const parent = stack[stack.length - 1];
+        if (lastClosedGroup.hasQuantifier) parent.hasQuantifier = true;
+      } else {
+        lastClosedGroup = null;
+      }
+      continue;
+    }
+    if (ch === "|") {
+      stack[stack.length - 1].hasAlternation = true;
+      lastClosedGroup = null;
+      continue;
+    }
+    const isQuantifier = ch === "+" || ch === "*" || ch === "{";
+    if (isQuantifier) {
+      let unboundedOrMulti = ch === "+" || ch === "*";
+      if (ch === "{") {
+        const closeBrace = pattern.indexOf("}", i + 1);
+        if (closeBrace > i + 1) {
+          const body = pattern.slice(i + 1, closeBrace);
+          const match = /^(\d+)(,(\d*))?$/.exec(body);
+          if (match) {
+            const min = Number(match[1]);
+            const hasComma = match[2] !== undefined;
+            const max = match[3] ? Number(match[3]) : undefined;
+            unboundedOrMulti = hasComma || min > 1 || (max !== undefined && max > 1);
+            i = closeBrace;
+          }
+        }
+      }
+      if (unboundedOrMulti) {
+        if (lastClosedGroup && (lastClosedGroup.hasQuantifier || lastClosedGroup.hasAlternation)) {
+          return true;
+        }
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      lastClosedGroup = null;
+      continue;
+    }
+    if (ch === "?") {
+      // Optional modifier or lazy quantifier — does not clear lastClosedGroup if preceded by quantifier.
+      lastClosedGroup = null;
+      continue;
+    }
+    lastClosedGroup = null;
+  }
+  return false;
+}
+
+function grepScriptContentLiteral(
+  content: string,
+  needleLower: string,
+  maxMatches: number,
+): string[] {
+  const bounded =
+    content.length > MAX_SOURCE_GREP_SCRIPT_BYTES
+      ? content.slice(0, MAX_SOURCE_GREP_SCRIPT_BYTES)
+      : content;
+  const lines = bounded.split("\n");
+  const matches: string[] = [];
+  const overlap = Math.min(needleLower.length, 256);
+
+  for (const line of lines) {
+    if (matches.length >= maxMatches) break;
+    if (line.length <= MAX_SOURCE_GREP_LINE_CHUNK) {
+      if (line.toLowerCase().includes(needleLower)) {
+        matches.push(line.trim().slice(0, 200));
+      }
+      continue;
+    }
+    // Minified single-line bundle: scan in bounded chunks with overlap.
+    const step = Math.max(1, MAX_SOURCE_GREP_LINE_CHUNK - overlap);
+    for (let offset = 0; offset < line.length && matches.length < maxMatches; offset += step) {
+      const chunk = line.slice(offset, offset + MAX_SOURCE_GREP_LINE_CHUNK);
+      const hitIdx = chunk.toLowerCase().indexOf(needleLower);
+      if (hitIdx >= 0) {
+        const start = Math.max(0, hitIdx - 40);
+        matches.push(chunk.slice(start, start + 200).trim());
+        break;
+      }
+    }
+  }
+  return matches;
+}
+
+const SOURCE_GREP_WORKER_CODE = `
+const { parentPort, workerData } = require("node:worker_threads");
+const {
+  pattern,
+  scripts,
+  maxBytes,
+  maxLineChunk,
+  maxMatchesPerScript,
+  maxTotalMatches,
+} = workerData;
+
+const regex = new RegExp(pattern, "i");
+const results = [];
+let totalMatches = 0;
+
+for (const script of scripts) {
+  if (totalMatches >= maxTotalMatches) break;
+  const raw = typeof script.content === "string" ? script.content : "";
+  const bounded = raw.length > maxBytes ? raw.slice(0, maxBytes) : raw;
+  const lines = bounded.split("\\n");
+  const matches = [];
+  const limit = Math.min(maxMatchesPerScript, maxTotalMatches - totalMatches);
+
+  for (const line of lines) {
+    if (matches.length >= limit) break;
+    if (line.length <= maxLineChunk) {
+      if (regex.test(line)) {
+        matches.push(line.trim().slice(0, 200));
+      }
+      continue;
+    }
+    const step = Math.max(1, maxLineChunk - 256);
+    for (let offset = 0; offset < line.length && matches.length < limit; offset += step) {
+      const chunk = line.slice(offset, offset + maxLineChunk);
+      const match = regex.exec(chunk);
+      if (match) {
+        const start = Math.max(0, match.index - 40);
+        matches.push(chunk.slice(start, start + 200).trim());
+        break;
+      }
+    }
+  }
+  if (matches.length > 0) {
+    totalMatches += matches.length;
+    results.push({ idx: script.idx, url: script.url, matches });
+  }
+}
+
+parentPort.postMessage(results);
+`;
+
+async function grepScriptsInWorker(
+  pattern: string,
+  scripts: Array<{ idx: number; url: string; content: string }>,
+  timeoutMs: number = SOURCE_GREP_WORKER_TIMEOUT_MS,
+): Promise<Array<{ idx: number; url: string; matches: string[] }>> {
+  if (scripts.length === 0) return [];
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(SOURCE_GREP_WORKER_CODE, {
+      eval: true,
+      workerData: {
+        pattern,
+        scripts,
+        maxBytes: MAX_SOURCE_GREP_SCRIPT_BYTES,
+        maxLineChunk: MAX_SOURCE_GREP_LINE_CHUNK,
+        maxMatchesPerScript: MAX_SOURCE_GREP_MATCHES_PER_SCRIPT,
+        maxTotalMatches: MAX_SOURCE_GREP_TOTAL_MATCHES,
+      },
+    });
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      finish(() => {
+        void worker.terminate().catch(() => {});
+        reject(new Error(`Source grep timed out after ${timeoutMs}ms (pattern too complex)`));
+      });
+    }, timeoutMs);
+    timer.unref?.();
+
+    worker.once("message", (results: Array<{ idx: number; url: string; matches: string[] }>) => {
+      finish(() => {
+        void worker.terminate().catch(() => {});
+        resolve(results);
+      });
+    });
+    worker.once("error", (err) => {
+      finish(() => {
+        void worker.terminate().catch(() => {});
+        reject(err);
+      });
+    });
+    worker.once("exit", (code) => {
+      finish(() => {
+        if (code !== 0) {
+          reject(new Error(`Source grep worker exited with code ${code}`));
+        } else {
+          resolve([]);
+        }
+      });
+    });
+  });
 }
 
 function resolveOriginSafe(url?: string): string | undefined {
@@ -3127,6 +3569,18 @@ export async function dispatchRequest(
     }
 
     case "back": {
+      try {
+        await guardHistoryNavigation(
+          cdp,
+          target.id,
+          "back",
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      } catch (error) {
+        return fail(error);
+      }
       const seq = tab.recordAction({ action: 'back' });
       tab.activeFrameId = null;
       tab.detachedFrameId = null;
@@ -3137,6 +3591,18 @@ export async function dispatchRequest(
     }
 
     case "forward": {
+      try {
+        await guardHistoryNavigation(
+          cdp,
+          target.id,
+          "forward",
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      } catch (error) {
+        return fail(error);
+      }
       const seq = tab.recordAction({ action: 'forward' });
       tab.activeFrameId = null;
       tab.detachedFrameId = null;
@@ -3147,6 +3613,16 @@ export async function dispatchRequest(
     }
 
     case "reload": {
+      try {
+        await guardRemotePageUrl(
+          tab.lastUrl || target.url,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      } catch (error) {
+        return fail(error);
+      }
       const seq = tab.recordAction({ action: 'reload' });
       tab.activeFrameId = null;
       tab.detachedFrameId = null;
@@ -3167,6 +3643,16 @@ export async function dispatchRequest(
     // Snapshot / observation
     // -----------------------------------------------------------------------
     case "snap": {
+      try {
+        await guardRemotePageUrl(
+          tab.lastUrl || target.url,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      } catch (error) {
+        return fail(error);
+      }
       let snapshotData: SnapshotData;
       try {
         snapshotData = await buildSnapshot(cdp, target.id, tab, request);
@@ -3195,6 +3681,16 @@ export async function dispatchRequest(
     }
 
     case "screenshot": {
+      try {
+        await guardRemotePageUrl(
+          tab.lastUrl || target.url,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      } catch (error) {
+        return fail(error);
+      }
       const visibilityState = await cdp
         .evaluate<string>(target.id, CLEANUP_HIGHLIGHTS_SCRIPT, true)
         .catch(() => undefined);
@@ -3306,7 +3802,7 @@ export async function dispatchRequest(
       if (subCommand === "wait") {
         let absolutePath: string;
         try {
-          absolutePath = await assertDownloadOutputPath(request.path);
+          absolutePath = await assertDownloadOutputPath(request.path, source);
         } catch (error) {
           return fail(error);
         }
@@ -3337,7 +3833,7 @@ export async function dispatchRequest(
           if (!entry.stagingPath) {
             throw new Error(`Download ${entry.guid} completed without a staged file path`);
           }
-          const bytes = await moveFileAtomic(entry.stagingPath, absolutePath);
+          const bytes = await moveFileAtomic(entry.stagingPath, absolutePath, source);
           return ok({
             downloadedFile: {
               path: absolutePath,
@@ -3359,7 +3855,7 @@ export async function dispatchRequest(
 
       let absolutePath: string;
       try {
-        absolutePath = await assertDownloadOutputPath(request.path);
+        absolutePath = await assertDownloadOutputPath(request.path, source);
       } catch (error) {
         return fail(error);
       }
@@ -3401,7 +3897,7 @@ export async function dispatchRequest(
           if (!entry.stagingPath) {
             throw new Error(`Download ${entry.guid} completed without a staged file path`);
           }
-          const bytes = await moveFileAtomic(entry.stagingPath, absolutePath);
+          const bytes = await moveFileAtomic(entry.stagingPath, absolutePath, source);
           return ok({
             downloadedFile: {
               path: absolutePath,
@@ -3433,7 +3929,6 @@ export async function dispatchRequest(
         return fail(error);
       }
 
-      const browserHome = process.env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
       const temporaryPath = `${absolutePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
       let createdDirectory = false;
       try {
@@ -3447,13 +3942,7 @@ export async function dispatchRequest(
           createdDirectory = true;
         }
         const resolvedParent = await realpath(parent);
-        const currentCanonicalHome = await resolveWithExistingAncestorAsync(browserHome);
-        if (
-          isPathInside(currentCanonicalHome, resolvedParent) ||
-          isPathInside(currentCanonicalHome, path.join(resolvedParent, path.basename(absolutePath)))
-        ) {
-          throw new Error(`Refusing to write inside daemon home: ${absolutePath}`);
-        }
+        await assertPostMkdirDownloadContainment(resolvedParent, absolutePath, source);
         await writeFile(temporaryPath, buffer);
         await rename(temporaryPath, absolutePath);
         return ok({
@@ -3821,20 +4310,27 @@ export async function dispatchRequest(
             }
           } catch { /* fall through to string parsing */ }
         }
-        if (fileList.length === 0) {
-          let rawExists = false;
-          try {
-            await access(raw);
-            rawExists = true;
-          } catch {
-            rawExists = false;
-          }
-          if (rawExists) {
-            fileList = [raw];
-          } else if (raw.includes(",")) {
-            fileList = raw.split(",").map((s) => s.trim()).filter(Boolean);
+        if (fileList.length === 0 && raw.length > 0) {
+          if (source === "hub") {
+            // Avoid unvalidated filesystem existence probes on raw Hub input.
+            fileList = raw.includes(",")
+              ? raw.split(",").map((s) => s.trim()).filter(Boolean)
+              : [raw];
           } else {
-            fileList = [raw];
+            let rawExists = false;
+            try {
+              await access(raw);
+              rawExists = true;
+            } catch {
+              rawExists = false;
+            }
+            if (rawExists) {
+              fileList = [raw];
+            } else if (raw.includes(",")) {
+              fileList = raw.split(",").map((s) => s.trim()).filter(Boolean);
+            } else {
+              fileList = [raw];
+            }
           }
         }
       } else if (rawFiles !== undefined) {
@@ -3847,18 +4343,12 @@ export async function dispatchRequest(
         return fail("Missing files parameter");
       }
 
-      const resolvedFiles = fileList.map((f) => path.resolve(f));
-      for (const filePath of resolvedFiles) {
+      const resolvedFiles: string[] = [];
+      for (const rawFile of fileList) {
         try {
-          if ((await stat(filePath)).isDirectory()) {
-            return fail(`Path is a directory, not a file: ${filePath}`);
-          }
+          resolvedFiles.push(await resolveUploadFilePath(rawFile, source));
         } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === "ENOENT" || code === "ENOTDIR") {
-            return fail(`File not found: ${filePath}`);
-          }
-          return fail(`Cannot access file: ${filePath}`);
+          return fail(err);
         }
       }
 
@@ -4047,6 +4537,16 @@ export async function dispatchRequest(
 
     case "get": {
       if (!request.attribute) return fail("Missing attribute parameter");
+      try {
+        await guardRemotePageUrl(
+          tab.lastUrl || target.url,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      } catch (error) {
+        return fail(error);
+      }
       if (request.attribute === "url" && !request.ref) {
         try {
           const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
@@ -4774,6 +5274,7 @@ export async function dispatchRequest(
             tab.networkRoutes = upsertRoute(previous, route);
             const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains, {
               browserFetchActive: Boolean(cdp.browserFetchEnabled),
+              blockPrivateNetwork: Boolean(cdp.blockPrivateNetwork),
             });
             if (applied.error) {
               // Restore the exact previous set (not just drop the pattern — the
@@ -4798,6 +5299,7 @@ export async function dispatchRequest(
             tab.networkRoutes = removeRoute(previous, request.url, resourceType);
             const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains, {
               browserFetchActive: Boolean(cdp.browserFetchEnabled),
+              blockPrivateNetwork: Boolean(cdp.blockPrivateNetwork),
             });
             if (applied.error) {
               tab.networkRoutes = previous;
@@ -5161,12 +5663,22 @@ export async function dispatchRequest(
       if (subCmd !== "grep") return fail("Unknown source subcommand. Use: source --action grep --pattern <pattern>");
       const pattern = request.pattern ?? request.sourcePattern;
       if (!pattern) return fail("Missing search pattern");
+      if (pattern.length > MAX_SOURCE_GREP_PATTERN_LENGTH) {
+        return fail(
+          `Search pattern too long (${pattern.length} chars; max ${MAX_SOURCE_GREP_PATTERN_LENGTH})`,
+        );
+      }
 
-      let regex: RegExp;
-      try {
-        regex = new RegExp(pattern, "gi");
-      } catch (err) {
-        return fail(`Invalid regex pattern: ${err instanceof Error ? err.message : String(err)}`);
+      const literalOnly = isLiteralSourceGrepPattern(pattern);
+      if (!literalOnly) {
+        try {
+          new RegExp(pattern, "i");
+        } catch (err) {
+          return fail(`Invalid regex pattern: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (hasUnsafeSourceGrepRegex(pattern)) {
+          return fail("Unsafe regex pattern: nested quantifiers or backreferences are not allowed");
+        }
       }
 
       const seq = tab.recordAction({ action: "source", url: `grep ${pattern}` });
@@ -5190,9 +5702,9 @@ export async function dispatchRequest(
       }
       collectScripts(frameTree);
 
-      // Search each script with bounded concurrency while preserving script order
+      // Fetch each script with bounded concurrency while preserving script order
       const SOURCE_GREP_CONCURRENCY = 8;
-      const indexedResults: Array<{ url: string; matches: string[] } | undefined> = new Array(scripts.length);
+      const fetchedContents: Array<string | undefined> = new Array(scripts.length);
       let nextIndex = 0;
 
       const workerCount = Math.min(SOURCE_GREP_CONCURRENCY, scripts.length);
@@ -5206,24 +5718,8 @@ export async function dispatchRequest(
               target.id, "Page.getResourceContent",
               { frameId: script.frameId, url: script.url }
             );
-            if (!content) continue;
-
-            // Find all lines containing the pattern
-            regex.lastIndex = 0;
-            const lines = content.split("\n");
-            const matches: string[] = [];
-            for (const line of lines) {
-              if (regex.test(line)) {
-                // Extract a short context around the match (trim to 200 chars)
-                const trimmed = line.trim().slice(0, 200);
-                matches.push(trimmed);
-                regex.lastIndex = 0; // Reset regex state
-              }
-            }
-            if (matches.length > 0) {
-              // Shorten URL for display
-              const shortUrl = script.url.replace(/^https?:\/\/[^/]+/, "");
-              indexedResults[idx] = { url: shortUrl, matches };
+            if (content) {
+              fetchedContents[idx] = content;
             }
           } catch {
             // Skip scripts that can't be fetched (e.g., cross-origin)
@@ -5235,8 +5731,46 @@ export async function dispatchRequest(
       await Promise.all(workers);
 
       const sourceResults: { url: string; matches: string[] }[] = [];
-      for (const entry of indexedResults) {
-        if (entry) sourceResults.push(entry);
+      if (literalOnly) {
+        const needleLower = pattern.toLowerCase();
+        let totalMatches = 0;
+        for (let idx = 0; idx < scripts.length && totalMatches < MAX_SOURCE_GREP_TOTAL_MATCHES; idx++) {
+          const content = fetchedContents[idx];
+          if (!content) continue;
+          const limit = Math.min(
+            MAX_SOURCE_GREP_MATCHES_PER_SCRIPT,
+            MAX_SOURCE_GREP_TOTAL_MATCHES - totalMatches,
+          );
+          const matches = grepScriptContentLiteral(content, needleLower, limit);
+          if (matches.length > 0) {
+            totalMatches += matches.length;
+            const shortUrl = scripts[idx].url.replace(/^https?:\/\/[^/]+/, "");
+            sourceResults.push({ url: shortUrl, matches });
+          }
+        }
+      } else {
+        const workerScripts: Array<{ idx: number; url: string; content: string }> = [];
+        for (let idx = 0; idx < scripts.length; idx++) {
+          const content = fetchedContents[idx];
+          if (!content) continue;
+          workerScripts.push({
+            idx,
+            url: scripts[idx].url.replace(/^https?:\/\/[^/]+/, ""),
+            content:
+              content.length > MAX_SOURCE_GREP_SCRIPT_BYTES
+                ? content.slice(0, MAX_SOURCE_GREP_SCRIPT_BYTES)
+                : content,
+          });
+        }
+        try {
+          const workerResults = await grepScriptsInWorker(pattern, workerScripts);
+          workerResults.sort((a, b) => a.idx - b.idx);
+          for (const entry of workerResults) {
+            sourceResults.push({ url: entry.url, matches: entry.matches });
+          }
+        } catch (err) {
+          return fail(err);
+        }
       }
 
       return ok({ tab: shortId, seq, sourceResults });
