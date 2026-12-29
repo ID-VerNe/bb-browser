@@ -62,7 +62,7 @@ bb-browser - AI Agent 浏览器自动化工具
   pdf [path] [--landscape] [--print-background] [--scale] [--paper-*] [--margin-*]
                                打印当前页面为 PDF (--tab required)
   download <url|ref> <path>    下载页面图片到本地 (--tab required)
-  eval "<js>" [--domain d]     执行 JavaScript (--tab or --domain)
+  eval "<js>"|--file f|--stdin|- [--domain d]  执行 JavaScript（--tab or --domain；复杂脚本用 --file/--stdin 避免引号转义）
   wait <sel|ms> [--state s]   等待元素状态/文本/URL/加载/JS 条件或固定毫秒（纯毫秒无需 --tab）
 
 标签页与会话：
@@ -222,7 +222,7 @@ Page info:
   pdf [path] [--landscape] [--print-background] [--scale] [--paper-*] [--margin-*]
                                Print the current page to PDF (--tab required)
   download <url|ref> <path>    Download a page image locally (--tab required)
-  eval "<js>" [--domain d]     Execute JavaScript (--tab or --domain)
+  eval "<js>"|--file f|--stdin|- [--domain d]  Execute JavaScript (--tab or --domain; use --file/--stdin for complex scripts)
   wait <sel|ms> [--state s]   Wait for element state/text/URL/load/JS condition or a fixed ms (plain ms needs no --tab)
 
 Tabs and sessions:

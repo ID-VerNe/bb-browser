@@ -52,7 +52,7 @@ export interface McpServerOptions {
   cdpHost?: string;
   /** Injectable command sender for unit tests (defaults to sendCommand). */
   send?: (request: Request, options?: SendCommandOptions) => Promise<Response>;
-  /** Injectable daemon starter for unit tests (defaults to ensureDaemon when send is overridden). */
+  /** Readiness/recovery hook threaded into sendCommand for the default sender; ignored when a custom `send` is supplied. */
   ensure?: () => Promise<void>;
   /** Injectable stdin stream for tests (defaults to process.stdin). */
   stdin?: Readable;
@@ -281,8 +281,10 @@ export function createMcpServer(options: McpServerOptions = {}): CreatedMcpServe
   );
   const tools = buildMcpTools(commands);
 
-  const send = options.send ?? sendCommand;
-  const ensure = options.ensure;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const pendingCalls = new Set<Promise<unknown>>();
 
   const server = new Server(
@@ -318,9 +320,6 @@ export function createMcpServer(options: McpServerOptions = {}): CreatedMcpServe
 
     const execution = (async (): Promise<CallToolResult> => {
       try {
-        if (ensure) {
-          await ensure();
-        }
         const daemonReq = buildRequestFromMcpArgs(cmd, args);
         const timeoutMs =
           typeof daemonReq.timeoutMs === "number" && Number.isFinite(daemonReq.timeoutMs)

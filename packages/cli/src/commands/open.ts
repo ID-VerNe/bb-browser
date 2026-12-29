@@ -9,7 +9,7 @@
 
 import type { Request, Response } from "@bb-browser/shared";
 import { normalizeNavigationUrl } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import {
   CliCommandError,
   CliUsageError,
@@ -17,7 +17,6 @@ import {
   type CliErrorContext,
 } from "../cli-errors.js";
 import { printResultWarning } from "../result-warning.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -100,13 +99,12 @@ export async function openCommand(
   const normalizedUrl = request.url;
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-  const ensure = options.ensure ?? ensureDaemon;
-
-  // 确保 Daemon 运行
-  await ensure();
 
   // 发送请求
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
 
   const result = unwrapCommandResponse(response, "open failed");

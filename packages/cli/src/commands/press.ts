@@ -10,9 +10,8 @@ import {
   type Request,
   type Response,
 } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -104,10 +103,10 @@ export async function pressCommand(
 
   // Every argument is validated before this point: a request that can never
   // run must not spawn a daemon (and, on first use, a managed Chrome).
-  const send = options.send ?? sendCommand;
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
-
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
       tabId: options.tabId,

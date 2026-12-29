@@ -301,15 +301,27 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     ],
   },
   eval: {
-    usage: ['bb-browser eval "<js>" [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]'],
+    usage: [
+      'bb-browser eval "<js>" [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]',
+      'bb-browser eval --file <path> [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]',
+      'bb-browser eval --stdin [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]',
+      'bb-browser eval - [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]',
+    ],
     summary: "在页面上下文执行 JavaScript（支持 await Promise）。默认共享当前 tab 的页面顶层作用域，顶层 const/let/class 会持久保留，重复声明报 SyntaxError；可用 IIFE 包裹或加 --scoped 隔离。",
-    args: [["script", "要执行的 JavaScript 源码"]],
+    args: [["script", "要执行的 JavaScript 源码；传 - 表示从标准输入读取（等价 --stdin）。与 --file/--stdin 互斥"]],
     options: [
       ["--tab <tabId>", "标签页短 ID（与 --domain 二选一）"],
       ["--domain <host>", "按域名自动路由到匹配的标签页（或新建）"],
+      ["--file <path>", "从 UTF-8 文件读取脚本（自动去除开头 BOM）；与位置参数、--stdin 互斥，文件路径不会发给 daemon"],
+      ["--stdin", "从标准输入读取脚本（与位置参数、--file 互斥）；请用管道传入，TTY 终端下请改用 --file"],
       ["--args <json>", "作为 IIFE 第一个参数传入的 JSON"],
       ["--timeout <ms>", "单条 eval 的执行超时（毫秒），默认 30000；可用 BB_BROWSER_TIMEOUT 修改默认值"],
       ["--scoped", "在独立函数作用域内执行：顶层 const/let/class/var 不持久保留到页面，可重复声明同名变量（默认共享页面顶层作用域）"],
+    ],
+    notes: [
+      "脚本来源四选一：位置参数、--file、--stdin 或位置参数 -；同时给出多个来源会报用法错误。",
+      "文件或标准输入为空（或仅含空白）时直接报错，不会执行空脚本；脚本请求体超过 daemon 约 1 MiB 上限时在发送前报错，请拆分脚本。",
+      "--file/--stdin/- 仅用于直接执行的 eval；batch --stdin 读取的是命令流，batch 内的 eval 仍请使用内联脚本。",
     ],
   },
   wait: {
@@ -481,6 +493,10 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     options: [
       ["-s, --selector <sel>", "指定要滚动的容器 CSS 选择器（或 into-view 的目标选择器）"],
       TAB_OPTION,
+    ],
+    notes: [
+      "默认在视口中心向上查找可滚动容器，并穿透 open shadow root；到边界或没有可滚容器时文本模式输出警告（退出码仍为 0），JSON 中 scrollOffset.scrolled 为 false。",
+      "方向滚动的 --selector 支持简单选择器命中 shadow root 内容器；跨 shadow 边界的后代组合选择器（如 host main）受 CSS 限制无法匹配。scroll into-view 建议使用 snap 得到的 @N ref 或 text=/role= 等结构化 locator；裸 CSS 选择器不能跨 shadow 边界解析。",
     ],
   },
   resize: {
@@ -1124,6 +1140,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--margin-right", field: "marginRight", kind: "nonnegative-number" },
   { name: "--page-ranges", field: "pageRanges", kind: "string" },
   { name: "--path", field: "cookiePath", kind: "string" },
+  { name: "--file", field: "file", kind: "string" },
   { name: "--expires", field: "expires", kind: "int" },
   { name: "--same-site", field: "sameSite", kind: "string" },
   { name: "--origin", field: "origin", kind: "string" },
@@ -1223,8 +1240,9 @@ export const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = buildBooleanFlags(
 /**
  * Bare flag names (without leading `--`) that the site raw-argv parser must
  * skip together with their value. This is the historical
- * `CLI_VALUE_FLAGS` set in `site-args.ts` (17 entries); kept identical so
- * adapter positional mapping does not change.
+ * `CLI_VALUE_FLAGS` set in `site-args.ts` (18 entries); kept identical so
+ * adapter positional mapping does not change. `file` (#356) is the eval
+ * `--file` source flag and is skipped like eval's `args`.
  */
 export const SITE_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "jq",
@@ -1237,6 +1255,7 @@ export const SITE_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "selector",
   "domain",
   "args",
+  "file",
   "since",
   "method",
   "status",

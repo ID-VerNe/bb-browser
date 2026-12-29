@@ -749,8 +749,33 @@ describe("dispatchRequest input focus", () => {
     );
     assert.notEqual(scrollIndex, -1);
     const expression = String(cdp.commands[scrollIndex].params.expression);
-    assert.ok(expression.includes("top: 200"));
+    assert.ok(expression.includes("deltaY = 200"));
     assert.ok(expression.includes("behavior: \"instant\""));
+  });
+
+  it("returns ok with scrolled=false at the boundary and the script pierces shadow roots (#357)", async () => {
+    const cdp = fakeConnection();
+    cdp.scrollResult = { scrolled: false, x: 0, y: 0 };
+
+    const response = await dispatchRequest(cdp, {
+      method: "scroll",
+      direction: "down",
+      pixels: 300,
+    } satisfies Request);
+
+    assert.equal(response.error, undefined);
+    assert.deepEqual(response.result?.scrollOffset, { scrolled: false, x: 0, y: 0 });
+
+    const scrollCall = cdp.commands.find(
+      (cmd) => cmd.method === "Runtime.evaluate" && String(cmd.params.expression).includes("scrollBy"),
+    );
+    assert.ok(scrollCall, "a scroll script must be evaluated");
+    const expression = String(scrollCall!.params.expression);
+    // Shadow discovery: drill elementFromPoint through the host and cross the
+    // shadow boundary while climbing, plus an explicit shadow BFS fallback.
+    assert.match(expression, /shadowRoot\.elementFromPoint/);
+    assert.match(expression, /getRootNode/);
+    assert.match(expression, /node\.shadowRoot/);
   });
 
   it("rejects non-numeric pixels instead of interpolating them into the scroll script", async () => {
@@ -1010,8 +1035,8 @@ describe("dispatchRequest input focus", () => {
     const expression = String(cdp.commands[scrollIndex].params.expression);
     assert.ok(expression.includes("scrollingElement"));
     assert.ok(expression.includes("elementFromPoint"));
-    assert.ok(expression.includes("left: 120"));
-    assert.ok(expression.includes("top: 0"));
+    assert.ok(expression.includes("deltaX = 120"));
+    assert.ok(expression.includes("deltaY = 0"));
   });
 });
 

@@ -121,9 +121,9 @@ bb-browser network requests --method GET --status 4xx --tab 8c08
 bb-browser network requests "api" --with-body --json --tab 8c08
 ```
 
-可用查询选项（`node dist/cli.js network --help`）：位置参数 `filter`、`--with-body`、`--exclude-static`（跳过 `/_next/static/` 及 js/css/图片/字体/map 等静态扩展名）、`--method <method>`、`--status <code|4xx|5xx>`、`--since <seq|last_action>`。`--json` 返回 `{ result: { networkRequests, pendingRequests, tab, cursor } }`。
+可用查询选项（`node dist/cli.js network --help`）：位置参数 `filter`、`--filter <str>`、`--limit <n>`、`--with-body`、`--exclude-static`（跳过 `/_next/static/` 及 js/css/图片/字体/map 等静态扩展名）、`--method <method>`、`--status <code|4xx|5xx>`、`--since <seq|last_action>`。`--json` 返回 `{ result: { networkRequests, pendingRequests, tab, cursor } }`。
 
-> 注：CLI 传给 daemon 的位置参数过滤可用（`bb-browser network requests "api" --tab 8c08`）；全局 `--filter` 和 `--limit` 旗标在 `network requests` 上尚未接入 CLI 分发（`case "network"` 读取位置参数过滤以及 `--abort`/`--body`/`--header`/`--resource-type`/`--method`/`--status`/`--with-body`/`--exclude-static`/`--since`）。过滤请用位置参数。
+> 注：位置参数过滤与 `--filter <str>` 等价（`bb-browser network requests "api" --tab 8c08` 或 `bb-browser network requests --filter api --tab 8c08`）；二者同时给出且值不一致时 CLI 直接报 usage 错误（`Conflicting network filters`），值相同则放行；显式空串 `--filter ""` 等同不过滤（与位置参数空串一致）。`--limit <n>` 限制返回条数，只接受 `1` 起的纯数字正整数：`0`、负数、小数（如 `1.5`）、指数（`1e3`）、尾随字符（`5foo`）、前导零（`01`）和非数字都会在发送前报 usage 错误并回显原始输入；daemon 还会按环形缓冲容量截断。
 
 输出格式（文本模式，`packages/cli/src/commands/network.ts`）：
 ```

@@ -4,9 +4,8 @@
  */
 
 import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -39,10 +38,11 @@ export async function closeCommand(options: CloseOptions = {}): Promise<void> {
   const request = buildCloseRequest(createParsedArgs("close"), {
     defaultTabId: options.tabId,
   });
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
 
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "close failed");
 

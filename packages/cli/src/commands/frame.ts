@@ -3,9 +3,8 @@
  */
 
 import type { FrameListEntry, Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
+import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -59,10 +58,11 @@ export async function frameCommand(selector: string, options: FrameOptions = {})
   const request = buildFrameRequest(createParsedArgs("frame", [selector]), {
     defaultTabId: options.tabId,
   });
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
 
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "frame failed");
 
@@ -83,10 +83,11 @@ export async function frameMainCommand(options: FrameOptions = {}): Promise<void
   const request = buildFrameRequest(createParsedArgs("frame", ["main"]), {
     defaultTabId: options.tabId,
   });
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
 
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   unwrapCommandResponse(response, "frame main failed");
 
@@ -110,10 +111,11 @@ export async function frameListCommand(options: FrameOptions = {}): Promise<void
   const request = buildFrameRequest(createParsedArgs("frame", ["list"]), {
     defaultTabId: options.tabId,
   });
-  const ensure = options.ensure ?? ensureDaemon;
-  await ensure();
 
-  const send = options.send ?? sendCommand;
+  const send =
+    options.send ??
+    ((request: Request, sendOptions?: SendCommandOptions) =>
+      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
   const result = unwrapCommandResponse(response, "frame list failed");
 

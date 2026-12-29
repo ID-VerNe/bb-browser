@@ -537,6 +537,35 @@ describe("shared CLI/batch request builder parity contract", () => {
     });
   });
 
+  it("forwards network requests filter/limit in batch and validates before building", () => {
+    const request = tokensToBatchRequest([
+      "network",
+      "requests",
+      "api",
+      "--filter",
+      "api",
+      "--limit",
+      "5",
+    ]);
+    assert.equal(request.method, "network");
+    assert.equal(request.action, "requests");
+    assert.equal(request.filter, "api");
+    assert.equal(request.limit, 5);
+
+    assert.throws(
+      () => tokensToBatchRequest(["network", "requests", "api", "--filter", "other"]),
+      /Conflicting network filters/,
+    );
+    assert.throws(
+      () => tokensToBatchRequest(["network", "requests", "--limit", "1.5"]),
+      /Invalid --limit "1\.5"/,
+    );
+    assert.throws(
+      () => tokensToBatchRequest(["network", "requests", "--limit", "abc"]),
+      /Invalid --limit "abc"/,
+    );
+  });
+
   it("rejects local-only subcommands and commands in batch mode with CliUsageError", () => {
     for (const tokens of [
       ["auth", "save", "demo"],

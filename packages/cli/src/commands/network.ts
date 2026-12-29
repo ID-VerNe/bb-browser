@@ -36,6 +36,15 @@ export interface NetworkOptions {
   method?: string;
   status?: string;
   excludeStatic?: boolean;
+  /** requests：URL/文字过滤（与位置参数等价，二者不一致时报 usage 错）。 */
+  filter?: string;
+  /** requests：返回条数上限（正整数）。 */
+  limit?: number;
+  /**
+   * 原始 `--limit` token（真实 argv 下保留，用于严格校验）。
+   * 缺省时回退到已转换的 `limit`（batch JSON / 编程式调用）。
+   */
+  limitRaw?: string;
   /** Test seam — production uses the daemon client. */
   send?: (request: Request) => Promise<Response>;
 }
@@ -79,6 +88,41 @@ export function parseHeaderFlags(rawHeaders?: string[]): Record<string, string> 
   return result;
 }
 
+/**
+ * Strict positive-integer validation for `network requests --limit`.
+ *
+ * Real argv tokens are checked as raw strings so decimals (`1.5`), exponent
+ * notation (`1e3`), trailing garbage (`5foo`), signs, leading zeros, and empty
+ * values are rejected and the error echoes the original token. Numeric inputs
+ * (batch JSON / programmatic callers) are validated as integers. The global
+ * `--limit` parser intentionally keeps loose `parseInt` semantics for other
+ * commands (e.g. `find`); this strict check is scoped to network requests.
+ */
+const STRICT_POSITIVE_INTEGER = /^[1-9]\d*$/;
+
+function describeLimitInput(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "NaN";
+  return String(value);
+}
+
+export function parseNetworkLimit(value: unknown): number {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (STRICT_POSITIVE_INTEGER.test(trimmed)) return Number(trimmed);
+    throw new CliUsageError(
+      `Invalid --limit ${describeLimitInput(value)}: expected a positive integer ` +
+        "(1-9 followed by digits; no decimals, exponent, sign, leading zeros, or trailing characters)",
+    );
+  }
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+    return value;
+  }
+  throw new CliUsageError(
+    `Invalid --limit ${describeLimitInput(value)}: expected a positive integer`,
+  );
+}
+
 /** Pure request builder for `network <requests|route|unroute|routes|offline|clear>`. */
 export function buildNetworkRequest(
   parsed: ParsedArgs,
@@ -93,6 +137,40 @@ export function buildNetworkRequest(
   const tabId = resolveTabId(parsed, defaults);
 
   const since = subCommand === "requests" ? parseSinceValue(parsed.flags.since) : undefined;
+
+  // `--filter`/`--limit` are declared for `requests` in network help and the
+  // daemon already supports them; forward them instead of silently dropping
+  // them (#355). A positional filter and a differing `--filter` value are
+  // ambiguous, so reject the invocation with a usage error rather than
+  // silently preferring one side.
+  let requestsFilter: string | undefined;
+  let requestsLimit: number | undefined;
+  if (subCommand === "requests") {
+    if (
+      urlOrFilter !== undefined &&
+      parsed.flags.filter !== undefined &&
+      urlOrFilter !== parsed.flags.filter
+    ) {
+      throw new CliUsageError(
+        `Conflicting network filters: positional ${JSON.stringify(urlOrFilter)} and ` +
+          `--filter ${JSON.stringify(parsed.flags.filter)} have different values; ` +
+          "pass the filter only once (positional argument or --filter)",
+      );
+    }
+    requestsFilter = parsed.flags.filter ?? urlOrFilter;
+
+    // Prefer the raw argv token when available: the global int parser truncates
+    // "1.5"/"5foo" and turns "abc" into NaN, which would lose the original input.
+    const hasLimit =
+      parsed.flags.limit !== undefined || parsed.rawValues?.limit !== undefined;
+    if (hasLimit) {
+      const limitInput =
+        parsed.rawValues?.limit !== undefined
+          ? parsed.rawValues.limit
+          : parsed.flags.limit;
+      requestsLimit = parseNetworkLimit(limitInput);
+    }
+  }
 
   // For `route`, --status sets the mock status code instead of filtering.
   const routeStatus =
@@ -136,7 +214,8 @@ export function buildNetworkRequest(
     ...((subCommand === "route" || subCommand === "unroute") && urlOrFilter !== undefined
       ? { url: urlOrFilter }
       : {}),
-    ...(subCommand === "requests" && urlOrFilter !== undefined ? { filter: urlOrFilter } : {}),
+    ...(requestsFilter !== undefined ? { filter: requestsFilter } : {}),
+    ...(requestsLimit !== undefined ? { limit: requestsLimit } : {}),
     ...(routeOptions !== undefined ? { routeOptions } : {}),
     ...(offline !== undefined ? { offline } : {}),
     ...(subCommand === "requests" && parsed.flags.withBody ? { withBody: true } : {}),
@@ -155,17 +234,24 @@ export async function networkCommand(
 ): Promise<void> {
   const args = urlOrFilter !== undefined ? [subCommand, urlOrFilter] : [subCommand];
   const request = buildNetworkRequest(
-    createParsedArgs("network", args, {
-      abort: options.abort,
-      body: options.body,
-      headers: options.headers,
-      resourceType: options.resourceType,
-      withBody: options.withBody,
-      since: options.since,
-      method: options.method,
-      status: options.status,
-      excludeStatic: options.excludeStatic,
-    }),
+    createParsedArgs(
+      "network",
+      args,
+      {
+        abort: options.abort,
+        body: options.body,
+        headers: options.headers,
+        resourceType: options.resourceType,
+        withBody: options.withBody,
+        since: options.since,
+        method: options.method,
+        status: options.status,
+        excludeStatic: options.excludeStatic,
+        filter: options.filter,
+        limit: options.limit,
+      },
+      options.limitRaw !== undefined ? { limit: options.limitRaw } : undefined,
+    ),
     { defaultTabId: options.tabId },
   );
   const parsedHeaders = request.routeOptions?.headers;

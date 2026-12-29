@@ -95,6 +95,27 @@ describe("parseArgs (#158)", () => {
     );
   });
 
+  it("parses eval --file as a value flag and --stdin as boolean (#356)", () => {
+    const file = parse("eval", "--file", "inspect.js", "--tab", "t1");
+    assert.equal(file.flags.file, "inspect.js");
+    assert.deepEqual(file.args, []);
+
+    const inline = parse("eval", "--file=./x.js", "--tab", "t1");
+    assert.equal(inline.flags.file, "./x.js");
+    assert.deepEqual(inline.args, []);
+
+    const stdin = parse("eval", "--stdin", "--tab", "t1");
+    assert.equal(stdin.flags.stdin, true);
+    assert.deepEqual(stdin.args, []);
+  });
+
+  it("keeps a lone `-` as a positional stdin marker for eval (#356)", () => {
+    const parsed = parse("eval", "-", "--tab", "t1");
+    assert.deepEqual(parsed.args, ["-"]);
+    assert.equal(parsed.flags.file, undefined);
+    assert.equal(parsed.flags.stdin, undefined);
+  });
+
   it("maps every known value flag to its existing field", () => {
     const parsed = parse(
       "snap",
