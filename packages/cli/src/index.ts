@@ -110,7 +110,7 @@ bb-browser - AI Agent 浏览器自动化工具
   open [url] [--tab]           打开 URL（省略 url 创建 about:blank；新 tab 或指定 tab；支持等待选项）
   batch "<cmd1>" "<cmd2>" ...  单次请求顺序执行多条命令（支持 --stdin / --continue-on-error）
   goto <url> --tab <id>        在当前 tab 导航到新 URL（保持上下文；支持等待选项）
-  snap [-i] [-c] [-d <n>]     获取页面快照 (--tab required；别名 snapshot；支持等待选项)
+  snap [-i] [-c] [-d <n>] [--diff] 获取页面快照 (--tab required；别名 snapshot；支持等待选项)
   click <ref>                  点击元素 (--tab required；支持导航后等待选项)
   dblclick <ref> [--button]    双击元素 (--tab required)
   drag <src> <target> [--button] 拖拽元素到另一元素 (--tab required)
@@ -201,6 +201,7 @@ Frame / 对话框：
   -c, --compact        移除空结构节点（snap 命令）
   -d, --depth <n>      限制树深度（snap 命令）
   -s, --selector <sel> 限定 CSS 选择器范围（snap 命令）
+      --diff           与该标签页最近一次兼容快照比较（snap 命令）
   --tab <tabId>        指定操作的标签页 ID
   --session <name>     使用隔离的命名会话（也可设 BB_BROWSER_SESSION）
   --since <seq>        增量查询（network/console/errors/trace events）
@@ -414,6 +415,7 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           interactive: parsed.flags.interactive,
           compact: parsed.flags.compact,
+          diff: parsed.flags.diff,
           maxDepth: parsed.flags.depth,
           selector: parsed.flags.selector,
           tabId: globalTabId,

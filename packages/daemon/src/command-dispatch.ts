@@ -66,6 +66,12 @@ import {
   spillTraceAsset,
 } from "./trace-export.js";
 import {
+  areSnapshotsEquivalent,
+  computeSnapshotDiff,
+  MAX_CACHED_SNAPSHOT_CHARS,
+  normalizeSnapshotOptions,
+} from "./snapshot-diff.js";
+import {
   assertDomainAllowed,
   assertHubCommandAllowed,
   assertNavigableUrl,
@@ -1555,7 +1561,7 @@ async function buildSnapshot(
     const title = await evaluateOnFrame<string>(cdp, targetId, frameTarget, "document.title", true);
     const pageUrl = await evaluateOnFrame<string>(cdp, targetId, frameTarget, "location.href", true);
     tab.refs = {};
-    return { snapshot: title || pageUrl, refs: {} };
+    return { snapshot: title || pageUrl || "", refs: {} };
   }
 
   const snapshot = convertBuildDomTreeResult(value, {
@@ -1570,6 +1576,119 @@ async function buildSnapshot(
   }
   tab.refs = snapshot.refs || {};
   return snapshot;
+}
+
+/**
+ * Apply the tab-local snapshot baseline and optional diff mode.
+ *
+ * Non-diff responses keep the historical `{ snapshot, refs }` shape. Diff
+ * responses intentionally replace `snapshot` with the current tree only on a
+ * fallback; ordinary increments are returned through `diff`.
+ */
+function applySnapshotCache(
+  tab: TabState,
+  request: Request,
+  current: SnapshotData,
+  pageUrl: string,
+): SnapshotData {
+  const { options, optionsKey } = normalizeSnapshotOptions(request);
+  const previous = tab.lastSnapshot;
+  // buildSnapshot normally returns a string; normalize defensive CDP/mock
+  // results so a missing title/URL cannot turn into a TypeError.
+  const snapshotText = typeof current.snapshot === "string" ? current.snapshot : "";
+  const frameScope = tab.getSnapshotFrameScope();
+  const documentUrl = tab.getSnapshotDocumentUrl(pageUrl);
+  const cacheable = snapshotText.length <= MAX_CACHED_SNAPSHOT_CHARS;
+
+  const storeBaseline = (revision: string): void => {
+    if (!cacheable) {
+      tab.clearSnapshotCache();
+      return;
+    }
+    tab.setSnapshotCache({
+      snapshot: snapshotText,
+      revision,
+      url: documentUrl,
+      frameScope,
+      options,
+      optionsKey,
+    });
+  };
+
+  if (!request.diff) {
+    if (!cacheable) {
+      tab.clearSnapshotCache();
+    } else {
+      const unchanged = previous !== null
+        && previous.url === documentUrl
+        && previous.frameScope === frameScope
+        && previous.optionsKey === optionsKey
+        && areSnapshotsEquivalent(previous.snapshot, snapshotText);
+      const revision = unchanged ? previous.revision : tab.nextSnapshotRevision();
+      storeBaseline(revision);
+    }
+    return { snapshot: snapshotText, refs: current.refs };
+  }
+
+  let fallbackReason: string | undefined;
+  if (!previous) {
+    fallbackReason = "No previous snapshot baseline for this tab";
+  } else if (previous.frameScope !== frameScope) {
+    fallbackReason = `Snapshot frame scope changed since ${previous.revision}`;
+  } else if (previous.url !== documentUrl) {
+    fallbackReason = `${tab.activeFrameId ? "Frame" : "Page"} URL changed since ${previous.revision}`;
+  } else if (previous.optionsKey !== optionsKey) {
+    fallbackReason = `Snapshot options changed since ${previous.revision}`;
+  } else if (!cacheable) {
+    fallbackReason = `Snapshot exceeds the ${MAX_CACHED_SNAPSHOT_CHARS}-character cache limit; full snapshot returned`;
+  }
+
+  if (fallbackReason || !previous) {
+    const revision = tab.nextSnapshotRevision();
+    storeBaseline(revision);
+    return {
+      snapshot: snapshotText,
+      refs: current.refs,
+      revision,
+      baseRevision: previous?.revision,
+      changed: true,
+      fallbackReason,
+    };
+  }
+
+  if (areSnapshotsEquivalent(previous.snapshot, snapshotText)) {
+    // Refresh the raw baseline (including ref numbering) without advancing
+    // the content revision when normalized lines are unchanged.
+    storeBaseline(previous.revision);
+    return {
+      snapshot: "",
+      refs: current.refs,
+      revision: previous.revision,
+      baseRevision: previous.revision,
+      diff: "",
+      changed: false,
+      added: 0,
+      removed: 0,
+    };
+  }
+
+  const nextRevision = tab.nextSnapshotRevision();
+  const diffResult = computeSnapshotDiff(previous.snapshot, snapshotText, {
+    baseRevision: previous.revision,
+    revision: nextRevision,
+  });
+  storeBaseline(nextRevision);
+
+  return {
+    snapshot: "",
+    refs: current.refs,
+    revision: nextRevision,
+    baseRevision: previous.revision,
+    diff: diffResult.diff,
+    changed: diffResult.changed,
+    added: diffResult.added,
+    removed: diffResult.removed,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -4315,6 +4434,7 @@ export async function dispatchRequest(
       const seq = tab.recordAction({ action: 'close' });
       await cdp.browserCommand("Target.closeTarget", { targetId: target.id });
       tab.refs = {};
+      tab.clearSnapshotCache();
       return ok({ tab: shortId, seq });
     }
 
@@ -4334,7 +4454,9 @@ export async function dispatchRequest(
       }
       let snapshotData: SnapshotData;
       try {
-        snapshotData = await buildSnapshot(cdp, target.id, tab, request);
+        const rawSnapshot = await buildSnapshot(cdp, target.id, tab, request);
+        const pageUrl = tab.lastUrl || target.url;
+        snapshotData = applySnapshotCache(tab, request, rawSnapshot, pageUrl);
       } catch (error) {
         // Includes "Selector matched no elements: <sel>" and an unparsable
         // selector, both of which must not fall back to the whole page.
@@ -4349,6 +4471,16 @@ export async function dispatchRequest(
             "snapshot",
             target.url,
           ),
+          ...(snapshotData.diff !== undefined
+            ? {
+                diff: wrapContentIfEnabled(
+                  snapshotData.diff,
+                  contentBoundaryNonce,
+                  "snapshot-diff",
+                  target.url,
+                ),
+              }
+            : {}),
         };
       }
       return ok(await withChallengeWarning(cdp, target.id, {

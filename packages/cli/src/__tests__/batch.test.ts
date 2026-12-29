@@ -95,6 +95,13 @@ describe("tokensToBatchRequest & parseBatchInput", () => {
     ]);
   });
 
+  it("forwards snap --diff through batch token parsing (#292)", () => {
+    const commands = parseBatchInput(["snap --diff --tab t1"]);
+    assert.deepEqual(commands, [
+      { method: "snap", diff: true, tabId: "t1" },
+    ]);
+  });
+
   it("rejects nested batch and daemon lifecycle commands", () => {
     assert.throws(() => tokensToBatchRequest(["batch", "open"]), /不支持 "batch"/);
     assert.throws(() => tokensToBatchRequest(["daemon", "stop"]), /不支持 "daemon"/);

@@ -88,6 +88,8 @@ export interface Request {
   compact?: boolean;
   /** 限制树深度（snapshot 命令使用） */
   maxDepth?: number;
+  /** 与该 tab 最近一次兼容快照比较并返回增量（snap --diff） */
+  diff?: boolean;
   /** JavaScript 代码（eval 命令使用） */
   script?: string;
   /** 目标域名（eval 命令使用，自动路由到匹配的 Tab 或新建） */
@@ -331,10 +333,24 @@ export interface TabInfo {
 
 /** Snapshot 命令返回的数据 */
 export interface SnapshotData {
-  /** 文本格式的可访问性树 */
+  /** 文本格式的可访问性树；`--diff` 命中增量时可能为空字符串 */
   snapshot: string;
   /** 元素引用映射，key 为 ref ID */
   refs: Record<string, RefInfo>;
+  /** 当前快照的 tab 内单调版本号（`r1`、`r2` ...） */
+  revision?: string;
+  /** 本次 diff 比较的基线版本号；无基线或回退完整快照时省略 */
+  baseRevision?: string;
+  /** unified 风格的快照增量；无变化时为空字符串 */
+  diff?: string;
+  /** 本次快照相对基线是否发生可观察变化 */
+  changed?: boolean;
+  /** diff 中新增的归一化快照行数量 */
+  added?: number;
+  /** diff 中删除的归一化快照行数量 */
+  removed?: number;
+  /** 无法进行增量比较、已回退完整快照的原因 */
+  fallbackReason?: string;
 }
 
 /** 网络请求信息 */

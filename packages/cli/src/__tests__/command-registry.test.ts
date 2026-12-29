@@ -195,7 +195,7 @@ describe("jq scope and raw passthrough", () => {
 
 describe("global flag table", () => {
   it("declares every parser token with a unique canonical field mapping", () => {
-    // 57 value tokens + 36 boolean tokens (historical parse-args tables;
+    // 57 value tokens + 37 boolean tokens (historical parse-args tables;
     // #288 added the --button value flag, #287 added --target/--dir/--ref
     // value flags and the --global boolean flag; #289 added
     // --scale/--device/--color-scheme/--reduced-motion/--media value flags
@@ -203,11 +203,12 @@ describe("global flag table", () => {
     // --load/--fn for the standalone wait command (--url already existed);
     // #294 added screenshot --format/--quality and PDF paper/margin/
     // page-range value flags plus --landscape/--print-background/
-    // --header-footer/--prefer-css-page-size boolean flags).
+    // --header-footer/--prefer-css-page-size boolean flags; #292 added
+    // snap --diff.
     assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 57);
-    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 36);
+    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 37);
     assert.equal(Object.keys(VALUE_FLAGS).length, 57);
-    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 36);
+    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 37);
 
     for (const spec of FLAG_SPECS) {
       assert.ok(spec.name.startsWith("--") || spec.name.startsWith("-"), "flag needs dashes");

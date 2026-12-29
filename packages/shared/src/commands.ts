@@ -129,6 +129,7 @@ export const COMMANDS: CommandDef[] = [
       compact: { type: "boolean", required: false, description: "Remove empty structural nodes for a more concise tree" },
       maxDepth: { type: "number", required: false, description: "Limit tree depth" },
       selector: { type: "string", required: false, description: "CSS selector to filter the snapshot scope" },
+      diff: { type: "boolean", required: false, description: "Compare with this tab's latest compatible snapshot and return an incremental diff" },
       waitFor: { type: "string", required: false, description: "CLI-only: poll a boolean JS expression before taking the snapshot", cliOnly: true },
       waitNetworkIdle: { type: "boolean", required: false, description: "CLI-only: wait for network idle before taking the snapshot", cliOnly: true },
       timeoutMs: { type: "number", required: false, description: "CLI-only: timeout for waitFor/waitNetworkIdle in milliseconds (default 5000)", cliOnly: true },
