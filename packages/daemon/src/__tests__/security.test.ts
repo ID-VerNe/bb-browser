@@ -256,11 +256,12 @@ describe("assertHubCommandAllowed", () => {
     }
   });
 
-  it("classifies low-level pointer synthesis (dblclick/drag/mouse) as remote-sensitive", () => {
-    // Unlike ref-bound high-level actions (click/fill), raw coordinates,
-    // arbitrary buttons and multi-step drag gestures are not constrained to a
-    // resolved element, so Hub callers are denied by default. Local CLI is
-    // unaffected (the gate only applies to the "hub" source).
+  it("classifies the #288 pointer primitives as remote-sensitive", () => {
+    // mouse is an unbound coordinate/button/wheel primitive and drag is a
+    // multi-step gesture whose target is only a drop point. dblclick is
+    // structurally ref-bound like click, but it is a newly added real-input
+    // command and is handled under the uniform new-input default-deny policy.
+    // Local CLI is unaffected (the gate only applies to the "hub" source).
     for (const command of ["dblclick", "drag", "mouse"]) {
       assert.ok(
         (REMOTE_SENSITIVE_COMMANDS as readonly string[]).includes(command),
@@ -272,8 +273,9 @@ describe("assertHubCommandAllowed", () => {
         `${command} must be refused for Hub callers`,
       );
     }
-    // The ref-bound click remains remote-allowed; this asymmetry is deliberate
-    // and documented in security.ts.
+    // The pre-existing ref-bound click remains remote-allowed for historical
+    // compatibility; this asymmetry is deliberate and documented in
+    // security.ts. Unifying the policy is a separate decision.
     assert.doesNotThrow(() => assertHubCommandAllowed("click", {}));
   });
 
