@@ -15,6 +15,7 @@ import {
 } from "@bb-browser/shared";
 import { isJqSupportedCommand } from "./command-registry.js";
 import { getCliLocale, type Locale } from "./i18n.js";
+import { translateCliUsageLine } from "./usage-copy.js";
 
 // `--jq` 支持的命令集合由 command-registry 的 `jq` 元数据统一维护
 // （当前仅 `site`，#160 §3）。此处保留同名导出供既有调用方与测试使用。
@@ -274,12 +275,24 @@ export function reportCommandFailure(error: unknown, json: boolean): number {
 /**
  * 渲染一个用法错误到 stdout/stderr，并返回退出码。
  * 文本路径行为与改动前完全一致：多行 stderr，退出码 1。
+ *
+ * #361：`en` 下把 index 分发层抛出的中文用法行翻译成英文（见 usage-copy）；
+ * `zh-CN` 恒等返回，未登记的行（含命令模块内部错误）原样输出。
  */
-export function reportCliUsageError(error: CliUsageError, json: boolean): number {
+export function reportCliUsageError(
+  error: CliUsageError,
+  json: boolean,
+  locale: Locale = getCliLocale(),
+): number {
+  const message = translateCliUsageLine(error.message, locale);
+  const usage = error.usage
+    ? translateCliUsageLine(error.usage, locale)
+    : undefined;
+
   if (json) {
-    console.log(renderCliErrorJson(error.message));
+    console.log(renderCliErrorJson(message));
   } else {
-    for (const line of renderCliUsageText(error)) {
+    for (const line of usage ? [message, usage] : [message]) {
       console.error(line);
     }
   }
