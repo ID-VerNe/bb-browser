@@ -76,8 +76,6 @@ export async function snapshotCommand(
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
 
-  // 确保 Daemon 运行
-
   const send =
     options.send ??
     ((request: Request, sendOptions?: SendCommandOptions) =>

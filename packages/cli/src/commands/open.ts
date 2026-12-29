@@ -100,8 +100,6 @@ export async function openCommand(
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
 
-  // 确保 Daemon 运行
-
   // 发送请求
   const send =
     options.send ??

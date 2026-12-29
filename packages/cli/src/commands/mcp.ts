@@ -52,7 +52,7 @@ export interface McpServerOptions {
   cdpHost?: string;
   /** Injectable command sender for unit tests (defaults to sendCommand). */
   send?: (request: Request, options?: SendCommandOptions) => Promise<Response>;
-  /** Injectable daemon starter for unit tests (defaults to ensureDaemon when send is overridden). */
+  /** Readiness/recovery hook threaded into sendCommand for the default sender; ignored when a custom `send` is supplied. */
   ensure?: () => Promise<void>;
   /** Injectable stdin stream for tests (defaults to process.stdin). */
   stdin?: Readable;
