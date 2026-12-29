@@ -88,6 +88,8 @@ export interface ActionDetail {
   action: string;
   ref?: number;
   selector?: string;
+  /** Structured locator string (css=/text=/role=/label=/testid=, #298). */
+  locator?: string;
   text?: string;
   role?: string;
   tag?: string;
@@ -284,6 +286,7 @@ export class TabState {
         action: detail.action,
         ref: detail.ref,
         selector: detail.selector,
+        locator: detail.locator,
         text: detail.text,
         role: detail.role,
         tag: detail.tag,

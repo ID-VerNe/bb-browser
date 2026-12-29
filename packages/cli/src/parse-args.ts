@@ -65,8 +65,12 @@ export interface ParsedArgs {
     annotate?: boolean;
     /** Wait for network idle before taking a screenshot. */
     waitNetworkIdle?: boolean;
-    /** 0-based index among selector matches (upload, #182). */
+    /** 0-based index among selector matches (upload, #182; find/action). */
     nth?: number;
+    /** find: accessible-name filter for role locators. */
+    name?: string;
+    /** find: exact text/name match (default case-insensitive substring). */
+    exact?: boolean;
     args?: string;
     /** eval: run in an isolated function scope so top-level declarations do not persist (#181). */
     scoped?: boolean;

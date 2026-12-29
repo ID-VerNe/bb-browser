@@ -160,6 +160,22 @@ export const COMMANDS: CommandDef[] = [
     },
   },
   {
+    method: "find", group: "observe",
+    description: "Find elements by CSS, text, ARIA role, associated label, or test id; optionally perform an action on the match",
+    requiresTab: true,
+    params: {
+      kind: { type: "string", required: true, position: 0, description: "Locator kind: css, text, role, label, or testid" },
+      query: { type: "string", required: true, position: 1, description: "Locator query (CSS selector, text, role name, label text, or test id)" },
+      action: { type: "string", required: false, position: 2, description: "Optional action to perform on the match: click, dblclick, hover, fill, type, check, uncheck, select, get" },
+      actionArgs: { type: "object", required: false, description: "Array of arguments for the action (fill/type text, select value, get attribute); pass as a JSON array" },
+      name: { type: "string", required: false, description: "Accessible-name filter for role locators" },
+      exact: { type: "boolean", required: false, description: "Exact text/name match (default: case-insensitive substring)" },
+      nth: { type: "number", required: false, description: "0-based match index for an action (default 0)" },
+      limit: { type: "number", required: false, description: "Maximum matches returned without an action (default 50, max 500)" },
+      tab: { type: "string", required: true, description: "Tab short ID" },
+    },
+  },
+  {
     method: "eval", group: "observe",
     description: "Execute JavaScript in the page context and return the result",
     requiresTab: false,

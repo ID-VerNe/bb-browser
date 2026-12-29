@@ -50,6 +50,16 @@ import {
   sendOnFrameSession,
   type ActiveFrameTarget,
 } from "./frame-routing.js";
+import {
+  findMatches,
+  hasExplicitLocatorPrefix,
+  locatorCacheKey,
+  MAX_FIND_LIMIT,
+  parseLocatorInput,
+  rememberLocatorWarning,
+  resolveElement,
+  takeLocatorWarning,
+} from "./locator-resolver.js";
 import { findSite, getAllSites, executeSiteAdapter } from "./site-adapter.js";
 import {
   createRoute,
@@ -430,6 +440,130 @@ async function resolveRefOrSelector(
     throw new Error(`Element not found for selector: ${selector}`);
   }
   return described.node.backendNodeId;
+}
+
+/** Coerce a snapshot-ref string to a finite number, or undefined for locators. */
+function numericRef(ref: string | undefined): number | undefined {
+  if (ref === undefined) return undefined;
+  const n = Number(ref);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * Normalize an element target for interaction commands (#298).
+ *
+ * Numeric / `@N` snapshot refs are left untouched so the legacy parseRef
+ * path (and its exact "Unknown ref" error) is preserved. Direct CSS and
+ * structured locators (`css=`, `text=`, `role=`, `label=`, `testid=`) are
+ * resolved in the active frame, registered as a transient `tab.refs` entry,
+ * and `request.ref` is rewritten to that key. The resolved selector/locator
+ * are recorded on the request for trace metadata.
+ */
+async function normalizeElementTarget(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  request: Request,
+  field: "ref" | "targetRef" = "ref",
+): Promise<void> {
+  const current = request[field];
+
+  // Already resolved by `find <locator> <action>` delegation (or a previous
+  // normalize pass): the canonical `loc:` cache key is registered in tab.refs.
+  // Do not re-parse it as CSS.
+  if (
+    typeof current === "string" &&
+    current.startsWith("loc:") &&
+    tab.refs[current]
+  ) {
+    return;
+  }
+
+  const isPrimary = field === "ref";
+  const explicitLocator = isPrimary ? request.locator?.trim() : undefined;
+  const explicitSelector = isPrimary ? request.selector?.trim() : undefined;
+
+  // Precedence: structured `locator` > explicit `selector` > positional ref.
+  const raw = explicitLocator || explicitSelector || current;
+  if (!raw) return;
+
+  const parsed = parseLocatorInput(raw, {
+    exact: isPrimary ? request.findExact : undefined,
+    name: isPrimary ? request.findName : undefined,
+  });
+
+  // Bare snapshot ref (@N / N): preserve the legacy parseRef path and its
+  // exact "Unknown ref" error.
+  if (parsed.kind === "ref") return;
+
+  // Plain CSS (bare selector or explicit `css=`): use the mature frame-aware
+  // selector resolution so OOPIF / same-origin context handling, error
+  // messages and the existing get/scroll/upload behaviour stay unchanged.
+  if (parsed.kind === "css") {
+    // The legacy selector path selects only the first match; an explicit
+    // --nth > 0 needs the unified matcher's index selection.
+    if (isPrimary && typeof request.nth === "number" && request.nth > 0) {
+      const nthResolved = await resolveElement(cdp, targetId, tab, {
+        ref: raw,
+        nth: request.nth,
+      });
+      if (!nthResolved.isRef) {
+        request[field] = nthResolved.key;
+        request.selector = nthResolved.selector;
+        request.locator = nthResolved.locator;
+        if (nthResolved.warning) {
+          rememberLocatorWarning(request, nthResolved.warning);
+        }
+      }
+      return;
+    }
+
+    const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
+    const backendNodeId = await resolveRefOrSelector(
+      cdp,
+      targetId,
+      tab,
+      undefined,
+      parsed.value,
+      frameTarget,
+    );
+    const key = locatorCacheKey(parsed, 0);
+    const existing = tab.refs[key];
+    if (existing) {
+      existing.backendDOMNodeId = backendNodeId;
+      existing.frameId = frameTarget.frameId ?? existing.frameId;
+    } else {
+      tab.refs[key] = {
+        backendDOMNodeId: backendNodeId,
+        role: "",
+        frameId: frameTarget.frameId ?? undefined,
+        rootChain: [],
+      };
+    }
+    request[field] = key;
+    if (isPrimary) {
+      request.selector = parsed.value;
+      request.locator = `css=${parsed.value}`;
+    }
+    return;
+  }
+
+  // Structured locators (text/role/label/testid): unified page matcher.
+  const resolved = await resolveElement(cdp, targetId, tab, {
+    locator: explicitLocator,
+    selector: explicitSelector,
+    ref: current,
+    nth: isPrimary ? request.nth : undefined,
+  });
+
+  if (resolved.isRef) return;
+
+  request[field] = resolved.key;
+  if (isPrimary) {
+    request.selector = resolved.selector;
+    request.locator = resolved.locator;
+  }
+  if (resolved.warning) rememberLocatorWarning(request, resolved.warning);
 }
 
 /**
@@ -4923,10 +5057,13 @@ export async function dispatchRequest(
           `Invalid mouse button: ${String(request.button)} (expected left, right, or middle)`,
         );
       }
+      await normalizeElementTarget(cdp, target.id, tab, request);
       const refInfo = tab.refs[request.ref];
       const seq = tab.recordAction({
         action: request.method,
-        ref: Number(request.ref),
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
         text: refInfo?.name?.slice(0, 80),
         role: refInfo?.role,
         tag: refInfo?.tagName,
@@ -4987,10 +5124,13 @@ export async function dispatchRequest(
           `Invalid mouse button: ${String(request.button)} (expected left, right, or middle)`,
         );
       }
+      await normalizeElementTarget(cdp, target.id, tab, request);
       const sourceInfo = tab.refs[request.ref];
       const seq = tab.recordAction({
         action: "drag",
-        ref: Number(request.ref),
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
         text: sourceInfo?.name?.slice(0, 80),
         role: sourceInfo?.role,
         tag: sourceInfo?.tagName,
@@ -5097,10 +5237,13 @@ export async function dispatchRequest(
       if (!request.ref) return fail("Missing ref parameter");
       await ensureSoftFocus(cdp, target.id);
       if (request.text == null) return fail("Missing text parameter");
+      await normalizeElementTarget(cdp, target.id, tab, request);
       const fillRefInfo = tab.refs[request.ref];
       const seq = tab.recordAction({
         action: request.method,
-        ref: Number(request.ref),
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
         value: request.text,
         text: fillRefInfo?.name?.slice(0, 80),
         role: fillRefInfo?.role,
@@ -5137,7 +5280,13 @@ export async function dispatchRequest(
     case "check":
     case "uncheck": {
       if (!request.ref) return fail("Missing ref parameter");
-      const seq = tab.recordAction({ action: request.method, ref: Number(request.ref) });
+      await normalizeElementTarget(cdp, target.id, tab, request);
+      const seq = tab.recordAction({
+        action: request.method,
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
+      });
       const desired = request.method === "check";
       const checkRefInfo = tab.refs[request.ref];
       const checkFrameId = checkRefInfo?.frameId ?? tab.activeFrameId;
@@ -5240,7 +5389,14 @@ export async function dispatchRequest(
 
     case "select": {
       if (!request.ref || request.value == null) return fail("Missing ref or value parameter");
-      const seq = tab.recordAction({ action: 'select', ref: Number(request.ref), value: request.value });
+      await normalizeElementTarget(cdp, target.id, tab, request);
+      const seq = tab.recordAction({
+        action: 'select',
+        ref: numericRef(request.ref),
+        selector: request.selector,
+        locator: request.locator,
+        value: request.value,
+      });
       const selectRefInfo = tab.refs[request.ref];
       const selectFrameId = selectRefInfo?.frameId ?? tab.activeFrameId;
       const selectFrameTarget = selectFrameId
@@ -5633,6 +5789,96 @@ export async function dispatchRequest(
       }
     }
 
+    case "find": {
+      const kind = request.findKind;
+      const query = request.findQuery;
+      if (!kind || !query) {
+        return fail("Usage: find <role|text|label|testid|css> <query> [action] [action-args...]");
+      }
+      const locator = `${kind}=${query}`;
+
+      // Read-only list mode (no delegated action).
+      if (!request.findAction) {
+        try {
+          const found = await findMatches(cdp, target.id, tab, locator, {
+            limit: request.findLimit ?? request.limit,
+            nth: request.nth,
+            exact: request.findExact,
+            name: request.findName,
+          });
+          return ok({
+            matches: found.items,
+            matchCount: found.matchCount,
+            findLimit: found.limit,
+            truncated: found.truncated,
+            ...(found.warning ? { warning: found.warning } : {}),
+            tab: shortId,
+          });
+        } catch (error) {
+          return fail(error);
+        }
+      }
+
+      // Action mode: resolve once, then delegate through the same dispatch
+      // pipeline (hidden-tab probing, checkbox verification, trace).
+      const action = request.findAction;
+      const supported = [
+        "click",
+        "dblclick",
+        "hover",
+        "fill",
+        "type",
+        "check",
+        "uncheck",
+        "select",
+        "get",
+      ];
+      if (!supported.includes(action)) {
+        return fail(
+          `Unsupported find action "${action}". Supported: ${supported.join(", ")}`,
+        );
+      }
+      try {
+        const resolved = await resolveElement(cdp, target.id, tab, {
+          locator,
+          nth: request.nth,
+          exact: request.findExact,
+          name: request.findName,
+        });
+        if (resolved.warning) rememberLocatorWarning(request, resolved.warning);
+
+        const actionArgs = Array.isArray(request.findActionArgs)
+          ? request.findActionArgs
+          : [];
+        const actionRequest: Request = {
+          method: action as Request["method"],
+          tabId: request.tabId,
+          ref: resolved.key,
+          ...(resolved.selector ? { selector: resolved.selector } : {}),
+          ...(resolved.locator ? { locator: resolved.locator } : {}),
+          ...(request.force !== undefined ? { force: request.force } : {}),
+        };
+        if (action === "fill" || action === "type") {
+          actionRequest.text = actionArgs[0];
+        } else if (action === "select") {
+          actionRequest.value = actionArgs[0];
+        } else if (action === "get") {
+          actionRequest.attribute = actionArgs[0] || "text";
+        }
+
+        const inner = await dispatchRequest(cdp, actionRequest, options);
+        const locatorWarning = takeLocatorWarning(request);
+        if (!inner.error && locatorWarning && inner.result) {
+          inner.result.warning = inner.result.warning
+            ? `${inner.result.warning}\n${locatorWarning}`
+            : locatorWarning;
+        }
+        return inner;
+      } catch (error) {
+        return fail(error);
+      }
+    }
+
     case "get": {
       if (!request.attribute) return fail("Missing attribute parameter");
       try {
@@ -5670,6 +5916,23 @@ export async function dispatchRequest(
         }
       }
       if (request.attribute === "count") {
+        const structuredRaw =
+          request.locator ||
+          (hasExplicitLocatorPrefix(request.selector) ? request.selector : undefined) ||
+          (hasExplicitLocatorPrefix(request.ref) ? request.ref : undefined);
+        if (structuredRaw) {
+          try {
+            const found = await findMatches(cdp, target.id, tab, structuredRaw, {
+              limit: MAX_FIND_LIMIT,
+            });
+            return ok(await withChallengeWarning(cdp, target.id, {
+              count: found.matchCount,
+              tab: shortId,
+            }));
+          } catch (error) {
+            return fail(error);
+          }
+        }
         const selector = request.selector ?? request.ref;
         if (!selector) return fail("Missing selector parameter");
         try {
@@ -5691,6 +5954,7 @@ export async function dispatchRequest(
       }
       if (request.attribute === "box") {
         try {
+          await normalizeElementTarget(cdp, target.id, tab, request);
           const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
           const backendNodeId = await resolveRefOrSelector(
             cdp,
@@ -5726,6 +5990,10 @@ export async function dispatchRequest(
           return fail(error);
         }
       }
+      if (!request.ref && !request.selector && !request.locator) {
+        return fail("Missing ref parameter");
+      }
+      await normalizeElementTarget(cdp, target.id, tab, request);
       if (!request.ref) return fail("Missing ref parameter");
       const getRefInfo = tab.refs[request.ref];
       const getFrameId = getRefInfo?.frameId ?? tab.activeFrameId;
@@ -5863,6 +6131,7 @@ export async function dispatchRequest(
     case "scroll": {
       if (request.direction === "into-view") {
         try {
+          await normalizeElementTarget(cdp, target.id, tab, request);
           const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
           const backendNodeId = await resolveRefOrSelector(
             cdp,
@@ -5876,6 +6145,7 @@ export async function dispatchRequest(
             action: "scroll",
             direction: "into-view",
             selector: request.selector,
+            locator: request.locator,
           });
           await ensureSoftFocus(cdp, target.id);
           const scrollSessionId = frameTarget.isOopif ? frameTarget.sessionId : undefined;
@@ -7571,6 +7841,14 @@ export async function dispatchRequest(
     TRACE_STEP_CAPTURE_METHODS.has(request.method)
   ) {
     await maybeCaptureTraceStepAssets(cdp, target.id, tab, response.result.seq);
+  }
+
+  // Surface non-fatal locator warnings (e.g. multi-match defaulting to first).
+  const locatorWarning = takeLocatorWarning(request);
+  if (!response.error && locatorWarning && response.result) {
+    response.result.warning = response.result.warning
+      ? `${response.result.warning}\n${locatorWarning}`
+      : locatorWarning;
   }
 
   const skipDialogWarning =

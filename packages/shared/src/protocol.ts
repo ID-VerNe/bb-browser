@@ -58,7 +58,8 @@ export type ActionType =
   | "auth"
   | "record"
   | "storage"
-  | "state";
+  | "state"
+  | "find";
 
 /** 请求类型 */
 export interface Request {
@@ -252,8 +253,28 @@ export interface Request {
   excludeStatic?: boolean;
   /** 本地文件物理绝对路径列表（upload 操作时使用，支持数组、逗号分隔字符串或单个路径） */
   files?: string[] | string;
-  /** 选择器命中多个元素时选择第几个（0 起始，upload 操作使用；#182） */
+  /** 选择器命中多个元素时选择第几个（0 起始，upload/find/交互命令使用；#182、#298） */
   nth?: number;
+  /**
+   * 结构化 locator 字符串（#298），如 `css=#submit`、`text=Submit`、
+   * `role=button`、`label=Email`、`testid=login`、`ref=12`。
+   * 优先级高于 `selector` 与位置 `ref`；缺省可由位置参数自动判别。
+   */
+  locator?: string;
+  /** `find` 子命令的 locator 种类（role/text/label/testid/css） */
+  findKind?: FindLocatorKind;
+  /** `find` 子命令的查询文本（role 名、可见文本、label、testid、CSS） */
+  findQuery?: string;
+  /** `find role` 按 accessible name 过滤（可与 exact 组合） */
+  findName?: string;
+  /** `find` 文本/名称是否精确匹配（默认子串、归一化空白、大小写不敏感） */
+  findExact?: boolean;
+  /** `find` 命中数量上限（默认 50，最大 500） */
+  findLimit?: number;
+  /** `find` 带 action 时要委托执行的交互命令（click/fill/type/...） */
+  findAction?: string;
+  /** `find` 委托 action 的位置参数（fill/type 的文本、select 的值等） */
+  findActionArgs?: string[];
   /** Named isolated session (maps to a dedicated CDP BrowserContext) */
   session?: string;
   /** Isolated context name for `tab_new --isolated-context <name>` */
@@ -311,6 +332,43 @@ export interface RefInfo {
   tagName?: string;
   /** 所属 frame ID（在激活 iframe 中执行 snap 时记录） */
   frameId?: string;
+}
+
+/** `find` 支持的 locator 种类（#298） */
+export type FindLocatorKind = "css" | "text" | "role" | "label" | "testid";
+
+/** `find` 命令返回的单个匹配元素描述（#298） */
+export interface FindMatch {
+  /** 0 起始的文档顺序索引 */
+  index: number;
+  /** HTML 标签名（小写） */
+  tag?: string;
+  /** 计算后的 ARIA role */
+  role?: string;
+  /** 可访问名称 */
+  name?: string;
+  /** 截断后的可见文本 */
+  text?: string;
+  /** 是否可见（有尺寸且未被 display/visibility 隐藏） */
+  visible?: boolean;
+  /** 相对当前 frame 视口的边界框 */
+  box?: { x: number; y: number; width: number; height: number };
+  /** 元素 id（如有），便于构造 CSS 选择器 */
+  id?: string;
+}
+
+/** `find` 命令结果（无 action 时） */
+export interface FindResult {
+  /** 命中的元素（已按 limit 截断） */
+  matches: FindMatch[];
+  /** 截断前的总命中数 */
+  matchCount: number;
+  /** 实际返回条数上限 */
+  limit: number;
+  /** 是否因 limit 被截断 */
+  truncated?: boolean;
+  /** 多匹配/截断等非致命提示 */
+  warning?: string;
 }
 
 /** Frame 列表项（frame_list 命令返回） */
@@ -485,6 +543,8 @@ export interface TraceAction extends TraceEntryBase {
   ref?: number;
   /** CSS selector (for human-captured events) */
   selector?: string;
+  /** Structured locator string (css=/text=/role=/label=/testid=/ref=, #298) */
+  locator?: string;
   /** Visible text of the target element (truncated) */
   text?: string;
   /** Accessibility role */
@@ -673,6 +733,14 @@ export interface ResponseData {
   value?: string;
   /** 匹配元素数量（get count 操作返回） */
   count?: number;
+  /** find 命令命中的元素列表（#298） */
+  matches?: FindMatch[];
+  /** find 命令截断前的总命中数（#298） */
+  matchCount?: number;
+  /** find 实际使用的条数上限（#298） */
+  findLimit?: number;
+  /** find 是否因上限截断（#298） */
+  truncated?: boolean;
   /** 元素边界框（get box 操作返回） */
   box?: {
     x: number;

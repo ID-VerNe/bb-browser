@@ -33,6 +33,7 @@ import { buildEvalRequest } from "./commands/eval.js";
 import { buildFillRequest } from "./commands/fill.js";
 import { buildFrameRequest } from "./commands/frame.js";
 import { buildGetRequest } from "./commands/get.js";
+import { buildFindRequest } from "./commands/find.js";
 import { buildGotoRequest } from "./commands/goto.js";
 import { buildHoverRequest } from "./commands/hover.js";
 import { buildBackRequest, buildForwardRequest, buildReloadRequest } from "./commands/nav.js";
@@ -72,6 +73,7 @@ export const COMMAND_REQUEST_BUILDERS: Readonly<Record<string, CommandRequestBui
   screenshot: buildScreenshotRequest,
   pdf: buildPdfRequest,
   get: buildGetRequest,
+  find: buildFindRequest,
   eval: buildEvalRequest,
   click: buildClickRequest,
   dblclick: buildDblclickRequest,
