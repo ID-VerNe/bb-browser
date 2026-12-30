@@ -239,7 +239,7 @@ describe("OOPIF session tracking and frame-scoped command routing", () => {
       // Bounded enablement finishes promptly despite DOM.enable hanging.
       await cdp.waitForSessionReady(OOPIF_SESSION_ID);
 
-      // Verify Page, Runtime, DOM, Accessibility, and nested Target.setAutoAttach were requested on the child session.
+      // Verify Page, Runtime, DOM, and nested Target.setAutoAttach were requested on the child session (Accessibility.enable must be omitted).
       const childMethods = new Set(
         fake.sessionCalls
           .filter((c) => c.sessionId === OOPIF_SESSION_ID)
@@ -248,7 +248,11 @@ describe("OOPIF session tracking and frame-scoped command routing", () => {
       assert.ok(childMethods.has("Page.enable"), "child Page.enable");
       assert.ok(childMethods.has("Runtime.enable"), "child Runtime.enable");
       assert.ok(childMethods.has("DOM.enable"), "child DOM.enable");
-      assert.ok(childMethods.has("Accessibility.enable"), "child Accessibility.enable");
+      assert.equal(
+        childMethods.has("Accessibility.enable"),
+        false,
+        "child session must not send Accessibility.enable",
+      );
       assert.ok(childMethods.has("Target.setAutoAttach"), "child nested Target.setAutoAttach");
 
       // Still only 1 tab in tab list.
@@ -877,6 +881,506 @@ describe("OOPIF session tracking and frame-scoped command routing", () => {
       cdp.disconnect();
       await fake.close();
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses in-memory frame-tree fast-path for exact name, URL, and frameId, skips CSS probes for URLs, and preserves CSS selector & error semantics", async () => {
+    const fake = await startFakeCdp();
+    const tabManager = new TabStateManager();
+    const cdp = new CdpConnection("127.0.0.1", fake.port, tabManager, undefined, {
+      autoReconnect: false,
+      attachEnableTimeoutMs: 200,
+      commandTimeoutMs: 2000,
+    });
+
+    const OOPIF_2_TARGET = "oopif-target-2";
+    const OOPIF_2_SESSION = "session-oopif-2";
+    const OOPIF_3_TARGET = "oopif-target-3";
+    const OOPIF_3_SESSION = "session-oopif-3";
+
+    fake.setHandler((sessionId, method, params) => {
+      if (method === "Page.getFrameTree") {
+        if (sessionId === PAGE_SESSION_ID) {
+          return {
+            frameTree: {
+              frame: { id: "F-MAIN", url: "https://top.example/app", name: "" },
+              childFrames: [
+                {
+                  frame: {
+                    id: "F-SAME",
+                    parentId: "F-MAIN",
+                    url: "https://top.example/same",
+                    name: "sameFrame",
+                  },
+                },
+                {
+                  frame: {
+                    id: OOPIF_TARGET_ID,
+                    parentId: "F-MAIN",
+                    url: "https://embed-1.example/widget",
+                    name: "iframe",
+                  },
+                },
+                {
+                  frame: {
+                    id: OOPIF_2_TARGET,
+                    parentId: "F-MAIN",
+                    url: "https://embed-2.example/panel",
+                    name: "panelFrame",
+                  },
+                },
+                {
+                  frame: {
+                    id: OOPIF_3_TARGET,
+                    parentId: "F-MAIN",
+                    url: "https://embed-3.example/chart",
+                    name: "chartFrame",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (sessionId === OOPIF_SESSION_ID) {
+          return {
+            frameTree: {
+              frame: {
+                id: OOPIF_TARGET_ID,
+                parentId: "F-MAIN",
+                url: "https://embed-1.example/widget",
+                name: "iframe",
+              },
+              childFrames: [
+                {
+                  frame: {
+                    id: NESTED_OOPIF_TARGET_ID,
+                    parentId: OOPIF_TARGET_ID,
+                    url: "https://nested.example/inner",
+                    name: "nestedFrame",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        if (sessionId === OOPIF_2_SESSION) {
+          return {
+            frameTree: {
+              frame: {
+                id: OOPIF_2_TARGET,
+                parentId: "F-MAIN",
+                url: "https://embed-2.example/panel",
+                name: "panelFrame",
+              },
+            },
+          };
+        }
+        if (sessionId === OOPIF_3_SESSION) {
+          return {
+            frameTree: {
+              frame: {
+                id: OOPIF_3_TARGET,
+                parentId: "F-MAIN",
+                url: "https://embed-3.example/chart",
+                name: "chartFrame",
+              },
+            },
+          };
+        }
+      }
+
+      if (method === "DOM.getDocument") {
+        return { root: { nodeId: sessionId === PAGE_SESSION_ID ? 1 : 10 } };
+      }
+
+      if (method === "DOM.querySelector") {
+        if (sessionId === PAGE_SESSION_ID && params?.selector === "#not-an-iframe") {
+          return { nodeId: 50 };
+        }
+        if (sessionId === PAGE_SESSION_ID && params?.selector === "#missing-frame-id") {
+          return { nodeId: 51 };
+        }
+        if (
+          sessionId === OOPIF_SESSION_ID &&
+          (params?.selector === "#nested-iframe" || params?.selector === "iframe")
+        ) {
+          return { nodeId: 60 };
+        }
+        return { nodeId: 0 };
+      }
+
+      if (method === "DOM.describeNode") {
+        if (sessionId === PAGE_SESSION_ID && params?.nodeId === 50) {
+          return { node: { nodeId: 50, nodeName: "DIV" } };
+        }
+        if (sessionId === PAGE_SESSION_ID && params?.nodeId === 51) {
+          return { node: { nodeId: 51, nodeName: "IFRAME" } };
+        }
+        if (sessionId === OOPIF_SESSION_ID && params?.nodeId === 60) {
+          return {
+            node: { nodeId: 60, nodeName: "IFRAME", frameId: NESTED_OOPIF_TARGET_ID },
+          };
+        }
+        if (sessionId === PAGE_SESSION_ID && params?.objectId === "obj-same-nested") {
+          return {
+            node: {
+              nodeName: "IFRAME",
+              frameId: "F-SAME-NESTED",
+              attributes: ["name", "sameNested", "src", "https://top.example/same-nested"],
+            },
+          };
+        }
+      }
+
+      if (method === "Runtime.evaluate") {
+        const expr = String(params?.expression ?? "");
+        if (params?.contextId === 12 && expr.includes("#same-nested-iframe")) {
+          return { result: { type: "object", objectId: "obj-same-nested" } };
+        }
+        return { result: { type: "object", subtype: "null", value: null } };
+      }
+
+      return undefined;
+    });
+
+    try {
+      await cdp.connect();
+
+      for (const [sid, tid, url] of [
+        [OOPIF_SESSION_ID, OOPIF_TARGET_ID, "https://embed-1.example/widget"],
+        [OOPIF_2_SESSION, OOPIF_2_TARGET, "https://embed-2.example/panel"],
+        [OOPIF_3_SESSION, OOPIF_3_TARGET, "https://embed-3.example/chart"],
+      ] as const) {
+        fake.emit({
+          sessionId: PAGE_SESSION_ID,
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: sid,
+            targetInfo: { targetId: tid, type: "iframe", title: tid, url },
+            waitingForDebugger: false,
+          },
+        });
+      }
+      await until(() => cdp.childSessionCount === 3, "all 3 OOPIFs attached");
+      await Promise.all([
+        cdp.waitForSessionReady(OOPIF_SESSION_ID),
+        cdp.waitForSessionReady(OOPIF_2_SESSION),
+        cdp.waitForSessionReady(OOPIF_3_SESSION),
+      ]);
+
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Runtime.executionContextCreated",
+        params: { context: { id: 12, auxData: { frameId: "F-SAME", isDefault: true } } },
+      });
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Runtime.executionContextCreated",
+        params: { context: { id: 13, auxData: { frameId: "F-SAME-NESTED", isDefault: true } } },
+      });
+      fake.emit({
+        sessionId: OOPIF_SESSION_ID,
+        method: "Runtime.executionContextCreated",
+        params: { context: { id: 21, auxData: { frameId: OOPIF_TARGET_ID, isDefault: true } } },
+      });
+      fake.emit({
+        sessionId: OOPIF_SESSION_ID,
+        method: "Runtime.executionContextCreated",
+        params: {
+          context: { id: 22, auxData: { frameId: NESTED_OOPIF_TARGET_ID, isDefault: true } },
+        },
+      });
+      fake.emit({
+        sessionId: OOPIF_2_SESSION,
+        method: "Runtime.executionContextCreated",
+        params: { context: { id: 31, auxData: { frameId: OOPIF_2_TARGET, isDefault: true } } },
+      });
+      fake.emit({
+        sessionId: OOPIF_3_SESSION,
+        method: "Runtime.executionContextCreated",
+        params: { context: { id: 41, auxData: { frameId: OOPIF_3_TARGET, isDefault: true } } },
+      });
+      await until(
+        () =>
+          cdp.getFrameExecutionContextId(PAGE_TARGET_ID, "F-SAME") === 12 &&
+          cdp.getFrameExecutionContextId(PAGE_TARGET_ID, "F-SAME-NESTED") === 13 &&
+          cdp.getFrameExecutionContextId(PAGE_TARGET_ID, OOPIF_TARGET_ID) === 21 &&
+          cdp.getFrameExecutionContextId(PAGE_TARGET_ID, NESTED_OOPIF_TARGET_ID) === 22 &&
+          cdp.getFrameExecutionContextId(PAGE_TARGET_ID, OOPIF_2_TARGET) === 31 &&
+          cdp.getFrameExecutionContextId(PAGE_TARGET_ID, OOPIF_3_TARGET) === 41,
+        "all frame execution contexts recorded",
+      );
+
+      const childSessionIds = new Set([OOPIF_SESSION_ID, OOPIF_2_SESSION, OOPIF_3_SESSION]);
+      const countDomProbes = (startIdx: number, filterSessions: Set<string>) =>
+        fake.sessionCalls
+          .slice(startIdx)
+          .filter(
+            (c) =>
+              filterSessions.has(c.sessionId) &&
+              (c.method === "DOM.getDocument" || c.method === "DOM.querySelector"),
+          ).length;
+
+      // 1. Exact frame name resolves in-memory with 0 child-session DOM probes.
+      let mark = fake.sessionCalls.length;
+      const byName = await dispatchRequest(cdp, { method: "frame", selector: "panelFrame" });
+      assert.equal(byName.error, undefined);
+      assert.equal(byName.result?.frameInfo?.frameId, OOPIF_2_TARGET);
+      assert.equal(countDomProbes(mark, childSessionIds), 0, "exact name emits 0 child DOM probes");
+
+      // 2. Exact https:// URL skips both top-level and child-session DOM probes.
+      mark = fake.sessionCalls.length;
+      const byUrl = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: "https://embed-3.example/chart",
+      });
+      assert.equal(byUrl.error, undefined);
+      assert.equal(byUrl.result?.frameInfo?.frameId, OOPIF_3_TARGET);
+      assert.equal(
+        countDomProbes(mark, new Set([PAGE_SESSION_ID, ...childSessionIds])),
+        0,
+        "exact URL skips top-level and child DOM probes",
+      );
+
+      // 3. URL substring with https:// scheme also skips top-level and child DOM probes.
+      mark = fake.sessionCalls.length;
+      const byUrlPrefix = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: "https://embed-2.example",
+      });
+      assert.equal(byUrlPrefix.error, undefined);
+      assert.equal(byUrlPrefix.result?.frameInfo?.frameId, OOPIF_2_TARGET);
+      assert.equal(
+        countDomProbes(mark, new Set([PAGE_SESSION_ID, ...childSessionIds])),
+        0,
+        "URL substring skips top-level and child DOM probes",
+      );
+
+      // 4. Exact frameId resolves in-memory with 0 child-session DOM probes.
+      await dispatchRequest(cdp, { method: "frame_main" });
+      mark = fake.sessionCalls.length;
+      const byFrameId = await dispatchRequest(cdp, { method: "frame", selector: OOPIF_3_TARGET });
+      assert.equal(byFrameId.error, undefined);
+      assert.equal(byFrameId.result?.frameInfo?.frameId, OOPIF_3_TARGET);
+      assert.equal(
+        countDomProbes(mark, childSessionIds),
+        0,
+        "exact frameId emits 0 child DOM probes",
+      );
+
+      // 5. Literal tag selector "iframe" still runs CSS selector search first even when a frame is named "iframe".
+      await dispatchRequest(cdp, { method: "frame_main" });
+      const byTag = await dispatchRequest(cdp, { method: "frame", selector: "iframe" });
+      assert.equal(byTag.error, undefined);
+      assert.equal(
+        byTag.result?.frameInfo?.frameId,
+        NESTED_OOPIF_TARGET_ID,
+        'literal "iframe" selector must probe CSS selectors before exact name match',
+      );
+
+      // 6. Nested CSS selector inside OOPIF still resolves.
+      await dispatchRequest(cdp, { method: "frame_main" });
+      const byNestedCss = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: "#nested-iframe",
+      });
+      assert.equal(byNestedCss.error, undefined);
+      assert.equal(byNestedCss.result?.frameInfo?.frameId, NESTED_OOPIF_TARGET_ID);
+
+      // 7. Nested same-origin selector resolves via execution context IIFE.
+      await dispatchRequest(cdp, { method: "frame_main" });
+      const bySameOriginNested = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: "#same-nested-iframe",
+      });
+      assert.equal(bySameOriginNested.error, undefined);
+      assert.equal(bySameOriginNested.result?.frameInfo?.frameId, "F-SAME-NESTED");
+
+      // 8. Non-iframe CSS selector throws exact error.
+      await dispatchRequest(cdp, { method: "frame_main" });
+      const nonIframe = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: "#not-an-iframe",
+      });
+      assert.ok(nonIframe.error);
+      const nonIframeMsg =
+        typeof nonIframe.error === "string" ? nonIframe.error : nonIframe.error.message;
+      assert.equal(nonIframeMsg, "Element is not an iframe: div");
+
+      // 9. Top-level iframe missing frameId throws exact error.
+      const missingId = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: "#missing-frame-id",
+      });
+      assert.ok(missingId.error);
+      const missingIdMsg =
+        typeof missingId.error === "string" ? missingId.error : missingId.error.message;
+      assert.equal(missingIdMsg, "Cannot get iframe frameId: #missing-frame-id");
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("prunes stale tab.frameSessions entries on page detach, context clear, main-frame navigation, session replacement, and re-attach", async () => {
+    const fake = await startFakeCdp();
+    const tabManager = new TabStateManager();
+    const cdp = new CdpConnection("127.0.0.1", fake.port, tabManager, undefined, {
+      autoReconnect: false,
+      attachEnableTimeoutMs: 200,
+      commandTimeoutMs: 2000,
+    });
+
+    let attachCount = 0;
+    fake.setHandler((_sessionId, method) => {
+      if (method === "Target.attachToTarget") {
+        attachCount += 1;
+        return { sessionId: attachCount === 1 ? PAGE_SESSION_ID : `session-page-reattach-${attachCount}` };
+      }
+      return undefined;
+    });
+
+    try {
+      await cdp.connect();
+      const tab = tabManager.getTab(PAGE_TARGET_ID)!;
+
+      // Attach a live OOPIF child session.
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: OOPIF_SESSION_ID,
+          targetInfo: {
+            targetId: OOPIF_TARGET_ID,
+            type: "iframe",
+            title: "Live OOPIF",
+            url: "https://oopif.example/live",
+          },
+          waitingForDebugger: false,
+        },
+      });
+      await until(() => cdp.childSessionCount === 1, "OOPIF attached");
+      await cdp.waitForSessionReady(OOPIF_SESSION_ID);
+
+      // 1. Runtime.executionContextsCleared prunes page-session entries, preserves OOPIF, resets activeFrameId & detachedFrameId.
+      tab.setFrameSession({
+        frameId: "F-MAIN",
+        sessionId: PAGE_SESSION_ID,
+        targetId: PAGE_TARGET_ID,
+        isOopif: false,
+        url: "http://127.0.0.1:8080/top",
+      });
+      tab.setFrameSession({
+        frameId: "F-SAME-OLD",
+        sessionId: PAGE_SESSION_ID,
+        targetId: PAGE_TARGET_ID,
+        isOopif: false,
+        parentFrameId: "F-MAIN",
+        url: "http://127.0.0.1:8080/old",
+      });
+      tab.activeFrameId = "F-SAME-OLD";
+
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Runtime.executionContextsCleared",
+        params: {},
+      });
+      await until(() => !tab.getFrameSession("F-SAME-OLD"), "context clear pruned page frames");
+      assert.equal(tab.getFrameSession("F-MAIN"), undefined);
+      assert.ok(tab.getFrameSession(OOPIF_TARGET_ID), "OOPIF mapping preserved on context clear");
+      assert.equal(tab.activeFrameId, null);
+      assert.equal(tab.detachedFrameId, null, "detachedFrameId reset to null on context clear");
+
+      // 2. Main-frame Page.frameNavigated prunes stale page-session entries, records new main frame, preserves OOPIF, resets detachedFrameId.
+      tab.setFrameSession({
+        frameId: "F-STALE-CHILD",
+        sessionId: PAGE_SESSION_ID,
+        targetId: PAGE_TARGET_ID,
+        isOopif: false,
+        parentFrameId: "F-MAIN",
+        url: "http://127.0.0.1:8080/stale-child",
+      });
+      tab.activeFrameId = "F-STALE-CHILD";
+
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Page.frameNavigated",
+        params: {
+          frame: { id: "F-MAIN-NEW", url: "http://127.0.0.1:8080/next", name: "" },
+        },
+      });
+      await until(() => tab.getFrameSession("F-MAIN-NEW") !== undefined, "new main frame recorded");
+      assert.equal(
+        tab.getFrameSession("F-STALE-CHILD"),
+        undefined,
+        "stale child frame pruned on main-frame navigation",
+      );
+      assert.ok(
+        tab.getFrameSession(OOPIF_TARGET_ID),
+        "OOPIF mapping preserved on main-frame navigation",
+      );
+      assert.equal(tab.activeFrameId, null);
+      assert.equal(
+        tab.detachedFrameId,
+        null,
+        "detachedFrameId reset to null on main-frame navigation",
+      );
+
+      // 3. Target.attachedToTarget replacing page session prunes previous session's entries while keeping OOPIF.
+      const REPLACEMENT_SESSION_ID = "session-page-2";
+      fake.emit({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: REPLACEMENT_SESSION_ID,
+          targetInfo: {
+            targetId: PAGE_TARGET_ID,
+            type: "page",
+            title: "Main Page",
+            url: "http://127.0.0.1:8080/next",
+          },
+          waitingForDebugger: false,
+        },
+      });
+      await until(
+        () => tab.getFrameSession("F-MAIN-NEW") === undefined,
+        "session replacement pruned previous page session entries",
+      );
+      assert.ok(
+        tab.getFrameSession(OOPIF_TARGET_ID),
+        "OOPIF mapping preserved on page session replacement",
+      );
+
+      // 4. Target.detachedFromTarget on page session prunes that session's entries while keeping OOPIF.
+      tab.setFrameSession({
+        frameId: "F-PAGE-2",
+        sessionId: REPLACEMENT_SESSION_ID,
+        targetId: PAGE_TARGET_ID,
+        isOopif: false,
+        url: "http://127.0.0.1:8080/page2",
+      });
+      fake.emit({
+        method: "Target.detachedFromTarget",
+        params: { sessionId: REPLACEMENT_SESSION_ID, targetId: PAGE_TARGET_ID },
+      });
+      await until(
+        () => tab.getFrameSession("F-PAGE-2") === undefined,
+        "page detach pruned detached page session entries",
+      );
+      assert.ok(
+        tab.getFrameSession(OOPIF_TARGET_ID),
+        "OOPIF mapping preserved on page session detach",
+      );
+
+      // 5. Re-attaching an existing tab via attachAndEnableNow clears all stale frameSessions entries.
+      await cdp.sessionCommand(PAGE_TARGET_ID, "Page.getFrameTree");
+      assert.equal(
+        tab.frameSessions.size,
+        0,
+        "attachAndEnableNow re-attach must clear stale frameSessions",
+      );
+    } finally {
+      cdp.disconnect();
+      await fake.close();
     }
   });
 });

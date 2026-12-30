@@ -1097,6 +1097,9 @@ export class CdpConnection {
           // one — CDP domains (Network, Runtime, etc.) must be re-enabled.
           const existingTab = this.tabManager.getTab(targetId);
           if (existingTab) {
+            if (previousSessionId && previousSessionId !== sessionId) {
+              existingTab.removeSessionsBySessionId(previousSessionId);
+            }
             // A new session replaces the old one; context ids from the old
             // session are dead and will be re-emitted by Runtime.enable below.
             this.sessionFrameContexts.delete(sessionId);
@@ -1147,6 +1150,7 @@ export class CdpConnection {
             if (this.sessions.get(targetId) === sessionId) {
               this.sessions.delete(targetId);
             }
+            this.tabManager.getTab(targetId)?.removeSessionsBySessionId(sessionId);
           }
           // Do NOT call tabManager.removeTab() here — detach can happen
           // during same-tab navigation (cross-origin). The tab target still
@@ -1605,7 +1609,6 @@ export class CdpConnection {
       this.enableSessionDomain(sessionId, "Page.enable"),
       this.enableSessionDomain(sessionId, "Runtime.enable"),
       this.enableSessionDomain(sessionId, "DOM.enable"),
-      this.enableSessionDomain(sessionId, "Accessibility.enable"),
       this.enableSessionDomain(sessionId, "Target.setAutoAttach", {
         autoAttach: true,
         waitForDebuggerOnStart: false,
@@ -1840,6 +1843,7 @@ export class CdpConnection {
       this.sessionFrameContexts.delete(resolvedSessionId);
       const tab = this.tabManager.getTab(targetId);
       if (tab) {
+        tab.removeSessionsBySessionId(resolvedSessionId);
         tab.activeFrameId = null;
         tab.detachedFrameId = null;
         tab.refs = {};
@@ -1878,6 +1882,9 @@ export class CdpConnection {
     // Navigation events invalidate per-tab challenge cache, reset active frame state, and emit TraceNavigation
     if (method === "Page.frameNavigated") {
       const frame = params.frame as JsonObject | undefined;
+      if (!frame?.parentId) {
+        tab.removeSessionsBySessionId(resolvedSessionId);
+      }
       if (typeof frame?.id === "string" && !tab.getFrameSession(frame.id)?.isOopif) {
         tab.setFrameSession({
           frameId: frame.id,
@@ -2317,6 +2324,7 @@ export class CdpConnection {
     if (hadTab) {
       // Re-attaching after a same-tab navigation detach: old-session requests
       // and frame bindings can no longer finish on this session.
+      tab.clearFrameSessions();
       tab.activeFrameId = null;
       tab.detachedFrameId = null;
       tab.refs = {};
