@@ -145,8 +145,6 @@ pinix invoke browser trace --action start --tab <id>
 pinix invoke browser network --action requests --excludeStatic true --tab <id>
 ```
 
-旧参数名（`packages/shared/src/protocol.ts` 中标记 `@deprecated`）仍作为回退读取：`networkCommand`、`consoleCommand`、`errorsCommand`、`traceCommand`、`sourceCommand`，以及 `sourcePattern`（分别见 `command-dispatch.ts` 的 `network` / `console` / `errors` / `trace` / `source` 分支）。
-
 ## 设计不变量
 
 1. **Daemon 是唯一操作 API**。CLI 和 Hub invoke 都通过 daemon。

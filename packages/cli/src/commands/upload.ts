@@ -5,9 +5,12 @@
 
 import path from "node:path";
 import { existsSync, statSync } from "node:fs";
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
 import {
@@ -16,15 +19,10 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface UploadOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface UploadOptions extends DaemonCommandOptions {
   selector?: string;
   /** 0-based index among selector matches (#182). */
   nth?: number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `upload <ref|selector> <file_paths...> [--nth <index>]`. */
@@ -114,29 +112,24 @@ export async function uploadCommand(
     }
   }
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "upload failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "upload failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
-  } else {
-    const fileList = absoluteFiles.map((f) => path.basename(f)).join(", ");
-    const matches = result.selectorMatches;
-    const selectedIndex = result.selectorIndex ?? 0;
-    if (matches !== undefined && matches > 1 && options.nth === undefined) {
-      console.error(
-        `警告: 选择器 "${request.selector}" 匹配到 ${matches} 个元素，默认使用第 0 个（索引从 0 开始）；` +
-          "可用 --nth <index> 选择其他匹配。",
-      );
-    }
-    let targetDesc = request.ref ? `@${request.ref}` : request.selector;
-    if (matches !== undefined && (matches > 1 || options.nth !== undefined)) {
-      targetDesc = `${targetDesc}#${selectedIndex}`;
-    }
-    console.log(`已上传文件至 [${targetDesc}]: ${fileList}`);
+  const fileList = absoluteFiles.map((f) => path.basename(f)).join(", ");
+  const matches = result.selectorMatches;
+  const selectedIndex = result.selectorIndex ?? 0;
+  if (matches !== undefined && matches > 1 && options.nth === undefined) {
+    console.error(
+      `警告: 选择器 "${request.selector}" 匹配到 ${matches} 个元素，默认使用第 0 个（索引从 0 开始）；` +
+        "可用 --nth <index> 选择其他匹配。",
+    );
   }
+  let targetDesc = request.ref ? `@${request.ref}` : request.selector;
+  if (matches !== undefined && (matches > 1 || options.nth !== undefined)) {
+    targetDesc = `${targetDesc}#${selectedIndex}`;
+  }
+  console.log(`已上传文件至 [${targetDesc}]: ${fileList}`);
 }

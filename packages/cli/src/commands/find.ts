@@ -8,9 +8,12 @@
  * 不带 action 时返回匹配列表；带 action 时解析命中元素并复用对应交互命令。
  */
 
-import type { FindLocatorKind, Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { FindLocatorKind, Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -32,16 +35,11 @@ const FIND_ACTIONS = [
   "get",
 ] as const;
 
-export interface FindOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface FindOptions extends DaemonCommandOptions {
   name?: string;
   exact?: boolean;
   nth?: number;
   limit?: number;
-  /** Test seams. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `find <kind> <query> [action ...]`. */
@@ -126,17 +124,11 @@ export async function findCommand(
     { defaultTabId: options.tabId },
   );
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "find failed", { json: options.json });
-
-  if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
-    return;
-  }
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "find failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
   if (action) {
     const role = result.role ?? "element";

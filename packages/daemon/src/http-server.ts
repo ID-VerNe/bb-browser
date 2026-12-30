@@ -343,17 +343,20 @@ export class HttpServer {
   }
 
   // ---------------------------------------------------------------------------
-  // POST /command
+  // Shared request preflight helpers
   // ---------------------------------------------------------------------------
 
-  private async handleCommand(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async parseJsonObjectBody(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<Record<string, unknown> | null> {
     // Declared oversized: discard the upload without buffering, then answer
     // 413 once the client has finished sending. Replying and closing while
     // bytes are still in flight sends RST on Windows/Node 22 and the client
     // sees ECONNRESET instead of the 413.
     if (this.declaredContentLength(req) > MAX_COMMAND_BODY_BYTES) {
       await this.drainOversizeAndReject(req, res);
-      return;
+      return null;
     }
 
     let body: string;
@@ -363,27 +366,61 @@ export class HttpServer {
       if (error instanceof BodyTooLargeError) {
         // readBody already drained the request before rejecting.
         this.sendBodyTooLarge(res);
-        return;
+        return null;
       }
       this.sendJson(res, 400, {
         error: {
           message: error instanceof Error ? error.message : "Invalid request",
         },
       });
-      return;
+      return null;
     }
 
-    let request: unknown;
+    let parsed: unknown;
     try {
-      request = JSON.parse(body);
+      parsed = JSON.parse(body);
     } catch {
       this.sendJson(res, 400, { error: { message: "Invalid JSON" } });
-      return;
+      return null;
     }
-    if (!isJsonObject(request)) {
+    if (!isJsonObject(parsed)) {
       this.sendJson(res, 400, { error: { message: "Request body must be a JSON object" } });
-      return;
+      return null;
     }
+    return parsed;
+  }
+
+  private async ensureCdpReady(res: ServerResponse): Promise<boolean> {
+    if (this.cdp.connected) return true;
+    try {
+      await this.cdp.waitForCommandWindow();
+      return true;
+    } catch {
+      const unavailable = this.cdp.describeUnavailable();
+      const message = unavailable.hint
+        ? `Chrome not connected (CDP at ${unavailable.context})\n${unavailable.hint}`
+        : `Chrome not connected (CDP at ${unavailable.context})`;
+      this.sendJson(res, 503, {
+        error: {
+          message,
+          hint: unavailable.hint,
+          connectionState: unavailable.connectionState,
+          chromeState: unavailable.chromeState,
+          launchCommand: unavailable.launchCommand,
+          ...this.startupErrorFields(),
+        },
+      });
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // POST /command
+  // ---------------------------------------------------------------------------
+
+  private async handleCommand(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const request = await this.parseJsonObjectBody(req, res);
+    if (!request) return;
 
     // Validate the per-request budget before waiting on CDP so an invalid
     // `timeoutMs` fails immediately instead of after Chrome connects (#183).
@@ -400,27 +437,7 @@ export class HttpServer {
     try {
       // Wait for CDP to be ready (two-phase startup). A reconnect only gets a
       // short grace window — see CdpConnection.waitForCommandWindow.
-      if (!this.cdp.connected) {
-        try {
-          await this.cdp.waitForCommandWindow();
-        } catch {
-          const unavailable = this.cdp.describeUnavailable();
-          const message = unavailable.hint
-            ? `Chrome not connected (CDP at ${unavailable.context})\n${unavailable.hint}`
-            : `Chrome not connected (CDP at ${unavailable.context})`;
-          this.sendJson(res, 503, {
-            error: {
-              message,
-              hint: unavailable.hint,
-              connectionState: unavailable.connectionState,
-              chromeState: unavailable.chromeState,
-              launchCommand: unavailable.launchCommand,
-              ...this.startupErrorFields(),
-            },
-          });
-          return;
-        }
-      }
+      if (!(await this.ensureCdpReady(res))) return;
 
       // Dispatch with this request's timeout (#183). A timeout is reported as
       // a normal error response so the CLI prints the actionable message
@@ -470,38 +487,8 @@ export class HttpServer {
   // ---------------------------------------------------------------------------
 
   private async handleBatch(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (this.declaredContentLength(req) > MAX_COMMAND_BODY_BYTES) {
-      await this.drainOversizeAndReject(req, res);
-      return;
-    }
-
-    let body: string;
-    try {
-      body = await this.readBody(req);
-    } catch (error) {
-      if (error instanceof BodyTooLargeError) {
-        this.sendBodyTooLarge(res);
-        return;
-      }
-      this.sendJson(res, 400, {
-        error: {
-          message: error instanceof Error ? error.message : "Invalid request",
-        },
-      });
-      return;
-    }
-
-    let payload: unknown;
-    try {
-      payload = JSON.parse(body);
-    } catch {
-      this.sendJson(res, 400, { error: { message: "Invalid JSON" } });
-      return;
-    }
-    if (!isJsonObject(payload)) {
-      this.sendJson(res, 400, { error: { message: "Request body must be a JSON object" } });
-      return;
-    }
+    const payload = await this.parseJsonObjectBody(req, res);
+    if (!payload) return;
 
     const rawCommands = payload.commands;
     if (!Array.isArray(rawCommands) || rawCommands.length === 0) {
@@ -582,27 +569,7 @@ export class HttpServer {
 
     try {
       // Single CDP readiness check for the entire batch.
-      if (!this.cdp.connected) {
-        try {
-          await this.cdp.waitForCommandWindow();
-        } catch {
-          const unavailable = this.cdp.describeUnavailable();
-          const message = unavailable.hint
-            ? `Chrome not connected (CDP at ${unavailable.context})\n${unavailable.hint}`
-            : `Chrome not connected (CDP at ${unavailable.context})`;
-          this.sendJson(res, 503, {
-            error: {
-              message,
-              hint: unavailable.hint,
-              connectionState: unavailable.connectionState,
-              chromeState: unavailable.chromeState,
-              launchCommand: unavailable.launchCommand,
-              ...this.startupErrorFields(),
-            },
-          });
-          return;
-        }
-      }
+      if (!(await this.ensureCdpReady(res))) return;
 
       const batchDeadline = Date.now() + batchTimeoutMs;
       const results: BatchStepResult[] = [];

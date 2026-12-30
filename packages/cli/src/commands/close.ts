@@ -3,10 +3,8 @@
  * 用法：bb-browser close --tab <tabId>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { Request } from "@bb-browser/shared";
+import { executeDaemonCommand, type DaemonCommandOptions } from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -14,13 +12,7 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface CloseOptions {
-  json?: boolean;
-  tabId?: string | number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
-}
+export type CloseOptions = DaemonCommandOptions;
 
 /** Pure request builder for `close [--tab <tabId>]`. */
 export function buildCloseRequest(
@@ -39,21 +31,16 @@ export async function closeCommand(options: CloseOptions = {}): Promise<void> {
     defaultTabId: options.tabId,
   });
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "close failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "close failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
+  const title = result.title ?? "";
+  if (title) {
+    console.log(`已关闭: "${title}"`);
   } else {
-    const title = result.title ?? "";
-    if (title) {
-      console.log(`已关闭: "${title}"`);
-    } else {
-      console.log("已关闭标签页");
-    }
+    console.log("已关闭标签页");
   }
 }

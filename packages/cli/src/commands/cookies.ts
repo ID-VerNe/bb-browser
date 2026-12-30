@@ -10,10 +10,12 @@
  *   bb-browser cookies clear [--all] [--url <url>|--domain <domain>] [--path <path>] --tab <tabId>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
-import { emitJsonResponse } from "../json-output.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonSendSeam,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -21,13 +23,9 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface CookiesOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface CookiesOptions extends DaemonSendSeam {
   filter?: string;
   parsed?: ParsedArgs;
-  /** Test seam — production uses the real daemon client. */
-  send?: (request: Request) => Promise<Response>;
 }
 
 const MUTATING_ACTIONS = new Set(["set", "delete", "clear"]);
@@ -132,14 +130,11 @@ export async function cookiesCommand(
   const request = buildCookiesRequest(parsed, { defaultTabId: options.tabId });
   const action = request.action ?? "list";
 
-  const send = options.send ?? sendCommand;
-  const response: Response = await send(request);
-  const data = unwrapCommandResponse(response, "Cookies command failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response);
-    return;
-  }
+  const { result: data, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "Cookies command failed",
+    jsonMode: "compact",
+  });
+  if (handledJson) return;
 
   if (MUTATING_ACTIONS.has(action)) {
     printMutationResult(data, action);

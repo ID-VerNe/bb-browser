@@ -290,28 +290,4 @@ describe("network invalid input (#156)", () => {
     assert.equal(tab.networkRoutes.length, 0);
     assert.equal(calls.length, 0);
   });
-
-  it("rejects an unknown deprecated networkCommand", async () => {
-    const res = await dispatchRequest(cdp, {
-      method: "network",
-      tabId: "target-1234",
-      networkCommand: "bogus",
-    } as Request);
-
-    assert.match(res.error?.message ?? "", /Unknown network subcommand: bogus/);
-    assert.equal(res.result, undefined);
-  });
-
-  it("rejects a deprecated networkCommand array instead of defaulting", async () => {
-    const res = await dispatchRequest(
-      cdp,
-      networkRequest({ action: undefined, networkCommand: [] }),
-    );
-
-    assert.match(
-      res.error?.message ?? "",
-      /Invalid network subcommand: expected a non-empty string, got \[\]/,
-    );
-    assert.equal(res.result, undefined);
-  });
 });

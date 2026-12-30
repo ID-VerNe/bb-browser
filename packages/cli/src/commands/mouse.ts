@@ -9,9 +9,12 @@
  * 省略坐标时 daemon 复用上一次指针位置（tab.lastPointer）。
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -25,12 +28,8 @@ export type MouseSubAction = "move" | "down" | "up" | "wheel";
 
 const VALID_ACTIONS: MouseSubAction[] = ["move", "down", "up", "wheel"];
 
-export interface MouseOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface MouseOptions extends DaemonCommandOptions {
   button?: string;
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 function requireCoordinatePair(
@@ -106,17 +105,11 @@ export async function mouseCommand(
     { defaultTabId: options.tabId },
   );
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  unwrapCommandResponse(response, "mouse failed", { json: options.json });
-
-  if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
-    return;
-  }
+  const { handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "mouse failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
   const action = request.action;
   if (action === "move") {

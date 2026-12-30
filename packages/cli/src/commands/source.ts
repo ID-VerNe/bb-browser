@@ -5,10 +5,12 @@
  *   bb-browser source grep <pattern> --tab <tabId>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
-import { emitJsonResponse } from "../json-output.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonSendSeam,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -16,12 +18,7 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface SourceOptions {
-  json?: boolean;
-  tabId?: string | number;
-  /** Test seam — production uses the real daemon client. */
-  send?: (request: Request) => Promise<Response>;
-}
+export type SourceOptions = DaemonSendSeam;
 
 /** Pure request builder for `source grep <pattern>`. */
 export function buildSourceRequest(
@@ -51,14 +48,11 @@ export async function sourceCommand(
     defaultTabId: options.tabId,
   });
 
-  const send = options.send ?? sendCommand;
-  const response: Response = await send(request);
-  const data = unwrapCommandResponse(response, "Source command failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response);
-    return;
-  }
+  const { result: data, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "Source command failed",
+    jsonMode: "compact",
+  });
+  if (handledJson) return;
 
   const results = (data as any)?.sourceResults || [];
 

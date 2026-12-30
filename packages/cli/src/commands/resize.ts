@@ -3,10 +3,12 @@
  * 用法：bb-browser resize <width> <height> [--scale <n>] [--mobile] --tab <tabId>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -14,14 +16,9 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface ResizeOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface ResizeOptions extends DaemonCommandOptions {
   scale?: number;
   mobile?: boolean;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 const USAGE =
@@ -87,17 +84,11 @@ export async function resizeCommand(
     { defaultTabId: options.tabId },
   );
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "resize failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-    return;
-  }
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "resize failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
   const vp = result.viewport;
   const w = vp?.width ?? request.width;

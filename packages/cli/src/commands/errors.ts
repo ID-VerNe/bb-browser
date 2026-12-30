@@ -2,10 +2,11 @@
  * errors 命令 - 查看 JS 错误
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
-import { emitJsonResponse } from "../json-output.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import {
+  executeDaemonCommand,
+  type DaemonSendSeam,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -14,13 +15,9 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface ErrorsOptions {
-  json?: boolean;
+export interface ErrorsOptions extends DaemonSendSeam {
   clear?: boolean;
-  tabId?: string | number;
   since?: string;
-  /** Test seam — production uses the real daemon client. */
-  send?: (request: Request) => Promise<Response>;
 }
 
 /** Pure request builder for `errors [--clear] [--since <seq>]`. */
@@ -46,14 +43,11 @@ export async function errorsCommand(options: ErrorsOptions = {}): Promise<void> 
     }),
     { defaultTabId: options.tabId },
   );
-  const send = options.send ?? sendCommand;
-  const response = await send(request);
-  const result = unwrapCommandResponse(response, "Errors command failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response);
-    return;
-  }
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "Errors command failed",
+    jsonMode: "compact",
+  });
+  if (handledJson) return;
 
   if (options.clear) {
     console.log("已清空 JS 错误记录");

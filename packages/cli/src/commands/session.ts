@@ -9,24 +9,20 @@
 import {
   validateSessionName,
   type Request,
-  type Response,
   type SessionInfo,
 } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface SessionCommandOptions {
-  json?: boolean;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
-}
+export type SessionCommandOptions = Omit<DaemonCommandOptions, "tabId">;
 
 /** Pure request builder for `session <list|close <name>|close-all>`. */
 export function buildSessionRequest(
@@ -86,17 +82,11 @@ export async function sessionCommand(
   const subcommand = args[0] ?? "list";
   const request = buildSessionRequest(createParsedArgs("session", args));
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response = await send(request);
-  const result = unwrapCommandResponse(response, "session command failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-    return;
-  }
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "session command failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
   if (subcommand === "list") {
     console.log(formatSessionList(result.sessions ?? []));

@@ -3,9 +3,12 @@
  * 用法：bb-browser drag <sourceRef> <targetRef> [--button left|right|middle]
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
 import {
@@ -17,12 +20,8 @@ import {
 import { printInputReplayWarning } from "./input-replay.js";
 import { parseMouseButton } from "./mouse-args.js";
 
-export interface DragOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface DragOptions extends DaemonCommandOptions {
   button?: string;
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `drag <sourceRef> <targetRef>`. */
@@ -66,23 +65,18 @@ export async function dragCommand(
     { defaultTabId: options.tabId },
   );
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "drag failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "drag failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+  const role = result.role ?? "element";
+  const name = result.name;
+  if (name) {
+    console.log(`已拖拽: ${role} "${name}" -> ${targetRef}`);
   } else {
-    const role = result.role ?? "element";
-    const name = result.name;
-    if (name) {
-      console.log(`已拖拽: ${role} "${name}" -> ${targetRef}`);
-    } else {
-      console.log(`已拖拽: ${role} -> ${targetRef}`);
-    }
-    printInputReplayWarning(result.replay);
+    console.log(`已拖拽: ${role} -> ${targetRef}`);
   }
+  printInputReplayWarning(result.replay);
 }

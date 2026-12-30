@@ -3,9 +3,13 @@
  * 用法：bb-browser type <ref> <text>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  resolveDaemonSender,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
@@ -16,9 +20,7 @@ import {
 } from "../request-builder-utils.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
-export interface TypeOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface TypeOptions extends DaemonCommandOptions {
   /** Bypass pre-dispatch actionability checks (visibility, disabled, read-only). */
   force?: boolean;
   /** Poll a boolean JS expression after typing completes (e.g. async search). */
@@ -27,9 +29,6 @@ export interface TypeOptions {
   waitNetworkIdle?: boolean;
   /** Shared timeout budget for the wait flags (default 5000ms). */
   timeoutMs?: number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `type <ref> <text>`. */
@@ -64,12 +63,11 @@ export async function typeCommand(
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "type failed", { json: options.json });
+  const send = resolveDaemonSender(options);
+  const { response, result } = await executeDaemonCommand(request, options, {
+    fallbackError: "type failed",
+    send,
+  });
 
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({

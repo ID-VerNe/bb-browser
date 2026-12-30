@@ -2,10 +2,11 @@
  * console 命令 - 查看控制台消息
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
-import { emitJsonResponse } from "../json-output.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import {
+  executeDaemonCommand,
+  type DaemonSendSeam,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -14,13 +15,9 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface ConsoleOptions {
-  json?: boolean;
+export interface ConsoleOptions extends DaemonSendSeam {
   clear?: boolean;
-  tabId?: string | number;
   since?: string;
-  /** Test seam — production uses the real daemon client. */
-  send?: (request: Request) => Promise<Response>;
 }
 
 /** Pure request builder for `console [--clear] [--since <seq>]`. */
@@ -46,14 +43,11 @@ export async function consoleCommand(options: ConsoleOptions = {}): Promise<void
     }),
     { defaultTabId: options.tabId },
   );
-  const send = options.send ?? sendCommand;
-  const response = await send(request);
-  const result = unwrapCommandResponse(response, "Console command failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response);
-    return;
-  }
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "Console command failed",
+    jsonMode: "compact",
+  });
+  if (handledJson) return;
 
   if (options.clear) {
     console.log("已清空控制台消息");

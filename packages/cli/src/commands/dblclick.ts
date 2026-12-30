@@ -3,9 +3,14 @@
  * 用法：bb-browser dblclick <ref> [--button left|right|middle]
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  resolveDaemonSender,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
+import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
 import {
@@ -18,16 +23,12 @@ import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 import { printInputReplayWarning } from "./input-replay.js";
 import { parseMouseButton } from "./mouse-args.js";
 
-export interface DblclickOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface DblclickOptions extends DaemonCommandOptions {
   waitFor?: string;
   waitNetworkIdle?: boolean;
   force?: boolean;
   timeoutMs?: number;
   button?: string;
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `dblclick <ref>`. */
@@ -70,12 +71,11 @@ export async function dblclickCommand(
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "dblclick failed", { json: options.json });
+  const send = resolveDaemonSender(options);
+  const { response, result } = await executeDaemonCommand(request, options, {
+    fallbackError: "dblclick failed",
+    send,
+  });
 
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
@@ -90,7 +90,7 @@ export async function dblclickCommand(
   }
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
     const role = result.role ?? "element";
     const name = result.name;

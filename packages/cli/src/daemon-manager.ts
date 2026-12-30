@@ -1273,20 +1273,6 @@ export async function stopDaemon(
 }
 
 /**
- * Check if daemon is running by querying GET /status.
- */
-export async function isDaemonRunning(): Promise<boolean> {
-  const info = cachedInfo ?? (await readDaemonJson());
-  if (!info) return false;
-  try {
-    const status = await httpJson<{ running?: boolean }>("GET", "/status", info, undefined, 2000);
-    return status.running === true;
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Get full daemon status (for the status command).
  */
 export async function getDaemonStatus(): Promise<Record<string, unknown> | null> {

@@ -9,18 +9,17 @@
  *   bb-browser state load <name> --tab <tabId>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
-import { emitJsonResponse } from "../json-output.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonSendSeam,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { resolveTabId, type RequestBuildDefaults } from "../request-builder-utils.js";
 
-export interface StateCommandOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface StateCommandOptions extends DaemonSendSeam {
   parsed: ParsedArgs;
-  send?: (request: Request) => Promise<Response>;
 }
 
 export function buildStateRequest(
@@ -48,13 +47,12 @@ export function buildStateRequest(
 
 export async function stateCommand(options: StateCommandOptions): Promise<void> {
   const request = buildStateRequest(options.parsed, { defaultTabId: options.tabId });
-  const response: Response = await (options.send ?? sendCommand)(request);
-  const data = unwrapCommandResponse(response, "State command failed", { json: options.json }) as any;
-
-  if (options.json) {
-    emitJsonResponse(response);
-    return;
-  }
+  const { result: rawData, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "State command failed",
+    jsonMode: "compact",
+  });
+  if (handledJson) return;
+  const data = rawData as any;
 
   console.error(
     "安全提示：状态快照包含 cookie 与 localStorage 明文；请妥善保管快照文件，不要提交到仓库或分享给不可信方。",

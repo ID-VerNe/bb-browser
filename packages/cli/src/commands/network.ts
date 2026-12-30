@@ -2,10 +2,14 @@
  * network 命令 - 网络监控和拦截
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
-import { CliCommandError, CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliCommandError, CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonSendSeam,
+} from "../daemon-command.js";
 import { getCliLocale, type Locale } from "../i18n.js";
+import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -94,14 +98,12 @@ export function formatBodyErrorWarning(rawError: string, locale: Locale): string
   ].join("\n");
 }
 
-export interface NetworkOptions {
-  json?: boolean;
+export interface NetworkOptions extends DaemonSendSeam {
   abort?: boolean;
   body?: string;
   headers?: string[];
   resourceType?: string;
   withBody?: boolean;
-  tabId?: string | number;
   since?: string;
   method?: string;
   status?: string;
@@ -115,8 +117,6 @@ export interface NetworkOptions {
    * 缺省时回退到已转换的 `limit`（batch JSON / 编程式调用）。
    */
   limitRaw?: string;
-  /** Test seam — production uses the daemon client. */
-  send?: (request: Request) => Promise<Response>;
   /** Test seam / explicit locale override; defaults to getCliLocale(). */
   locale?: Locale;
 }
@@ -328,11 +328,10 @@ export async function networkCommand(
   );
   const parsedHeaders = request.routeOptions?.headers;
 
-  const send = options.send ?? sendCommand;
-  const response = await send(request);
-
   // Failures first — `--json` must not turn a failed command into exit code 0.
-  const data = unwrapCommandResponse(response, "Network command failed", { json: options.json });
+  const { response, result: data } = await executeDaemonCommand(request, options, {
+    fallbackError: "Network command failed",
+  });
 
   if (subCommand === "route" && Number(data.routeCount ?? 0) < 1) {
     throw new CliCommandError(
@@ -341,7 +340,7 @@ export async function networkCommand(
   }
 
   if (options.json) {
-    console.log(JSON.stringify(response));
+    emitJsonResponse(response);
     return;
   }
 

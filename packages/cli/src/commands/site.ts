@@ -38,6 +38,7 @@ import {
   unwrapCommandResponse,
 } from "../cli-errors.js";
 import { getDaemonStatus, tryDaemonCommand } from "../daemon-manager.js";
+import type { DaemonSendSeam } from "../daemon-command.js";
 import { getHistoryDomains } from "../history-sqlite.js";
 import { applyJq } from "../jq.js";
 import type { OCTab, OcWaitForTabReadyOptions } from "../openclaw-bridge.js";
@@ -128,9 +129,7 @@ export interface OpenClawBridgeOverrides {
   ocWaitForTabReady?: (targetId: string, options?: OcWaitForTabReadyOptions) => Promise<void>;
 }
 
-export interface SiteOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface SiteOptions extends DaemonSendSeam {
   days?: number;
   jq?: string;
   rawEnvelope?: boolean;
@@ -140,7 +139,6 @@ export interface SiteOptions {
   /** Test seams — production uses local catalog loaders, daemon client, and OpenClaw bridge. */
   loadSites?: () => Promise<SiteMeta[]>;
   lookupSite?: (name: string) => Promise<SiteMeta | null>;
-  send?: (request: Request) => Promise<Response>;
   getStatus?: () => Promise<Record<string, unknown> | null>;
   openclawBridge?: OpenClawBridgeOverrides;
 }

@@ -6898,7 +6898,7 @@ export async function dispatchRequest(
       // JSON shapes, so validate everything before it reaches TabState
       // (e.g. `httpMethod: []` used to throw in `method.toUpperCase()` and
       // `since: {}` leaked straight into the response cursor).
-      const rawSubCommand = request.action ?? request.networkCommand ?? "requests";
+      const rawSubCommand = request.action ?? "requests";
       if (typeof rawSubCommand !== "string" || rawSubCommand.trim().length === 0) {
         return fail(
           `Invalid network subcommand: expected a non-empty string, got ${describeInvalidValue(rawSubCommand)}`,
@@ -7107,7 +7107,7 @@ export async function dispatchRequest(
     // Console observation
     // -----------------------------------------------------------------------
     case "console": {
-      const subCommand = request.action ?? request.consoleCommand ?? "get";
+      const subCommand = request.action ?? "get";
       switch (subCommand) {
         case "get": {
           const queryResult = tab.getConsoleMessages({
@@ -7133,7 +7133,7 @@ export async function dispatchRequest(
     // JS Errors observation
     // -----------------------------------------------------------------------
     case "errors": {
-      const subCommand = request.action ?? request.errorsCommand ?? "get";
+      const subCommand = request.action ?? "get";
       switch (subCommand) {
         case "get": {
           const queryResult = tab.getJSErrors({
@@ -7159,7 +7159,7 @@ export async function dispatchRequest(
     // Trace
     // -----------------------------------------------------------------------
     case "trace": {
-      const subCommand = request.action ?? request.traceCommand ?? "status";
+      const subCommand = request.action ?? "status";
       const tm = cdp.tabManager;
       switch (subCommand) {
         case "start": {
@@ -7830,9 +7830,9 @@ export async function dispatchRequest(
     // Source search
     // -----------------------------------------------------------------------
     case "source": {
-      const subCmd = request.action ?? request.sourceCommand;
+      const subCmd = request.action;
       if (subCmd !== "grep") return fail("Unknown source subcommand. Use: source --action grep --pattern <pattern>");
-      const pattern = request.pattern ?? request.sourcePattern;
+      const pattern = request.pattern;
       if (!pattern) return fail("Missing search pattern");
       if (pattern.length > MAX_SOURCE_GREP_PATTERN_LENGTH) {
         return fail(

@@ -55,7 +55,7 @@ import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "
 import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
 import { isTabRequired, isTabOrDomainCommand } from "./command-registry.js";
-import { setDefaultSession, setJqExpression } from "./client.js";
+import { setDefaultSession } from "./client.js";
 import { setCliJsonOutputMode } from "./result-warning.js";
 import {
   checkForUpdate,
@@ -140,7 +140,6 @@ async function main(): Promise<void> {
 
   const isMcpMode = parsed.command === "mcp";
 
-  setJqExpression(parsed.flags.jq);
   setCliJsonOutputMode(parsed.flags.json || Boolean(parsed.flags.jq) || isMcpMode);
   setProtocolWarningSuppressed(parsed.flags.json || isMcpMode);
 

@@ -3,10 +3,9 @@
  * 用法：bb-browser hover <ref>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import { executeDaemonCommand, type DaemonCommandOptions } from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
 import {
@@ -15,13 +14,7 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface HoverOptions {
-  json?: boolean;
-  tabId?: string | number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
-}
+export type HoverOptions = DaemonCommandOptions;
 
 /** Pure request builder for `hover <ref>`. */
 export function buildHoverRequest(
@@ -48,22 +41,17 @@ export async function hoverCommand(
     defaultTabId: options.tabId,
   });
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "hover failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "hover failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
+  const role = result.role ?? "element";
+  const name = result.name;
+  if (name) {
+    console.log(`已悬停: ${role} "${name}"`);
   } else {
-    const role = result.role ?? "element";
-    const name = result.name;
-    if (name) {
-      console.log(`已悬停: ${role} "${name}"`);
-    } else {
-      console.log(`已悬停: ${role}`);
-    }
+    console.log(`已悬停: ${role}`);
   }
 }

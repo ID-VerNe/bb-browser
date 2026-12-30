@@ -3,10 +3,12 @@
  */
 
 import path from "node:path";
-import type { Request, Response, TraceEntry } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
-import { emitJsonResponse } from "../json-output.js";
-import { CliCommandError, CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request, TraceEntry } from "@bb-browser/shared";
+import { CliCommandError, CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonSendSeam,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -26,9 +28,7 @@ const VALID_TRACE_SUBCOMMANDS = new Set<TraceSubCommand>([
   "export",
 ]);
 
-export interface TraceOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface TraceOptions extends DaemonSendSeam {
   since?: number | string;
   type?: string;
   filter?: string;
@@ -38,8 +38,6 @@ export interface TraceOptions {
   path?: string;
   screenshots?: boolean;
   snapshots?: boolean;
-  /** Test seam — production uses the real daemon client. */
-  send?: (request: Request) => Promise<Response>;
 }
 
 /** Pure request builder for `trace <start|stop|export|status|events|body>`. */
@@ -135,14 +133,11 @@ export async function traceCommand(
     { defaultTabId: options.tabId },
   );
 
-  const send = options.send ?? sendCommand;
-  const response = await send(request);
-  const data = unwrapCommandResponse(response, "Trace command failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response);
-    return;
-  }
+  const { result: data, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "Trace command failed",
+    jsonMode: "compact",
+  });
+  if (handledJson) return;
 
   switch (subCommand) {
     case "start": {

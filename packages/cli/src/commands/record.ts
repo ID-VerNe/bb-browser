@@ -7,10 +7,12 @@
  */
 
 import path from "node:path";
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
-import { emitJsonResponse } from "../json-output.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonSendSeam,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -22,15 +24,11 @@ export type RecordSubCommand = "start" | "stop" | "status";
 
 const VALID_RECORD_SUBCOMMANDS = new Set<RecordSubCommand>(["start", "stop", "status"]);
 
-export interface RecordOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface RecordOptions extends DaemonSendSeam {
   cursor?: boolean;
   fps?: number;
   maxWidth?: number;
   maxHeight?: number;
-  /** Test seam — production uses the real daemon client. */
-  send?: (request: Request) => Promise<Response>;
 }
 
 /** Pure request builder for `record <start|stop|status> [path] [--cursor]`. */
@@ -82,14 +80,11 @@ export async function recordCommand(
     ...(subCommand === "start" && options.maxHeight !== undefined ? { maxHeight: options.maxHeight } : {}),
   };
 
-  const send = options.send ?? sendCommand;
-  const response = await send(request);
-  const data = unwrapCommandResponse(response, "Record command failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response);
-    return;
-  }
+  const { result: data, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "Record command failed",
+    jsonMode: "compact",
+  });
+  if (handledJson) return;
 
   const status = data.recordStatus;
   switch (subCommand) {

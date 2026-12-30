@@ -377,19 +377,6 @@ export function findBrowserExecutable(): string | null {
   return resolveSystemBrowser(process.platform, { exists: existsSync, which: whichOnPath });
 }
 
-export async function isManagedBrowserRunning(): Promise<boolean> {
-  try {
-    const rawPort = await readFile(getManagedPortFile(), "utf8");
-    const port = Number.parseInt(rawPort.trim(), 10);
-    if (!Number.isInteger(port) || port <= 0) {
-      return false;
-    }
-    return await canConnect("127.0.0.1", port);
-  } catch {
-    return false;
-  }
-}
-
 export async function launchManagedBrowser(port: number = DEFAULT_CDP_PORT): Promise<CdpEndpoint | null> {
   const executable = findBrowserExecutable();
   if (!executable) {

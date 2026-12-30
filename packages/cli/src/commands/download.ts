@@ -7,10 +7,13 @@
  */
 
 import path from "node:path";
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { Request } from "@bb-browser/shared";
+import type { SendCommandOptions } from "../client.js";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type TimedDaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
 import {
@@ -21,14 +24,9 @@ import {
 } from "../request-builder-utils.js";
 import { parseTimeoutMs } from "../timeout.js";
 
-export interface DownloadOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface DownloadOptions extends TimedDaemonCommandOptions {
   timeoutMs?: number;
   since?: string;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request, options?: SendCommandOptions) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `download <list|wait|url|ref>` shared by standalone CLI and batch. */
@@ -108,22 +106,17 @@ export async function downloadCommand(
     { defaultTabId: options.tabId },
   );
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const transportOptions: SendCommandOptions | undefined =
     request.timeoutMs !== undefined
       ? { timeoutMs: request.timeoutMs + 5_000 }
       : undefined;
 
   if (request.action === "list") {
-    const response = await send(request);
-    const result = unwrapCommandResponse(response, "download list failed", { json: options.json });
-    if (options.json) {
-      emitJsonResponse(response, { pretty: true });
-      return;
-    }
+    const { result, handledJson } = await executeDaemonCommand(request, options, {
+      fallbackError: "download list failed",
+      jsonMode: "pretty",
+    });
+    if (handledJson) return;
     const items = result.downloads ?? [];
     if (items.length === 0) {
       console.log("没有下载记录");
@@ -142,11 +135,12 @@ export async function downloadCommand(
   }
 
   if (request.action === "wait") {
-    const response = transportOptions ? await send(request, transportOptions) : await send(request);
-    const result = unwrapCommandResponse(response, "download wait failed", { json: options.json });
-    if (options.json) {
-      emitJsonResponse(response, { pretty: true });
-    } else {
+    const { result, handledJson } = await executeDaemonCommand(request, options, {
+      fallbackError: "download wait failed",
+      transportOptions,
+      jsonMode: "pretty",
+    });
+    if (!handledJson) {
       const info = result.downloadedFile;
       console.log(
         `已下载文件至: ${info?.path ?? request.path} (${info?.bytes ?? "?"} bytes${info?.suggestedFilename ? `, ${info.suggestedFilename}` : ""})`,
@@ -155,14 +149,14 @@ export async function downloadCommand(
     return;
   }
 
-  const response: Response = transportOptions
-    ? await send(request, transportOptions)
-    : await send(request);
-  const result = unwrapCommandResponse(response, "download failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "download failed",
+    transportOptions,
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else if (result.downloadedFile) {
+  if (result.downloadedFile) {
     const info = result.downloadedFile;
     console.log(
       `已下载文件至: ${info.path} (${info.bytes} bytes${info.suggestedFilename ? `, ${info.suggestedFilename}` : ""})`,
