@@ -48,6 +48,7 @@ export const REMOTE_ALLOWED_COMMANDS = [
   "snap",
   "screenshot",
   "get",
+  "read",
   // structured locator query (#298): only fixed CSS/text/role/label/testid
   // matching, no arbitrary JS; optional action delegates to allowed methods
   "find",

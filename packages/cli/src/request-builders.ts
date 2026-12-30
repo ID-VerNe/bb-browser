@@ -40,6 +40,7 @@ import { buildBackRequest, buildForwardRequest, buildReloadRequest } from "./com
 import { buildNetworkRequest } from "./commands/network.js";
 import { buildOpenRequest } from "./commands/open.js";
 import { buildPressRequest } from "./commands/press.js";
+import { buildReadRequest } from "./commands/read.js";
 import { buildRecordRequest } from "./commands/record.js";
 import { buildPdfRequest } from "./commands/pdf.js";
 import { buildScreenshotRequest } from "./commands/screenshot.js";
@@ -73,6 +74,7 @@ export const COMMAND_REQUEST_BUILDERS: Readonly<Record<string, CommandRequestBui
   screenshot: buildScreenshotRequest,
   pdf: buildPdfRequest,
   get: buildGetRequest,
+  read: buildReadRequest,
   find: buildFindRequest,
   eval: buildEvalRequest,
   click: buildClickRequest,

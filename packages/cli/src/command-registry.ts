@@ -368,6 +368,28 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       TAB_OPTION,
     ],
   },
+  read: {
+    usage: [
+      "bb-browser read --tab <tabId> [--selector <sel>] [--outline] [--filter <pattern>] [--raw] [--json]",
+      "bb-browser read <url> [--llms index|full] [--require-md] [--outline] [--filter <pattern>] [--raw] [--json]",
+    ],
+    summary: "提取页面可读 Markdown：传 --tab 时从活动标签页提取主内容并去除导航/脚本样板；传 URL 时直连获取（不启动 Chrome），支持 Accept: text/markdown 协商、.md 回退、llms.txt 发现与 HTML 可读性提取。",
+    args: [
+      ["url", "可选目标 URL；传入时直接通过 HTTP 获取（不启动 Chrome），省略时需配合 --tab"],
+    ],
+    options: [
+      ["--tab <tabId>", "标签页短 ID（省略 url 时必需）"],
+      ["--outline", "仅输出 Markdown 标题大纲树"],
+      ["--filter <pattern>", "仅保留匹配正则或关键字的章节"],
+      ["-s, --selector <sel>", "限定活动标签页提取的 CSS 选择器范围"],
+      ["--raw", "返回未加工的原始 Markdown 或 HTML 文本"],
+      ["--llms <index|full>", "向上发现最近的 llms.txt（index）或 llms-full.txt（full）（仅直连 URL 模式）"],
+      ["--require-md", "仅接受原生 Markdown 或 .md 回退，无法获取时直接失败（仅直连 URL 模式）"],
+      ["--timeout <ms>", "直连 URL 请求超时（毫秒，默认 15000）"],
+      ["--allowed-domains <list>", "逗号分隔的允许域名白名单（作用于初始 URL 与每次重定向）"],
+      ["--content-boundaries", "使用随机 nonce 边界包裹返回的不可信页面内容"],
+    ],
+  },
   find: {
     usage: [
       "bb-browser find <role|text|label|testid|css> <query> [action] [action-args...] --tab <tabId>",
@@ -919,7 +941,7 @@ const TAB_OR_DOMAIN_NAMES = new Set(["eval"]);
  * `auth login` enforces its own tab requirement inside `commands/auth.ts`.
  */
 const OPTIONAL_TAB_NAMES = new Set([
-  "open", "batch", "tab", "auth", "trace", "record", "site",
+  "open", "batch", "read", "tab", "auth", "trace", "record", "site",
 ]);
 
 /** Commands supporting `--jq` output filtering (currently only `site`). */
@@ -1102,6 +1124,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--resource-type", field: "resourceType", kind: "string" },
   { name: "--group", field: "group", kind: "string" },
   { name: "--button", field: "button", kind: "string" },
+  { name: "--llms", field: "llms", kind: "string" },
   { name: "--target", field: "target", kind: "string" },
   { name: "--dir", field: "dir", kind: "string" },
   { name: "--ref", field: "ref", kind: "string" },
@@ -1157,6 +1180,9 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--force", field: "force", kind: "boolean" },
   { name: "--global", field: "global", kind: "boolean" },
   { name: "--mcp", field: "mcp", kind: "boolean" },
+  { name: "--outline", field: "outline", kind: "boolean" },
+  { name: "--raw", field: "raw", kind: "boolean" },
+  { name: "--require-md", field: "requireMd", kind: "boolean" },
   { name: "--mobile", field: "mobile", kind: "boolean" },
   { name: "--reset", field: "reset", kind: "boolean" },
   { name: "--landscape", field: "landscape", kind: "boolean" },

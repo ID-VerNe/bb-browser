@@ -50,13 +50,13 @@ const EXPECTED_TAB_OR_DOMAIN = ["eval"] as const;
 
 /** Commands accepting/forwarding `--tab` without a global requirement. */
 const EXPECTED_TAB_OPTIONAL = [
-  "open", "batch", "tab", "auth", "trace", "record", "site",
+  "open", "batch", "read", "tab", "auth", "trace", "record", "site",
 ] as const;
 
-/** All 54 user-facing CLI commands (matches command-help.test.ts). */
+/** All 55 user-facing CLI commands (matches command-help.test.ts). */
 const EXPECTED_COMMAND_NAMES = [
   "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
-  "hover", "fill", "type", "get", "find",
+  "hover", "fill", "type", "get", "read", "find",
   "screenshot", "pdf", "press", "scroll", "resize", "emulate", "back", "forward",
   "reload", "close",
   "check", "uncheck", "select", "upload", "download", "clipboard", "eval",
@@ -69,7 +69,7 @@ const EXPECTED_COMMAND_NAMES = [
 describe("command registry coverage", () => {
   it("registers every user-facing CLI command with help metadata", () => {
     assert.deepEqual([...COMMAND_NAMES].sort(), [...EXPECTED_COMMAND_NAMES].sort());
-    assert.equal(COMMAND_NAMES.length, 54);
+    assert.equal(COMMAND_NAMES.length, 55);
 
     for (const name of COMMAND_NAMES) {
       const entry = COMMAND_REGISTRY[name];
@@ -195,7 +195,7 @@ describe("jq scope and raw passthrough", () => {
 
 describe("global flag table", () => {
   it("declares every parser token with a unique canonical field mapping", () => {
-    // 63 value tokens + 41 boolean tokens (historical parse-args tables;
+    // 64 value tokens + 44 boolean tokens (historical parse-args tables;
     // #288 added the --button value flag, #287 added --target/--dir/--ref
     // value flags and the --global boolean flag; #289 added
     // --scale/--device/--color-scheme/--reduced-motion/--media value flags
@@ -208,11 +208,12 @@ describe("global flag table", () => {
     // cookie --path/--expires/--same-site and storage --origin value flags
     // plus --secure/--http-only/--all boolean flags; #298 added the --name
     // value and --exact boolean flags for `find`; #356 added eval --file
-    // (the --stdin boolean flag already existed for batch).
-    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 63);
-    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 41);
-    assert.equal(Object.keys(VALUE_FLAGS).length, 63);
-    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 41);
+    // (the --stdin boolean flag already existed for batch); read added --llms
+    // value flag and --outline/--raw/--require-md boolean flags).
+    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 64);
+    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 44);
+    assert.equal(Object.keys(VALUE_FLAGS).length, 64);
+    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 44);
 
     for (const spec of FLAG_SPECS) {
       assert.ok(spec.name.startsWith("--") || spec.name.startsWith("-"), "flag needs dashes");

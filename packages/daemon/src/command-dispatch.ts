@@ -32,9 +32,12 @@ import {
   type TraceStatus,
   type VaultOptions,
   deleteVaultProfileAsync,
+  extractReadableMarkdown,
+  fetchReadableUrl,
   getVaultProfileAsync,
   listVaultProfilesAsync,
   normalizeNavigationUrl,
+  postProcessReadContent,
   saveVaultProfileAsync,
   validateSessionName,
 } from "@bb-browser/shared";
@@ -4219,6 +4222,49 @@ export async function dispatchRequest(
     }
   }
 
+  // Direct URL read mode (`bb-browser read <url>`): fetch directly without
+  // launching Chrome or touching CDP, enforcing --allowed-domains on every hop
+  // and wrapping output with --content-boundaries when enabled.
+  if (request.method === "read" && request.url) {
+    if (request.llms !== undefined && request.llms !== "index" && request.llms !== "full") {
+      return fail(
+        `Invalid --llms value ${JSON.stringify(request.llms)}: expected "index" or "full"`,
+      );
+    }
+    try {
+      const readResult = await fetchReadableUrl(request.url, {
+        llms: request.llms,
+        requireMd: request.requireMd,
+        raw: request.raw,
+        filter: request.filter,
+        outline: request.outline,
+        timeoutMs: request.timeoutMs,
+        assertUrlAllowed: async (hopUrl: string) => {
+          assertDomainAllowed(hopUrl, effectiveAllowedDomains);
+          if (source === "hub") {
+            assertNavigableUrl(hopUrl, "hub");
+            await assertRemoteUrlPublic(hopUrl, process.env, options.resolveAddresses);
+          }
+        },
+      });
+      return ok({
+        content: wrapContentIfEnabled(
+          readResult.content,
+          contentBoundaryNonce,
+          "read",
+          readResult.url,
+        ),
+        url: readResult.url,
+        source: readResult.source,
+        ...(readResult.title ? { title: readResult.title } : {}),
+        ...(readResult.outline ? { outline: readResult.outline } : {}),
+        ...(readResult.contentType ? { contentType: readResult.contentType } : {}),
+      });
+    } catch (error) {
+      return fail(error);
+    }
+  }
+
   // Resolve target from request.tabId (supports short IDs)
   const tabRef = request.tabId;
   const useCurrentTab = tabRef === "current";
@@ -6053,6 +6099,92 @@ export async function dispatchRequest(
         value: wrapContentIfEnabled(value, contentBoundaryNonce, `get:${request.attribute}`, target.url),
         tab: shortId,
       }));
+    }
+
+    case "read": {
+      try {
+        await guardRemotePageUrl(
+          tab.lastUrl || target.url,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      } catch (error) {
+        return fail(error);
+      }
+
+      if (request.llms !== undefined) {
+        return fail("--llms requires a direct URL argument (e.g. bb-browser read <url> --llms index)");
+      }
+      if (request.requireMd) {
+        return fail("--require-md requires a direct URL argument (e.g. bb-browser read <url> --require-md)");
+      }
+
+      try {
+        const frameTarget = await resolveActiveFrameTarget(cdp, target.id, tab);
+        const selectorJson = JSON.stringify(request.selector ?? null);
+        const extracted = await evaluateOnFrame<{
+          url?: string;
+          title?: string;
+          html?: string;
+          error?: string;
+        }>(
+          cdp,
+          target.id,
+          frameTarget,
+          `(() => {
+            const sel = ${selectorJson};
+            const url = location.href;
+            const title = document.title || "";
+            if (sel) {
+              const el = document.querySelector(sel);
+              if (!el) return { error: "Selector not found: " + sel };
+              return { url, title, html: el.outerHTML };
+            }
+            const root = document.documentElement || document.body;
+            return { url, title, html: root ? root.outerHTML : "" };
+          })()`,
+          true,
+        );
+
+        if (!extracted || extracted.error) {
+          return fail(extracted?.error ?? "Failed to read active tab DOM");
+        }
+
+        const pageUrl = extracted.url || tab.lastUrl || target.url;
+        const pageHtml = extracted.html ?? "";
+
+        if (request.raw) {
+          return ok(await withChallengeWarning(cdp, target.id, {
+            content: wrapContentIfEnabled(pageHtml, contentBoundaryNonce, "read", pageUrl),
+            url: pageUrl,
+            ...(extracted.title ? { title: extracted.title } : {}),
+            source: "raw",
+            tab: shortId,
+          }));
+        }
+
+        const readable = extractReadableMarkdown(pageHtml, {
+          baseUrl: pageUrl,
+          scoped: Boolean(request.selector),
+          title: extracted.title,
+        });
+        const processed = postProcessReadContent(readable.markdown, {
+          filter: request.filter,
+          outline: request.outline,
+        });
+
+        return ok(await withChallengeWarning(cdp, target.id, {
+          content: wrapContentIfEnabled(processed.content, contentBoundaryNonce, "read", pageUrl),
+          url: pageUrl,
+          ...(readable.title ? { title: readable.title } : {}),
+          source: "tab",
+          ...(processed.outline ? { outline: processed.outline } : {}),
+          tab: shortId,
+        }));
+      } catch (error) {
+        return fail(error);
+      }
     }
 
     case "press": {

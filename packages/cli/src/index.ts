@@ -16,6 +16,7 @@ import { fillCommand } from "./commands/fill.js";
 import { typeCommand } from "./commands/type.js";
 import { closeCommand } from "./commands/close.js";
 import { getCommand, type GetAttribute } from "./commands/get.js";
+import { readCommand } from "./commands/read.js";
 import { findCommand } from "./commands/find.js";
 import { screenshotCommand } from "./commands/screenshot.js";
 import { pdfCommand } from "./commands/pdf.js";
@@ -89,7 +90,6 @@ const VERSION = BUILD_VERSION;
 // Commands requiring --tab are declared as `tab: "required"` in the command
 // registry (see `isTabRequired` in command-registry.ts). `eval` uses a
 // separate --tab|--domain check below; `auth login` validates its own tab.
-
 
 /**
  * A validation failure that has already printed its own message. It unwinds
@@ -564,6 +564,33 @@ async function main(): Promise<void> {
           args: parsed.flags.args,
           timeoutMs,
           scoped: parsed.flags.scoped,
+        });
+        break;
+      }
+
+      case "read": {
+        const url = parsed.args[0];
+        if (!url && !globalTabId) {
+          throw new CliUsageError(
+            "Missing --tab or <url>. Run 'bb-browser tab list' to see open tabs, or pass a URL directly.",
+            "用法：bb-browser read [url] [--tab <tabId>] [--outline] [--filter <pattern>] [--selector <sel>] [--raw] [--llms index|full] [--require-md]",
+          );
+        }
+        const timeoutMs = parsed.flags.timeoutRaw === undefined
+          ? undefined
+          : parseTimeoutMs(parsed.flags.timeoutRaw);
+        await readCommand(url, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          outline: parsed.flags.outline,
+          filter: parsed.flags.filter,
+          selector: parsed.flags.selector,
+          raw: parsed.flags.raw,
+          llms: parsed.flags.llms,
+          requireMd: parsed.flags.requireMd,
+          timeoutMs,
+          allowedDomains: parsed.flags.allowedDomains,
+          contentBoundaries: parsed.flags.contentBoundaries,
         });
         break;
       }

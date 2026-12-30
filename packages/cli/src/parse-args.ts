@@ -135,6 +135,14 @@ export interface ParsedArgs {
     mcp?: boolean;
     /** Comma-separated command groups to expose in MCP mode (e.g. navigate,observe,interact,site). */
     group?: string;
+    /** read: output heading tree outline only. */
+    outline?: boolean;
+    /** read: return unprocessed Markdown or HTML text. */
+    raw?: boolean;
+    /** read: discover nearest-ancestor llms.txt ("index") or llms-full.txt ("full"). */
+    llms?: string;
+    /** read: fail cleanly if Markdown cannot be obtained directly. */
+    requireMd?: boolean;
     /** skills install: target agent set (agents|claude|all). */
     target?: string;
     /** skills install: custom skills parent directory. */

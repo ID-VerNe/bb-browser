@@ -54,6 +54,7 @@ bb-browser - AI Agent 浏览器自动化工具
   scroll into-view <ref|sel>   滚动直到目标元素进入视口 (--tab required)
 
 页面信息：
+  read [url] [options]         提取页面可读 Markdown（活动 tab 需 --tab；传 URL 时直连不启动 Chrome，支持 --llms/--outline/--filter）
   get text|url|title|value|html|attr|count|box [args...]
                                获取页面内容、任意属性、元素数量或边界框 (--tab required)
   screenshot [path] [--full|--ref <r>] [--format] [--quality]
@@ -213,6 +214,7 @@ Browser actions:
   scroll into-view <ref|sel>   Scroll until the target element is in view (--tab required)
 
 Page info:
+  read [url] [options]         Extract readable Markdown (active tab requires --tab; direct URL skips Chrome; supports --llms/--outline/--filter)
   get text|url|title|value|html|attr|count|box [args...]
                                Get page content, arbitrary attributes, element counts, or bounding boxes (--tab required)
   screenshot [path] [--full|--ref <r>] [--format] [--quality]
