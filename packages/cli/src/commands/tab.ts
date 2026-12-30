@@ -137,7 +137,7 @@ export async function tabCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "tab failed");
+  const result = unwrapCommandResponse(response, "tab failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -168,11 +168,6 @@ export async function tabCommand(
         const url = result.url ?? "";
         const title = result.title || "(无标题)";
         console.log(`已切换到 [${shortId}] ${url} - ${title}`);
-        // The daemon logs this, but it runs with stdio "ignore" — the text
-        // path is where a human actually sees the caveat (#45 review).
-        if (result.warning) {
-          console.error(`提示：${result.warning}`);
-        }
         if (result.windowRestored === false) {
           console.error(
             "提示：窗口位置未能还原（读不到窗口信息或 Browser.setWindowBounds 被拒），窗口可能停在主屏。"

@@ -119,7 +119,7 @@ export async function uploadCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "upload failed");
+  const result = unwrapCommandResponse(response, "upload failed", { json: options.json });
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));

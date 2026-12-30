@@ -69,7 +69,7 @@ export async function typeCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "type failed");
+  const result = unwrapCommandResponse(response, "type failed", { json: options.json });
 
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
@@ -79,6 +79,7 @@ export async function typeCommand(
       waitFor: options.waitFor,
       waitNetworkIdle: options.waitNetworkIdle,
       retryTransientErrors: true,
+      json: options.json,
     });
   }
 

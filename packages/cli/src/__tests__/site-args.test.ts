@@ -8,6 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
+import { CliUsageError } from "../cli-errors.js";
 import { parseFlagPairs, parseSiteArgs, sliceAfter } from "../site-args.js";
 
 const ARGS = {
@@ -56,12 +57,44 @@ test("adapter 自己声明的 flag 优先于同名全局 flag", () => {
   assert.deepEqual(parseSiteArgs(["--status", "FAIL"], ARGS), { status: "FAIL" });
 });
 
-test("未知 flag 与短 flag 被忽略", () => {
-  assert.deepEqual(parseSiteArgs(["-i", "--unknown", "FAIL"], ARGS), { status: "FAIL" });
+test("已知短布尔 flag 被跳过，未知长/短 flag 报 CliUsageError 并提示有效参数", () => {
+  // -i is a known global short boolean flag
+  assert.deepEqual(parseSiteArgs(["-i", "FAIL"], ARGS), { status: "FAIL" });
+
+  assert.throws(
+    () => parseSiteArgs(["--unknown", "FAIL"], ARGS, "demo/tasks"),
+    (err: unknown) =>
+      err instanceof CliUsageError
+      && /--unknown/.test(err.message)
+      && /--status/.test(err.message)
+      && /bb-browser site info demo\/tasks/.test(err.usage ?? ""),
+  );
+
+  assert.throws(
+    () => parseSiteArgs(["-z", "FAIL"], ARGS, "demo/tasks"),
+    (err: unknown) => err instanceof CliUsageError && /-z/.test(err.message),
+  );
 });
 
-test("未知 --flag 后面那个 token 会落到位置参数（无法判断它是不是该 flag 的值）", () => {
-  assert.deepEqual(parseSiteArgs(["--nope", "FAIL"], ARGS), { status: "FAIL" });
+test("未知 --flag 不再静默把后续 token 当成位置参数", () => {
+  assert.throws(
+    () => parseSiteArgs(["--nope", "FAIL"], ARGS),
+    CliUsageError,
+  );
+});
+
+test("-- 之后的 - 开头 token 作为位置参数透传", () => {
+  assert.deepEqual(parseSiteArgs(["--", "--literal", "-x"], ARGS), {
+    status: "--literal",
+    bizId: "-x",
+  });
+});
+
+test("派生的 CLI 全局 value/boolean flag（如 --session / --timeout / --openclaw）被跳过", () => {
+  assert.deepEqual(
+    parseSiteArgs(["--session", "work", "--timeout", "15000", "--openclaw", "FAIL"], ARGS),
+    { status: "FAIL" },
+  );
 });
 
 test("超出声明数量的位置参数被忽略", () => {
@@ -115,12 +148,12 @@ test("CLI 全局 flag 的内联形式也不会污染位置参数", () => {
   assert.deepEqual(parseSiteArgs(["--jq=.a", "hello"], { q: {} }), { q: "hello" });
 });
 
-test("原型链上的键不会被当成 adapter 参数", () => {
+test("原型链上的键不会被当成 adapter 参数（作为未知 flag 报错）", () => {
   // 回归：`flag in argDefs` 会让 --toString / --constructor 命中 Object.prototype。
-  // 未知 flag 本身仍被忽略，值退回位置参数（这是既定规则），关键是别多出一个 named 键。
-  const args = parseSiteArgs(["--toString", "x", "FAIL"], { status: {} });
-  assert.equal(Object.hasOwn(args, "toString"), false);
-  assert.deepEqual(args, { status: "x" });
+  assert.throws(
+    () => parseSiteArgs(["--toString", "x", "FAIL"], { status: {} }),
+    CliUsageError,
+  );
 });
 
 test("--cdp-host 是 CLI 全局 flag，它的值不能被当成位置参数（#83）", () => {

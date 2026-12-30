@@ -49,7 +49,7 @@ export function buildStateRequest(
 export async function stateCommand(options: StateCommandOptions): Promise<void> {
   const request = buildStateRequest(options.parsed, { defaultTabId: options.tabId });
   const response: Response = await (options.send ?? sendCommand)(request);
-  const data = unwrapCommandResponse(response, "State command failed") as any;
+  const data = unwrapCommandResponse(response, "State command failed", { json: options.json }) as any;
 
   if (options.json) {
     emitJsonResponse(response);

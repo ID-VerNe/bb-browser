@@ -16,7 +16,6 @@ import {
   unwrapCommandResponse,
   type CliErrorContext,
 } from "../cli-errors.js";
-import { printResultWarning } from "../result-warning.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -107,7 +106,7 @@ export async function openCommand(
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
 
-  const result = unwrapCommandResponse(response, "open failed");
+  const result = unwrapCommandResponse(response, "open failed", { json: options.json });
 
   const waitTabId = result.tab ?? result.tabId ?? options.tab;
   if (options.waitFor || options.waitNetworkIdle) {
@@ -119,6 +118,7 @@ export async function openCommand(
         waitFor: options.waitFor,
         waitNetworkIdle: options.waitNetworkIdle,
         retryTransientErrors: true,
+        json: options.json,
       });
     } catch (waitError) {
       // The open request already created and navigated the tab. Attach its id
@@ -157,7 +157,6 @@ export async function openCommand(
     if (result.title) {
       console.log(`title: ${result.title}`);
     }
-    printResultWarning(response);
     if (result.tab && result.tabId && result.tab !== result.tabId) {
       console.log(`targetId: ${result.tabId}`);
     }

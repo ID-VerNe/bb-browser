@@ -22,9 +22,13 @@ import {
   VALUE_FLAGS,
   BOOLEAN_FLAGS,
   SITE_VALUE_FLAGS,
+  SITE_BOOLEAN_FLAGS,
+  SITE_SHORT_VALUE_FLAGS,
+  SITE_SHORT_BOOLEAN_FLAGS,
   getCommandDefinition,
   isKnownCommand,
   isTabRequired,
+  isSubcommandTabRequired,
   isTabOrDomainCommand,
   isJqSupportedCommand,
   getPassthroughMode,
@@ -247,18 +251,42 @@ describe("global flag table", () => {
     );
   });
 
-  it("keeps the site raw-argv skip set identical (18 bare names)", () => {
-    assert.equal(SITE_VALUE_FLAGS.size, 18);
-    assert.deepEqual(
-      [...SITE_VALUE_FLAGS].sort(),
-      [
-        "args", "cdp-host", "days", "depth", "domain", "file", "filter", "id",
-        "jq", "limit", "method", "port", "request-id", "selector", "since",
-        "status", "tab", "type",
-      ].sort(),
-    );
+  it("derives the site raw-argv skip sets from FLAG_SPECS", () => {
+    const expectedValueFlags = Object.keys(VALUE_FLAGS)
+      .filter((name) => name.startsWith("--"))
+      .map((name) => name.slice(2));
+    assert.deepEqual([...SITE_VALUE_FLAGS].sort(), [...new Set(expectedValueFlags)].sort());
+    // Must include newly added global value flags such as session, timeout, header, etc.
+    for (const flag of ["session", "timeout", "cdp-host", "tab", "jq", "id", "status"]) {
+      assert.ok(SITE_VALUE_FLAGS.has(flag), `expected SITE_VALUE_FLAGS to contain "${flag}"`);
+    }
+
+    const expectedBooleanFlags = Object.keys(BOOLEAN_FLAGS)
+      .filter((name) => name.startsWith("--"))
+      .map((name) => name.slice(2));
+    assert.deepEqual([...SITE_BOOLEAN_FLAGS].sort(), [...new Set(expectedBooleanFlags)].sort());
+
+    const expectedShortValueFlags = Object.keys(VALUE_FLAGS)
+      .filter((name) => name.startsWith("-") && !name.startsWith("--"))
+      .map((name) => name.slice(1));
+    assert.deepEqual([...SITE_SHORT_VALUE_FLAGS].sort(), [...new Set(expectedShortValueFlags)].sort());
+
+    const expectedShortBooleanFlags = Object.keys(BOOLEAN_FLAGS)
+      .filter((name) => name.startsWith("-") && !name.startsWith("--"))
+      .map((name) => name.slice(1));
+    assert.deepEqual([...SITE_SHORT_BOOLEAN_FLAGS].sort(), [...new Set(expectedShortBooleanFlags)].sort());
+
     // The legacy export in site-args.ts must stay in sync.
     assert.deepEqual([...CLI_VALUE_FLAGS].sort(), [...SITE_VALUE_FLAGS].sort());
+  });
+
+  it("tracks subcommand-level --tab requirements for record start and auth login", () => {
+    assert.equal(isSubcommandTabRequired("record", "start"), true);
+    assert.equal(isSubcommandTabRequired("record", "stop"), false);
+    assert.equal(isSubcommandTabRequired("record", "status"), false);
+    assert.equal(isSubcommandTabRequired("auth", "login"), true);
+    assert.equal(isSubcommandTabRequired("auth", "list"), false);
+    assert.equal(isSubcommandTabRequired("trace", "start"), false);
   });
 
   it("classifies unknown long flags but does not reject them (#158 contract)", () => {

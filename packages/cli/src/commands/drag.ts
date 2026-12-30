@@ -71,7 +71,7 @@ export async function dragCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "drag failed");
+  const result = unwrapCommandResponse(response, "drag failed", { json: options.json });
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));

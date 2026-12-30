@@ -11,7 +11,6 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { printResultWarning } from "../result-warning.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
@@ -139,7 +138,7 @@ export async function getCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "get failed");
+  const result = unwrapCommandResponse(response, "get failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -148,7 +147,6 @@ export async function getCommand(
 
   if (request.attribute === "count") {
     console.log(String(result.count ?? 0));
-    printResultWarning(response);
   } else if (request.attribute === "box") {
     const box = result.box;
     if (box) {
@@ -156,10 +154,8 @@ export async function getCommand(
     } else {
       console.log("");
     }
-    printResultWarning(response);
   } else {
     const value = result.value ?? "";
     console.log(value);
-    printResultWarning(response);
   }
 }

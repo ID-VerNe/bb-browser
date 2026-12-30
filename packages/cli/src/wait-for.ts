@@ -7,6 +7,7 @@
  */
 
 import { MAX_TIMEOUT_MS, type NetworkRequestInfo, type Request, type Response } from "@bb-browser/shared";
+import { printWarningMessage } from "./result-warning.js";
 
 const POLL_INTERVAL_MS = 100;
 const NETWORK_IDLE_MS = 500;
@@ -62,6 +63,10 @@ export interface PredicateWaitOptions {
   label?: string;
   /** Prefix for non-transient eval failures (defaults to `--wait-for failed`). */
   errorPrefix?: string;
+  /** Suppress stderr warnings when running in JSON mode. */
+  json?: boolean;
+  /** Shared set to avoid printing duplicate warnings across repeated polls. */
+  seenWarnings?: Set<string>;
 }
 
 export async function waitForPredicate(
@@ -77,6 +82,7 @@ export async function waitForPredicate(
   const script = `(async () => !!(await (${expression})))()`;
   const label = options.label ?? expression;
   const errorPrefix = options.errorPrefix ?? "--wait-for failed";
+  const seenWarnings = options.seenWarnings ?? new Set<string>();
   const timeoutError = () => new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
 
   for (;;) {
@@ -109,6 +115,11 @@ export async function waitForPredicate(
       }
       throw new Error(`${errorPrefix}: ${message}`);
     }
+    const pollWarning = response.result?.warning;
+    if (typeof pollWarning === "string" && pollWarning.trim().length > 0 && !seenWarnings.has(pollWarning)) {
+      seenWarnings.add(pollWarning);
+      printWarningMessage(pollWarning, { json: options.json });
+    }
     if (response.result?.result === true) {
       // The predicate may have resolved at the very edge of the budget; do not
       // continue after the caller's wall-clock allowance has expired.
@@ -131,6 +142,10 @@ export interface NetworkIdleWaitOptions {
   pollMs?: number;
   /** Retry transient context/navigation errors until the deadline. */
   retryTransientErrors?: boolean;
+  /** Suppress stderr warnings when running in JSON mode. */
+  json?: boolean;
+  /** Shared set to avoid printing duplicate warnings across repeated polls. */
+  seenWarnings?: Set<string>;
 }
 
 export interface CommandReadinessOptions {
@@ -143,6 +158,8 @@ export interface CommandReadinessOptions {
   deadline?: number;
   /** Retry context-destroyed errors after click/open-triggered navigation. */
   retryTransientErrors?: boolean;
+  /** Suppress stderr warnings when running in JSON mode. */
+  json?: boolean;
 }
 
 /**
@@ -186,6 +203,7 @@ export async function waitForNetworkIdle(options: NetworkIdleWaitOptions): Promi
   const idleMs = options.idleMs ?? NETWORK_IDLE_MS;
   const pollMs = options.pollMs ?? POLL_INTERVAL_MS;
   const timeoutError = () => new Error(`Timed out after ${timeoutMs}ms waiting for network idle`);
+  const seenWarnings = options.seenWarnings ?? new Set<string>();
 
   let quietSince: number | null = null;
   let legacyList = false;
@@ -222,6 +240,11 @@ export async function waitForNetworkIdle(options: NetworkIdleWaitOptions): Promi
     }
 
     const result = response.result;
+    const pollWarning = result?.warning;
+    if (typeof pollWarning === "string" && pollWarning.trim().length > 0 && !seenWarnings.has(pollWarning)) {
+      seenWarnings.add(pollWarning);
+      printWarningMessage(pollWarning, { json: options.json });
+    }
     let pending: number;
     if (typeof result?.pendingRequests === "number") {
       pending = result.pendingRequests;
@@ -258,6 +281,7 @@ export async function waitForCommandReadiness(
 ): Promise<void> {
   const deadline = options.deadline ?? Date.now() + options.timeoutMs;
   const retryTransientErrors = options.retryTransientErrors === true;
+  const seenWarnings = new Set<string>();
 
   if (options.waitFor) {
     await waitForPredicate(
@@ -266,7 +290,7 @@ export async function waitForCommandReadiness(
       options.tabId,
       options.send,
       deadline,
-      { retryTransientErrors },
+      { retryTransientErrors, json: options.json, seenWarnings },
     );
   }
 
@@ -277,6 +301,8 @@ export async function waitForCommandReadiness(
       send: options.send,
       deadline,
       retryTransientErrors,
+      json: options.json,
+      seenWarnings,
     });
   }
 }

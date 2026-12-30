@@ -47,6 +47,12 @@ export function buildRecordRequest(
 
   const outputPath = subCommand === "start" ? parsed.args[1] : undefined;
   const tabId = resolveTabId(parsed, defaults);
+  if (subCommand === "start" && defaults.mode !== "batch" && !tabId) {
+    throw new CliUsageError(
+      "错误：record start 需要指定 --tab <tabId>",
+      "用法：bb-browser record start [path] [--cursor] --tab <tabId>",
+    );
+  }
 
   return {
     method: "record",
@@ -78,7 +84,7 @@ export async function recordCommand(
 
   const send = options.send ?? sendCommand;
   const response = await send(request);
-  const data = unwrapCommandResponse(response, "Record command failed");
+  const data = unwrapCommandResponse(response, "Record command failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response);

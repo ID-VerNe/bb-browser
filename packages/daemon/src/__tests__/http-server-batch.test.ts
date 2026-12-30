@@ -53,13 +53,16 @@ class BatchFakeCdp {
     return `session-${targetId}`;
   }
 
-  async ensurePageTarget(tabRef?: string | number): Promise<CdpTargetInfo> {
+  async ensurePageTarget(tabRef?: string | number, sessionName?: string): Promise<CdpTargetInfo> {
+    const scoped = sessionName
+      ? this.targets.filter((t) => this.resolveTargetSession(t) === sessionName)
+      : this.targets.filter((t) => this.resolveTargetSession(t) === undefined);
     let target: CdpTargetInfo | undefined;
     if (typeof tabRef === "string") {
       const resolved = this.tabManager.resolveShortId(tabRef);
-      target = this.targets.find((t) => t.id === resolved || t.id === tabRef);
+      target = scoped.find((t) => t.id === resolved || t.id === tabRef);
     } else if (this.currentTargetId) {
-      target = this.targets.find((t) => t.id === this.currentTargetId);
+      target = scoped.find((t) => t.id === this.currentTargetId);
     }
     if (!target) {
       throw new Error(`Tab not found: ${String(tabRef)}`);
@@ -69,6 +72,44 @@ class BatchFakeCdp {
     return target;
   }
 
+  resolveTargetSession(target: CdpTargetInfo): string | undefined {
+    const mapped = this.tabManager.getSessionForTarget(target.id);
+    if (mapped) return mapped;
+    if (target.browserContextId) {
+      const byCtx = this.tabManager.getSessionByContextId(target.browserContextId);
+      if (byCtx) {
+        this.tabManager.assignTargetToSession(target.id, byCtx.name);
+        return byCtx.name;
+      }
+    }
+    return undefined;
+  }
+
+  async ensureSessionContext(sessionName: string) {
+    const existing = this.tabManager.getSession(sessionName);
+    if (existing) return existing;
+    return this.tabManager.registerSession(sessionName, `ctx-${sessionName}`);
+  }
+
+  async closeSession(sessionName: string): Promise<number> {
+    const before = this.targets.length;
+    this.targets = this.targets.filter((t) => this.resolveTargetSession(t) !== sessionName);
+    this.tabManager.removeSession(sessionName);
+    return before - this.targets.length;
+  }
+
+  async closeAllSessions(): Promise<number> {
+    let total = 0;
+    for (const s of [...this.tabManager.allSessions()]) {
+      total += await this.closeSession(s.name);
+    }
+    return total;
+  }
+
+  async detachTarget(targetId: string): Promise<void> {
+    this.tabManager.removeTab(targetId);
+  }
+
   async browserCommand<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},
@@ -76,13 +117,23 @@ class BatchFakeCdp {
     if (method === "Target.createTarget") {
       const suffix = String(1000 + this.nextTargetNum++).slice(-4);
       const id = `TARGET0000000000000000000000${suffix}`;
+      const browserContextId = typeof params.browserContextId === "string" ? params.browserContextId : undefined;
       this.targets.push({
         id,
         type: "page",
         title: "",
         url: String(params.url ?? "about:blank"),
+        ...(browserContextId ? { browserContextId } : {}),
       });
       return { targetId: id } as T;
+    }
+    if (method === "Target.closeTarget" && typeof params.targetId === "string") {
+      this.targets = this.targets.filter((t) => t.id !== params.targetId);
+      if (this.currentTargetId === params.targetId) {
+        this.currentTargetId = undefined;
+      }
+      this.tabManager.removeTab(params.targetId);
+      return { success: true } as T;
     }
     return {} as T;
   }
@@ -382,6 +433,60 @@ describe("POST /batch", () => {
       assert.equal(res.body.error, undefined);
       assert.equal(res.body.result?.url, "about:blank");
       assert.equal(res.body.result?.tab, "1001");
+    });
+  });
+
+  it("isolates propagated tabs per session and updates/clears on tab_select, close, and session_close", async () => {
+    const cdp = new BatchFakeCdp();
+
+    await withServer(cdp, async (port) => {
+      const res = await postJson(port, "/batch", {
+        commands: [
+          { method: "open", session: "alpha" },
+          { method: "open", session: "beta" },
+          { method: "eval", script: "in-alpha", session: "alpha" },
+          { method: "eval", script: "in-beta", session: "beta" },
+          { method: "tab_new", session: "alpha" },
+          { method: "eval", script: "alpha-tab2", session: "alpha" },
+          { method: "tab_select", tabId: "1001", session: "alpha" },
+          { method: "eval", script: "alpha-back-to-tab1", session: "alpha" },
+          { method: "close", session: "beta" },
+        ],
+      });
+
+      assert.equal(res.status, 200);
+      const body = res.body as BatchResponse;
+      assert.equal(body.ok, true, JSON.stringify(body));
+      assert.equal(body.results[0].result?.tab, "1001");
+      assert.equal(body.results[1].result?.tab, "1002");
+      assert.equal(body.results[2].result?.result, "eval:1001:in-alpha");
+      assert.equal(body.results[3].result?.result, "eval:1002:in-beta");
+      assert.equal(body.results[4].result?.tab, "1003");
+      assert.equal(body.results[5].result?.result, "eval:1003:alpha-tab2");
+      assert.equal(body.results[6].result?.tab, "1001");
+      assert.equal(body.results[7].result?.result, "eval:1001:alpha-back-to-tab1");
+      assert.equal(body.results[8].ok, true);
+    });
+  });
+
+  it("clears propagated tab on close so a following eval fails instead of reusing the closed tabId", async () => {
+    const cdp = new BatchFakeCdp();
+
+    await withServer(cdp, async (port) => {
+      const res = await postJson(port, "/batch", {
+        commands: [
+          { method: "open" },
+          { method: "close" },
+          { method: "eval", script: "after-close" },
+        ],
+      });
+
+      assert.equal(res.status, 200);
+      const body = res.body as BatchResponse;
+      assert.equal(body.ok, false);
+      assert.equal(body.results[0].ok, true);
+      assert.equal(body.results[1].ok, true);
+      assert.equal(body.results[2].ok, false);
     });
   });
 });

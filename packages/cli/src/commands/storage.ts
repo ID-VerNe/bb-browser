@@ -86,7 +86,7 @@ function printStorageList(data: any): void {
 export async function storageCommand(options: StorageCommandOptions): Promise<void> {
   const request = buildStorageRequest(options.parsed, { defaultTabId: options.tabId });
   const response: Response = await (options.send ?? sendCommand)(request);
-  const data = unwrapCommandResponse(response, "Storage command failed") as any;
+  const data = unwrapCommandResponse(response, "Storage command failed", { json: options.json }) as any;
 
   if (options.json) {
     emitJsonResponse(response);

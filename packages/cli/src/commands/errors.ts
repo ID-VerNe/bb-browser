@@ -48,7 +48,7 @@ export async function errorsCommand(options: ErrorsOptions = {}): Promise<void> 
   );
   const send = options.send ?? sendCommand;
   const response = await send(request);
-  const result = unwrapCommandResponse(response, "Errors command failed");
+  const result = unwrapCommandResponse(response, "Errors command failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response);

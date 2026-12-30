@@ -305,6 +305,29 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
         "CSS selector used for get count / get box",
     },
   },
+  read: {
+    summary:
+      "Extract readable Markdown from a page: with --tab it extracts main content from the active tab without nav/script boilerplate; with a URL it fetches directly (without launching Chrome) with Accept: text/markdown negotiation, .md fallback, llms.txt discovery, and HTML readability extraction.",
+    args: {
+      url: "Optional target URL; when provided, fetched directly over HTTP (no Chrome), otherwise requires --tab",
+    },
+    options: {
+      "--tab <tabId>": "Short tab ID (required when url is omitted)",
+      "--outline": "Output only the Markdown heading outline tree",
+      "--filter <pattern>": "Keep only sections matching a regex or keyword",
+      "-s, --selector <sel>": "Restrict active-tab extraction to a CSS selector scope",
+      "--raw": "Return unprocessed raw Markdown or HTML text",
+      "--llms <index|full>":
+        "Discover nearest ancestor llms.txt (index) or llms-full.txt (full) (direct URL mode only)",
+      "--require-md":
+        "Accept only native Markdown or .md fallback; fail if unavailable (direct URL mode only)",
+      "--timeout <ms>": "Direct URL request timeout in milliseconds (default 15000)",
+      "--allowed-domains <list>":
+        "Comma-separated allowed domain allowlist (applied to initial URL and every redirect)",
+      "--content-boundaries":
+        "Wrap returned untrusted page content in random nonce boundaries",
+    },
+  },
   find: {
     summary:
       "Find elements by CSS, text, ARIA role, associated label, or test id; without an action it returns a match list, and with an action it performs click/fill/type/check/select/get on the hit.",
@@ -636,6 +659,7 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
     },
     options: {
       "--cursor": "start: draw a visual cursor indicator during recording",
+      "--tab <tabId>": "Short tab ID (required for start; optional for stop/status)",
     },
   },
   site: {

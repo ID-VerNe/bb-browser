@@ -64,7 +64,7 @@ export async function frameCommand(selector: string, options: FrameOptions = {})
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "frame failed");
+  const result = unwrapCommandResponse(response, "frame failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -89,7 +89,7 @@ export async function frameMainCommand(options: FrameOptions = {}): Promise<void
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  unwrapCommandResponse(response, "frame main failed");
+  unwrapCommandResponse(response, "frame main failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -117,7 +117,7 @@ export async function frameListCommand(options: FrameOptions = {}): Promise<void
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "frame list failed");
+  const result = unwrapCommandResponse(response, "frame list failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });

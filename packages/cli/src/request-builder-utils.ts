@@ -32,11 +32,47 @@ export function resolveTabId(
   return parsed.flags.tab ?? defaults?.defaultTabId;
 }
 
-/** Parse `--since <seq|last_action>` into the typed daemon `Request["since"]`. */
+/**
+ * Parse `--since <seq|last_action>` into the typed daemon `Request["since"]`.
+ * Accepts `"last_action"` or a non-negative integer sequence number; rejects
+ * invalid strings with `CliUsageError`.
+ */
 export function parseSinceValue(raw: string | undefined): Request["since"] {
-  if (!raw) return undefined;
-  const num = parseInt(raw, 10);
-  return !Number.isNaN(num) && String(num) === raw ? num : (raw as Request["since"]);
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    throw new CliUsageError(
+      `Invalid --since ${JSON.stringify(raw)}: expected a non-negative integer or "last_action"`,
+    );
+  }
+  if (trimmed === "last_action") return "last_action";
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isSafeInteger(num) && num >= 0) return num;
+  }
+  throw new CliUsageError(
+    `Invalid --since ${JSON.stringify(raw)}: expected a non-negative integer or "last_action"`,
+  );
+}
+
+/**
+ * Parse and validate an HTTP status code (integer in 100..599) for commands
+ * such as `network route --status <n>`.
+ */
+export function parseHttpStatusCode(raw: string, flagName = "--status"): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new CliUsageError(
+      `Invalid ${flagName} ${JSON.stringify(raw)}: expected an integer HTTP status code between 100 and 599`,
+    );
+  }
+  const code = Number(trimmed);
+  if (!Number.isInteger(code) || code < 100 || code > 599) {
+    throw new CliUsageError(
+      `Invalid ${flagName} ${JSON.stringify(raw)}: HTTP status code must be between 100 and 599`,
+    );
+  }
+  return code;
 }
 
 /** Construct a minimal `ParsedArgs` for standalone command entrypoints. */

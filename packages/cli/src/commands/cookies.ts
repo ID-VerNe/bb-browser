@@ -134,7 +134,7 @@ export async function cookiesCommand(
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
-  const data = unwrapCommandResponse(response, "Cookies command failed");
+  const data = unwrapCommandResponse(response, "Cookies command failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response);

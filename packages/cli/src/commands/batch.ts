@@ -7,6 +7,7 @@
  *   bb-browser batch --continue-on-error "click @1" "snap -i" --tab <tabId>
  */
 
+import path from "node:path";
 import {
   COMMAND_TIMEOUT,
   MAX_TIMEOUT_MS,
@@ -19,6 +20,12 @@ import { sendBatch, type SendCommandOptions } from "../client.js";
 import { CliUsageError } from "../cli-errors.js";
 import { parseArgs } from "../parse-args.js";
 import { buildCommandRequest } from "../request-builders.js";
+import { printStepWarning } from "../result-warning.js";
+import {
+  getDefaultScreenshotPath,
+  saveBase64Image,
+  type ScreenshotFormat,
+} from "./screenshot.js";
 
 /** Default upper bound (ms) matching daemon DEFAULT_BATCH_MAX_TIMEOUT_MS. */
 const DEFAULT_BATCH_MAX_TIMEOUT_MS = 300_000;
@@ -131,11 +138,12 @@ export function splitCommandLine(input: string): string[] {
   return tokens;
 }
 
-/**
- * Convert a tokenized CLI command (e.g. `["network", "route", "*test*", "--abort"]`)
- * into a daemon `Request` object using the shared CLI request builders.
- */
-export function tokensToBatchRequest(tokens: string[], defaultTabId?: string): Request {
+interface ParsedBatchStep {
+  request: Request;
+  screenshotOutputPath?: string;
+}
+
+function tokensToParsedBatchStep(tokens: string[], defaultTabId?: string): ParsedBatchStep {
   if (tokens.length === 0) {
     throw new CliUsageError("批处理步骤不能为空");
   }
@@ -150,7 +158,26 @@ export function tokensToBatchRequest(tokens: string[], defaultTabId?: string): R
     throw new CliUsageError(`批处理不支持 "${cmd}" 命令`);
   }
 
-  return buildCommandRequest(parsed, { defaultTabId, mode: "batch" });
+  const request = buildCommandRequest(parsed, { defaultTabId, mode: "batch" });
+  const screenshotOutputPath =
+    request.method === "screenshot"
+      ? parsed.args[0]
+        ? path.resolve(parsed.args[0])
+        : getDefaultScreenshotPath((request.format as ScreenshotFormat) ?? "png")
+      : undefined;
+
+  return {
+    request,
+    ...(screenshotOutputPath !== undefined ? { screenshotOutputPath } : {}),
+  };
+}
+
+/**
+ * Convert a tokenized CLI command (e.g. `["network", "route", "*test*", "--abort"]`)
+ * into a daemon `Request` object using the shared CLI request builders.
+ */
+export function tokensToBatchRequest(tokens: string[], defaultTabId?: string): Request {
+  return tokensToParsedBatchStep(tokens, defaultTabId).request;
 }
 
 function parseJsonRequestObject(obj: Record<string, unknown>, lineNumber: number): Request {
@@ -164,16 +191,11 @@ function parseJsonRequestObject(obj: Record<string, unknown>, lineNumber: number
   return obj as unknown as Request;
 }
 
-/**
- * Parse batch steps from either positional command strings or `--stdin` input.
- * `--stdin` supports JSONL (Request objects, token arrays, or command strings)
- * as well as plain one-command-per-line text.
- */
-export function parseBatchInput(
+function parseBatchSteps(
   positionalArgs: string[],
   stdinText?: string,
   defaultTabId?: string,
-): Request[] {
+): ParsedBatchStep[] {
   if (stdinText !== undefined) {
     if (positionalArgs.length > 0) {
       throw new CliUsageError(
@@ -183,7 +205,7 @@ export function parseBatchInput(
     }
 
     const lines = stdinText.split(/\r?\n/);
-    const commands: Request[] = [];
+    const steps: ParsedBatchStep[] = [];
 
     for (let i = 0; i < lines.length; i++) {
       const trimmed = lines[i].trim();
@@ -199,7 +221,7 @@ export function parseBatchInput(
         }
 
         if (typeof parsedJson === "string") {
-          commands.push(tokensToBatchRequest(splitCommandLine(parsedJson), defaultTabId));
+          steps.push(tokensToParsedBatchStep(splitCommandLine(parsedJson), defaultTabId));
           continue;
         }
         if (Array.isArray(parsedJson)) {
@@ -208,37 +230,51 @@ export function parseBatchInput(
               `stdin 第 ${lineNumber} 行 JSON 数组必须是非空字符串数组`,
             );
           }
-          commands.push(tokensToBatchRequest(parsedJson as string[], defaultTabId));
+          steps.push(tokensToParsedBatchStep(parsedJson as string[], defaultTabId));
           continue;
         }
         if (parsedJson && typeof parsedJson === "object") {
-          const req = parseJsonRequestObject(parsedJson as Record<string, unknown>, lineNumber);
+          const rawObj = parsedJson as Record<string, unknown>;
+          const req = parseJsonRequestObject(rawObj, lineNumber);
           if (
             defaultTabId !== undefined &&
             req.tabId === undefined &&
             req.method !== "open" &&
             req.method !== "tab_new" &&
             req.method !== "tab_list" &&
+            req.method !== "tab_select" &&
+            req.method !== "session_list" &&
+            req.method !== "session_close" &&
+            req.method !== "session_close_all" &&
             !(req.method === "eval" && req.domain !== undefined)
           ) {
             req.tabId = defaultTabId;
           }
-          commands.push(req);
+          const screenshotOutputPath =
+            req.method === "screenshot"
+              ? typeof rawObj.path === "string" && rawObj.path.trim().length > 0
+                ? path.resolve(rawObj.path)
+                : getDefaultScreenshotPath((req.format as ScreenshotFormat) ?? "png")
+              : undefined;
+          steps.push({
+            request: req,
+            ...(screenshotOutputPath !== undefined ? { screenshotOutputPath } : {}),
+          });
           continue;
         }
         throw new CliUsageError(`stdin 第 ${lineNumber} 行 JSON 类型无效`);
       }
 
-      commands.push(tokensToBatchRequest(splitCommandLine(trimmed), defaultTabId));
+      steps.push(tokensToParsedBatchStep(splitCommandLine(trimmed), defaultTabId));
     }
 
-    if (commands.length === 0) {
+    if (steps.length === 0) {
       throw new CliUsageError(
         "stdin 未包含任何批处理命令",
         "用法：bb-browser batch --stdin [--continue-on-error] [--json]",
       );
     }
-    return commands;
+    return steps;
   }
 
   if (positionalArgs.length === 0) {
@@ -248,10 +284,29 @@ export function parseBatchInput(
     );
   }
 
-  return positionalArgs.map((arg) => tokensToBatchRequest(splitCommandLine(arg), defaultTabId));
+  return positionalArgs.map((arg) => tokensToParsedBatchStep(splitCommandLine(arg), defaultTabId));
+}
+
+/**
+ * Parse batch steps from either positional command strings or `--stdin` input.
+ * `--stdin` supports JSONL (Request objects, token arrays, or command strings)
+ * as well as plain one-command-per-line text.
+ */
+export function parseBatchInput(
+  positionalArgs: string[],
+  stdinText?: string,
+  defaultTabId?: string,
+): Request[] {
+  return parseBatchSteps(positionalArgs, stdinText, defaultTabId).map((s) => s.request);
 }
 
 async function readAllStdin(): Promise<string> {
+  if (process.stdin.isTTY) {
+    throw new CliUsageError(
+      "--stdin 需要从管道或重定向读取输入，当前标准输入为交互式终端 (TTY)",
+      '用法：printf "open\\nsnap -i\\n" | bb-browser batch --stdin',
+    );
+  }
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
     chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
@@ -268,10 +323,76 @@ function summarizeStepDetail(step: BatchStepResult): string {
   const parts: string[] = [];
   if (r.tab) parts.push(`tab=${r.tab}`);
   if (r.url) parts.push(`url=${r.url}`);
+  if (r.screenshotPath) parts.push(`saved=${r.screenshotPath}`);
   if (r.routeCount !== undefined) parts.push(`routes=${r.routeCount}`);
+  if (r.offline !== undefined) parts.push(`offline=${r.offline}`);
   if (r.snapshotData) {
     const refCount = Object.keys(r.snapshotData.refs ?? {}).length;
     parts.push(`refs=${refCount}`);
+  }
+  if (r.downloadedImage) {
+    parts.push(`downloaded=${r.downloadedImage.path} (${r.downloadedImage.bytes}B)`);
+  }
+  if (r.downloadedFile) {
+    parts.push(`downloaded=${r.downloadedFile.path} (${r.downloadedFile.bytes}B)`);
+  }
+  if (r.downloads !== undefined) {
+    parts.push(`downloads=${r.downloads.length}`);
+  }
+  if (r.recordStatus) {
+    const rs = r.recordStatus;
+    const recState = rs.recording ? "recording" : "stopped";
+    const extras: string[] = [recState];
+    if (rs.frames !== undefined) extras.push(`frames=${rs.frames}`);
+    if (rs.path) extras.push(`path=${rs.path}`);
+    parts.push(`record(${extras.join(", ")})`);
+  }
+  if (r.traceStatus) {
+    const ts = r.traceStatus;
+    parts.push(`trace(${ts.recording ? "recording" : "stopped"}, events=${ts.eventCount})`);
+  }
+  if (r.traceExportPath) {
+    parts.push(`export=${r.traceExportPath}`);
+  }
+  if (r.traceEvents !== undefined) {
+    parts.push(`traceEvents=${r.traceEvents.length}`);
+  }
+  if (r.traceBody) {
+    parts.push(`body=${r.traceBody.body.length}B`);
+  }
+  if (r.authProfiles !== undefined) {
+    parts.push(`profiles=${r.authProfiles.length}`);
+  }
+  if (r.authResult) {
+    const ar = r.authResult;
+    const authBits = [`profile=${ar.profile}`];
+    if (ar.origin) authBits.push(`origin=${ar.origin}`);
+    if (ar.submitted !== undefined) authBits.push(`submitted=${ar.submitted}`);
+    if (ar.deleted !== undefined) authBits.push(`deleted=${ar.deleted}`);
+    parts.push(`auth(${authBits.join(", ")})`);
+  }
+  if (r.dialogInfo) {
+    const d = r.dialogInfo;
+    parts.push(`dialog=${d.type}${d.message ? `(${JSON.stringify(d.message)})` : ""}`);
+  }
+  if (r.frames !== undefined) {
+    parts.push(`frames=${r.frames.length}`);
+  }
+  if (r.frameInfo) {
+    const target = r.frameInfo.url || r.frameInfo.name || r.frameInfo.selector || String(r.frameInfo.frameId ?? "");
+    if (target) parts.push(`frame=${target}`);
+  }
+  if (r.tabs !== undefined) {
+    parts.push(`tabs=${r.tabs.length}`);
+  }
+  if (r.activated !== undefined) {
+    parts.push(`activated=${r.activated}`);
+  }
+  if (r.sessions !== undefined) {
+    parts.push(`sessions=${r.sessions.length}`);
+  }
+  if (r.closedSessions !== undefined) {
+    parts.push(`closedSessions=${r.closedSessions.length}`);
   }
   if (r.value !== undefined) parts.push(`value=${JSON.stringify(r.value)}`);
   if (r.count !== undefined) parts.push(`count=${r.count}`);
@@ -286,6 +407,11 @@ export function formatBatchSummary(response: BatchResponse): string[] {
     const detail = summarizeStepDetail(step);
     const suffix = detail ? ` — ${detail}` : "";
     lines.push(`[${step.index}] ${step.method}: ${status} (${step.durationMs}ms)${suffix}`);
+    if (step.ok && step.result?.snapshotData?.snapshot) {
+      for (const snapLine of step.result.snapshotData.snapshot.split(/\r?\n/)) {
+        lines.push(`  ${snapLine}`);
+      }
+    }
   }
   if (response.error?.message) {
     lines.push(`batch error: ${response.error.message}`);
@@ -297,6 +423,46 @@ export function formatBatchSummary(response: BatchResponse): string[] {
   return lines;
 }
 
+function postProcessBatchResponse(
+  response: BatchResponse,
+  steps: ParsedBatchStep[],
+): void {
+  let failedPostProcess = false;
+
+  for (const step of response.results) {
+    if (!step.ok || step.method !== "screenshot" || !step.result?.dataUrl) {
+      continue;
+    }
+    const parsedStep = steps[step.index];
+    const filePath =
+      parsedStep?.screenshotOutputPath ??
+      getDefaultScreenshotPath((step.result.format as ScreenshotFormat) ?? "png");
+    try {
+      saveBase64Image(step.result.dataUrl, filePath);
+      delete step.result.dataUrl;
+      step.result.screenshotPath = filePath;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      step.ok = false;
+      delete step.result;
+      step.error = { message: `Failed to save screenshot to ${filePath}: ${msg}` };
+      failedPostProcess = true;
+    }
+  }
+
+  if (failedPostProcess) {
+    let succeeded = 0;
+    let failed = 0;
+    for (const step of response.results) {
+      if (step.ok) succeeded += 1;
+      else failed += 1;
+    }
+    response.succeeded = succeeded;
+    response.failed = failed;
+    response.ok = false;
+  }
+}
+
 export async function batchCommand(
   positionalArgs: string[],
   options: BatchCommandOptions = {},
@@ -305,7 +471,8 @@ export async function batchCommand(
     ? await (options.readStdin ?? readAllStdin)()
     : undefined;
 
-  const commands = parseBatchInput(positionalArgs, stdinText, options.tabId);
+  const steps = parseBatchSteps(positionalArgs, stdinText, options.tabId);
+  const commands = steps.map((s) => s.request);
 
   const request: BatchRequest = {
     commands,
@@ -325,9 +492,16 @@ export async function batchCommand(
   const send = options.send ?? sendBatch;
   const response = await send(request, { timeoutMs: transportTimeoutMs });
 
+  postProcessBatchResponse(response, steps);
+
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
   } else {
+    for (const step of response.results) {
+      if (step.ok && step.result?.warning) {
+        printStepWarning(step.index, step.method, step.result.warning, { json: false });
+      }
+    }
     for (const line of formatBatchSummary(response)) {
       console.log(line);
     }

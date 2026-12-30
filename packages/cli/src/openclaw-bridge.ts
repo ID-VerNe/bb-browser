@@ -48,11 +48,18 @@ export function ocGetTabs(): OCTab[] {
   return (data.tabs || []).filter((tab: OCTab) => tab.type === "page");
 }
 
-export function ocFindTabByDomain(tabs: OCTab[], domain: string): OCTab | undefined {
+export function ocFindTabByDomain(
+  tabs: OCTab[],
+  domain: string,
+  strictDomain = false,
+): OCTab | undefined {
+  const target = domain.toLowerCase();
   return tabs.find((tab) => {
     try {
-      const hostname = new URL(tab.url).hostname;
-      return hostname === domain || hostname.endsWith(`.${domain}`);
+      const hostname = new URL(tab.url).hostname.toLowerCase();
+      return strictDomain
+        ? hostname === target
+        : hostname === target || hostname.endsWith(`.${target}`);
     } catch {
       return false;
     }
@@ -72,6 +79,7 @@ export function ocEvaluate(targetId: string, fn: string): unknown {
 
 export interface OcWaitForTabReadyOptions {
   expectedDomain?: string;
+  strictDomain?: boolean;
   timeoutMs?: number;
   pollMs?: number;
   evaluate?: (targetId: string, fn: string) => unknown;
@@ -84,12 +92,18 @@ const DEFAULT_OC_READY_POLL_MS = 200;
 const OC_READY_PROBE_FN =
   "() => ({ readyState: document.readyState, href: location.href })";
 
-function matchesExpectedDomain(href: string, expectedDomain?: string): boolean {
+function matchesExpectedDomain(
+  href: string,
+  expectedDomain?: string,
+  strictDomain = false,
+): boolean {
   if (!expectedDomain) return true;
   try {
     const hostname = new URL(href).hostname.toLowerCase();
     const target = expectedDomain.toLowerCase();
-    return hostname === target || hostname.endsWith(`.${target}`);
+    return strictDomain
+      ? hostname === target
+      : hostname === target || hostname.endsWith(`.${target}`);
   } catch {
     return false;
   }
@@ -125,7 +139,7 @@ export async function ocWaitForTabReady(
       const hrefOk =
         lastHref.length > 0 &&
         lastHref !== "about:blank" &&
-        matchesExpectedDomain(lastHref, options.expectedDomain);
+        matchesExpectedDomain(lastHref, options.expectedDomain, options.strictDomain);
       if (readyStateOk && hrefOk) {
         return;
       }

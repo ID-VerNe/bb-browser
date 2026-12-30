@@ -21,6 +21,8 @@ export interface SiteMeta {
   name: string;
   description: string;
   domain: string;
+  /** When true, only exact hostname matches (no subdomains) are allowed. */
+  strictDomain?: boolean;
   /** Optional same-origin path used to establish the page context when creating a tab. */
   startPath?: string;
   args: Record<string, SiteArgDef>;
@@ -29,6 +31,62 @@ export interface SiteMeta {
   example?: string;
   filePath: string;
   source: "local" | "community";
+}
+
+/**
+ * Validate adapter arguments against `@meta` required and regex `pattern` rules
+ * (including legacy aliases `keyword`/`q` -> `query` and `max`/`limit` -> `count`).
+ *
+ * Shared between daemon `executeSiteAdapter` and CLI OpenClaw `siteRun` so both
+ * runtimes enforce identical argument checks before any tab operations.
+ */
+export function validateSiteArgs(
+  site: Pick<SiteMeta, "name" | "args">,
+  args: Record<string, string>,
+): void {
+  const argDefs = site.args || {};
+  for (const [argName, argDef] of Object.entries(argDefs)) {
+    const aliasValue: unknown =
+      argName === "query"
+        ? (args.keyword || args.q)
+        : argName === "count"
+          ? (args.max || args.limit)
+          : undefined;
+    const rawValue: unknown =
+      args[argName] !== undefined && args[argName] !== ""
+        ? args[argName]
+        : aliasValue;
+    if (argDef.required && !rawValue) {
+      const usage = Object.keys(argDefs)
+        .map((a) => {
+          const def = argDefs[a];
+          return def.required ? `<${a}>` : `[${a}]`;
+        })
+        .join(" ");
+      throw new Error(
+        `Missing required argument "${argName}". Usage: bb-browser site ${site.name} ${usage}`,
+      );
+    }
+    if (argDef.pattern !== undefined && rawValue !== undefined && rawValue !== "") {
+      let regex: RegExp;
+      try {
+        regex = new RegExp(argDef.pattern);
+      } catch (err) {
+        throw new Error(
+          `Invalid pattern "${argDef.pattern}" for argument "${argName}" in site adapter "${site.name}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (typeof rawValue !== "string" || !regex.test(rawValue)) {
+        const desc = argDef.description?.trim();
+        const detail = desc
+          ? `${desc} (expected format: ${argDef.pattern})`
+          : `value does not match expected format (pattern: ${argDef.pattern})`;
+        throw new Error(
+          `Invalid argument "${argName}" for site adapter "${site.name}": ${detail}`,
+        );
+      }
+    }
+  }
 }
 
 export interface SiteCatalogDirs {
@@ -142,6 +200,7 @@ export function parseSiteMetaContent(
         name?: string;
         description?: string;
         domain?: string;
+        strictDomain?: unknown;
         startPath?: unknown;
         args?: unknown;
         capabilities?: string[];
@@ -164,6 +223,7 @@ export function parseSiteMetaContent(
         name: metaJson.name || defaultName,
         description: metaJson.description || "",
         domain: metaJson.domain || "",
+        ...(typeof metaJson.strictDomain === "boolean" ? { strictDomain: metaJson.strictDomain } : {}),
         startPath: typeof metaJson.startPath === "string" ? metaJson.startPath : undefined,
         args: parsedArgs,
         capabilities: metaJson.capabilities,

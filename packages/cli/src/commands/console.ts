@@ -48,7 +48,7 @@ export async function consoleCommand(options: ConsoleOptions = {}): Promise<void
   );
   const send = options.send ?? sendCommand;
   const response = await send(request);
-  const result = unwrapCommandResponse(response, "Console command failed");
+  const result = unwrapCommandResponse(response, "Console command failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response);

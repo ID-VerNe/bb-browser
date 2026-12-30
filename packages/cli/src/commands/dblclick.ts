@@ -75,7 +75,7 @@ export async function dblclickCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "dblclick failed");
+  const result = unwrapCommandResponse(response, "dblclick failed", { json: options.json });
 
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
@@ -85,6 +85,7 @@ export async function dblclickCommand(
       waitFor: options.waitFor,
       waitNetworkIdle: options.waitNetworkIdle,
       retryTransientErrors: true,
+      json: options.json,
     });
   }
 

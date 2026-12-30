@@ -6,7 +6,6 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { unwrapCommandResponse } from "../cli-errors.js";
-import { printResultWarning } from "../result-warning.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -90,12 +89,13 @@ export async function snapshotCommand(
       // snap may follow a click/open navigation; tolerate the old execution
       // context being destroyed while the new document hydrates.
       retryTransientErrors: true,
+      json: options.json,
     });
   }
 
   // 发送请求
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "snap failed");
+  const result = unwrapCommandResponse(response, "snap failed", { json: options.json });
 
   // 输出结果
   if (options.json) {
@@ -132,6 +132,5 @@ export async function snapshotCommand(
       console.log("");
       console.log(snapshotData.snapshot);
     }
-    printResultWarning(response);
   }
 }

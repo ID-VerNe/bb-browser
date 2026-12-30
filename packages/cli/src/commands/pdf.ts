@@ -169,7 +169,7 @@ export async function pdfCommand(
   );
 
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "pdf failed");
+  const result = unwrapCommandResponse(response, "pdf failed", { json: options.json });
 
   if (!result.dataUrl) {
     throw new CliCommandError("PDF generation returned no data");

@@ -66,6 +66,8 @@ export interface CommandDefinition extends CommandHelpEntry {
   cliOnly?: boolean;
   /** Reserved: declared subcommands (e.g. `network requests|route|...`). */
   subcommands?: readonly string[];
+  /** Subcommands that require `--tab` in standalone CLI mode (e.g. `record start`, `auth login`). */
+  subcommandTabRequired?: readonly string[];
 }
 
 /** Value type of a global parser flag. */
@@ -781,7 +783,7 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
   },
   record: {
     usage: [
-      "bb-browser record start [path] [--cursor] [--tab <tabId>]",
+      "bb-browser record start [path] [--cursor] --tab <tabId>",
       "bb-browser record stop [--tab <tabId>]",
       "bb-browser record status [--tab <tabId>]",
     ],
@@ -792,7 +794,7 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
     ],
     options: [
       ["--cursor", "start：在录制期间绘制可视化光标指示器"],
-      TAB_OPTION,
+      ["--tab <tabId>", "标签页短 ID（start 必需；stop/status 可选）"],
     ],
   },
   site: {
@@ -962,6 +964,12 @@ const SUBCOMMANDS: Record<string, readonly string[]> = {
   skills: ["list", "get", "install"],
 };
 
+/** Subcommands that require `--tab` in standalone CLI mode. */
+const SUBCOMMAND_TAB_REQUIRED: Record<string, readonly string[]> = {
+  record: ["start"],
+  auth: ["login"],
+};
+
 /** Commands whose argv after the command token is forwarded verbatim. */
 const RAW_PASSTHROUGH: Record<string, "site" | "daemon"> = {
   site: "site",
@@ -990,6 +998,9 @@ export const COMMAND_REGISTRY: Record<string, CommandDefinition> =
         jq: JQ_SUPPORTED_NAMES.has(name),
         ...(CLI_ONLY_NAMES.has(name) ? { cliOnly: true } : {}),
         ...(SUBCOMMANDS[name] ? { subcommands: SUBCOMMANDS[name] } : {}),
+        ...(SUBCOMMAND_TAB_REQUIRED[name]
+          ? { subcommandTabRequired: SUBCOMMAND_TAB_REQUIRED[name] }
+          : {}),
         ...(RAW_PASSTHROUGH[name]
           ? { passthrough: RAW_PASSTHROUGH[name] }
           : {}),
@@ -1017,6 +1028,15 @@ export function isKnownCommand(command: string | null | undefined): boolean {
 
 export function isTabRequired(command: string | null | undefined): boolean {
   return getCommandDefinition(command)?.tab === "required";
+}
+
+export function isSubcommandTabRequired(
+  command: string | null | undefined,
+  subcommand: string | null | undefined,
+): boolean {
+  if (!subcommand) return false;
+  const required = getCommandDefinition(command)?.subcommandTabRequired;
+  return required ? required.includes(subcommand) : false;
 }
 
 export function isTabOrDomainCommand(command: string | null | undefined): boolean {
@@ -1241,32 +1261,36 @@ function buildBooleanFlags(): Record<string, BooleanFlagSpec> {
 export const BOOLEAN_FLAGS: Record<string, BooleanFlagSpec> = buildBooleanFlags();
 
 /**
- * Bare flag names (without leading `--`) that the site raw-argv parser must
- * skip together with their value. This is the historical
- * `CLI_VALUE_FLAGS` set in `site-args.ts` (18 entries); kept identical so
- * adapter positional mapping does not change. `file` (#356) is the eval
- * `--file` source flag and is skipped like eval's `args`.
+ * Bare long flag names (without leading `--`) that take a value in the global
+ * CLI parser, automatically derived from {@link FLAG_SPECS} so the site
+ * raw-argv parser stays in sync whenever a new global flag is added.
  */
-export const SITE_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  "jq",
-  "id",
-  "tab",
-  "port",
-  "cdp-host",
-  "days",
-  "depth",
-  "selector",
-  "domain",
-  "args",
-  "file",
-  "since",
-  "method",
-  "status",
-  "type",
-  "filter",
-  "limit",
-  "request-id",
-]);
+export const SITE_VALUE_FLAGS: ReadonlySet<string> = new Set(
+  FLAG_SPECS.filter((spec) => spec.kind !== "boolean" && spec.name.startsWith("--")).map(
+    (spec) => spec.name.slice(2),
+  ),
+);
+
+/** Bare long boolean flag names (without leading `--`), derived from {@link FLAG_SPECS}. */
+export const SITE_BOOLEAN_FLAGS: ReadonlySet<string> = new Set(
+  FLAG_SPECS.filter((spec) => spec.kind === "boolean" && spec.name.startsWith("--")).map(
+    (spec) => spec.name.slice(2),
+  ),
+);
+
+/** Bare short value flag names (without leading `-`), derived from {@link FLAG_SPECS}. */
+export const SITE_SHORT_VALUE_FLAGS: ReadonlySet<string> = new Set(
+  FLAG_SPECS.filter(
+    (spec) => spec.kind !== "boolean" && spec.name.startsWith("-") && !spec.name.startsWith("--"),
+  ).map((spec) => spec.name.slice(1)),
+);
+
+/** Bare short boolean flag names (without leading `-`), derived from {@link FLAG_SPECS}. */
+export const SITE_SHORT_BOOLEAN_FLAGS: ReadonlySet<string> = new Set(
+  FLAG_SPECS.filter(
+    (spec) => spec.kind === "boolean" && spec.name.startsWith("-") && !spec.name.startsWith("--"),
+  ).map((spec) => spec.name.slice(1)),
+);
 
 /**
  * Classify a long (`--...`) token that is not a recognized global flag.

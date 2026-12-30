@@ -70,8 +70,16 @@ export const DEFAULT_BATCH_MAX_TIMEOUT_MS = 300_000;
 /** Commands forbidden inside a batch payload. */
 const DISALLOWED_BATCH_METHODS = new Set(["batch", "daemon", "shutdown"]);
 
-/** Commands that must not inherit a propagated `tabId` from an earlier `open`. */
-const NO_TAB_PROPAGATION_METHODS = new Set(["open", "tab_new", "tab_list"]);
+/** Commands that must not inherit a propagated `tabId` from an earlier tab-creating step. */
+const NO_TAB_PROPAGATION_METHODS = new Set([
+  "open",
+  "tab_new",
+  "tab_list",
+  "tab_select",
+  "session_list",
+  "session_close",
+  "session_close_all",
+]);
 
 /**
  * How much past the limit an over-sized request may be drained (without
@@ -602,7 +610,7 @@ export class HttpServer {
       let failed = 0;
       let stoppedEarly = false;
       let batchError: ResponseError | undefined;
-      let propagatedTabId: string | undefined;
+      const propagatedTabBySession = new Map<string, string>();
 
       for (let i = 0; i < commands.length; i++) {
         const remainingMs = batchDeadline - Date.now();
@@ -613,11 +621,14 @@ export class HttpServer {
         }
 
         const stepRequest: Request = { ...commands[i] };
+        const sessionKey = stepRequest.session ?? "";
+        const propagatedTabId = propagatedTabBySession.get(sessionKey);
         if (
           propagatedTabId !== undefined &&
           stepRequest.tabId === undefined &&
           !NO_TAB_PROPAGATION_METHODS.has(stepRequest.method) &&
-          !(stepRequest.method === "eval" && stepRequest.domain !== undefined)
+          !(stepRequest.method === "eval" && stepRequest.domain !== undefined) &&
+          !(stepRequest.method === "auth" && stepRequest.action !== "login")
         ) {
           stepRequest.tabId = propagatedTabId;
         }
@@ -671,13 +682,21 @@ export class HttpServer {
 
         if (stepOk) {
           succeeded++;
-          if (stepRequest.method === "open") {
+          if (
+            stepRequest.method === "open" ||
+            stepRequest.method === "tab_new" ||
+            stepRequest.method === "tab_select"
+          ) {
             const nextTab =
               response.result?.tab ??
               (response.result?.tabId !== undefined ? String(response.result.tabId) : undefined);
             if (nextTab) {
-              propagatedTabId = nextTab;
+              propagatedTabBySession.set(sessionKey, nextTab);
             }
+          } else if (stepRequest.method === "close" || stepRequest.method === "session_close") {
+            propagatedTabBySession.delete(sessionKey);
+          } else if (stepRequest.method === "session_close_all") {
+            propagatedTabBySession.clear();
           }
         } else {
           failed++;

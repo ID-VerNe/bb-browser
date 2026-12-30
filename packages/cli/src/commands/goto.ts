@@ -8,7 +8,6 @@
 import { normalizeNavigationUrl, type Request, type Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { printResultWarning } from "../result-warning.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -67,7 +66,7 @@ export async function gotoCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "goto failed");
+  const result = unwrapCommandResponse(response, "goto failed", { json: options.json });
 
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
@@ -77,6 +76,7 @@ export async function gotoCommand(
       waitFor: options.waitFor,
       waitNetworkIdle: options.waitNetworkIdle,
       retryTransientErrors: true,
+      json: options.json,
     });
   }
 
@@ -85,6 +85,5 @@ export async function gotoCommand(
   } else {
     console.log(`tab: ${result.tab}`);
     console.log(`url: ${result.url}`);
-    printResultWarning(response);
   }
 }

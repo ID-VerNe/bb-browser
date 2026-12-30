@@ -146,6 +146,7 @@ export {
   isValidDirectSiteName,
   resolveDirectSitePath,
   findSite,
+  validateSiteArgs,
 } from "./site-catalog.js";
 
 export {

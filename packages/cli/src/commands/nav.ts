@@ -53,7 +53,7 @@ export async function backCommand(options: NavOptions = {}): Promise<void> {
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "back failed");
+  const result = unwrapCommandResponse(response, "back failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -75,7 +75,7 @@ export async function forwardCommand(options: NavOptions = {}): Promise<void> {
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "forward failed");
+  const result = unwrapCommandResponse(response, "forward failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -97,7 +97,7 @@ export async function reloadCommand(options: NavOptions = {}): Promise<void> {
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "reload failed");
+  const result = unwrapCommandResponse(response, "reload failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });

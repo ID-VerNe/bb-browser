@@ -53,7 +53,7 @@ export async function hoverCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "hover failed");
+  const result = unwrapCommandResponse(response, "hover failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
