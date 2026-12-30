@@ -54,7 +54,7 @@ export async function checkCommand(ref: string, options: CheckOptions = {}): Pro
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  unwrapCommandResponse(response, "check failed");
+  unwrapCommandResponse(response, "check failed", { json: options.json });
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
@@ -73,7 +73,7 @@ export async function uncheckCommand(ref: string, options: CheckOptions = {}): P
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  unwrapCommandResponse(response, "uncheck failed");
+  unwrapCommandResponse(response, "uncheck failed", { json: options.json });
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));

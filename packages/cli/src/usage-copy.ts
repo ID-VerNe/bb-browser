@@ -76,6 +76,10 @@ export const USAGE_LINE_EN: Record<string, string> = {
   "用法：bb-browser eval <script> | --file <path> | --stdin | - [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]":
     "Usage: bb-browser eval <script> | --file <path> | --stdin | - [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]",
 
+  // read
+  "用法：bb-browser read [url] [--tab <tabId>] [--outline] [--filter <pattern>] [--selector <sel>] [--raw] [--llms index|full] [--require-md]":
+    "Usage: bb-browser read [url] [--tab <tabId>] [--outline] [--filter <pattern>] [--selector <sel>] [--raw] [--llms index|full] [--require-md]",
+
   // get
   "用法：bb-browser get <text|url|title|value|html|attr|count|box> [args...] --tab <tabId>":
     "Usage: bb-browser get <text|url|title|value|html|attr|count|box> [args...] --tab <tabId>",

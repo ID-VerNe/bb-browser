@@ -15,6 +15,7 @@ import {
 } from "@bb-browser/shared";
 import { isJqSupportedCommand } from "./command-registry.js";
 import { getCliLocale, type Locale } from "./i18n.js";
+import { printResultWarning } from "./result-warning.js";
 import { translateCliUsageLine } from "./usage-copy.js";
 
 // `--jq` 支持的命令集合由 command-registry 的 `jq` 元数据统一维护
@@ -134,16 +135,35 @@ export function cliErrorFromResponseError(
   return new CliCommandError(message, merged);
 }
 
+export interface UnwrapCommandResponseOptions {
+  /** Explicit JSON/jq output mode (overrides global CLI output mode). */
+  json?: boolean;
+  /** Suppress automatic stderr warning output for internal callers. */
+  suppressWarning?: boolean;
+  /** Explicit locale override for warning prefix. */
+  locale?: Locale;
+}
+
 /**
  * 校验 daemon `Response`：若存在 `response.error` 或缺少 `response.result`，
  * 抛出携带结构化上下文的 `CliCommandError`，交由顶层统一渲染与设置退出码。
+ *
+ * 在人类可读文本模式下自动把 `response.result.warning` 输出到 stderr，
+ * 避免单个命令遗漏 `printResultWarning` 而吞掉一次性对话框或页面警告。
  */
 export function unwrapCommandResponse(
   response: Response,
   fallbackMessage = "Command failed",
+  options: UnwrapCommandResponseOptions = {},
 ): ResponseData {
   if (response.error || !response.result) {
     throw cliErrorFromResponseError(response.error, fallbackMessage);
+  }
+  if (!options.suppressWarning) {
+    printResultWarning(response, {
+      json: options.json,
+      locale: options.locale,
+    });
   }
   return response.result;
 }

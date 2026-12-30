@@ -8,7 +8,6 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { printResultWarning } from "../result-warning.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -64,15 +63,13 @@ export async function clipboardCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "clipboard failed");
+  const result = unwrapCommandResponse(response, "clipboard failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else if (action === "read") {
     console.log(result.value ?? "");
-    printResultWarning(response);
   } else {
     console.log("已写入剪贴板");
-    printResultWarning(response);
   }
 }

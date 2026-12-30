@@ -17,7 +17,6 @@ import {
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { getCliLocale, type Locale } from "../i18n.js";
-import { printResultWarning } from "../result-warning.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -417,7 +416,7 @@ export async function evalCommand(
     throw error;
   }
 
-  const data = unwrapCommandResponse(response, "eval failed");
+  const data = unwrapCommandResponse(response, "eval failed", { json: options.json });
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
@@ -432,6 +431,5 @@ export async function evalCommand(
     } else {
       console.log("undefined");
     }
-    printResultWarning(response);
   }
 }

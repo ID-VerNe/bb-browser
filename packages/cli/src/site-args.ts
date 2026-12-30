@@ -12,7 +12,13 @@
  * 4. 其余 token → 按 adapter meta 里 args 的声明顺序填位置参数
  */
 
-import { SITE_VALUE_FLAGS } from "./command-registry.js";
+import {
+  SITE_BOOLEAN_FLAGS,
+  SITE_SHORT_BOOLEAN_FLAGS,
+  SITE_SHORT_VALUE_FLAGS,
+  SITE_VALUE_FLAGS,
+} from "./command-registry.js";
+import { CliUsageError } from "./cli-errors.js";
 
 export interface SiteArgDef {
   required?: boolean;
@@ -24,11 +30,13 @@ export type SiteArgsMeta = Record<string, SiteArgDef | undefined>;
 /**
  * CLI 层自己消费、且带一个值的全局 flag（site 运行时需要连值一起跳过）。
  *
- * 单一事实源是 `command-registry.ts` 的 `SITE_VALUE_FLAGS`（与 parser 的
- * value-flag 表及 `index.ts` 消费的 flag 保持同步）；这里保留历史导出名
- * `CLI_VALUE_FLAGS` 供既有调用方/测试使用。
+ * 单一事实源是 `command-registry.ts` 的 `SITE_VALUE_FLAGS`（由 `FLAG_SPECS` 自动推导）；
+ * 这里保留历史导出名 `CLI_VALUE_FLAGS` 供既有调用方/测试使用。
  */
 export const CLI_VALUE_FLAGS: Set<string> = new Set(SITE_VALUE_FLAGS);
+
+/** CLI 层自己消费的全局布尔 flag（由 `FLAG_SPECS` 自动推导）。 */
+export const CLI_BOOLEAN_FLAGS: Set<string> = new Set(SITE_BOOLEAN_FLAGS);
 
 /**
  * Legacy adapter flag aliases mapped to canonical arg names when the adapter
@@ -41,18 +49,40 @@ const LEGACY_ARG_ALIASES: Record<string, string> = {
   limit: "count",
 };
 
+function formatValidAdapterFlags(argDefs: SiteArgsMeta): string {
+  const keys = Object.keys(argDefs);
+  if (keys.length === 0) return "(none)";
+  return keys.map((k) => `--${k}`).join(", ");
+}
+
 /**
  * 把原始 argv token 解析成 adapter 参数表。
  *
- * @param rawArgs   adapter 名之后的原始 token（顺序保留，未被任何全局解析裁剪过）
- * @param argDefs   adapter meta 里的 args 声明（顺序即位置参数顺序）
+ * @param rawArgs     adapter 名之后的原始 token（顺序保留，未被任何全局解析裁剪过）
+ * @param argDefs     adapter meta 里的 args 声明（顺序即位置参数顺序）
+ * @param adapterName adapter 名称（用于未知 flag 报错提示）
  */
-export function parseSiteArgs(rawArgs: string[], argDefs: SiteArgsMeta = {}): Record<string, string> {
+export function parseSiteArgs(
+  rawArgs: string[],
+  argDefs: SiteArgsMeta = {},
+  adapterName?: string,
+): Record<string, string> {
   const named: Record<string, string> = {};
   const positional: string[] = [];
+  let afterDoubleDash = false;
 
   for (let i = 0; i < rawArgs.length; i++) {
     const token = rawArgs[i];
+
+    if (afterDoubleDash) {
+      positional.push(token);
+      continue;
+    }
+
+    if (token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
 
     if (token.startsWith("--")) {
       // `--flag=value` 必须整体处理：否则 token 被当未知 flag 丢掉，后面的
@@ -91,10 +121,31 @@ export function parseSiteArgs(rawArgs: string[], argDefs: SiteArgsMeta = {}): Re
         if (inline === undefined) i++; // 跳过全局 flag 的值，避免它被当成位置参数
         continue;
       }
-      continue; // 未知 flag：忽略
+      if (CLI_BOOLEAN_FLAGS.has(flag)) {
+        continue;
+      }
+      const infoCmd = `bb-browser site info ${adapterName ?? "<adapter>"}`;
+      throw new CliUsageError(
+        `Unknown option "--${flag}"${adapterName ? ` for site adapter "${adapterName}"` : ""}. Valid adapter options: ${formatValidAdapterFlags(argDefs)}.`,
+        `Run '${infoCmd}' to see supported arguments (or pass "--" before positional values starting with "-").`,
+      );
     }
 
-    if (/^-[A-Za-z]/.test(token)) continue; // 短 flag（-i / -c / -h ...）：忽略
+    if (/^-[A-Za-z]/.test(token)) {
+      const short = token.slice(1);
+      if (SITE_SHORT_VALUE_FLAGS.has(short)) {
+        i++;
+        continue;
+      }
+      if (SITE_SHORT_BOOLEAN_FLAGS.has(short)) {
+        continue;
+      }
+      const infoCmd = `bb-browser site info ${adapterName ?? "<adapter>"}`;
+      throw new CliUsageError(
+        `Unknown option "${token}"${adapterName ? ` for site adapter "${adapterName}"` : ""}. Valid adapter options: ${formatValidAdapterFlags(argDefs)}.`,
+        `Run '${infoCmd}' to see supported arguments (or pass "--" before positional values starting with "-").`,
+      );
+    }
 
     positional.push(token);
   }

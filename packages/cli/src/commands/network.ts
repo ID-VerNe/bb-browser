@@ -9,6 +9,7 @@ import { getCliLocale, type Locale } from "../i18n.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
+  parseHttpStatusCode,
   parseSinceValue,
   resolveTabId,
   type RequestBuildDefaults,
@@ -245,9 +246,9 @@ export function buildNetworkRequest(
 
   // For `route`, --status sets the mock status code instead of filtering.
   const routeStatus =
-    subCommand === "route" && parsed.flags.status
-      ? parseInt(parsed.flags.status, 10)
-      : NaN;
+    subCommand === "route" && parsed.flags.status !== undefined
+      ? parseHttpStatusCode(parsed.flags.status)
+      : undefined;
 
   const parsedHeaders =
     subCommand === "route" ? parseHeaderFlags(parsed.flags.headers) : undefined;
@@ -273,7 +274,7 @@ export function buildNetworkRequest(
           ...(parsed.flags.body !== undefined ? { body: parsed.flags.body } : {}),
           ...(parsedHeaders ? { headers: parsedHeaders } : {}),
           ...(parsed.flags.resourceType ? { resourceType: parsed.flags.resourceType } : {}),
-          ...(Number.isFinite(routeStatus) ? { status: routeStatus } : {}),
+          ...(routeStatus !== undefined ? { status: routeStatus } : {}),
         }
       : subCommand === "unroute" && parsed.flags.resourceType
         ? { resourceType: parsed.flags.resourceType }
@@ -331,7 +332,7 @@ export async function networkCommand(
   const response = await send(request);
 
   // Failures first — `--json` must not turn a failed command into exit code 0.
-  const data = unwrapCommandResponse(response, "Network command failed");
+  const data = unwrapCommandResponse(response, "Network command failed", { json: options.json });
 
   if (subCommand === "route" && Number(data.routeCount ?? 0) < 1) {
     throw new CliCommandError(

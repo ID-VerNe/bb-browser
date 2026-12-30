@@ -1,8 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { Response } from "@bb-browser/shared";
-import { printResultWarning } from "../result-warning.js";
+import { printResultWarning, setCliJsonOutputMode } from "../result-warning.js";
+import { unwrapCommandResponse } from "../cli-errors.js";
 import { evalCommand } from "../commands/eval.js";
+import { clickCommand } from "../commands/click.js";
+import { backCommand } from "../commands/nav.js";
+import { closeCommand } from "../commands/close.js";
 
 async function captureErrors(fn: () => Promise<void>): Promise<{ logs: string[]; errors: string[] }> {
   const logs: string[] = [];
@@ -73,5 +77,55 @@ describe("eval challenge warning output", () => {
     assert.equal(parsed.result.warning, warning);
     assert.equal(parsed.result.result, "确认您是人类");
     assert.deepEqual(errors, []);
+  });
+});
+
+describe("centralized warning delivery via unwrapCommandResponse", () => {
+  it("emits result.warning once for click, back, and close in text mode and stays silent under --json", async () => {
+    const sendWarn = async () => ({
+      result: { warning, url: "https://example.com", title: "Example" },
+    } as Response);
+
+    for (const run of [
+      () => clickCommand("1", { tabId: "t1", ensure: async () => {}, send: sendWarn }),
+      () => backCommand({ tabId: "t1", ensure: async () => {}, send: sendWarn }),
+      () => closeCommand({ tabId: "t1", ensure: async () => {}, send: sendWarn }),
+    ]) {
+      const { errors } = await captureErrors(run);
+      assert.deepEqual(errors, [`提示：${warning}`]);
+    }
+
+    for (const runJson of [
+      () => clickCommand("1", { tabId: "t1", json: true, ensure: async () => {}, send: sendWarn }),
+      () => backCommand({ tabId: "t1", json: true, ensure: async () => {}, send: sendWarn }),
+      () => closeCommand({ tabId: "t1", json: true, ensure: async () => {}, send: sendWarn }),
+    ]) {
+      const { errors } = await captureErrors(runJson);
+      assert.deepEqual(errors, []);
+    }
+  });
+
+  it("respects setCliJsonOutputMode and suppressWarning in unwrapCommandResponse", async () => {
+    const resp = { result: { warning, ok: true } } as Response;
+
+    setCliJsonOutputMode(true);
+    try {
+      const { errors } = await captureErrors(async () => {
+        unwrapCommandResponse(resp);
+      });
+      assert.deepEqual(errors, []);
+    } finally {
+      setCliJsonOutputMode(false);
+    }
+
+    const suppressed = await captureErrors(async () => {
+      unwrapCommandResponse(resp, "failed", { suppressWarning: true });
+    });
+    assert.deepEqual(suppressed.errors, []);
+
+    const emitted = await captureErrors(async () => {
+      unwrapCommandResponse(resp);
+    });
+    assert.deepEqual(emitted.errors, [`提示：${warning}`]);
   });
 });

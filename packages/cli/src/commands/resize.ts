@@ -6,7 +6,6 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { printResultWarning } from "../result-warning.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -93,7 +92,7 @@ export async function resizeCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "resize failed");
+  const result = unwrapCommandResponse(response, "resize failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -110,5 +109,4 @@ export async function resizeCommand(
   if (mobile) extras.push("mobile");
   const suffix = extras.length > 0 ? ` (${extras.join(", ")})` : "";
   console.log(`已调整视口: ${w}x${h}${suffix}`);
-  printResultWarning(response);
 }

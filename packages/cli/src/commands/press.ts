@@ -21,7 +21,6 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
-import { printResultWarning } from "../result-warning.js";
 
 export interface PressOptions {
   json?: boolean;
@@ -115,11 +114,12 @@ export async function pressCommand(
       waitFor: options.waitFor,
       waitNetworkIdle: options.waitNetworkIdle,
       retryTransientErrors: true,
+      json: options.json,
     });
   }
 
   const response: Response = await send(request);
-  unwrapCommandResponse(response, "press failed");
+  unwrapCommandResponse(response, "press failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -130,8 +130,5 @@ export async function pressCommand(
         : key
       : modifiers.join("+");
     console.log(`已按下: ${displayKey}`);
-    // Paste-limit / other non-fatal daemon notes go to stderr so stdout
-    // stays parseable; --json already includes `result.warning`.
-    printResultWarning(response, { json: options.json });
   }
 }

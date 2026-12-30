@@ -8,7 +8,6 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { printResultWarning } from "../result-warning.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -129,7 +128,7 @@ export async function emulateCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "emulate failed");
+  const result = unwrapCommandResponse(response, "emulate failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -139,7 +138,6 @@ export async function emulateCommand(
   const emu = result.emulation;
   if (emu?.reset) {
     console.log("已重置模拟设置");
-    printResultWarning(response);
     return;
   }
 
@@ -157,5 +155,4 @@ export async function emulateCommand(
   console.log(
     `已应用模拟设置${parts.length > 0 ? `: ${parts.join(", ")}` : ""}`,
   );
-  printResultWarning(response);
 }

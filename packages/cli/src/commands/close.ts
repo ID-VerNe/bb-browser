@@ -44,7 +44,7 @@ export async function closeCommand(options: CloseOptions = {}): Promise<void> {
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "close failed");
+  const result = unwrapCommandResponse(response, "close failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });

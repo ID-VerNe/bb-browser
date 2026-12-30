@@ -116,14 +116,14 @@ export function buildScreenshotRequest(
   };
 }
 
-function getDefaultPath(format: ScreenshotFormat = "png"): string {
+export function getDefaultScreenshotPath(format: ScreenshotFormat = "png"): string {
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   const ext = format === "jpeg" ? "jpg" : format;
   const filename = `bb-screenshot-${timestamp}.${ext}`;
   return path.join(os.tmpdir(), filename);
 }
 
-function saveBase64Image(dataUrl: string, filePath: string): void {
+export function saveBase64Image(dataUrl: string, filePath: string): void {
   const base64Data = dataUrl.replace(/^data:image\/(?:png|jpe?g|webp);base64,/, "");
   const buffer = Buffer.from(base64Data, "base64");
   const dir = path.dirname(filePath);
@@ -165,15 +165,26 @@ export async function screenshotCommand(
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   if (options.waitFor || options.waitNetworkIdle) {
     const deadline = Date.now() + timeoutMs;
+    const seenWarnings = new Set<string>();
     if (options.waitFor) {
-      await waitForPredicate(options.waitFor, timeoutMs, options.tabId, send, deadline);
+      await waitForPredicate(options.waitFor, timeoutMs, options.tabId, send, deadline, {
+        json: options.json,
+        seenWarnings,
+      });
     }
     if (options.waitNetworkIdle) {
-      await waitForNetworkIdle({ tabId: options.tabId, timeoutMs, send, deadline });
+      await waitForNetworkIdle({
+        tabId: options.tabId,
+        timeoutMs,
+        send,
+        deadline,
+        json: options.json,
+        seenWarnings,
+      });
     }
   }
 
-  const filePath = outputPath ? path.resolve(outputPath) : getDefaultPath(format);
+  const filePath = outputPath ? path.resolve(outputPath) : getDefaultScreenshotPath(format);
 
   const request = buildScreenshotRequest(
     createParsedArgs("screenshot", outputPath ? [outputPath] : [], {
@@ -187,7 +198,7 @@ export async function screenshotCommand(
   );
 
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "screenshot failed");
+  const result = unwrapCommandResponse(response, "screenshot failed", { json: options.json });
 
   if (options.full && result.fullPage !== true) {
     // Old daemons ignore unknown request fields and would silently return a

@@ -6,7 +6,6 @@
 import type { Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { printResultWarning } from "../result-warning.js";
 import { emitJsonResponse } from "../json-output.js";
 import { getCliLocale, type Locale } from "../i18n.js";
 import type { ParsedArgs } from "../parse-args.js";
@@ -138,17 +137,16 @@ export async function scrollCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  unwrapCommandResponse(response, "scroll failed");
+  const locale = options.locale ?? getCliLocale();
+  unwrapCommandResponse(response, "scroll failed", { json: options.json, locale });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
   } else {
-    const locale = options.locale ?? getCliLocale();
     const copy = SCROLL_COPY[locale];
     if (request.direction === "into-view") {
       const target = pixelsOrTarget ?? options.selector ?? "";
       console.log(copy.intoView(target));
-      printResultWarning(response, { locale });
     } else {
       const suffix = options.selector ? ` (${options.selector})` : "";
       // Older daemons omit scrollOffset; treat the missing field as success
@@ -162,7 +160,6 @@ export async function scrollCommand(
       } else {
         console.log(copy.scrolled(direction, request.pixels ?? DEFAULT_PIXELS, suffix));
       }
-      printResultWarning(response, { locale });
     }
   }
 }

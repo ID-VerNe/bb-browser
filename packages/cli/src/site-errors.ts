@@ -18,6 +18,7 @@ export interface SiteAdapterErrorShape {
 export interface ResolvedSiteErrorHint {
   hint?: string;
   action?: string;
+  reportable: boolean;
 }
 
 const RATE_LIMIT_ERROR_RE =
@@ -64,6 +65,7 @@ function classifyFallbackHint(
     return {
       hint: "The site rate-limited this request (HTTP 429). Wait a moment before retrying or reduce request frequency.",
       action: "Wait a few seconds and retry the command.",
+      reportable: false,
     };
   }
 
@@ -73,6 +75,7 @@ function classifyFallbackHint(
         ? `The site triggered an anti-bot or verification check. Complete verification at https://${domain} in ${browserLabel}, then retry.`
         : `The site triggered an anti-bot or verification check. Complete verification in ${browserLabel}, then retry.`,
       action: openAction,
+      reportable: false,
     };
   }
 
@@ -82,6 +85,7 @@ function classifyFallbackHint(
         ? `The site returned non-JSON content (often an HTML error or verification page). Open https://${domain} in ${browserLabel} to inspect the page, then retry.`
         : `The site returned non-JSON content (often an HTML error or verification page). Inspect the page in ${browserLabel}, then retry.`,
       action: openAction,
+      reportable: true,
     };
   }
 
@@ -92,6 +96,7 @@ function classifyFallbackHint(
           ? `Please log in to https://${domain} in ${browserLabel} first (or enable Chrome remote debugging to attach your personal Chrome), then retry.`
           : `Please log in to the site in ${browserLabel} first (or enable Chrome remote debugging to attach your personal Chrome), then retry.`,
         action: openAction,
+        reportable: false,
       };
     }
     return {
@@ -99,6 +104,7 @@ function classifyFallbackHint(
         ? `Please log in to https://${domain} in ${browserLabel} first, then retry.`
         : `Please log in to the site in ${browserLabel} first, then retry.`,
       action: openAction,
+      reportable: false,
     };
   }
 
@@ -107,6 +113,7 @@ function classifyFallbackHint(
       ? `The adapter request failed. Check https://${domain} in ${browserLabel} or retry; if the issue persists, report it.`
       : `The adapter request failed. Check the target site in ${browserLabel} or retry; if the issue persists, report it.`,
     action: openAction,
+    reportable: true,
   };
 }
 
@@ -120,10 +127,6 @@ export function resolveSiteErrorHint(
   const adapterAction =
     typeof errObj.action === "string" && errObj.action.trim() ? errObj.action.trim() : undefined;
 
-  if (adapterHint && adapterAction) {
-    return { hint: adapterHint, action: adapterAction };
-  }
-
   const browserMode =
     typeof browserLabelOrOptions === "object" ? browserLabelOrOptions?.browserMode : undefined;
   const browserLabel =
@@ -136,5 +139,6 @@ export function resolveSiteErrorHint(
   return {
     hint: adapterHint ?? fallback.hint,
     action: adapterAction ?? fallback.action,
+    reportable: fallback.reportable,
   };
 }

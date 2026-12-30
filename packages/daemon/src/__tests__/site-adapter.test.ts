@@ -17,6 +17,7 @@ import {
   getAllSites,
   isContextLostError,
   matchSiteSearch,
+  matchTabOrigin,
   resetSiteCatalogCache,
   waitForSiteReady,
   type SiteMeta,
@@ -1627,5 +1628,54 @@ describe("matchSiteSearch (daemon re-export)", () => {
     assert.equal(matchSiteSearch(meta, ""), true);
     assert.equal(matchSiteSearch(meta, "   "), true);
     assert.equal(matchSiteSearch(meta, "bilibili nonexistent"), false);
+  });
+});
+
+describe("matchTabOrigin strictDomain & off-domain cleanup", () => {
+  it("supports strictDomain exact host matching vs default subdomain matching", () => {
+    assert.equal(matchTabOrigin("https://app.example.com/home", "app.example.com", true), true);
+    assert.equal(matchTabOrigin("https://sub.app.example.com/home", "app.example.com", true), false);
+    assert.equal(matchTabOrigin("https://example.com/home", "app.example.com", true), false);
+
+    assert.equal(matchTabOrigin("https://sub.example.com/home", "example.com", false), true);
+    assert.equal(matchTabOrigin("https://sub.example.com/home", "example.com"), true);
+    assert.equal(matchTabOrigin("https://evil-example.com/home", "example.com"), false);
+  });
+
+  it("closes a newly opened background tab and returns structured error when redirected off-domain", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/strict","description":"Strict","domain":"app.example.com","strictDomain":true,"args":{}}\n*/\nasync function() { return { ok: true }; }`,
+    );
+    try {
+      const cdp = new FakeSiteCdp();
+      cdp.createdProbeQueue = [
+        { href: "https://login.other-sso.example/auth", ready: "complete" },
+      ];
+      const meta = demoMeta(filePath, {
+        name: "demo/strict",
+        domain: "app.example.com",
+        strictDomain: true,
+      });
+
+      const result = await executeSiteAdapter(
+        cdp as unknown as CdpConnection,
+        "demo/strict",
+        {},
+        undefined,
+        { sites: [meta], readyTimeoutMs: 300, pollMs: 5 },
+      );
+
+      const data = result.result as Record<string, unknown>;
+      assert.equal(typeof data.error, "string");
+      assert.match(String(data.error), /redirected off-domain|login\.other-sso\.example/i);
+      assert.equal(typeof data.hint, "string");
+      assert.equal(typeof data.action, "string");
+      assert.ok(
+        cdp.browserCalls.some((c) => c.method === "Target.closeTarget" && c.params.targetId === "created-1"),
+        "expected off-domain newly created background tab to be closed",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

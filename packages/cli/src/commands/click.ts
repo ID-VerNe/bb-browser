@@ -77,7 +77,7 @@ export async function clickCommand(
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
 
-  const result = unwrapCommandResponse(response, "click failed");
+  const result = unwrapCommandResponse(response, "click failed", { json: options.json });
 
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
@@ -87,6 +87,7 @@ export async function clickCommand(
       waitFor: options.waitFor,
       waitNetworkIdle: options.waitNetworkIdle,
       retryTransientErrors: true,
+      json: options.json,
     });
   }
 

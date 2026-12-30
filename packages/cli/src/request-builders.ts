@@ -8,7 +8,7 @@
  * never drift between standalone and batch execution.
  */
 
-import type { Request } from "@bb-browser/shared";
+import { validateSessionName, type Request } from "@bb-browser/shared";
 import { CliUsageError } from "./cli-errors.js";
 import type { ParsedArgs } from "./parse-args.js";
 import {
@@ -129,5 +129,24 @@ export function buildCommandRequest(
     throw new CliUsageError(`批处理不支持未知命令 "${cmd}"`);
   }
 
-  return builder(parsed, defaults);
+  const request = builder(parsed, defaults);
+
+  if (parsed.flags.session !== undefined) {
+    let validatedSession: string;
+    try {
+      validatedSession = validateSessionName(parsed.flags.session);
+    } catch (error) {
+      throw new CliUsageError(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    if (request.session !== undefined && request.session !== validatedSession) {
+      throw new CliUsageError(
+        `Conflicting session targets: command targets session "${request.session}" but --session specified "${validatedSession}"`,
+      );
+    }
+    request.session = validatedSession;
+  }
+
+  return request;
 }

@@ -253,7 +253,7 @@ export async function authCommand(
         ((request: Request, sendOptions?: SendCommandOptions) =>
           sendCommand(request, { ...sendOptions, ensure: options.ensure }));
       const response = await send(request);
-      const result = unwrapCommandResponse(response, "auth login failed");
+      const result = unwrapCommandResponse(response, "auth login failed", { json: options.json });
 
       if (options.json) {
         emitJsonResponse(response, { pretty: true });

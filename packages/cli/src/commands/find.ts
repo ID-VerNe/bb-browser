@@ -11,7 +11,6 @@
 import type { FindLocatorKind, Request, Response } from "@bb-browser/shared";
 import { sendCommand, type SendCommandOptions } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { printResultWarning } from "../result-warning.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -132,7 +131,7 @@ export async function findCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "find failed");
+  const result = unwrapCommandResponse(response, "find failed", { json: options.json });
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));
@@ -143,7 +142,6 @@ export async function findCommand(
     const role = result.role ?? "element";
     const name = result.name ? ` "${result.name}"` : "";
     console.log(`已执行 ${action}: ${role}${name}`);
-    printResultWarning(response);
     return;
   }
 
@@ -156,5 +154,4 @@ export async function findCommand(
       console.log(describeMatch(m));
     }
   }
-  printResultWarning(response);
 }

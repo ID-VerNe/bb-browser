@@ -119,7 +119,7 @@ export async function downloadCommand(
 
   if (request.action === "list") {
     const response = await send(request);
-    const result = unwrapCommandResponse(response, "download list failed");
+    const result = unwrapCommandResponse(response, "download list failed", { json: options.json });
     if (options.json) {
       emitJsonResponse(response, { pretty: true });
       return;
@@ -143,7 +143,7 @@ export async function downloadCommand(
 
   if (request.action === "wait") {
     const response = transportOptions ? await send(request, transportOptions) : await send(request);
-    const result = unwrapCommandResponse(response, "download wait failed");
+    const result = unwrapCommandResponse(response, "download wait failed", { json: options.json });
     if (options.json) {
       emitJsonResponse(response, { pretty: true });
     } else {
@@ -158,7 +158,7 @@ export async function downloadCommand(
   const response: Response = transportOptions
     ? await send(request, transportOptions)
     : await send(request);
-  const result = unwrapCommandResponse(response, "download failed");
+  const result = unwrapCommandResponse(response, "download failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });

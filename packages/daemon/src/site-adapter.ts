@@ -19,6 +19,7 @@ import {
   resolveDirectSitePath,
   resolveSiteCatalogDirs,
   unwrapPinixSiteResult,
+  validateSiteArgs,
   type SiteCatalogDirs,
   type SiteMeta,
 } from "@bb-browser/shared";
@@ -158,6 +159,8 @@ export interface SitePageReadyResult {
   ready: boolean;
   href: string;
   waitedMs: number;
+  /** True when the page finished loading on an http(s) URL outside `expectedDomain`. */
+  offDomain?: boolean;
 }
 
 /**
@@ -170,7 +173,7 @@ export async function waitForSiteReady(
   cdp: CdpConnection,
   targetId: string,
   expectedDomain?: string,
-  options: { timeoutMs?: number; pollMs?: number } = {},
+  options: { timeoutMs?: number; pollMs?: number; strictDomain?: boolean; failFastOffDomain?: boolean } = {},
 ): Promise<SitePageReadyResult> {
   const timeoutMs = options.timeoutMs ?? siteReadyTimeoutMs();
   const pollMs = options.pollMs ?? SITE_READY_POLL_MS;
@@ -182,13 +185,25 @@ export async function waitForSiteReady(
     if (probe) {
       lastHref = probe.href;
       const isHttp = /^https?:\/\//i.test(probe.href);
-      const inDomain = !expectedDomain || matchTabOrigin(probe.href, expectedDomain);
+      const inDomain = !expectedDomain || matchTabOrigin(probe.href, expectedDomain, options.strictDomain);
       if (isHttp && inDomain && probe.ready === "complete") {
         return { ready: true, href: probe.href, waitedMs: Date.now() - started };
       }
+      if (options.failFastOffDomain && expectedDomain && isHttp && !inDomain && probe.ready === "complete") {
+        return { ready: false, offDomain: true, href: probe.href, waitedMs: Date.now() - started };
+      }
     }
     if (Date.now() - started >= timeoutMs) {
-      return { ready: false, href: lastHref, waitedMs: Date.now() - started };
+      const offDomain =
+        Boolean(expectedDomain) &&
+        /^https?:\/\//i.test(lastHref) &&
+        !matchTabOrigin(lastHref, expectedDomain!, options.strictDomain);
+      return {
+        ready: false,
+        href: lastHref,
+        waitedMs: Date.now() - started,
+        ...(offDomain ? { offDomain: true } : {}),
+      };
     }
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
@@ -772,15 +787,17 @@ export async function findSite(name: string, dirs?: SiteCatalogDirs): Promise<Si
 /**
  * Check if a tab's URL matches the adapter's domain using the same normalized
  * base URL that `buildSiteStartUrl()` opens (case-insensitive, port-aware).
+ * When `strictDomain` is true, only exact hostname matches are allowed (no subdomains).
  */
-function matchTabOrigin(tabUrl: string, domain: string): boolean {
+export function matchTabOrigin(tabUrl: string, domain: string, strictDomain = false): boolean {
   const expected = siteBaseUrl(domain);
   if (!expected) return false;
   try {
     const tab = new URL(tabUrl);
     if (tab.protocol !== "http:" && tab.protocol !== "https:") return false;
-    // An explicit port pins the exact authority; otherwise allow subdomains.
+    // An explicit port pins the exact authority; strictDomain pins exact hostname.
     if (expected.port) return tab.host === expected.host;
+    if (strictDomain) return tab.hostname === expected.hostname;
     return tab.hostname === expected.hostname || tab.hostname.endsWith("." + expected.hostname);
   } catch {
     return false;
@@ -853,46 +870,7 @@ export async function executeSiteAdapter(
 
   // Validate required args (accepting canonical legacy aliases for query/count)
   // and optional @meta patterns before touching any tab or CDP
-  for (const [argName, argDef] of Object.entries(site.args)) {
-    const aliasValue: unknown =
-      argName === "query"
-        ? (args.keyword || args.q)
-        : argName === "count"
-          ? (args.max || args.limit)
-          : undefined;
-    const rawValue: unknown =
-      args[argName] !== undefined && args[argName] !== ""
-        ? args[argName]
-        : aliasValue;
-    if (argDef.required && !rawValue) {
-      const usage = Object.keys(site.args).map(a => {
-        const def = site.args[a];
-        return def.required ? `<${a}>` : `[${a}]`;
-      }).join(" ");
-      throw new Error(
-        `Missing required argument "${argName}". Usage: bb-browser site ${name} ${usage}`,
-      );
-    }
-    if (argDef.pattern !== undefined && rawValue !== undefined && rawValue !== "") {
-      let regex: RegExp;
-      try {
-        regex = new RegExp(argDef.pattern);
-      } catch (err) {
-        throw new Error(
-          `Invalid pattern "${argDef.pattern}" for argument "${argName}" in site adapter "${name}": ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      if (typeof rawValue !== "string" || !regex.test(rawValue)) {
-        const desc = argDef.description?.trim();
-        const detail = desc
-          ? `${desc} (expected format: ${argDef.pattern})`
-          : `value does not match expected format (pattern: ${argDef.pattern})`;
-        throw new Error(
-          `Invalid argument "${argName}" for site adapter "${name}": ${detail}`,
-        );
-      }
-    }
-  }
+  validateSiteArgs(site, args);
 
   // One readiness budget per call, shared across candidate probes and tab
   // creation. Keeping it below the daemon's COMMAND_TIMEOUT prevents the
@@ -953,10 +931,10 @@ export async function executeSiteAdapter(
       : allPageTargets.filter(t => resolveSession(t) === undefined);
 
     for (const t of targets) {
-      if (!matchTabOrigin(t.url, site.domain)) continue;
+      if (!matchTabOrigin(t.url, site.domain, site.strictDomain)) continue;
       const probe = await probePage(cdp, t.id);
       if (!probe || !/^https?:\/\//i.test(probe.href)) continue;
-      if (!probe.ready || !matchTabOrigin(probe.href, site.domain)) continue;
+      if (!probe.ready || !matchTabOrigin(probe.href, site.domain, site.strictDomain)) continue;
       await cdp.attachAndEnable(t.id);
       if (probe.ready === "complete") {
         targetId = t.id;
@@ -970,6 +948,7 @@ export async function executeSiteAdapter(
       const ready = await waitForSiteReady(cdp, t.id, site.domain, {
         timeoutMs: Math.min(SITE_REUSE_READY_GRACE_MS, remainingMs()),
         pollMs,
+        strictDomain: site.strictDomain,
       });
       if (ready.ready) {
         targetId = t.id;
@@ -1007,20 +986,46 @@ export async function executeSiteAdapter(
       }
       targetId = created.targetId;
       shortId = cdp.tabManager.getTab(created.targetId)?.shortId;
-      // The created tab is dedicated to this adapter run. Accept whatever
-      // http(s) page it lands on (domain roots often redirect elsewhere) but
-      // still require it to finish loading; close it when it never does.
-      const ready = await waitForSiteReady(cdp, targetId, undefined, {
-        timeoutMs: remainingMs(),
-        pollMs,
-      });
+      // The created tab is dedicated to this adapter run. For strictDomain
+      // adapters, require it to finish loading on the exact expected domain;
+      // if it redirects off-domain (e.g. an external SSO/login page), close it
+      // so retries never leak tabs and return a structured recovery error
+      // (after enforcing security guards on the redirected URL).
+      const ready = await waitForSiteReady(
+        cdp,
+        targetId,
+        site.strictDomain ? site.domain : undefined,
+        {
+          timeoutMs: remainingMs(),
+          pollMs,
+          strictDomain: site.strictDomain,
+          failFastOffDomain: site.strictDomain === true,
+        },
+      );
       if (!ready.ready) {
         await closeTargetQuietly(cdp, targetId);
+        if (ready.offDomain && ready.href) {
+          await guardSiteUrl(
+            ready.href,
+            source,
+            effectiveAllowedDomains,
+            options.resolveAddresses,
+          );
+          return {
+            tab: undefined,
+            result: {
+              error: `Login required: ${startUrl} redirected off-domain to ${ready.href}`,
+              hint: `The background tab redirected away from ${site.domain} (commonly an SSO or login page) and was closed. Open https://${site.domain} in your browser, sign in, and retry.`,
+              action: `bb-browser open https://${site.domain}`,
+            },
+          };
+        }
         throw new Error(
           `Site page did not finish loading: ${startUrl}` +
           (ready.href ? ` (currently ${ready.href})` : ""),
         );
       }
+      expectedDomainOnRetry = site.domain;
       resolvedHref = ready.href;
     }
   }
@@ -1093,7 +1098,7 @@ export async function executeSiteAdapter(
         cdp,
         targetId,
         expectedDomainOnRetry,
-        { timeoutMs: remainingMs(), pollMs },
+        { timeoutMs: remainingMs(), pollMs, strictDomain: site.strictDomain },
       );
       if (!ready.ready) throw error;
       if (ready.href) {

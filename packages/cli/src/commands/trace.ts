@@ -6,10 +6,11 @@ import path from "node:path";
 import type { Request, Response, TraceEntry } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { emitJsonResponse } from "../json-output.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import { CliCommandError, CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
+  parseSinceValue,
   resolveTabId,
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
@@ -73,10 +74,31 @@ export function buildTraceRequest(
   }
 
   if (subCommand === "events") {
-    if (parsed.flags.since !== undefined) request.since = Number(parsed.flags.since);
+    const since = parseSinceValue(parsed.flags.since);
+    if (since !== undefined) request.since = since;
     if (parsed.flags.type) request.traceType = parsed.flags.type;
     if (parsed.flags.filter) request.filter = parsed.flags.filter;
-    if (parsed.flags.limit) request.limit = Number(parsed.flags.limit);
+    const hasLimit =
+      parsed.flags.limit !== undefined || parsed.rawValues?.limit !== undefined;
+    if (hasLimit) {
+      const limitInput =
+        parsed.rawValues?.limit !== undefined ? parsed.rawValues.limit : parsed.flags.limit;
+      if (typeof limitInput === "string") {
+        const trimmed = limitInput.trim();
+        if (!/^[1-9]\d*$/.test(trimmed)) {
+          throw new CliUsageError(
+            `Invalid --limit ${JSON.stringify(limitInput)}: expected a positive integer`,
+          );
+        }
+        request.limit = Number(trimmed);
+      } else if (typeof limitInput === "number" && Number.isInteger(limitInput) && limitInput > 0) {
+        request.limit = limitInput;
+      } else {
+        throw new CliUsageError(
+          `Invalid --limit ${String(limitInput)}: expected a positive integer`,
+        );
+      }
+    }
     if (parsed.flags.excludeStatic) request.excludeStatic = true;
   }
 
@@ -115,7 +137,7 @@ export async function traceCommand(
 
   const send = options.send ?? sendCommand;
   const response = await send(request);
-  const data = unwrapCommandResponse(response, "Trace command failed");
+  const data = unwrapCommandResponse(response, "Trace command failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response);
@@ -232,8 +254,7 @@ export async function traceCommand(
     case "body": {
       const body = data?.traceBody;
       if (!body) {
-        console.error("No body data returned");
-        break;
+        throw new CliCommandError("No body data returned");
       }
       if (body.requestBody) {
         console.log("=== Request Body ===");

@@ -25,7 +25,7 @@ bb-browser - AI Agent 浏览器自动化工具
 
 开始使用：
   site recommend               推荐你可能需要的 adapter（基于浏览历史）
-  site list                    列出所有 adapter
+  site list [platform]         列出所有 adapter（可按平台过滤）
   site search <query...>      按关键词搜索 adapter（多词 AND）
   site info <name>             查看 adapter 用法（参数、返回值、示例）
   site <name> [args]           运行 adapter
@@ -57,11 +57,13 @@ bb-browser - AI Agent 浏览器自动化工具
   read [url] [options]         提取页面可读 Markdown（活动 tab 需 --tab；传 URL 时直连不启动 Chrome，支持 --llms/--outline/--filter）
   get text|url|title|value|html|attr|count|box [args...]
                                获取页面内容、任意属性、元素数量或边界框 (--tab required)
-  screenshot [path] [--full|--ref <r>] [--format] [--quality]
-                               截图/元素裁剪/整页 (--tab required；支持 --wait-for/--wait-network-idle)
+  screenshot [path] [--full|--ref <r>] [--format] [--quality] [--annotate]
+                               截图/元素裁剪/整页/标注 (--tab required；支持 --wait-for/--wait-network-idle)
   pdf [path] [--landscape] [--print-background] [--scale] [--paper-*] [--margin-*]
                                打印当前页面为 PDF (--tab required)
-  download <url|ref> <path>    下载页面图片到本地 (--tab required)
+  download <url|ref> <path>    下载页面图片或触发浏览器下载到本地 (--tab required)
+  download wait <path>         等待浏览器下载完成并保存到指定路径 (--tab required)
+  download list                列出已追踪的浏览器下载 (--tab required)
   eval "<js>"|--file f|--stdin|- [--domain d]  执行 JavaScript（--tab or --domain；复杂脚本用 --file/--stdin 避免引号转义）
   wait <sel|ms> [--state s]   等待元素状态/文本/URL/加载/JS 条件或固定毫秒（纯毫秒无需 --tab）
 
@@ -89,7 +91,9 @@ Frame / 对话框：
   network requests [filter]    查看网络请求 (--tab required)
   network route <pattern> [--abort | --body <json> [--status <n>]]
                                拦截请求：阻断或改写响应 (--tab required)
-  network unroute              移除所有拦截规则 (--tab required)
+  network unroute [pattern]    移除拦截规则 (--tab required)
+  network routes               列出当前活跃的拦截规则 (--tab required)
+  network offline <on|off>     切换标签页离线模拟模式 (--tab required)
   network clear                清空请求记录 (--tab required)
   cookies <list|get|set|delete|clear>  管理 cookies (--tab required)
   storage <list|get|set|delete|clear> 管理 localStorage/sessionStorage (--tab required)
@@ -97,11 +101,16 @@ Frame / 对话框：
   source grep <pattern>        搜索已加载 JS 源码 (--tab required)
   console [--clear]            查看/清空控制台 (--tab required)
   errors [--clear]             查看/清空 JS 错误 (--tab required)
-  trace start [--tab <id>]     录制操作+网络的统一时间线
+  trace start [--screenshots] [--snapshots] [--tab <id>]
+                               录制操作+网络的统一时间线
   trace events [--type action|request] 查看时间线（支持 --since/--filter/--tab）
   trace body <requestId>       获取某个请求的 response body
-  trace stop                   停止录制（数据保留）
+  trace stop [path]            停止录制（数据保留；传 path 时同时导出）
+  trace export [path]          导出时间线数据包
   trace status                 查看录制状态
+  record start [path] [--cursor] --tab <id>
+                               录制标签页屏幕视频（.webm/.mp4；start 需 --tab）
+  record stop|status [--tab <id>]  停止录制或查看录制状态
   daemon [start|status|stop|shutdown]  管理 daemon
   daemon --foreground|run [daemon opts] 前台运行 daemon（沙箱/Job Object/进程管理器）
   mcp [--group <groups>]       启动原生 stdio MCP server（也可直接传 --mcp）
@@ -185,7 +194,7 @@ Usage:
 
 Get started:
   site recommend               Recommend adapters you may need (based on history)
-  site list                    List all adapters
+  site list [platform]         List all adapters (optionally filtered by platform)
   site search <query...>      Search adapters by keywords (multi-word AND)
   site info <name>             Show adapter usage (args, return values, examples)
   site <name> [args]           Run an adapter
@@ -217,11 +226,13 @@ Page info:
   read [url] [options]         Extract readable Markdown (active tab requires --tab; direct URL skips Chrome; supports --llms/--outline/--filter)
   get text|url|title|value|html|attr|count|box [args...]
                                Get page content, arbitrary attributes, element counts, or bounding boxes (--tab required)
-  screenshot [path] [--full|--ref <r>] [--format] [--quality]
-                               Screenshot/element crop/full page (--tab required; supports --wait-for/--wait-network-idle)
+  screenshot [path] [--full|--ref <r>] [--format] [--quality] [--annotate]
+                               Screenshot/element crop/full page/annotated (--tab required; supports --wait-for/--wait-network-idle)
   pdf [path] [--landscape] [--print-background] [--scale] [--paper-*] [--margin-*]
                                Print the current page to PDF (--tab required)
-  download <url|ref> <path>    Download a page image locally (--tab required)
+  download <url|ref> <path>    Download a page image or browser-triggered file locally (--tab required)
+  download wait <path>         Wait for a browser download and save to path (--tab required)
+  download list                List tracked browser downloads (--tab required)
   eval "<js>"|--file f|--stdin|- [--domain d]  Execute JavaScript (--tab or --domain; use --file/--stdin for complex scripts)
   wait <sel|ms> [--state s]   Wait for element state/text/URL/load/JS condition or a fixed ms (plain ms needs no --tab)
 
@@ -249,7 +260,9 @@ Debugging:
   network requests [filter]    Inspect network requests (--tab required)
   network route <pattern> [--abort | --body <json> [--status <n>]]
                                Intercept requests: abort or rewrite responses (--tab required)
-  network unroute              Remove all interception rules (--tab required)
+  network unroute [pattern]    Remove interception rules (--tab required)
+  network routes               List active interception rules (--tab required)
+  network offline <on|off>     Toggle tab offline emulation mode (--tab required)
   network clear                Clear request records (--tab required)
   cookies <list|get|set|delete|clear>  Manage cookies (--tab required)
   storage <list|get|set|delete|clear> Manage localStorage/sessionStorage (--tab required)
@@ -257,11 +270,16 @@ Debugging:
   source grep <pattern>        Search loaded JS source (--tab required)
   console [--clear]            View/clear the console (--tab required)
   errors [--clear]             View/clear JS errors (--tab required)
-  trace start [--tab <id>]     Record a unified timeline of actions+network
+  trace start [--screenshots] [--snapshots] [--tab <id>]
+                               Record a unified timeline of actions+network
   trace events [--type action|request] View the timeline (supports --since/--filter/--tab)
   trace body <requestId>       Get the response body of a request
-  trace stop                   Stop recording (data is retained)
+  trace stop [path]            Stop recording (data is retained; pass path to export)
+  trace export [path]          Export the trace bundle
   trace status                 Show recording status
+  record start [path] [--cursor] --tab <id>
+                               Record tab screen video (.webm/.mp4; --tab required for start)
+  record stop|status [--tab <id>]  Stop recording or show recording status
   daemon [start|status|stop|shutdown]  Manage the daemon
   daemon --foreground|run [daemon opts] Run the daemon in the foreground (sandbox/Job Object/process manager)
   mcp [--group <groups>]       Start the native stdio MCP server (or pass --mcp directly)

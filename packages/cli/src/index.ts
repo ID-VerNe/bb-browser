@@ -56,6 +56,7 @@ import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js
 import { getCommandHelp } from "./command-help.js";
 import { isTabRequired, isTabOrDomainCommand } from "./command-registry.js";
 import { setDefaultSession, setJqExpression } from "./client.js";
+import { setCliJsonOutputMode } from "./result-warning.js";
 import {
   checkForUpdate,
   runUpdateCheckWorker,
@@ -140,6 +141,7 @@ async function main(): Promise<void> {
   const isMcpMode = parsed.command === "mcp";
 
   setJqExpression(parsed.flags.jq);
+  setCliJsonOutputMode(parsed.flags.json || Boolean(parsed.flags.jq) || isMcpMode);
   setProtocolWarningSuppressed(parsed.flags.json || isMcpMode);
 
   // Surface a non-fatal invalid-locale/config warning once at entry for
@@ -169,6 +171,26 @@ async function main(): Promise<void> {
   }
 
   if (parsed.flags.help) {
+    if (parsed.command === "site") {
+      const targetAdapter =
+        parsed.args[0] === "run"
+          ? parsed.args[1]
+          : parsed.args[0]?.includes("/")
+            ? parsed.args[0]
+            : undefined;
+      if (targetAdapter) {
+        try {
+          await siteCommand(["info", targetAdapter], {
+            json: parsed.flags.json,
+            jq: parsed.flags.jq,
+          });
+        } catch (error) {
+          reportCommandFailure(error, parsed.flags.json);
+          process.exitCode = 1;
+        }
+        return;
+      }
+    }
     console.log(getCommandHelp(parsed.command) ?? getHelpText());
     return;
   }

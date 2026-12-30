@@ -19,7 +19,6 @@ import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
 import { daemonCommand, ensureDaemon } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
-import { printResultWarning } from "../result-warning.js";
 import {
   createParsedArgs,
   resolveTabId,
@@ -291,7 +290,7 @@ export async function readCommand(
     response = await send(request, options.timeoutMs);
   }
 
-  const result = unwrapCommandResponse(response, "read failed");
+  const result = unwrapCommandResponse(response, "read failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
@@ -299,5 +298,4 @@ export async function readCommand(
   }
 
   console.log(result.content ?? "");
-  printResultWarning(response);
 }

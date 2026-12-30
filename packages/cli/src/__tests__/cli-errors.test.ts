@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DaemonHttpError, PROTOCOL_VERSION } from "@bb-browser/shared";
@@ -534,6 +534,13 @@ describe("CLI end-to-end daemon error handling (built artifact only)", () => {
         res.end(JSON.stringify({ error: { message: `Simulated failure for ${String(body.method)}` } }));
       },
       async (home) => {
+        const siteDir = path.join(home, "sites", "reddit");
+        mkdirSync(siteDir, { recursive: true });
+        writeFileSync(
+          path.join(siteDir, "thread.js"),
+          "/* @meta\n{\"name\":\"reddit/thread\",\"description\":\"Test\",\"domain\":\"www.reddit.com\",\"args\":{}}\n*/\nasync function() { return {}; }\n",
+        );
+
         const cases: string[][] = [
           ["snap", "--tab", "t1", "--json"],
           ["open", "https://example.com", "--json"],

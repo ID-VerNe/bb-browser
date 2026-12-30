@@ -320,7 +320,7 @@ describe("shared CLI/batch request builder parity contract", () => {
     console: ["console", "--since", "last_action"],
     errors: ["errors", "--clear"],
     trace: ["trace", "start", "--screenshots", "--snapshots"],
-    record: ["record", "start", "./out.mp4", "--cursor"],
+    record: ["record", "start", "./out.mp4", "--cursor", "--tab", "abcd"],
     cookies: ["cookies", "--filter", "session"],
     storage: ["storage", "list"],
     state: ["state", "save", "batch.json"],
@@ -474,15 +474,16 @@ describe("shared CLI/batch request builder parity contract", () => {
         },
       },
       {
-        name: "record start ./out.mp4 --cursor",
-        tokens: ["record", "start", "./out.mp4", "--cursor"],
+        name: "record start ./out.mp4 --cursor --tab abcd",
+        tokens: ["record", "start", "./out.mp4", "--cursor", "--tab", "abcd"],
         invoke: (send) =>
-          recordCommand("start", "./out.mp4", { cursor: true, send }),
+          recordCommand("start", "./out.mp4", { cursor: true, tabId: "abcd", send }),
         expected: {
           method: "record",
           action: "start",
           path: path.resolve("./out.mp4"),
           cursor: true,
+          tabId: "abcd",
         },
       },
       {

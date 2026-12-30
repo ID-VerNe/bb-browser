@@ -53,7 +53,7 @@ export async function sourceCommand(
 
   const send = options.send ?? sendCommand;
   const response: Response = await send(request);
-  const data = unwrapCommandResponse(response, "Source command failed");
+  const data = unwrapCommandResponse(response, "Source command failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response);

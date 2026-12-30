@@ -111,7 +111,7 @@ export async function mouseCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response: Response = await send(request);
-  unwrapCommandResponse(response, "mouse failed");
+  unwrapCommandResponse(response, "mouse failed", { json: options.json });
 
   if (options.json) {
     console.log(JSON.stringify(response, null, 2));

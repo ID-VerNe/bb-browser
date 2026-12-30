@@ -91,7 +91,7 @@ export async function sessionCommand(
     ((request: Request, sendOptions?: SendCommandOptions) =>
       sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const response = await send(request);
-  const result = unwrapCommandResponse(response, "session command failed");
+  const result = unwrapCommandResponse(response, "session command failed", { json: options.json });
 
   if (options.json) {
     emitJsonResponse(response, { pretty: true });
