@@ -2,7 +2,12 @@
  * bb-browser CLI 入口
  */
 
-import { BUILD_VERSION, resolveSessionName } from "@bb-browser/shared";
+import {
+  BUILD_VERSION,
+  isLocalHost,
+  resolveProfileSpec,
+  resolveSessionName,
+} from "@bb-browser/shared";
 import { openCommand } from "./commands/open.js";
 import { batchCommand } from "./commands/batch.js";
 import { gotoCommand } from "./commands/goto.js";
@@ -51,8 +56,13 @@ import { configCommand } from "./commands/config.js";
 import { mcpCommand } from "./commands/mcp.js";
 import { skillsCommand } from "./commands/skills.js";
 import { doctorCommand } from "./commands/doctor.js";
+import { profilesCommand } from "./commands/profiles.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
-import { getDaemonPath, setProtocolWarningSuppressed } from "./daemon-manager.js";
+import {
+  getDaemonPath,
+  setDefaultProfileOptions,
+  setProtocolWarningSuppressed,
+} from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
 import { isTabRequired, isTabOrDomainCommand } from "./command-registry.js";
 import { setDefaultSession } from "./client.js";
@@ -198,8 +208,8 @@ async function main(): Promise<void> {
   // checkForUpdate() or background self-update hooks when serving stdio MCP.
   // `doctor` is strictly read-only (#291): it must not perform the update
   // network check or spawn a detached auto-update worker either.
-  const isReadOnlyDoctor = parsed.command === "doctor";
-  if (!isMcpMode && !isReadOnlyDoctor) {
+  const isReadOnlyLocal = parsed.command === "doctor" || parsed.command === "profiles";
+  if (!isMcpMode && !isReadOnlyLocal) {
     // Behind the configured update interval (6h default, #199), background
     // refresh and TTY/--json output gates (#38). npm-global installs self-update
     // in a detached worker; --json output stays clean and the foreground command
@@ -230,6 +240,68 @@ async function main(): Promise<void> {
       );
     }
     setDefaultSession(resolvedSession);
+
+    // Resolve and validate --profile / BB_BROWSER_PROFILE before contacting daemon.
+    const rawProfile = parsed.flags.profile ?? process.env.BB_BROWSER_PROFILE;
+    const effectiveProfile = rawProfile?.trim() || undefined;
+    const nonBrowserCommands = new Set([
+      "profiles",
+      "skills",
+      "config",
+      "doctor",
+      "guide",
+      "star",
+      "status",
+    ]);
+    const isDaemonStopOrStatus =
+      parsed.command === "daemon" &&
+      (parsed.args[0] === "stop" ||
+        parsed.args[0] === "shutdown" ||
+        parsed.args[0] === "status");
+
+    if (effectiveProfile && !nonBrowserCommands.has(parsed.command) && !isDaemonStopOrStatus) {
+      if (parsed.flags.cdpHost && !isLocalHost(parsed.flags.cdpHost)) {
+        throw new CliUsageError(
+          `--profile cannot be combined with non-loopback --cdp-host (${parsed.flags.cdpHost}) because remote browsers cannot mount local profile directories.`,
+        );
+      }
+      const hasWsUrlFlag = process.argv.some(
+        (arg) => arg === "--cdp-ws-url" || arg.startsWith("--cdp-ws-url="),
+      );
+      if (hasWsUrlFlag) {
+        throw new CliUsageError(
+          "--profile cannot be combined with --cdp-ws-url because an explicit WebSocket endpoint cannot launch a local profile directory.",
+        );
+      }
+      const envCdpUrl = process.env.BB_BROWSER_CDP_URL?.trim();
+      if (envCdpUrl) {
+        try {
+          const parsedUrl = new URL(envCdpUrl);
+          if (parsedUrl.protocol === "ws:" || parsedUrl.protocol === "wss:") {
+            throw new CliUsageError(
+              "--profile cannot be combined with a WebSocket BB_BROWSER_CDP_URL because an explicit WebSocket endpoint cannot launch a local profile directory.",
+            );
+          }
+          if (parsedUrl.hostname && !isLocalHost(parsedUrl.hostname)) {
+            throw new CliUsageError(
+              `--profile cannot be combined with non-loopback BB_BROWSER_CDP_URL (${parsedUrl.hostname}) because remote browsers cannot mount local profile directories.`,
+            );
+          }
+        } catch (urlError) {
+          if (urlError instanceof CliUsageError) throw urlError;
+        }
+      }
+
+      try {
+        setDefaultProfileOptions(resolveProfileSpec(effectiveProfile));
+      } catch (error) {
+        throw new CliUsageError(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    } else {
+      setDefaultProfileOptions(null);
+    }
 
     // `--jq` 目前只作用于 site adapter 结果；其它命令带 `--jq` 明确报错，
     // 不再静默忽略（#160 §3）。
@@ -921,6 +993,13 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           cdpHost: parsed.flags.cdpHost,
           cdpPort: parsed.flags.port,
+        });
+        break;
+      }
+
+      case "profiles": {
+        await profilesCommand({
+          json: parsed.flags.json,
         });
         break;
       }

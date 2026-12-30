@@ -52,6 +52,8 @@ export interface ParsedArgs {
     openclaw?: boolean;
     port?: number;
     cdpHost?: string;
+    /** Global Chromium profile name or custom persistent directory (`--profile`). */
+    profile?: string;
     since?: string;
     domain?: string;
     id?: string;

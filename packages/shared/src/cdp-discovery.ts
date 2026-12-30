@@ -11,11 +11,18 @@ import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { BrowserKind } from "./browser-paths.js";
 
 export interface CdpEndpoint {
   host: string;
   port: number;
   browserWebSocketUrl?: string;
+}
+
+export interface ChromiumUserDataRoot {
+  browserId: BrowserKind;
+  browser: string;
+  userDataDir: string;
 }
 
 /** Loopback-only check shared by discovery and Chrome ownership decisions. */
@@ -70,6 +77,120 @@ export function defaultDevToolsActivePortFiles(
     pathApi.join(home, ".config/chromium/DevToolsActivePort"),
     pathApi.join(home, ".config/microsoft-edge/DevToolsActivePort"),
     pathApi.join(home, ".config/BraveSoftware/Brave-Browser/DevToolsActivePort"),
+  ];
+}
+
+/**
+ * Default Chromium-family user-data root directories for the target platform.
+ * Reuses the same cross-platform locations as `defaultDevToolsActivePortFiles()`
+ * plus additional Chromium/Beta/Canary roots for local profile discovery.
+ */
+export function defaultChromiumUserDataRoots(
+  options: DevToolsActivePortFilesOptions = {},
+): ChromiumUserDataRoot[] {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const home = options.homeDir ?? os.homedir();
+  const pathApi = platform === "win32" ? path.win32 : path;
+
+  if (platform === "darwin") {
+    return [
+      {
+        browserId: "chrome",
+        browser: "Google Chrome",
+        userDataDir: pathApi.join(home, "Library/Application Support/Google/Chrome"),
+      },
+      {
+        browserId: "chrome-beta",
+        browser: "Google Chrome Beta",
+        userDataDir: pathApi.join(home, "Library/Application Support/Google/Chrome Beta"),
+      },
+      {
+        browserId: "chrome-canary",
+        browser: "Google Chrome Canary",
+        userDataDir: pathApi.join(home, "Library/Application Support/Google/Chrome Canary"),
+      },
+      {
+        browserId: "chromium",
+        browser: "Chromium",
+        userDataDir: pathApi.join(home, "Library/Application Support/Chromium"),
+      },
+      {
+        browserId: "edge",
+        browser: "Microsoft Edge",
+        userDataDir: pathApi.join(home, "Library/Application Support/Microsoft Edge"),
+      },
+      {
+        browserId: "brave",
+        browser: "Brave Browser",
+        userDataDir: pathApi.join(home, "Library/Application Support/BraveSoftware/Brave-Browser"),
+      },
+    ];
+  }
+
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA ?? "";
+    const candidates: ChromiumUserDataRoot[] = [
+      {
+        browserId: "chrome",
+        browser: "Google Chrome",
+        userDataDir: pathApi.join(localAppData, "Google/Chrome/User Data"),
+      },
+      {
+        browserId: "chrome-beta",
+        browser: "Google Chrome Beta",
+        userDataDir: pathApi.join(localAppData, "Google/Chrome Beta/User Data"),
+      },
+      {
+        browserId: "chrome-canary",
+        browser: "Google Chrome Canary",
+        userDataDir: pathApi.join(localAppData, "Google/Chrome SxS/User Data"),
+      },
+      {
+        browserId: "chromium",
+        browser: "Chromium",
+        userDataDir: pathApi.join(localAppData, "Chromium/User Data"),
+      },
+      {
+        browserId: "edge",
+        browser: "Microsoft Edge",
+        userDataDir: pathApi.join(localAppData, "Microsoft/Edge/User Data"),
+      },
+      {
+        browserId: "brave",
+        browser: "Brave Browser",
+        userDataDir: pathApi.join(localAppData, "BraveSoftware/Brave-Browser/User Data"),
+      },
+    ];
+    return candidates.filter((entry) => pathApi.isAbsolute(entry.userDataDir));
+  }
+
+  return [
+    {
+      browserId: "chrome",
+      browser: "Google Chrome",
+      userDataDir: pathApi.join(home, ".config/google-chrome"),
+    },
+    {
+      browserId: "chrome-beta",
+      browser: "Google Chrome Beta",
+      userDataDir: pathApi.join(home, ".config/google-chrome-beta"),
+    },
+    {
+      browserId: "chromium",
+      browser: "Chromium",
+      userDataDir: pathApi.join(home, ".config/chromium"),
+    },
+    {
+      browserId: "edge",
+      browser: "Microsoft Edge",
+      userDataDir: pathApi.join(home, ".config/microsoft-edge"),
+    },
+    {
+      browserId: "brave",
+      browser: "Brave Browser",
+      userDataDir: pathApi.join(home, ".config/BraveSoftware/Brave-Browser"),
+    },
   ];
 }
 

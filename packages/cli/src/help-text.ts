@@ -71,6 +71,7 @@ bb-browser - AI Agent 浏览器自动化工具
   tab [list|new|select]        管理标签页（tab new --isolated-context <name> [url]）
   tab select <ref>             切换到指定标签页（短 ID / targetId / 索引）
   session [list|close|close-all]  管理隔离浏览器上下文会话
+  profiles [--json]            列出本机发现的 Chrome/Chromium/Edge/Brave 配置文件
   auth <save|login|list|delete>   AES-256-GCM 加密凭证库与登录表单填充
   close                        关闭标签页 (--tab required)
   status                       查看受管浏览器状态
@@ -137,6 +138,7 @@ Frame / 对话框：
   --json               以 JSON 格式输出
   --port <n>           指定 Chrome CDP 端口
   --cdp-host <host>    指定 Chrome CDP host（默认 127.0.0.1；WSL2 连 Windows 侧 Chrome）
+  --profile <name|path> 复用本机命名浏览器配置（只读快照）或自定义持久目录（也可设 BB_BROWSER_PROFILE）
   --openclaw           优先复用 OpenClaw 浏览器实例
   --jq <expr>          对 adapter JSON 结果应用 jq 过滤（仅 site 命令支持）
   -i, --interactive    只输出可交互元素（snap 命令）
@@ -240,6 +242,7 @@ Tabs and sessions:
   tab [list|new|select]        Manage tabs (tab new --isolated-context <name> [url])
   tab select <ref>             Switch to a tab (short ID / targetId / index)
   session [list|close|close-all] Manage isolated browser-context sessions
+  profiles [--json]            List discovered local Chrome/Chromium/Edge/Brave profiles
   auth <save|login|list|delete>  AES-256-GCM encrypted credential vault and login-form filling
   close                        Close a tab (--tab required)
   status                       Show managed browser status
@@ -306,6 +309,7 @@ Options:
   --json               Output as JSON
   --port <n>           Chrome CDP port
   --cdp-host <host>    Chrome CDP host (default 127.0.0.1; WSL2 connecting to Windows-side Chrome)
+  --profile <name|path> Reuse a named local browser profile (lock-safe snapshot) or a custom persistent directory (or set BB_BROWSER_PROFILE)
   --openclaw           Prefer reusing an OpenClaw browser instance
   --jq <expr>          Apply a jq filter to adapter JSON output (site commands only)
   -i, --interactive    Output only interactive elements (snap)

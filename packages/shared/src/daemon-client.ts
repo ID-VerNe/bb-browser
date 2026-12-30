@@ -83,6 +83,12 @@ export interface DaemonInfo {
   version?: string;
   /** Protocol version recorded at daemon startup (#293). */
   protocolVersion?: number;
+  /** Canonical active profile key (`named:<root>::<dir>` or `path:<dir>`), if `--profile` was used. */
+  profileKey?: string;
+  /** Active Chrome `--user-data-dir` path when launched with a custom or snapshot profile. */
+  profileDir?: string;
+  /** Active Chrome `--profile-directory` name when launched with a named profile snapshot. */
+  profileDirectory?: string;
 }
 
 // ---------------------------------------------------------------------------

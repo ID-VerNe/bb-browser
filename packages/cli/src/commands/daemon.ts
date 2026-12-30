@@ -115,8 +115,8 @@ function stripCliOnlyFlags(argv: readonly string[]): string[] {
   const forwarded: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (CLI_ONLY_BOOLEAN_FLAGS.has(arg) || arg.startsWith("--jq=")) continue;
-    if (arg === "--jq") {
+    if (CLI_ONLY_BOOLEAN_FLAGS.has(arg) || arg.startsWith("--jq=") || arg.startsWith("--profile=")) continue;
+    if (arg === "--jq" || arg === "--profile") {
       i += 1;
       continue;
     }

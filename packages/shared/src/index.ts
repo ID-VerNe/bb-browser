@@ -91,18 +91,23 @@ export {
 } from "./daemon-client.js";
 
 export {
+  type BrowserKind,
   type BrowserProbe,
   type BrowserResolveDeps,
   browserProbes,
+  browserProbesForKind,
+  resolveBrowserForKind,
   resolveSystemBrowser,
 } from "./browser-paths.js";
 
 export {
   type CdpEndpoint,
+  type ChromiumUserDataRoot,
   type DevToolsActivePortFilesOptions,
   type TryDevToolsActivePortOptions,
   type TryDevToolsActivePortSyncOptions,
   type WhichOnPathOptions,
+  defaultChromiumUserDataRoots,
   defaultDevToolsActivePortFiles,
   isLocalHost,
   parseDevToolsActivePort,
@@ -110,6 +115,31 @@ export {
   tryDevToolsActivePortSync,
   whichOnPath,
 } from "./cdp-discovery.js";
+
+export {
+  SNAPSHOT_CACHE_DIRS,
+  SNAPSHOT_LOCK_FILES,
+  SNAPSHOT_OWNER_FILE,
+  SQLITE_STATE_FILES,
+  type DiscoverChromeProfilesOptions,
+  type DiscoveredChromeProfile,
+  type ProfileSnapshot,
+  type PruneOrphanedSnapshotsOptions,
+  type ResolvedProfileSpec,
+  type SnapshotOwnerMetadata,
+  createProfileSnapshot,
+  discoverChromeProfiles,
+  expandProfilePath,
+  getProfileSnapshotsDir,
+  isProfilePath,
+  isSnapshotDirectory,
+  parseLocalStateProfiles,
+  pruneOrphanedProfileSnapshots,
+  removeProfileSnapshot,
+  removeProfileSnapshotAsync,
+  resolveProfileSpec,
+  writeSnapshotOwner,
+} from "./chrome-profiles.js";
 
 export {
   ALLOWED_SCHEMES_ANY_SOURCE,

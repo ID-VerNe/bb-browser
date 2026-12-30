@@ -21,6 +21,15 @@
 /** An absolute install path, or a bare executable name to resolve on PATH. */
 export type BrowserProbe = { readonly path: string } | { readonly onPath: string };
 
+/** Canonical Chromium-family browser identifiers used for profile discovery. */
+export type BrowserKind =
+  | "chrome"
+  | "chrome-beta"
+  | "chrome-canary"
+  | "chromium"
+  | "edge"
+  | "brave";
+
 const DARWIN_PROBES: BrowserProbe[] = [
   { path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
   { path: "/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev" },
@@ -113,6 +122,133 @@ export function resolveSystemBrowser(
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   for (const probe of browserProbes(platform, env)) {
+    const candidate = "path" in probe ? probe.path : deps.which(probe.onPath);
+    if (candidate && deps.exists(candidate)) return candidate;
+  }
+
+  return null;
+}
+
+/**
+ * Probes for a specific Chromium-family browser kind on the target platform.
+ * Used by profile discovery so a named Edge/Brave/Chromium/Chrome profile
+ * launches with its matching browser executable.
+ */
+export function browserProbesForKind(
+  kind: BrowserKind,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv = process.env,
+): BrowserProbe[] {
+  if (platform === "darwin") {
+    switch (kind) {
+      case "chrome":
+        return [{ path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" }];
+      case "chrome-beta":
+        return [{ path: "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta" }];
+      case "chrome-canary":
+        return [{ path: "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary" }];
+      case "chromium":
+        return [{ path: "/Applications/Chromium.app/Contents/MacOS/Chromium" }];
+      case "edge":
+        return [{ path: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" }];
+      case "brave":
+        return [{ path: "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" }];
+    }
+  }
+
+  if (platform === "linux") {
+    switch (kind) {
+      case "chrome":
+        return [
+          { path: "/usr/bin/google-chrome" },
+          { path: "/usr/bin/google-chrome-stable" },
+          { onPath: "google-chrome" },
+          { onPath: "google-chrome-stable" },
+        ];
+      case "chrome-beta":
+        return [
+          { path: "/usr/bin/google-chrome-beta" },
+          { onPath: "google-chrome-beta" },
+        ];
+      case "chrome-canary":
+        return [
+          { path: "/usr/bin/google-chrome-unstable" },
+          { onPath: "google-chrome-unstable" },
+        ];
+      case "chromium":
+        return [
+          { path: "/usr/bin/chromium" },
+          { path: "/usr/bin/chromium-browser" },
+          { path: "/snap/bin/chromium" },
+          { onPath: "chromium-browser" },
+          { onPath: "chromium" },
+        ];
+      case "edge":
+        return [
+          { path: "/usr/bin/microsoft-edge" },
+          { path: "/usr/bin/microsoft-edge-stable" },
+          { onPath: "microsoft-edge" },
+        ];
+      case "brave":
+        return [
+          { path: "/usr/bin/brave-browser" },
+          { onPath: "brave-browser" },
+        ];
+    }
+  }
+
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA;
+    switch (kind) {
+      case "chrome":
+        return [
+          { path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" },
+          { path: "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe" },
+          ...(localAppData
+            ? [{ path: `${localAppData}\\Google\\Chrome\\Application\\chrome.exe` }]
+            : []),
+        ];
+      case "chrome-beta":
+        return [
+          { path: "C:\\Program Files\\Google\\Chrome Beta\\Application\\chrome.exe" },
+          ...(localAppData
+            ? [{ path: `${localAppData}\\Google\\Chrome Beta\\Application\\chrome.exe` }]
+            : []),
+        ];
+      case "chrome-canary":
+        return localAppData
+          ? [{ path: `${localAppData}\\Google\\Chrome SxS\\Application\\chrome.exe` }]
+          : [];
+      case "chromium":
+        return localAppData
+          ? [{ path: `${localAppData}\\Chromium\\Application\\chrome.exe` }]
+          : [];
+      case "edge":
+        return [
+          { path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" },
+          { path: "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe" },
+        ];
+      case "brave":
+        return [
+          { path: "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe" },
+          ...(localAppData
+            ? [{ path: `${localAppData}\\BraveSoftware\\Brave-Browser\\Application\\brave.exe` }]
+            : []),
+        ];
+    }
+  }
+
+  return [];
+}
+
+/** Resolve the installed executable for a specific Chromium-family browser kind, or null. */
+export function resolveBrowserForKind(
+  kind: BrowserKind,
+  platform: NodeJS.Platform,
+  deps: BrowserResolveDeps,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  for (const probe of browserProbesForKind(kind, platform, env)) {
     const candidate = "path" in probe ? probe.path : deps.which(probe.onPath);
     if (candidate && deps.exists(candidate)) return candidate;
   }

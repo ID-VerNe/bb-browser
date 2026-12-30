@@ -61,6 +61,7 @@ export interface ManagedChromeStatus {
   lastExit: ChromeExitInfo | null;
   nextAttemptAt: number | null;
   userDataDir: string;
+  profileDirectory?: string;
   binaryPath: string | null;
   launchCommand: string | null;
 }
@@ -70,6 +71,10 @@ export interface ChromeSupervisorDeps {
   host: string;
   port: number;
   userDataDir?: string;
+  /** Optional Chrome `--profile-directory` name (for named profile snapshots). */
+  profileDirectory?: string;
+  /** Optional explicit browser executable matched to a discovered profile. */
+  executablePath?: string | null;
   /** False for --no-chrome, remote CDP, or an explicit CDP WebSocket URL. */
   managed?: boolean;
   ownership?: ChromeOwnership;
@@ -127,6 +132,7 @@ export function buildChromeLaunchCommand(options: {
   binaryPath?: string | null;
   port: number;
   userDataDir: string;
+  profileDirectory?: string;
   platform?: NodeJS.Platform;
 }): string {
   const platform = options.platform ?? process.platform;
@@ -134,6 +140,9 @@ export function buildChromeLaunchCommand(options: {
   const args = [
     `--remote-debugging-port=${options.port}`,
     `--user-data-dir=${quoteShellArg(options.userDataDir, platform)}`,
+    ...(options.profileDirectory
+      ? [`--profile-directory=${quoteShellArg(options.profileDirectory, platform)}`]
+      : []),
     "--no-first-run",
     "--no-default-browser-check",
   ];
@@ -243,6 +252,8 @@ export class ManagedChromeSupervisor {
   private readonly host: string;
   private readonly port: number;
   private readonly userDataDir: string;
+  private readonly profileDirectory?: string;
+  private readonly executablePath: string | null;
   private readonly startupTimeoutMs: number;
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
@@ -282,6 +293,8 @@ export class ManagedChromeSupervisor {
     this.host = deps.host;
     this.port = deps.port;
     this.userDataDir = deps.userDataDir ?? defaultChromeUserDataDir();
+    this.profileDirectory = deps.profileDirectory;
+    this.executablePath = deps.executablePath ?? null;
     this.startupTimeoutMs = deps.startupTimeoutMs ?? 15_000;
     this.initialBackoffMs = deps.initialBackoffMs ?? 1_000;
     this.maxBackoffMs = deps.maxBackoffMs ?? 30_000;
@@ -296,11 +309,12 @@ export class ManagedChromeSupervisor {
     this.managed = deps.managed ?? true;
     this.ownership =
       deps.ownership ?? (this.managed ? "child" : deps.managed === false ? "disabled" : "external");
-    this.binaryPath = deps.binaryPath ?? null;
+    this.binaryPath = deps.executablePath ?? deps.binaryPath ?? null;
     this.launchCommand = buildChromeLaunchCommand({
       binaryPath: this.binaryPath,
       port: this.port,
       userDataDir: this.userDataDir,
+      profileDirectory: this.profileDirectory,
     });
     this.state = this.managed
       ? this.ownership === "detached"
@@ -323,18 +337,20 @@ export class ManagedChromeSupervisor {
       lastExit: this.lastExit,
       nextAttemptAt: this.nextAttemptAt,
       userDataDir: this.userDataDir,
+      ...(this.profileDirectory ? { profileDirectory: this.profileDirectory } : {}),
       binaryPath: this.binaryPath,
       launchCommand: this.launchCommand,
     };
   }
 
   async ensureBinary(): Promise<string> {
-    const binary = await this.manager.ensureBinary();
+    const binary = this.executablePath ?? (await this.manager.ensureBinary());
     this.binaryPath = binary;
     this.launchCommand = buildChromeLaunchCommand({
       binaryPath: this.binaryPath,
       port: this.port,
       userDataDir: this.userDataDir,
+      profileDirectory: this.profileDirectory,
     });
     return binary;
   }
@@ -457,6 +473,30 @@ export class ManagedChromeSupervisor {
     }
   }
 
+  /**
+   * Stop the supervisor and wait briefly for the owned Chrome child to exit
+   * so temporary snapshot directories can be removed cleanly on shutdown.
+   */
+  async stopAndWait(timeoutMs = 2500): Promise<void> {
+    const child = this.ownership === "child" ? this.child : null;
+    this.stop();
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        child.removeListener("exit", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      child.once("exit", finish);
+    });
+  }
+
   private async launchOnce(): Promise<boolean> {
     if (!this.managed || this.stopRequested) return false;
 
@@ -468,7 +508,11 @@ export class ManagedChromeSupervisor {
 
     let child: ChildProcess;
     try {
-      child = this.manager.launch(this.port, { userDataDir: this.userDataDir });
+      child = this.manager.launch(this.port, {
+        userDataDir: this.userDataDir,
+        ...(this.profileDirectory ? { profileDirectory: this.profileDirectory } : {}),
+        ...(this.executablePath ? { executablePath: this.executablePath } : {}),
+      });
     } catch (error) {
       this.lastError = formatError(error);
       if (isFatalLaunchError(error)) {
