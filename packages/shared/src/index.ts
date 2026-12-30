@@ -102,17 +102,25 @@ export {
 
 export {
   type CdpEndpoint,
+  type CdpProtocol,
   type ChromiumUserDataRoot,
   type DevToolsActivePortFilesOptions,
   type TryDevToolsActivePortOptions,
   type TryDevToolsActivePortSyncOptions,
   type WhichOnPathOptions,
+  computeCdpAuthHash,
   defaultChromiumUserDataRoots,
   defaultDevToolsActivePortFiles,
+  formatHostForUrl,
   isLocalHost,
+  parseCdpHeaders,
+  parseCdpUrl,
   parseDevToolsActivePort,
+  redactCdpUrl,
+  redactSensitiveText,
   tryDevToolsActivePort,
   tryDevToolsActivePortSync,
+  validateExecutablePath,
   whichOnPath,
 } from "./cdp-discovery.js";
 

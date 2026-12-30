@@ -29,7 +29,7 @@ import { createWriteStream } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
-import { resolveSystemBrowser, whichOnPath } from "@bb-browser/shared";
+import { resolveSystemBrowser, validateExecutablePath, whichOnPath } from "@bb-browser/shared";
 import { verifyFileSha256 } from "./security.js";
 
 // ---------------------------------------------------------------------------
@@ -691,10 +691,16 @@ export interface LaunchOptions {
   userDataDir?: string;
   /** Chrome `--profile-directory=<name>` when reusing a named profile snapshot. */
   profileDirectory?: string;
-  /** Specific browser executable matched to the profile's browser family. */
+  /** Specific browser executable matched to the profile's browser family or --executable-path. */
   executablePath?: string;
   /** Launch off-screen / hidden for explicit background or container workflows. */
   offscreen?: boolean;
+  /** Launch in new headless mode (`--headless=new`). Defaults to false (headed). */
+  headless?: boolean;
+  /** Outbound proxy server URL (`--proxy-server=<proxy>`). */
+  proxy?: string;
+  /** Proxy bypass rules (`--proxy-bypass-list=<bypass>`). */
+  proxyBypass?: string;
 }
 
 export interface ChromeManagerDeps {
@@ -755,11 +761,15 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
     },
 
     launch(port: number, options?: LaunchOptions): ChildProcess {
+      // Explicit executable override (`--executable-path` / `BB_CHROME_EXECUTABLE_PATH` /
+      // profile-matched binary) must be validated upfront and fail fast instead of
+      // silently falling back to system Chrome or downloading Chrome for Testing.
+      const requestedExecutable =
+        options?.executablePath?.trim() || process.env.BB_CHROME_EXECUTABLE_PATH?.trim() || undefined;
+      const explicitExecutable = requestedExecutable
+        ? validateExecutablePath(requestedExecutable)
+        : null;
       // Only walk the probe list when ensureBinary() has not already decided.
-      const explicitExecutable =
-        options?.executablePath && existsSync(options.executablePath)
-          ? options.executablePath
-          : null;
       const systemChrome = explicitExecutable || resolvedBinary ? null : findSystem();
       const binary =
         explicitExecutable ??
@@ -778,16 +788,24 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
       const userDataDir = options?.userDataDir ?? defaultUserDataDir;
       const isDefaultManagedProfile = path.resolve(userDataDir) === path.resolve(defaultUserDataDir);
       const windowSize = options?.windowSize ?? process.env.CHROME_WINDOW_SIZE ?? "1920,1080";
+      const envHeadless =
+        process.env.BB_CHROME_HEADLESS === "1" ||
+        process.env.BB_CHROME_HEADLESS?.toLowerCase() === "true";
+      const headless = options?.headless ?? envHeadless;
+      const proxy = options?.proxy?.trim() || process.env.BB_CHROME_PROXY?.trim() || undefined;
+      const proxyBypass =
+        options?.proxyBypass?.trim() || process.env.BB_CHROME_PROXY_BYPASS?.trim() || undefined;
       const offscreen =
-        options?.offscreen === true ||
-        process.env.BB_CHROME_OFFSCREEN === "1" ||
-        process.env.BB_BROWSER_BACKGROUND === "1";
+        !headless &&
+        (options?.offscreen === true ||
+          process.env.BB_CHROME_OFFSCREEN === "1" ||
+          process.env.BB_BROWSER_BACKGROUND === "1");
 
       mkdirSync(userDataDir, { recursive: true });
 
-      // Always run headed. Interactive desktop sessions open a visible window so
-      // users can sign in when using the managed fallback profile. Off-screen
-      // positioning is gated behind explicit background/container configuration.
+      // Headed mode remains the default for interactive desktop sign-in workflows.
+      // Headless (`--headless=new`), proxy, and off-screen positioning are gated
+      // behind explicit options or environment variables.
       // Intentionally omits --use-mock-keychain so OS keychain / DPAPI cookie
       // decryption works when reusing cloned local Chrome profiles.
       const args = [
@@ -796,6 +814,9 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
         ...(options?.profileDirectory
           ? [`--profile-directory=${options.profileDirectory}`]
           : []),
+        ...(headless ? ["--headless=new"] : []),
+        ...(proxy ? [`--proxy-server=${proxy}`] : []),
+        ...(proxyBypass ? [`--proxy-bypass-list=${proxyBypass}`] : []),
         `--window-size=${windowSize}`,
         ...(offscreen ? ["--window-position=-3200,-3200"] : []),
         "--no-first-run",
@@ -822,7 +843,7 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
       const child = spawnProcess(binary, args, {
         stdio: ["ignore", "ignore", "pipe"],
         detached: false,
-        ...(offscreen ? { windowsHide: true } : {}),
+        ...(offscreen || headless ? { windowsHide: true } : {}),
       });
 
       child.stderr?.on("data", (data: Buffer) => {

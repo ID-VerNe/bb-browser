@@ -72,7 +72,7 @@ describe("ChromeManager.launch() profile support", () => {
   beforeEach(() => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), "bb-daemon-profile-"));
     fakeBinary = path.join(tmpDir, "fake-chrome");
-    writeFileSync(fakeBinary, "#!/bin/sh\nexit 0\n", "utf8");
+    writeFileSync(fakeBinary, "#!/bin/sh\nexit 0\n", { encoding: "utf8", mode: 0o755 });
     customProfileDir = path.join(tmpDir, "custom-profile");
   });
 

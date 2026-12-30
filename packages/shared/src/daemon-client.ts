@@ -9,6 +9,7 @@ import { readFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { CdpProtocol } from "./cdp-discovery.js";
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -74,7 +75,14 @@ export interface DaemonInfo {
   token: string;
   cdpHost?: string;
   cdpPort?: number;
+  cdpProtocol?: CdpProtocol;
   cdpWsUrl?: string;
+  /**
+   * Non-reversible SHA-256 hash of sensitive CDP auth material (custom headers
+   * and/or query tokens in cdpWsUrl) so mismatch checks work without storing
+   * secrets in daemon.json.
+   */
+  cdpAuthHash?: string;
   /**
    * Build version recorded at daemon startup (#293). Lets the CLI reuse a
    * warm daemon without a GET /status probe. Absent on daemons started before
@@ -89,6 +97,14 @@ export interface DaemonInfo {
   profileDir?: string;
   /** Active Chrome `--profile-directory` name when launched with a named profile snapshot. */
   profileDirectory?: string;
+  /** Whether managed Chrome was launched in headless mode (`--headless=new`). */
+  headless?: boolean;
+  /** Redacted proxy server URL configured for managed Chrome (credentials stripped). */
+  proxy?: string;
+  /** Proxy bypass list configured for managed Chrome. */
+  proxyBypass?: string;
+  /** Explicit Chromium executable path configured for managed Chrome. */
+  executablePath?: string;
 }
 
 // ---------------------------------------------------------------------------

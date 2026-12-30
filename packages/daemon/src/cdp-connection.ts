@@ -9,10 +9,19 @@
 
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import { COMMAND_TIMEOUT, parseUrlScheme, validateSessionName } from "@bb-browser/shared";
+import {
+  COMMAND_TIMEOUT,
+  formatHostForUrl,
+  parseUrlScheme,
+  redactCdpUrl,
+  redactSensitiveText,
+  validateSessionName,
+  type CdpProtocol,
+} from "@bb-browser/shared";
 import { TabStateManager, type NamedSession, type TabState } from "./tab-state.js";
 import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
 import { applyEmulationState } from "./emulation.js";
@@ -112,40 +121,62 @@ const ATTACH_ENABLE_TIMEOUT_MS = 5000;
  */
 export const DEFAULT_ATTACH_CONCURRENCY = 6;
 
-function fetchJson(url: string, timeoutMs: number = CONNECT_ATTEMPT_TIMEOUT_MS): Promise<unknown> {
+function fetchJson(
+  url: string,
+  timeoutMs: number = CONNECT_ATTEMPT_TIMEOUT_MS,
+  headers?: Record<string, string>,
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(url);
+    const requestFn = parsedUrl.protocol === "https:" ? httpsRequest : httpRequest;
+    const safeUrl = redactCdpUrl(url);
     // `agent: false` keeps this one-shot discovery request off the shared
     // keep-alive pool: a Chrome that was just closed and relaunched on the
     // same port would otherwise let a pooled socket from the dead process be
     // reused and fail the new attempt with ECONNRESET.
-    const req = httpRequest(url, { method: "GET", agent: false }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
-      res.on("end", () => {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        if ((res.statusCode ?? 500) >= 400) {
-          reject(new Error(`HTTP ${res.statusCode ?? 500}: ${raw}`));
-          return;
-        }
-        try {
-          resolve(JSON.parse(raw));
-        } catch (error) {
-          reject(error);
-        }
-      });
-    });
+    const req = requestFn(
+      url,
+      {
+        method: "GET",
+        agent: false,
+        ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          if ((res.statusCode ?? 500) >= 400) {
+            reject(new Error(`HTTP ${res.statusCode ?? 500}: ${redactSensitiveText(raw)}`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(raw));
+          } catch (error) {
+            reject(error);
+          }
+        });
+      },
+    );
     // Server accepted the connection but never finished responding.
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Timed out after ${timeoutMs}ms talking to ${url}`));
+      req.destroy(new Error(`Timed out after ${timeoutMs}ms talking to ${safeUrl}`));
     });
     req.on("error", reject);
     req.end();
   });
 }
 
-function connectWebSocket(url: string, timeoutMs: number = CONNECT_ATTEMPT_TIMEOUT_MS): Promise<WebSocket> {
+function connectWebSocket(
+  url: string,
+  timeoutMs: number = CONNECT_ATTEMPT_TIMEOUT_MS,
+  headers?: Record<string, string>,
+): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, { handshakeTimeout: timeoutMs });
+    const ws = new WebSocket(url, {
+      handshakeTimeout: timeoutMs,
+      ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+    });
     ws.once("open", () => resolve(ws));
     ws.once("error", reject);
   });
@@ -251,6 +282,10 @@ export interface CdpConnectionOptions {
   blockPrivateNetwork?: boolean;
   /** Optional DNS resolver override for private-network Fetch checks (injectable for tests). */
   resolveAddresses?: AddressResolver;
+  /** HTTP discovery protocol (`"http"` or `"https"`). Defaults to `"http"`. */
+  protocol?: CdpProtocol;
+  /** Custom HTTP/WebSocket headers forwarded on `/json/version` discovery and WS upgrade. */
+  headers?: Record<string, string>;
 }
 
 export class CdpConnection {
@@ -302,7 +337,9 @@ export class CdpConnection {
   // the constructor is the normal assignment site.
   host: string;
   port: number;
+  protocol: CdpProtocol;
   browserWebSocketUrl: string | undefined;
+  private readonly headers?: Record<string, string>;
   readonly tabManager: TabStateManager;
   readonly autoDialog: boolean;
   readonly allowedDomains: readonly string[];
@@ -376,7 +413,14 @@ export class CdpConnection {
   ) {
     this.host = host;
     this.port = port;
+    this.protocol =
+      options.protocol ??
+      (browserWebSocketUrl?.startsWith("wss://") ? "https" : "http");
     this.browserWebSocketUrl = browserWebSocketUrl;
+    this.headers =
+      options.headers && Object.keys(options.headers).length > 0
+        ? { ...options.headers }
+        : undefined;
     this.tabManager = tabManager;
     this.autoDialog = options.autoDialog ?? true;
     this.allowedDomains = options.allowedDomains ?? [];
@@ -430,11 +474,19 @@ export class CdpConnection {
    * `connect()`; the initial attempt uses the placeholder port and is not
    * connected yet when this runs.
    */
-  updateEndpoint(host: string, port: number, browserWebSocketUrl?: string): void {
+  updateEndpoint(
+    host: string,
+    port: number,
+    browserWebSocketUrl?: string,
+    protocol?: CdpProtocol,
+  ): void {
     this.host = host;
     this.port = port;
     if (browserWebSocketUrl !== undefined) {
       this.browserWebSocketUrl = browserWebSocketUrl;
+    }
+    if (protocol !== undefined) {
+      this.protocol = protocol;
     }
   }
 
@@ -537,7 +589,7 @@ export class CdpConnection {
       this.attemptsSinceConnect = 0;
       this.onConnectionSuccess?.();
     } catch (err) {
-      this.lastError = err instanceof Error ? err.message : String(err);
+      this.lastError = redactSensitiveText(err instanceof Error ? err.message : String(err));
       try {
         this.onConnectionFailure?.(err, this.hasEverConnected);
       } catch {
@@ -801,8 +853,9 @@ export class CdpConnection {
     let wsUrl = this.browserWebSocketUrl;
     if (!wsUrl) {
       const versionData = (await fetchJson(
-        `http://${this.host}:${this.port}/json/version`,
+        `${this.protocol}://${formatHostForUrl(this.host)}:${this.port}/json/version`,
         this.connectAttemptTimeoutMs,
+        this.headers,
       )) as JsonObject;
       wsUrl = versionData.webSocketDebuggerUrl as string | undefined;
     }
@@ -810,7 +863,7 @@ export class CdpConnection {
       throw new Error("CDP endpoint missing webSocketDebuggerUrl");
     }
 
-    const ws = await connectWebSocket(wsUrl, this.connectAttemptTimeoutMs);
+    const ws = await connectWebSocket(wsUrl, this.connectAttemptTimeoutMs, this.headers);
     this.assertAttemptActive(attemptId);
     this.socket = ws;
     this._connected = true;

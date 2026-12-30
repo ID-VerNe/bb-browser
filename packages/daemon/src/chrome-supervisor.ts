@@ -18,6 +18,7 @@
  */
 
 import type { ChildProcess } from "node:child_process";
+import { redactCdpUrl, validateExecutablePath } from "@bb-browser/shared";
 import {
   defaultChromeUserDataDir,
   type ChromeManager,
@@ -73,8 +74,14 @@ export interface ChromeSupervisorDeps {
   userDataDir?: string;
   /** Optional Chrome `--profile-directory` name (for named profile snapshots). */
   profileDirectory?: string;
-  /** Optional explicit browser executable matched to a discovered profile. */
+  /** Optional explicit browser executable matched to a discovered profile or --executable-path. */
   executablePath?: string | null;
+  /** Run managed Chrome in new headless mode (`--headless=new`). */
+  headless?: boolean;
+  /** Outbound proxy server URL (`--proxy-server=<proxy>`). */
+  proxy?: string;
+  /** Proxy bypass rules (`--proxy-bypass-list=<bypass>`). */
+  proxyBypass?: string;
   /** False for --no-chrome, remote CDP, or an explicit CDP WebSocket URL. */
   managed?: boolean;
   ownership?: ChromeOwnership;
@@ -133,6 +140,9 @@ export function buildChromeLaunchCommand(options: {
   port: number;
   userDataDir: string;
   profileDirectory?: string;
+  headless?: boolean;
+  proxy?: string;
+  proxyBypass?: string;
   platform?: NodeJS.Platform;
 }): string {
   const platform = options.platform ?? process.platform;
@@ -142,6 +152,13 @@ export function buildChromeLaunchCommand(options: {
     `--user-data-dir=${quoteShellArg(options.userDataDir, platform)}`,
     ...(options.profileDirectory
       ? [`--profile-directory=${quoteShellArg(options.profileDirectory, platform)}`]
+      : []),
+    ...(options.headless ? ["--headless=new"] : []),
+    ...(options.proxy
+      ? [`--proxy-server=${quoteShellArg(redactCdpUrl(options.proxy), platform)}`]
+      : []),
+    ...(options.proxyBypass
+      ? [`--proxy-bypass-list=${quoteShellArg(options.proxyBypass, platform)}`]
       : []),
     "--no-first-run",
     "--no-default-browser-check",
@@ -254,6 +271,9 @@ export class ManagedChromeSupervisor {
   private readonly userDataDir: string;
   private readonly profileDirectory?: string;
   private readonly executablePath: string | null;
+  private readonly headless: boolean;
+  private readonly proxy?: string;
+  private readonly proxyBypass?: string;
   private readonly startupTimeoutMs: number;
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
@@ -294,7 +314,10 @@ export class ManagedChromeSupervisor {
     this.port = deps.port;
     this.userDataDir = deps.userDataDir ?? defaultChromeUserDataDir();
     this.profileDirectory = deps.profileDirectory;
-    this.executablePath = deps.executablePath ?? null;
+    this.executablePath = deps.executablePath?.trim() || null;
+    this.headless = deps.headless === true;
+    this.proxy = deps.proxy?.trim() || undefined;
+    this.proxyBypass = deps.proxyBypass?.trim() || undefined;
     this.startupTimeoutMs = deps.startupTimeoutMs ?? 15_000;
     this.initialBackoffMs = deps.initialBackoffMs ?? 1_000;
     this.maxBackoffMs = deps.maxBackoffMs ?? 30_000;
@@ -309,12 +332,15 @@ export class ManagedChromeSupervisor {
     this.managed = deps.managed ?? true;
     this.ownership =
       deps.ownership ?? (this.managed ? "child" : deps.managed === false ? "disabled" : "external");
-    this.binaryPath = deps.executablePath ?? deps.binaryPath ?? null;
+    this.binaryPath = this.executablePath ?? deps.binaryPath ?? null;
     this.launchCommand = buildChromeLaunchCommand({
       binaryPath: this.binaryPath,
       port: this.port,
       userDataDir: this.userDataDir,
       profileDirectory: this.profileDirectory,
+      headless: this.headless,
+      proxy: this.proxy,
+      proxyBypass: this.proxyBypass,
     });
     this.state = this.managed
       ? this.ownership === "detached"
@@ -344,13 +370,18 @@ export class ManagedChromeSupervisor {
   }
 
   async ensureBinary(): Promise<string> {
-    const binary = this.executablePath ?? (await this.manager.ensureBinary());
+    const binary = this.executablePath
+      ? validateExecutablePath(this.executablePath)
+      : await this.manager.ensureBinary();
     this.binaryPath = binary;
     this.launchCommand = buildChromeLaunchCommand({
       binaryPath: this.binaryPath,
       port: this.port,
       userDataDir: this.userDataDir,
       profileDirectory: this.profileDirectory,
+      headless: this.headless,
+      proxy: this.proxy,
+      proxyBypass: this.proxyBypass,
     });
     return binary;
   }
@@ -512,6 +543,9 @@ export class ManagedChromeSupervisor {
         userDataDir: this.userDataDir,
         ...(this.profileDirectory ? { profileDirectory: this.profileDirectory } : {}),
         ...(this.executablePath ? { executablePath: this.executablePath } : {}),
+        ...(this.headless ? { headless: true } : {}),
+        ...(this.proxy ? { proxy: this.proxy } : {}),
+        ...(this.proxyBypass ? { proxyBypass: this.proxyBypass } : {}),
       });
     } catch (error) {
       this.lastError = formatError(error);
