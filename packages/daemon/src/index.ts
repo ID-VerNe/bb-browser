@@ -24,7 +24,10 @@ import {
   DAEMON_PORT,
   PROTOCOL_VERSION,
   isLocalHost,
+  pruneOrphanedProfileSnapshots,
+  removeProfileSnapshot,
   tryDevToolsActivePortSync,
+  writeSnapshotOwner,
 } from "@bb-browser/shared";
 import { HttpServer } from "./http-server.js";
 import { CdpConnection } from "./cdp-connection.js";
@@ -74,6 +77,16 @@ export interface DaemonOptions {
   noAutoDialog: boolean;
   allowedDomains: string[];
   contentBoundaries: boolean;
+  /** Explicit Chrome `--user-data-dir` (custom persistent profile or temporary snapshot). */
+  userDataDir?: string;
+  /** Optional Chrome `--profile-directory` name (for named profile snapshots). */
+  profileDirectory?: string;
+  /** Optional browser executable path matched to the target profile's browser. */
+  chromeExecutable?: string;
+  /** Canonical profile key recorded in daemon.json for mismatch detection. */
+  profileKey?: string;
+  /** When true, remove `userDataDir` (inside `browser/snapshots/`) on daemon shutdown. */
+  snapshotCleanup: boolean;
 }
 
 export function parseOptions(
@@ -136,6 +149,26 @@ export function parseOptions(
         default: "",
       },
       "content-boundaries": {
+        type: "boolean",
+        default: false,
+      },
+      "user-data-dir": {
+        type: "string",
+        default: "",
+      },
+      "profile-directory": {
+        type: "string",
+        default: "",
+      },
+      "chrome-executable": {
+        type: "string",
+        default: "",
+      },
+      "profile-key": {
+        type: "string",
+        default: "",
+      },
+      "snapshot-cleanup": {
         type: "boolean",
         default: false,
       },
@@ -244,6 +277,11 @@ Hub mode:
       values["content-boundaries"] === true ||
       env.BB_CONTENT_BOUNDARIES === "1" ||
       env.BB_CONTENT_BOUNDARIES === "true",
+    userDataDir: values["user-data-dir"]?.trim() || undefined,
+    profileDirectory: values["profile-directory"]?.trim() || undefined,
+    chromeExecutable: values["chrome-executable"]?.trim() || undefined,
+    profileKey: values["profile-key"]?.trim() || undefined,
+    snapshotCleanup: values["snapshot-cleanup"] === true,
   };
 }
 
@@ -261,6 +299,9 @@ interface DaemonInfo {
   cdpWsUrl?: string;
   version?: string;
   protocolVersion?: number;
+  profileKey?: string;
+  profileDir?: string;
+  profileDirectory?: string;
 }
 
 function writeDaemonJson(info: DaemonInfo): void {
@@ -283,7 +324,12 @@ function cleanupDaemonJson(): void {
 // CDP port discovery (simplified — daemon is told the port)
 // ---------------------------------------------------------------------------
 
-async function discoverCdpPort(host: string, port: number, browserWebSocketUrl?: string): Promise<CdpEndpoint> {
+async function discoverCdpPort(
+  host: string,
+  port: number,
+  browserWebSocketUrl?: string,
+  options: { skipGlobalFallbacks?: boolean } = {},
+): Promise<CdpEndpoint> {
   if (browserWebSocketUrl) {
     return { host, port, browserWebSocketUrl };
   }
@@ -298,36 +344,38 @@ async function discoverCdpPort(host: string, port: number, browserWebSocketUrl?:
     }
   } catch {}
 
-  const activePortEndpoint = tryDevToolsActivePortSync(host, port);
-  if (activePortEndpoint) {
-    return activePortEndpoint;
-  }
+  if (!options.skipGlobalFallbacks) {
+    const activePortEndpoint = tryDevToolsActivePortSync(host, port);
+    if (activePortEndpoint) {
+      return activePortEndpoint;
+    }
 
-  // Try reading managed browser port file. Only meaningful for a local host: a
-  // non-loopback `--cdp-host` is an explicit "use that machine's browser", and
-  // rescuing it with a 127.0.0.1 browser here would attach to the wrong machine
-  // (#83). The CLI normally refuses before spawning us, but a remote that goes
-  // away between the CLI probe and this probe must not end up here either.
-  if (isLocalHost(host)) {
-    const managedPortFile = path.join(DAEMON_DIR, "browser", "cdp-port");
-    try {
-      const rawPort = readFileSync(managedPortFile, "utf8").trim();
-      const managedPort = parseInt(rawPort, 10);
-      if (Number.isInteger(managedPort) && managedPort > 0) {
-        try {
-          const response = await fetch(`http://127.0.0.1:${managedPort}/json/version`, {
-            signal: AbortSignal.timeout(2000),
-          });
-          if (response.ok) {
-            return { host: "127.0.0.1", port: managedPort };
+    // Try reading managed browser port file. Only meaningful for a local host: a
+    // non-loopback `--cdp-host` is an explicit "use that machine's browser", and
+    // rescuing it with a 127.0.0.1 browser here would attach to the wrong machine
+    // (#83). The CLI normally refuses before spawning us, but a remote that goes
+    // away between the CLI probe and this probe must not end up here either.
+    if (isLocalHost(host)) {
+      const managedPortFile = path.join(DAEMON_DIR, "browser", "cdp-port");
+      try {
+        const rawPort = readFileSync(managedPortFile, "utf8").trim();
+        const managedPort = parseInt(rawPort, 10);
+        if (Number.isInteger(managedPort) && managedPort > 0) {
+          try {
+            const response = await fetch(`http://127.0.0.1:${managedPort}/json/version`, {
+              signal: AbortSignal.timeout(2000),
+            });
+            if (response.ok) {
+              return { host: "127.0.0.1", port: managedPort };
+            }
+          } catch {}
+          const managedActivePortEndpoint = tryDevToolsActivePortSync("127.0.0.1", managedPort);
+          if (managedActivePortEndpoint) {
+            return managedActivePortEndpoint;
           }
-        } catch {}
-        const managedActivePortEndpoint = tryDevToolsActivePortSync("127.0.0.1", managedPort);
-        if (managedActivePortEndpoint) {
-          return managedActivePortEndpoint;
         }
-      }
-    } catch {}
+      } catch {}
+    }
   }
 
   throw new Error(
@@ -345,6 +393,25 @@ async function main(): Promise<void> {
 
   // Clean up any stale daemon before starting
   await cleanupStaleDaemon();
+
+  // Claim ownership of any temporary profile snapshot passed by the CLI and
+  // prune orphaned snapshots left behind by crashed/killed daemons.
+  if (options.snapshotCleanup && options.userDataDir) {
+    try {
+      writeSnapshotOwner(options.userDataDir, {
+        pid: process.pid,
+        createdAt: Date.now(),
+        profileDirectory: options.profileDirectory,
+      });
+    } catch {}
+  }
+  const prunedSnapshots = pruneOrphanedProfileSnapshots({
+    bbBrowserHome: DAEMON_DIR,
+    excludeDir: options.userDataDir,
+  });
+  if (prunedSnapshots.length > 0) {
+    console.error(`[Daemon] Pruned ${prunedSnapshots.length} orphaned profile snapshot(s)`);
+  }
 
   if (options.noChrome) {
     // Say it out loud: this can now come from the environment rather than a
@@ -373,18 +440,23 @@ async function main(): Promise<void> {
   }
 
   const chrome = createChromeManager();
+  const explicitUserDataDir = options.userDataDir;
   // Both CLI and daemon share `<BB_BROWSER_HOME || ~/.bb-browser>/browser/user-data`.
   // Prefer an existing managed profile matching the requested port so restarts
-  // preserve session state and profile locks.
-  const managedUserDataDir = manageChrome
-    ? findManagedBrowserUserDataDir(options.cdpPort)
-    : null;
-  const chromeUserDataDir = managedUserDataDir ?? defaultChromeUserDataDir();
+  // preserve session state and profile locks. When `--user-data-dir` is given
+  // explicitly (`--profile`), honor it directly instead of probing the default.
+  const managedUserDataDir =
+    manageChrome && !explicitUserDataDir
+      ? findManagedBrowserUserDataDir(options.cdpPort)
+      : null;
+  const chromeUserDataDir = explicitUserDataDir ?? managedUserDataDir ?? defaultChromeUserDataDir();
   const chromeSupervisor = new ManagedChromeSupervisor({
     manager: chrome,
     host: options.cdpHost,
     port: options.cdpPort,
     userDataDir: chromeUserDataDir,
+    profileDirectory: options.profileDirectory,
+    executablePath: options.chromeExecutable ?? null,
     managed: manageChrome,
     // External mode still benefits from a copy-pasteable manual command.
     binaryPath: manageChrome ? null : findSystemChrome(),
@@ -499,7 +571,12 @@ async function main(): Promise<void> {
     await httpServer.stop();
     // Stop the supervisor first so the exit event below cannot schedule a
     // restart, then terminate the daemon-owned Chrome process.
-    chromeSupervisor.stop();
+    if (options.snapshotCleanup && options.userDataDir) {
+      await chromeSupervisor.stopAndWait(2500);
+      removeProfileSnapshot(options.userDataDir, DAEMON_DIR);
+    } else {
+      chromeSupervisor.stop();
+    }
     cleanupDaemonJson();
     process.exit(0);
   };
@@ -543,6 +620,9 @@ async function main(): Promise<void> {
       cdpWsUrl: cdpEndpoint.browserWebSocketUrl,
       version: BUILD_VERSION,
       protocolVersion: PROTOCOL_VERSION,
+      ...(options.profileKey ? { profileKey: options.profileKey } : {}),
+      ...(options.userDataDir ? { profileDir: options.userDataDir } : {}),
+      ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -584,6 +664,7 @@ async function main(): Promise<void> {
       options.cdpHost,
       options.cdpPort,
       options.cdpWsUrl,
+      { skipGlobalFallbacks: Boolean(explicitUserDataDir) },
     );
     if (
       resolved.host !== cdpEndpoint.host ||

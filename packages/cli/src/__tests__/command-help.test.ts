@@ -8,7 +8,7 @@ const CLI_COMMANDS = [
   "press", "scroll", "resize", "emulate", "back", "forward", "reload", "close", "check", "uncheck",
   "select", "upload", "download", "clipboard", "eval", "wait", "daemon", "tab", "session", "auth", "status", "frame",
   "dialog", "network", "console", "errors", "cookies", "storage", "state", "source", "trace", "record", "site",
-  "config", "mcp", "skills", "doctor", "guide", "star",
+  "config", "mcp", "skills", "doctor", "profiles", "guide", "star",
 ];
 
 describe("per-command help", () => {

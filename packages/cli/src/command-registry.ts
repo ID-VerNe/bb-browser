@@ -906,6 +906,15 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       "skill 随 npm 包发布；源码仓库中位于 skills/ 目录。别名 skill 等价于 skills。",
     ],
   },
+  profiles: {
+    usage: ["bb-browser profiles [--json]"],
+    summary: "列出本机发现的 Chrome、Chromium、Edge、Brave 配置文件（只读，不启动 daemon 或浏览器）。",
+    notes: [
+      "读取各浏览器的 Local State 列出配置文件名称与目录名，可配合全局选项 --profile <name|path> 复用登录态。",
+      "命名配置（如 --profile \"Work\" 或 --profile chrome:Work）会以只读临时快照启动，不影响当前运行中的浏览器。",
+      "传入路径（如 --profile ~/.bb-profiles/staging）会直接使用持久目录保存登录态。",
+    ],
+  },
   guide: {
     usage: ["bb-browser guide"],
     summary: "查看如何把任意网站封装成 site adapter。",
@@ -957,7 +966,7 @@ const JQ_SUPPORTED_NAMES = new Set(["site"]);
  * `eval`/`network` daemon calls but never add a daemon protocol method;
  * `doctor` is a strictly read-only local environment diagnostic (#291).
  */
-const CLI_ONLY_NAMES = new Set(["mcp", "skills", "wait", "doctor"]);
+const CLI_ONLY_NAMES = new Set(["mcp", "skills", "wait", "doctor", "profiles"]);
 
 /** Declared subcommands for commands that have them (help/discovery only). */
 const SUBCOMMANDS: Record<string, readonly string[]> = {
@@ -1105,6 +1114,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--jq", field: "jq", kind: "string", alsoJson: true },
   { name: "--port", field: "port", kind: "int" },
   { name: "--cdp-host", field: "cdpHost", kind: "string" },
+  { name: "--profile", field: "profile", kind: "string" },
   { name: "--depth", field: "depth", kind: "int" },
   { name: "-d", field: "depth", kind: "int" },
   { name: "--selector", field: "selector", kind: "string" },

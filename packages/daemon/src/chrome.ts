@@ -689,6 +689,10 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export interface LaunchOptions {
   windowSize?: string; // e.g. "1920,1080"
   userDataDir?: string;
+  /** Chrome `--profile-directory=<name>` when reusing a named profile snapshot. */
+  profileDirectory?: string;
+  /** Specific browser executable matched to the profile's browser family. */
+  executablePath?: string;
   /** Launch off-screen / hidden for explicit background or container workflows. */
   offscreen?: boolean;
 }
@@ -752,8 +756,16 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
 
     launch(port: number, options?: LaunchOptions): ChildProcess {
       // Only walk the probe list when ensureBinary() has not already decided.
-      const systemChrome = resolvedBinary ? null : findSystem();
-      const binary = resolvedBinary ?? systemChrome ?? (platform ? chromePath(platform) : null);
+      const explicitExecutable =
+        options?.executablePath && existsSync(options.executablePath)
+          ? options.executablePath
+          : null;
+      const systemChrome = explicitExecutable || resolvedBinary ? null : findSystem();
+      const binary =
+        explicitExecutable ??
+        resolvedBinary ??
+        systemChrome ??
+        (platform ? chromePath(platform) : null);
       if (!binary || !existsSync(binary)) {
         // On win32/arm64 there is nothing to download, so "run ensureBinary()"
         // would send the caller in a circle; say what is actually wrong.
@@ -762,7 +774,9 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
           : unsupportedPlatformError();
       }
 
-      const userDataDir = options?.userDataDir ?? defaultChromeUserDataDir();
+      const defaultUserDataDir = defaultChromeUserDataDir();
+      const userDataDir = options?.userDataDir ?? defaultUserDataDir;
+      const isDefaultManagedProfile = path.resolve(userDataDir) === path.resolve(defaultUserDataDir);
       const windowSize = options?.windowSize ?? process.env.CHROME_WINDOW_SIZE ?? "1920,1080";
       const offscreen =
         options?.offscreen === true ||
@@ -774,9 +788,14 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
       // Always run headed. Interactive desktop sessions open a visible window so
       // users can sign in when using the managed fallback profile. Off-screen
       // positioning is gated behind explicit background/container configuration.
+      // Intentionally omits --use-mock-keychain so OS keychain / DPAPI cookie
+      // decryption works when reusing cloned local Chrome profiles.
       const args = [
         `--remote-debugging-port=${port}`,
         `--user-data-dir=${userDataDir}`,
+        ...(options?.profileDirectory
+          ? [`--profile-directory=${options.profileDirectory}`]
+          : []),
         `--window-size=${windowSize}`,
         ...(offscreen ? ["--window-position=-3200,-3200"] : []),
         "--no-first-run",
@@ -792,7 +811,11 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
 
       args.push("about:blank");
 
-      const isSystem = resolvedBinary ? resolvedIsSystem : binary === systemChrome;
+      const isSystem = explicitExecutable
+        ? true
+        : resolvedBinary
+          ? resolvedIsSystem
+          : binary === systemChrome;
       const label = isSystem ? "system Chrome" : `managed Chrome ${installedVersion() ?? ""}`;
       console.error(`${LOG_PREFIX} Launching ${label.trim()} on port ${port}`);
 
@@ -815,11 +838,14 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
         console.error(`${LOG_PREFIX} Process exited (code=${code}, signal=${signal})`);
       });
 
-      // Write CDP port file for discovery
-      const browserDir = getBrowserDir();
-      const portFile = path.join(browserDir, "cdp-port");
-      mkdirSync(browserDir, { recursive: true });
-      writeFileSync(portFile, String(port));
+      // Write CDP port file for default managed profile discovery only; custom
+      // and temporary snapshot profiles must not pollute the default port file.
+      if (isDefaultManagedProfile) {
+        const browserDir = getBrowserDir();
+        const portFile = path.join(browserDir, "cdp-port");
+        mkdirSync(browserDir, { recursive: true });
+        writeFileSync(portFile, String(port));
+      }
 
       return child;
     },

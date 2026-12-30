@@ -119,6 +119,29 @@ export interface DiscoverCdpOptions {
    * not passed, the npx probe is skipped so a cold start cannot stall ~30s.
    */
   openclawAvailable?: () => boolean;
+  /**
+   * Active `--profile` value (or `BB_BROWSER_PROFILE`). When set, unrelated
+   * personal `DevToolsActivePort`, default managed port file, `cdp-cache.json`,
+   * OpenClaw, and default port `9222` probes are bypassed so commands never
+   * attach to the wrong browser.
+   */
+  profile?: string;
+}
+
+export interface LaunchManagedBrowserOptions {
+  port?: number;
+  /** Explicit `--user-data-dir` (custom persistent profile or temporary snapshot). */
+  userDataDir?: string;
+  /** Explicit `--profile-directory` name (for named profile snapshots). */
+  profileDirectory?: string;
+  /** Explicit browser executable matched to the target profile's browser family. */
+  executablePath?: string | null;
+  /**
+   * Whether to pass `--use-mock-keychain`. Defaults to `true` for the default
+   * managed profile; set to `false` when reusing cloned cookies so OS keychain
+   * / DPAPI decryption works.
+   */
+  useMockKeychain?: boolean;
 }
 
 /**
@@ -377,34 +400,73 @@ export function findBrowserExecutable(): string | null {
   return resolveSystemBrowser(process.platform, { exists: existsSync, which: whichOnPath });
 }
 
-export async function launchManagedBrowser(port: number = DEFAULT_CDP_PORT): Promise<CdpEndpoint | null> {
-  const executable = findBrowserExecutable();
+/** Allocate an ephemeral free TCP port on 127.0.0.1. */
+export async function findFreeLoopbackPort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      server.close((closeErr) => {
+        if (closeErr) {
+          reject(closeErr);
+        } else {
+          resolve(port);
+        }
+      });
+    });
+  });
+}
+
+export async function launchManagedBrowser(
+  portOrOptions: number | LaunchManagedBrowserOptions = DEFAULT_CDP_PORT,
+): Promise<CdpEndpoint | null> {
+  const opts: LaunchManagedBrowserOptions =
+    typeof portOrOptions === "number" ? { port: portOrOptions } : portOrOptions;
+  const requestedPort = opts.port ?? DEFAULT_CDP_PORT;
+  const executable =
+    (opts.executablePath && existsSync(opts.executablePath) ? opts.executablePath : null) ??
+    findBrowserExecutable();
   if (!executable) {
     return null;
   }
 
   const managedBrowserDir = getManagedBrowserDir();
-  const managedUserDataDir = getManagedUserDataDir();
+  const defaultUserDataDir = getManagedUserDataDir();
+  const targetUserDataDir = opts.userDataDir ?? defaultUserDataDir;
+  const isDefaultManaged = path.resolve(targetUserDataDir) === path.resolve(defaultUserDataDir);
   const managedPortFile = getManagedPortFile();
 
-  await mkdir(managedUserDataDir, { recursive: true });
+  await mkdir(targetUserDataDir, { recursive: true });
 
   // Set profile name so the Chrome window shows "bb-browser" in the title bar
-  const defaultProfileDir = path.join(managedUserDataDir, "Default");
-  const prefsPath = path.join(defaultProfileDir, "Preferences");
-  await mkdir(defaultProfileDir, { recursive: true });
-  try {
-    let prefs: Record<string, unknown> = {};
-    try { prefs = JSON.parse(await readFile(prefsPath, "utf8")); } catch {}
-    if (!(prefs.profile as Record<string, unknown>)?.name || (prefs.profile as Record<string, unknown>).name !== "bb-browser") {
-      prefs.profile = { ...(prefs.profile as Record<string, unknown> || {}), name: "bb-browser" };
-      await writeFile(prefsPath, JSON.stringify(prefs), "utf8");
-    }
-  } catch {}
+  // only for the default managed profile; never mutate custom/cloned profiles.
+  if (isDefaultManaged) {
+    const defaultProfileDir = path.join(targetUserDataDir, "Default");
+    const prefsPath = path.join(defaultProfileDir, "Preferences");
+    await mkdir(defaultProfileDir, { recursive: true });
+    try {
+      let prefs: Record<string, unknown> = {};
+      try { prefs = JSON.parse(await readFile(prefsPath, "utf8")); } catch {}
+      if (!(prefs.profile as Record<string, unknown>)?.name || (prefs.profile as Record<string, unknown>).name !== "bb-browser") {
+        prefs.profile = { ...(prefs.profile as Record<string, unknown> || {}), name: "bb-browser" };
+        await writeFile(prefsPath, JSON.stringify(prefs), "utf8");
+      }
+    } catch {}
+  }
+
+  const port =
+    opts.port === undefined && !isDefaultManaged && (await canConnect("127.0.0.1", requestedPort))
+      ? await findFreeLoopbackPort()
+      : requestedPort;
+
+  const useMockKeychain = opts.useMockKeychain ?? isDefaultManaged;
 
   const args = [
     `--remote-debugging-port=${port}`,
-    `--user-data-dir=${managedUserDataDir}`,
+    `--user-data-dir=${targetUserDataDir}`,
+    ...(opts.profileDirectory ? [`--profile-directory=${opts.profileDirectory}`] : []),
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-sync",
@@ -413,7 +475,7 @@ export async function launchManagedBrowser(port: number = DEFAULT_CDP_PORT): Pro
     "--disable-features=Translate,MediaRouter",
     "--disable-session-crashed-bubble",
     "--hide-crash-restore-bubble",
-    "--use-mock-keychain",
+    ...(useMockKeychain ? ["--use-mock-keychain"] : []),
     "about:blank",
   ];
 
@@ -427,8 +489,10 @@ export async function launchManagedBrowser(port: number = DEFAULT_CDP_PORT): Pro
     return null;
   }
 
-  await mkdir(managedBrowserDir, { recursive: true });
-  await writeFile(managedPortFile, String(port), "utf8");
+  if (isDefaultManaged) {
+    await mkdir(managedBrowserDir, { recursive: true });
+    await writeFile(managedPortFile, String(port), "utf8");
+  }
 
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
@@ -596,6 +660,32 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
   // 等于这条边界不存在。
   const explicitHost = options.host ?? readExplicitHost();
   const explicitPort = options.port ?? Number.parseInt(getArgValue("--port") ?? "", 10);
+  const profileActive = Boolean(
+    options.profile?.trim() ||
+      getArgValue("--profile")?.trim() ||
+      process.argv.some((arg) => arg.startsWith("--profile=") && arg.slice("--profile=".length).trim().length > 0) ||
+      process.env.BB_BROWSER_PROFILE?.trim(),
+  );
+
+  if (profileActive) {
+    if (explicitHost && !isLocalHost(explicitHost)) {
+      throw new Error(
+        `--profile cannot be combined with non-loopback --cdp-host (${explicitHost}) because remote browsers cannot mount local profile directories.`,
+      );
+    }
+    if (
+      process.argv.some((arg) => arg === "--cdp-ws-url" || arg.startsWith("--cdp-ws-url="))
+    ) {
+      throw new Error(
+        "--profile cannot be combined with --cdp-ws-url because an explicit WebSocket endpoint cannot launch a local profile directory.",
+      );
+    }
+    // Bypass unrelated personal DevToolsActivePort, default port 9222, cache,
+    // and OpenClaw probes so `--profile` never attaches to the wrong browser.
+    const launched = await launchBrowser();
+    return launched;
+  }
+
   if (explicitHost) {
     if (process.env.BB_BROWSER_CDP_URL) {
       warn(messages.ignoreEnvUrl(explicitHost));

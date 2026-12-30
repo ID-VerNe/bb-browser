@@ -5,7 +5,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { execSync } from "node:child_process";
 import { createServer } from "node:net";
-import { unlink } from "node:fs/promises";
+import { mkdir, unlink } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
@@ -20,9 +20,11 @@ import {
   PROTOCOL_VERSION,
   DaemonHttpError,
   DaemonTimeoutError,
+  createProfileSnapshot,
   isDaemonStartupInProgress,
   type DaemonInfo,
   type DaemonStartupPhase,
+  type ResolvedProfileSpec,
   readDaemonJson,
   isProcessAlive,
   httpJson,
@@ -30,6 +32,7 @@ import {
 import {
   DEFAULT_CDP_PORT,
   discoverCdpPort,
+  findFreeLoopbackPort,
   getConfiguredCdpEndpoint,
   hasExplicitCdpOverride,
   type CdpEndpoint,
@@ -49,6 +52,7 @@ import {
 let cachedInfo: DaemonInfo | null = null;
 let daemonReady = false;
 let defaultCdpOptions: Pick<DiscoverCdpOptions, "host" | "port" | "quiet"> = {};
+let defaultProfileSpec: ResolvedProfileSpec | null = null;
 
 export function setDefaultCdpOptions(
   options: Pick<DiscoverCdpOptions, "host" | "port" | "quiet">,
@@ -60,11 +64,27 @@ export function getDefaultCdpOptions(): Pick<DiscoverCdpOptions, "host" | "port"
   return { ...defaultCdpOptions };
 }
 
+export function setDefaultProfileOptions(spec: ResolvedProfileSpec | null): void {
+  defaultProfileSpec = spec;
+}
+
+export function getDefaultProfileOptions(): ResolvedProfileSpec | null {
+  return defaultProfileSpec;
+}
+
 /** Test-only deterministic cold-cache reset. */
 export function resetDaemonCacheForTests(): void {
   cachedInfo = null;
   daemonReady = false;
   defaultCdpOptions = {};
+  defaultProfileSpec = null;
+}
+
+function isProfileMatch(
+  info: Pick<DaemonInfo, "profileKey"> | null,
+  requestedProfileKey?: string,
+): boolean {
+  return (info?.profileKey ?? undefined) === (requestedProfileKey ?? undefined);
 }
 
 /**
@@ -108,6 +128,7 @@ export function canUseFileWarmPath(
   if (defaultCdpOptions.host || defaultCdpOptions.port) return false;
   if (!isProcessAlive(info.pid)) return false;
   if (!isDaemonVersionMatch({ version: info.version })) return false;
+  if (!isProfileMatch(info, defaultProfileSpec?.profileKey)) return false;
   return true;
 }
 
@@ -117,6 +138,8 @@ export interface ResolveWarmDaemonInfoOptions {
   explicitCdpOverride?: boolean;
   /** Test seam: inject a record instead of the cache/daemon.json. */
   info?: DaemonInfo | null;
+  /** Test seam: override active profile key check. */
+  profileKey?: string;
 }
 
 /**
@@ -143,6 +166,11 @@ export async function resolveWarmDaemonInfo(
   if (!info) return null;
   if (!isProcessAlive(info.pid)) return null;
   if (!isDaemonVersionMatch({ version: info.version }, options.expectedVersion)) {
+    return null;
+  }
+  const requestedProfileKey =
+    options.profileKey !== undefined ? options.profileKey : defaultProfileSpec?.profileKey;
+  if (!isProfileMatch(info, requestedProfileKey)) {
     return null;
   }
   return info;
@@ -348,10 +376,14 @@ export interface ReusableDaemonStatus {
  * left alone — restarting them over an absent field would be a regression.
  */
 export function hasCdpEndpointMoved(
-  info: Pick<DaemonInfo, "cdpPort" | "cdpWsUrl" | "cdpHost"> | null,
+  info: Pick<DaemonInfo, "cdpPort" | "cdpWsUrl" | "cdpHost" | "profileKey"> | null,
   cdp: CdpEndpoint,
+  requestedProfileKey?: string,
 ): boolean {
   if (!info) return false;
+  if ((info.profileKey ?? undefined) !== (requestedProfileKey ?? undefined)) {
+    return true;
+  }
   return (
     info.cdpPort !== cdp.port ||
     info.cdpWsUrl !== cdp.browserWebSocketUrl ||
@@ -703,6 +735,14 @@ export interface DaemonSpawnSpec {
   env: NodeJS.ProcessEnv;
 }
 
+export interface DaemonProfileLaunchSpec {
+  userDataDir: string;
+  profileDirectory?: string;
+  chromeExecutable?: string | null;
+  profileKey: string;
+  snapshotCleanup?: boolean;
+}
+
 export interface RequestedContainmentPolicy {
   allowedDomains?: string[];
   contentBoundaries?: boolean;
@@ -821,10 +861,24 @@ export function buildDaemonSpawnSpec(
   cdpInfo: CdpEndpoint,
   env: NodeJS.ProcessEnv = process.env,
   daemonArgs: readonly string[] = [],
+  profileLaunch?: DaemonProfileLaunchSpec,
 ): DaemonSpawnSpec {
   const args = [daemonPath, "--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port)];
   if (cdpInfo.browserWebSocketUrl) {
     args.push("--cdp-ws-url", cdpInfo.browserWebSocketUrl);
+  }
+  if (profileLaunch) {
+    args.push("--user-data-dir", profileLaunch.userDataDir);
+    if (profileLaunch.profileDirectory) {
+      args.push("--profile-directory", profileLaunch.profileDirectory);
+    }
+    if (profileLaunch.chromeExecutable) {
+      args.push("--chrome-executable", profileLaunch.chromeExecutable);
+    }
+    args.push("--profile-key", profileLaunch.profileKey);
+    if (profileLaunch.snapshotCleanup) {
+      args.push("--snapshot-cleanup");
+    }
   }
 
   // Forward --hub URL from environment variables; keep Hub tokens out of argv.
@@ -957,38 +1011,57 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
   // Probe only explicit endpoints and already-running local CDP endpoints.
   // The CLI no longer downloads/launches Chrome itself: a cold start with no
   // browser delegates provisioning to the daemon's two-phase boot (#295).
+  const activeProfile = defaultProfileSpec;
+  const requestedProfileKey = activeProfile?.profileKey;
   const discoverFn = options.discoverCdp ?? discoverCdpPort;
   let cdpInfo: CdpEndpoint | null;
-  try {
-    cdpInfo = await discoverFn({
-      ...defaultCdpOptions,
-      launchBrowser: async () => null,
-    });
-  } catch (error) {
-    // An explicit --cdp-host / programmatic host failure must stay hard:
-    // never silently fall back to the daemon's managed browser (#83).
-    if (hasExplicitCdpOverride() || defaultCdpOptions.host) {
-      throw error;
+  if (activeProfile && info && isProfileMatch(info, requestedProfileKey) && info.cdpPort) {
+    // Same profile is already hosted by the live daemon; keep its isolated CDP endpoint.
+    cdpInfo = {
+      host: info.cdpHost ?? DAEMON_HOST,
+      port: info.cdpPort,
+      ...(info.cdpWsUrl ? { browserWebSocketUrl: info.cdpWsUrl } : {}),
+    };
+  } else {
+    try {
+      cdpInfo = await discoverFn({
+        ...defaultCdpOptions,
+        ...(activeProfile ? { profile: activeProfile.input } : {}),
+        launchBrowser: async () => null,
+      });
+    } catch (error) {
+      // An explicit --cdp-host / programmatic host failure must stay hard:
+      // never silently fall back to the daemon's managed browser (#83).
+      if (hasExplicitCdpOverride() || defaultCdpOptions.host || activeProfile) {
+        throw error;
+      }
+      cdpInfo = null;
     }
-    cdpInfo = null;
   }
 
   if (!cdpInfo) {
     // No live endpoint and no explicit remote target: tell the daemon which
     // local port to manage (default 9222) and let it download/start Chrome.
     // An explicit --port / BB_BROWSER_CDP_URL is preserved as the spawn target.
+    // When `--profile` is active and port 9222 is already occupied (for example
+    // by the user's everyday Chrome), allocate a free loopback port so commands
+    // never attach to the wrong browser.
     const configured = getConfiguredCdpEndpoint(defaultCdpOptions);
+    let targetPort = configured.port ?? DEFAULT_CDP_PORT;
+    if (activeProfile && configured.port === undefined && (await isPortInUse(DAEMON_HOST, targetPort))) {
+      targetPort = await findFreeLoopbackPort();
+    }
     cdpInfo = {
       host: configured.host ?? DAEMON_HOST,
-      port: configured.port ?? DEFAULT_CDP_PORT,
+      port: targetPort,
       ...(configured.browserWebSocketUrl
         ? { browserWebSocketUrl: configured.browserWebSocketUrl }
         : {}),
     };
   }
 
-  // If existing daemon has wrong CDP endpoint, stop it and respawn.
-  const cdpEndpointMoved = hasCdpEndpointMoved(info, cdpInfo);
+  // If existing daemon has wrong CDP endpoint or different profile, stop it and respawn.
+  const cdpEndpointMoved = hasCdpEndpointMoved(info, cdpInfo, requestedProfileKey);
   if (cdpEndpointMoved) {
     await stopExistingDaemon(info?.pid);
     info = null;
@@ -1084,12 +1157,34 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
     );
   }
 
+  let profileLaunch: DaemonProfileLaunchSpec | undefined;
+  if (activeProfile) {
+    if (activeProfile.kind === "named") {
+      const snapshot = await createProfileSnapshot(activeProfile.profile);
+      profileLaunch = {
+        userDataDir: snapshot.snapshotDir,
+        profileDirectory: snapshot.profileDirectory,
+        chromeExecutable: activeProfile.profile.executablePath,
+        profileKey: activeProfile.profileKey,
+        snapshotCleanup: true,
+      };
+    } else {
+      await mkdir(activeProfile.userDataDir, { recursive: true });
+      profileLaunch = {
+        userDataDir: activeProfile.userDataDir,
+        profileKey: activeProfile.profileKey,
+        snapshotCleanup: false,
+      };
+    }
+  }
+
   const daemonPath = getDaemonPath();
   const { args: daemonArgs, env: daemonEnv } = buildDaemonSpawnSpec(
     daemonPath,
     cdpInfo,
     process.env,
     options.daemonArgs,
+    profileLaunch,
   );
 
   // Redirect the detached daemon's stderr to a bounded, rotated log so an

@@ -57,7 +57,7 @@ const EXPECTED_TAB_OPTIONAL = [
   "open", "batch", "read", "tab", "auth", "trace", "record", "site",
 ] as const;
 
-/** All 55 user-facing CLI commands (matches command-help.test.ts). */
+/** All 56 user-facing CLI commands (matches command-help.test.ts). */
 const EXPECTED_COMMAND_NAMES = [
   "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
   "hover", "fill", "type", "get", "read", "find",
@@ -67,13 +67,13 @@ const EXPECTED_COMMAND_NAMES = [
   "wait",
   "daemon", "tab", "session", "auth", "status", "frame", "dialog", "network",
   "console", "errors", "cookies", "storage", "state", "source", "trace", "record", "site",
-  "config", "mcp", "skills", "doctor", "guide", "star",
+  "config", "mcp", "skills", "doctor", "profiles", "guide", "star",
 ] as const;
 
 describe("command registry coverage", () => {
   it("registers every user-facing CLI command with help metadata", () => {
     assert.deepEqual([...COMMAND_NAMES].sort(), [...EXPECTED_COMMAND_NAMES].sort());
-    assert.equal(COMMAND_NAMES.length, 55);
+    assert.equal(COMMAND_NAMES.length, 56);
 
     for (const name of COMMAND_NAMES) {
       const entry = COMMAND_REGISTRY[name];
@@ -214,9 +214,9 @@ describe("global flag table", () => {
     // value and --exact boolean flags for `find`; #356 added eval --file
     // (the --stdin boolean flag already existed for batch); read added --llms
     // value flag and --outline/--raw/--require-md boolean flags).
-    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 64);
+    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 65);
     assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 44);
-    assert.equal(Object.keys(VALUE_FLAGS).length, 64);
+    assert.equal(Object.keys(VALUE_FLAGS).length, 65);
     assert.equal(Object.keys(BOOLEAN_FLAGS).length, 44);
 
     for (const spec of FLAG_SPECS) {

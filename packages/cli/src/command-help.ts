@@ -748,6 +748,15 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
       "Skills ship with the npm package; the source repository keeps them in the skills/ directory. The `skill` alias is equivalent to `skills`.",
     ],
   },
+  profiles: {
+    summary:
+      "List discovered local Chrome, Chromium, Edge, and Brave profiles (read-only; does not start the daemon or browser).",
+    notes: [
+      "Reads each browser's Local State file to list profile display names and directory names for use with --profile <name|path>.",
+      "Named profiles (such as --profile \"Work\" or --profile chrome:Work) launch from a lock-safe temporary snapshot without touching your open browser.",
+      "Directory paths (such as --profile ~/.bb-profiles/staging) persist logins directly in that custom directory.",
+    ],
+  },
   guide: {
     summary: "See how to wrap any website as a site adapter.",
   },
