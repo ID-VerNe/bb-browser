@@ -462,6 +462,116 @@ function extractAttributes(attributes?: string[]): Record<string, string> {
   return map;
 }
 
+interface DescribedDomNode {
+  frameId?: string;
+  nodeName?: string;
+  attributes?: string[];
+}
+
+type IframeNodeValidationResult =
+  | { kind: "iframe"; frame: ResolvedFrameTarget }
+  | { kind: "non-iframe"; tagName: string }
+  | { kind: "missing-frame-id" };
+
+type DomCommandRunner = <T = unknown>(
+  method: string,
+  params?: Record<string, unknown>,
+) => Promise<T>;
+
+function isLikelyNonCssTarget(target: string): boolean {
+  const lower = target.toLowerCase();
+  return (
+    lower.includes("://") ||
+    lower.startsWith("about:") ||
+    lower.startsWith("data:") ||
+    lower.startsWith("blob:") ||
+    lower.startsWith("file:")
+  );
+}
+
+function isLiteralFrameTagSelector(target: string): boolean {
+  const lower = target.toLowerCase();
+  return lower === "iframe" || lower === "frame";
+}
+
+function frameEntryToResolved(entry: FrameListEntry): ResolvedFrameTarget {
+  return {
+    frameId: entry.frameId,
+    name: entry.name,
+    url: entry.url,
+    origin: entry.origin,
+  };
+}
+
+function validateDescribedIframeNode(
+  described?: { node?: DescribedDomNode },
+): IframeNodeValidationResult {
+  const nodeName = String(described?.node?.nodeName ?? "").toLowerCase();
+  if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
+    return { kind: "non-iframe", tagName: nodeName };
+  }
+  const frameId = described?.node?.frameId;
+  if (!frameId) {
+    return { kind: "missing-frame-id" };
+  }
+  const attrs = extractAttributes(described?.node?.attributes);
+  return {
+    kind: "iframe",
+    frame: {
+      frameId,
+      name: attrs.name ?? "",
+      url: attrs.src ?? "",
+    },
+  };
+}
+
+async function queryIframeViaDomSession(
+  runCommand: DomCommandRunner,
+  selector: string,
+): Promise<IframeNodeValidationResult | null> {
+  const doc = await runCommand<{ root?: { nodeId?: number } }>("DOM.getDocument", {});
+  if (!doc?.root?.nodeId) return null;
+  const match = await runCommand<{ nodeId?: number }>("DOM.querySelector", {
+    nodeId: doc.root.nodeId,
+    selector,
+  });
+  if (!match?.nodeId) return null;
+  const described = await runCommand<{ node?: DescribedDomNode }>("DOM.describeNode", {
+    nodeId: match.nodeId,
+  });
+  return validateDescribedIframeNode(described);
+}
+
+async function queryIframeViaExecutionContext(
+  cdp: CdpConnection,
+  targetId: string,
+  contextId: number,
+  selector: string,
+  safeIife: boolean,
+): Promise<IframeNodeValidationResult | null> {
+  const queryExpr = `document.querySelector(${JSON.stringify(selector)})`;
+  const expression = safeIife
+    ? `(() => { try { return ${queryExpr}; } catch { return null; } })()`
+    : queryExpr;
+  const evaluated = await cdp.sessionCommand<{
+    result?: { objectId?: string; subtype?: string };
+    exceptionDetails?: unknown;
+  }>(targetId, "Runtime.evaluate", {
+    expression,
+    contextId,
+    returnByValue: false,
+  });
+  const objectId =
+    evaluated?.result?.subtype === "null" ? undefined : evaluated?.result?.objectId;
+  if (!objectId) return null;
+  const described = await cdp.sessionCommand<{ node?: DescribedDomNode }>(
+    targetId,
+    "DOM.describeNode",
+    { objectId },
+  );
+  return validateDescribedIframeNode(described);
+}
+
 /**
  * Resolve a `frame <target>` argument into a `frameId` and metadata.
  *
@@ -493,225 +603,123 @@ export async function resolveFrameTarget(
     const refSessionId = refSession?.isOopif ? refSession.sessionId : undefined;
 
     const backendNodeId = await parseRefFn(cdp, targetId, tab, cleanRef);
-    const described = await sendOnFrameSession<{
-      node?: { frameId?: string; nodeName?: string; attributes?: string[] };
-    }>(cdp, targetId, refSessionId, "DOM.describeNode", { backendNodeId });
+    const described = await sendOnFrameSession<{ node?: DescribedDomNode }>(
+      cdp,
+      targetId,
+      refSessionId,
+      "DOM.describeNode",
+      { backendNodeId },
+    );
 
-    const nodeName = String(described?.node?.nodeName ?? "").toLowerCase();
-    if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
-      throw new Error(`Element is not an iframe: ${nodeName}`);
+    const validation = validateDescribedIframeNode(described);
+    if (validation.kind === "non-iframe") {
+      throw new Error(`Element is not an iframe: ${validation.tagName}`);
     }
-    const frameId = described?.node?.frameId;
-    if (!frameId) {
+    if (validation.kind === "missing-frame-id") {
       throw new Error(`Cannot get iframe frameId: ${rawTarget}`);
     }
-    const attrs = extractAttributes(described?.node?.attributes);
-    return enrichFrameResult(cdp, targetId, tab, {
-      frameId,
-      name: attrs.name ?? "",
-      url: attrs.src ?? "",
-    });
+    return enrichFrameResult(cdp, targetId, tab, validation.frame);
   }
 
   let nonIframeTag: string | undefined;
+  const skipCssProbes = isLikelyNonCssTarget(target);
 
-  // 2a-0. If a frame is currently active, check CSS selector inside the active frame first
-  // so nested `frame <selector>` resolves relative to the active iframe.
-  if (tab.activeFrameId) {
-    try {
-      const activeTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
-      if (activeTarget.active) {
-        if (activeTarget.isOopif && activeTarget.sessionId) {
-          const doc = await sendOnFrameSession<{ root?: { nodeId?: number } }>(
-            cdp,
-            targetId,
-            activeTarget.sessionId,
-            "DOM.getDocument",
-            {},
-          );
-          if (doc?.root?.nodeId) {
-            const match = await sendOnFrameSession<{ nodeId?: number }>(
+  if (!skipCssProbes) {
+    // 2a-0. If a frame is currently active, check CSS selector inside the active frame first
+    // so nested `frame <selector>` resolves relative to the active iframe.
+    if (tab.activeFrameId) {
+      try {
+        const activeTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
+        if (activeTarget.active) {
+          let result: IframeNodeValidationResult | null = null;
+          if (activeTarget.isOopif && activeTarget.sessionId) {
+            const activeSessionId = activeTarget.sessionId;
+            result = await queryIframeViaDomSession(
+              (method, params) => sendOnFrameSession(cdp, targetId, activeSessionId, method, params),
+              target,
+            );
+          } else if (activeTarget.contextId !== undefined) {
+            result = await queryIframeViaExecutionContext(
               cdp,
               targetId,
-              activeTarget.sessionId,
-              "DOM.querySelector",
-              { nodeId: doc.root.nodeId, selector: target },
+              activeTarget.contextId,
+              target,
+              false,
             );
-            if (match?.nodeId) {
-              const described = await sendOnFrameSession<{
-                node?: { frameId?: string; nodeName?: string; attributes?: string[] };
-              }>(cdp, targetId, activeTarget.sessionId, "DOM.describeNode", {
-                nodeId: match.nodeId,
-              });
-              const nodeName = String(described?.node?.nodeName ?? "").toLowerCase();
-              if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
-                nonIframeTag = nodeName;
-              } else if (described?.node?.frameId) {
-                const attrs = extractAttributes(described.node.attributes);
-                return enrichFrameResult(cdp, targetId, tab, {
-                  frameId: described.node.frameId,
-                  name: attrs.name ?? "",
-                  url: attrs.src ?? "",
-                });
-              }
-            }
           }
-        } else if (activeTarget.contextId !== undefined) {
-          const evaluated = await cdp.sessionCommand<{
-            result?: { objectId?: string; subtype?: string };
-            exceptionDetails?: unknown;
-          }>(targetId, "Runtime.evaluate", {
-            expression: `document.querySelector(${JSON.stringify(target)})`,
-            contextId: activeTarget.contextId,
-            returnByValue: false,
-          });
-          const objectId =
-            evaluated?.result?.subtype === "null" ? undefined : evaluated?.result?.objectId;
-          if (objectId) {
-            const described = await cdp.sessionCommand<{
-              node?: { frameId?: string; nodeName?: string; attributes?: string[] };
-            }>(targetId, "DOM.describeNode", { objectId });
-            const nodeName = String(described?.node?.nodeName ?? "").toLowerCase();
-            if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
-              nonIframeTag = nodeName;
-            } else if (described?.node?.frameId) {
-              const attrs = extractAttributes(described.node.attributes);
-              return enrichFrameResult(cdp, targetId, tab, {
-                frameId: described.node.frameId,
-                name: attrs.name ?? "",
-                url: attrs.src ?? "",
-              });
-            }
+          if (result?.kind === "non-iframe") {
+            nonIframeTag = result.tagName;
+          } else if (result?.kind === "iframe") {
+            return enrichFrameResult(cdp, targetId, tab, result.frame);
           }
         }
+      } catch {
+        // Fall through to top-level / frame-tree search if active frame query fails.
       }
-    } catch {
-      // Fall through to top-level / frame-tree search if active frame query fails.
     }
-  }
 
-  // 2a. Fast path: CSS selector in the top-level document (preserves existing behavior & mocks).
-  try {
-    const document = await cdp.pageCommand<{ root?: { nodeId?: number } }>(
-      targetId,
-      "DOM.getDocument",
-      {},
-    );
-    if (document?.root?.nodeId) {
-      const node = await cdp.pageCommand<{ nodeId?: number }>(
-        targetId,
-        "DOM.querySelector",
-        { nodeId: document.root.nodeId, selector: target },
+    // 2a. Fast path: CSS selector in the top-level document (preserves existing behavior & mocks).
+    try {
+      const result = await queryIframeViaDomSession(
+        (method, params) => cdp.pageCommand(targetId, method, params),
+        target,
       );
-      if (node?.nodeId) {
-        const described = await cdp.pageCommand<{
-          node?: { frameId?: string; nodeName?: string; attributes?: string[] };
-        }>(targetId, "DOM.describeNode", { nodeId: node.nodeId });
-        const nodeName = String(described?.node?.nodeName ?? "").toLowerCase();
-        if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
-          nonIframeTag = nodeName;
-        } else if (described?.node?.frameId) {
-          const attrs = extractAttributes(described.node.attributes);
-          return enrichFrameResult(cdp, targetId, tab, {
-            frameId: described.node.frameId,
-            name: attrs.name ?? "",
-            url: attrs.src ?? "",
-          });
-        } else {
-          throw new Error(`Cannot get iframe frameId: ${rawTarget}`);
-        }
+      if (result?.kind === "non-iframe") {
+        nonIframeTag = result.tagName;
+      } else if (result?.kind === "iframe") {
+        return enrichFrameResult(cdp, targetId, tab, result.frame);
+      } else if (result?.kind === "missing-frame-id") {
+        throw new Error(`Cannot get iframe frameId: ${rawTarget}`);
       }
-    }
-  } catch (err) {
-    // Re-throw explicit iframe-missing-frameId errors; swallow CSS syntax / query errors
-    // so frame names and URLs fall through to frame-tree matching below.
-    if (err instanceof Error && err.message.startsWith("Cannot get iframe frameId:")) {
-      throw err;
+    } catch (err) {
+      // Re-throw explicit iframe-missing-frameId errors; swallow CSS syntax / query errors
+      // so frame names and URLs fall through to frame-tree matching below.
+      if (err instanceof Error && err.message.startsWith("Cannot get iframe frameId:")) {
+        throw err;
+      }
     }
   }
 
-  // 2b. Collect full frame tree for nested CSS selector search, name, URL, and frameId matching.
+  // 2b. Collect full frame tree for in-memory fast-path and nested CSS selector search.
   const frames = await collectFrameTree(cdp, targetId, tab);
   const childFrames = frames.filter((f) => !f.isMain);
 
-  // Search nested frames by CSS selector (same-origin frames via contextId, OOPIFs via child session).
-  if (!nonIframeTag) {
+  // 3. In-memory fast-path: exact frame name (guarded against literal tag selectors),
+  // exact URL, and exact frameId before probing child frame DOMs over CDP.
+  const isLiteralTag = isLiteralFrameTagSelector(target);
+  if (!isLiteralTag) {
+    const byName = childFrames.find((f) => f.name && f.name === target);
+    if (byName) return frameEntryToResolved(byName);
+  }
+
+  const byExactUrl = childFrames.find((f) => f.url && f.url === target);
+  if (byExactUrl) return frameEntryToResolved(byExactUrl);
+
+  const byFrameId = childFrames.find((f) => f.frameId === target);
+  if (byFrameId) return frameEntryToResolved(byFrameId);
+
+  // 4. Search nested frames by CSS selector (same-origin frames via contextId, OOPIFs via child session).
+  if (!skipCssProbes && !nonIframeTag) {
     for (const frame of childFrames) {
       try {
+        let result: IframeNodeValidationResult | null = null;
         if (frame.sessionId) {
-          const doc = await sendOnFrameSession<{ root?: { nodeId?: number } }>(
-            cdp,
-            targetId,
-            frame.sessionId,
-            "DOM.getDocument",
-            {},
+          const childSessionId = frame.sessionId;
+          result = await queryIframeViaDomSession(
+            (method, params) => sendOnFrameSession(cdp, targetId, childSessionId, method, params),
+            target,
           );
-          if (!doc?.root?.nodeId) continue;
-          const match = await sendOnFrameSession<{ nodeId?: number }>(
-            cdp,
-            targetId,
-            frame.sessionId,
-            "DOM.querySelector",
-            { nodeId: doc.root.nodeId, selector: target },
-          );
-          if (!match?.nodeId) continue;
-          const described = await sendOnFrameSession<{
-            node?: { frameId?: string; nodeName?: string; attributes?: string[] };
-          }>(cdp, targetId, frame.sessionId, "DOM.describeNode", { nodeId: match.nodeId });
-          const nodeName = String(described?.node?.nodeName ?? "").toLowerCase();
-          if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
-            nonIframeTag = nodeName;
-            continue;
-          }
-          if (described?.node?.frameId) {
-            const attrs = extractAttributes(described.node.attributes);
-            return enrichFrameResult(
-              cdp,
-              targetId,
-              tab,
-              {
-                frameId: described.node.frameId,
-                name: attrs.name ?? "",
-                url: attrs.src ?? "",
-              },
-              frames,
-            );
-          }
         } else {
           const ctxId = cdp.getFrameExecutionContextId(targetId, frame.frameId);
           if (ctxId === undefined) continue;
-          const evaluated = await cdp.sessionCommand<{
-            result?: { objectId?: string };
-            exceptionDetails?: unknown;
-          }>(targetId, "Runtime.evaluate", {
-            expression: `(() => { try { return document.querySelector(${JSON.stringify(target)}); } catch { return null; } })()`,
-            contextId: ctxId,
-            returnByValue: false,
-          });
-          const objectId = evaluated?.result?.objectId;
-          if (!objectId) continue;
-          const described = await cdp.sessionCommand<{
-            node?: { frameId?: string; nodeName?: string; attributes?: string[] };
-          }>(targetId, "DOM.describeNode", { objectId });
-          const nodeName = String(described?.node?.nodeName ?? "").toLowerCase();
-          if (nodeName && nodeName !== "iframe" && nodeName !== "frame") {
-            nonIframeTag = nodeName;
-            continue;
-          }
-          if (described?.node?.frameId) {
-            const attrs = extractAttributes(described.node.attributes);
-            return enrichFrameResult(
-              cdp,
-              targetId,
-              tab,
-              {
-                frameId: described.node.frameId,
-                name: attrs.name ?? "",
-                url: attrs.src ?? "",
-              },
-              frames,
-            );
-          }
+          result = await queryIframeViaExecutionContext(cdp, targetId, ctxId, target, true);
+        }
+        if (result?.kind === "non-iframe") {
+          nonIframeTag = result.tagName;
+          continue;
+        }
+        if (result?.kind === "iframe") {
+          return enrichFrameResult(cdp, targetId, tab, result.frame, frames);
         }
       } catch {
         // Ignore per-frame selector query errors and keep searching.
@@ -719,47 +727,14 @@ export async function resolveFrameTarget(
     }
   }
 
-  // 3. Exact frame name match
-  const byName = childFrames.find((f) => f.name && f.name === target);
-  if (byName) {
-    return {
-      frameId: byName.frameId,
-      name: byName.name,
-      url: byName.url,
-      origin: byName.origin,
-    };
-  }
-
-  // 4. Exact URL, exact frameId, or substring URL match
-  const byExactUrl = childFrames.find((f) => f.url && f.url === target);
-  if (byExactUrl) {
-    return {
-      frameId: byExactUrl.frameId,
-      name: byExactUrl.name,
-      url: byExactUrl.url,
-      origin: byExactUrl.origin,
-    };
-  }
-
-  const byFrameId = childFrames.find((f) => f.frameId === target);
-  if (byFrameId) {
-    return {
-      frameId: byFrameId.frameId,
-      name: byFrameId.name,
-      url: byFrameId.url,
-      origin: byFrameId.origin,
-    };
+  // 5. Fallback in-memory matches: literal tag name fallback and URL substring match.
+  if (isLiteralTag) {
+    const byName = childFrames.find((f) => f.name && f.name === target);
+    if (byName) return frameEntryToResolved(byName);
   }
 
   const byUrlSubstring = childFrames.find((f) => f.url && f.url.includes(target));
-  if (byUrlSubstring) {
-    return {
-      frameId: byUrlSubstring.frameId,
-      name: byUrlSubstring.name,
-      url: byUrlSubstring.url,
-      origin: byUrlSubstring.origin,
-    };
-  }
+  if (byUrlSubstring) return frameEntryToResolved(byUrlSubstring);
 
   if (nonIframeTag) {
     throw new Error(`Element is not an iframe: ${nonIframeTag}`);
