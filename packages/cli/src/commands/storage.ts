@@ -9,18 +9,17 @@
  *   bb-browser storage clear [--type local|session] [--origin <origin>] --tab <tabId>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand } from "../client.js";
-import { emitJsonResponse } from "../json-output.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonSendSeam,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { resolveTabId, type RequestBuildDefaults } from "../request-builder-utils.js";
 
-export interface StorageCommandOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface StorageCommandOptions extends DaemonSendSeam {
   parsed: ParsedArgs;
-  send?: (request: Request) => Promise<Response>;
 }
 
 const ACTIONS = new Set(["list", "get", "set", "delete", "clear"]);
@@ -85,13 +84,12 @@ function printStorageList(data: any): void {
 
 export async function storageCommand(options: StorageCommandOptions): Promise<void> {
   const request = buildStorageRequest(options.parsed, { defaultTabId: options.tabId });
-  const response: Response = await (options.send ?? sendCommand)(request);
-  const data = unwrapCommandResponse(response, "Storage command failed", { json: options.json }) as any;
-
-  if (options.json) {
-    emitJsonResponse(response);
-    return;
-  }
+  const { result: rawData, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "Storage command failed",
+    jsonMode: "compact",
+  });
+  if (handledJson) return;
+  const data = rawData as any;
 
   const action = request.action;
   if (action === "get") {

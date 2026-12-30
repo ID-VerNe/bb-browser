@@ -7,15 +7,19 @@
  *   bb-browser open <url> --tab 123      # 在指定 tabId 的 tab 中打开
  */
 
-import type { Request, Response } from "@bb-browser/shared";
+import type { Request } from "@bb-browser/shared";
 import { normalizeNavigationUrl } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
 import {
   CliCommandError,
   CliUsageError,
-  unwrapCommandResponse,
   type CliErrorContext,
 } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  resolveDaemonSender,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
+import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -25,17 +29,13 @@ import {
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 import { getSiteHintForDomain } from "./site.js";
 
-export interface OpenOptions {
-  json?: boolean;
+export interface OpenOptions extends Omit<DaemonCommandOptions, "tabId"> {
   tab?: string;  // "current" | tabId | undefined（新建 tab）
   /** Boolean JS expression polled after navigation starts. */
   waitFor?: string;
   /** Wait until the tab has no in-flight network requests for a short window. */
   waitNetworkIdle?: boolean;
   timeoutMs?: number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 export function resolveOpenTabOption(tab: string): string {
@@ -100,13 +100,11 @@ export async function openCommand(
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
 
   // 发送请求
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-
-  const result = unwrapCommandResponse(response, "open failed", { json: options.json });
+  const send = resolveDaemonSender(options);
+  const { response, result } = await executeDaemonCommand(request, options, {
+    fallbackError: "open failed",
+    send,
+  });
 
   const waitTabId = result.tab ?? result.tabId ?? options.tab;
   if (options.waitFor || options.waitNetworkIdle) {
@@ -147,7 +145,7 @@ export async function openCommand(
 
   // 输出结果
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
     const tab = result.tab ?? result.tabId;
     if (tab) {

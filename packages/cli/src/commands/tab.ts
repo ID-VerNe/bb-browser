@@ -11,12 +11,13 @@ import {
   normalizeNavigationUrl,
   validateSessionName,
   type Request,
-  type Response,
   type TabInfo,
 } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -24,14 +25,10 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface TabOptions {
-  json?: boolean;
+export interface TabOptions extends Omit<DaemonCommandOptions, "tabId"> {
   globalTabId?: string;
   /** Isolated browser context / session name for `tab new --isolated-context <name>`. */
   isolatedContext?: string;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 export function parseTabSubcommand(
@@ -132,49 +129,44 @@ export async function tabCommand(
   );
   const isolatedContext = request.isolatedContext;
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "tab failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "tab failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else {
-    switch (request.method) {
-      case "tab_list": {
-        const tabs = result.tabs ?? [];
-        const activeIndex = result.activeIndex ?? 0;
-        console.log(formatTabList(tabs, activeIndex));
-        break;
+  switch (request.method) {
+    case "tab_list": {
+      const tabs = result.tabs ?? [];
+      const activeIndex = result.activeIndex ?? 0;
+      console.log(formatTabList(tabs, activeIndex));
+      break;
+    }
+    case "tab_new": {
+      const tab = result.tab ?? result.tabId;
+      const url = result.url ?? "about:blank";
+      if (isolatedContext) {
+        console.log(
+          tab
+            ? `已在隔离上下文 "${isolatedContext}" 中创建新标签页 [${tab}]: ${url}`
+            : `已在隔离上下文 "${isolatedContext}" 中创建新标签页: ${url}`
+        );
+      } else {
+        console.log(tab ? `已创建新标签页 [${tab}]: ${url}` : `已创建新标签页: ${url}`);
       }
-      case "tab_new": {
-        const tab = result.tab ?? result.tabId;
-        const url = result.url ?? "about:blank";
-        if (isolatedContext) {
-          console.log(
-            tab
-              ? `已在隔离上下文 "${isolatedContext}" 中创建新标签页 [${tab}]: ${url}`
-              : `已在隔离上下文 "${isolatedContext}" 中创建新标签页: ${url}`
-          );
-        } else {
-          console.log(tab ? `已创建新标签页 [${tab}]: ${url}` : `已创建新标签页: ${url}`);
-        }
-        break;
+      break;
+    }
+    case "tab_select": {
+      const shortId = result.tab ?? "";
+      const url = result.url ?? "";
+      const title = result.title || "(无标题)";
+      console.log(`已切换到 [${shortId}] ${url} - ${title}`);
+      if (result.windowRestored === false) {
+        console.error(
+          "提示：窗口位置未能还原（读不到窗口信息或 Browser.setWindowBounds 被拒），窗口可能停在主屏。"
+        );
       }
-      case "tab_select": {
-        const shortId = result.tab ?? "";
-        const url = result.url ?? "";
-        const title = result.title || "(无标题)";
-        console.log(`已切换到 [${shortId}] ${url} - ${title}`);
-        if (result.windowRestored === false) {
-          console.error(
-            "提示：窗口位置未能还原（读不到窗口信息或 Browser.setWindowBounds 被拒），窗口可能停在主屏。"
-          );
-        }
-        break;
-      }
+      break;
     }
   }
 }

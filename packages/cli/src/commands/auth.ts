@@ -13,10 +13,9 @@ import {
   saveVaultProfileAsync,
   type VaultOptions,
   type Request,
-  type Response,
 } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError } from "../cli-errors.js";
+import { executeDaemonCommand, type DaemonCommandOptions } from "../daemon-command.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -80,8 +79,7 @@ export function buildAuthRequest(
   };
 }
 
-export interface AuthCommandOptions {
-  json?: boolean;
+export interface AuthCommandOptions extends DaemonCommandOptions {
   tabId?: string;
   url?: string;
   username?: string;
@@ -93,8 +91,6 @@ export interface AuthCommandOptions {
   /** Test seams. */
   vaultOptions?: VaultOptions;
   readPasswordFromStdin?: () => Promise<string>;
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 async function defaultReadPasswordFromStdin(): Promise<string> {
@@ -248,16 +244,12 @@ export async function authCommand(
       );
       const profile = request.profile!;
 
-      const send =
-        options.send ??
-        ((request: Request, sendOptions?: SendCommandOptions) =>
-          sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-      const response = await send(request);
-      const result = unwrapCommandResponse(response, "auth login failed", { json: options.json });
+      const { result, handledJson } = await executeDaemonCommand(request, options, {
+        fallbackError: "auth login failed",
+        jsonMode: "pretty",
+      });
 
-      if (options.json) {
-        emitJsonResponse(response, { pretty: true });
-      } else {
+      if (!handledJson) {
         const origin = result.authResult?.origin ?? "";
         const submitted = result.authResult?.submitted ? "并已提交" : "（未提交）";
         console.log(`已使用凭证 "${profile}" 填充登录表单 (${origin}) ${submitted}`);

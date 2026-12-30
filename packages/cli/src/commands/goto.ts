@@ -5,9 +5,13 @@
  *   bb-browser goto <url> --tab <tabId>
  */
 
-import { normalizeNavigationUrl, type Request, type Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import { normalizeNavigationUrl, type Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  resolveDaemonSender,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -17,18 +21,13 @@ import {
 } from "../request-builder-utils.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
-export interface GotoOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface GotoOptions extends DaemonCommandOptions {
   /** Poll a boolean JS expression after navigation completes. */
   waitFor?: string;
   /** Wait for network idle after navigation. */
   waitNetworkIdle?: boolean;
   /** Shared timeout budget for the wait flags (default 5000ms). */
   timeoutMs?: number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `goto <url> [--tab <tabId>]`. */
@@ -61,12 +60,11 @@ export async function gotoCommand(
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "goto failed", { json: options.json });
+  const send = resolveDaemonSender(options);
+  const { response, result } = await executeDaemonCommand(request, options, {
+    fallbackError: "goto failed",
+    send,
+  });
 
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({

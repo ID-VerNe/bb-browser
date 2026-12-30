@@ -5,9 +5,13 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import type { Request, Response, ResponseData } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliCommandError, CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request, ResponseData } from "@bb-browser/shared";
+import { CliCommandError, CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  resolveDaemonSender,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -67,9 +71,7 @@ export function validateScreenshotOptions(input: {
   return { format, quality };
 }
 
-export interface ScreenshotOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface ScreenshotOptions extends DaemonCommandOptions {
   /** Capture the whole scrollable page instead of just the viewport. */
   full?: boolean;
   /** Clip to the given element ref (mutually exclusive with full). */
@@ -85,9 +87,6 @@ export interface ScreenshotOptions {
   /** Wait until the tab has no in-flight network requests for a short window. */
   waitNetworkIdle?: boolean;
   timeoutMs?: number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `screenshot [path] [--full] [--ref] [--format] [--quality] [--annotate]`. */
@@ -159,10 +158,7 @@ export async function screenshotCommand(
 
   // Validation happens before ensure(): a request that can never run must not
   // spawn a daemon (and, on first use, a managed Chrome).
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
+  const send = resolveDaemonSender(options);
   if (options.waitFor || options.waitNetworkIdle) {
     const deadline = Date.now() + timeoutMs;
     const seenWarnings = new Set<string>();
@@ -197,8 +193,10 @@ export async function screenshotCommand(
     { defaultTabId: options.tabId },
   );
 
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "screenshot failed", { json: options.json });
+  const { result } = await executeDaemonCommand(request, options, {
+    fallbackError: "screenshot failed",
+    send,
+  });
 
   if (options.full && result.fullPage !== true) {
     // Old daemons ignore unknown request fields and would silently return a

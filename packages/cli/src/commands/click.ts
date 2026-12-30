@@ -3,9 +3,14 @@
  * 用法：bb-browser click <ref>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  resolveDaemonSender,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
+import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
 import {
@@ -17,9 +22,7 @@ import {
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 import { printInputReplayWarning } from "./input-replay.js";
 
-export interface ClickOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface ClickOptions extends DaemonCommandOptions {
   /** Boolean JS expression polled after the click triggers navigation. */
   waitFor?: string;
   /** Wait until the tab has no in-flight network requests for a short window. */
@@ -27,9 +30,6 @@ export interface ClickOptions {
   /** Bypass pre-dispatch actionability checks (visibility, disabled, obstruction). */
   force?: boolean;
   timeoutMs?: number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `click <ref>`. */
@@ -71,13 +71,11 @@ export async function clickCommand(
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-
-  const result = unwrapCommandResponse(response, "click failed", { json: options.json });
+  const send = resolveDaemonSender(options);
+  const { response, result } = await executeDaemonCommand(request, options, {
+    fallbackError: "click failed",
+    send,
+  });
 
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
@@ -92,7 +90,7 @@ export async function clickCommand(
   }
 
   if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
+    emitJsonResponse(response, { pretty: true });
   } else {
     {
       const role = result.role ?? "element";

@@ -41,7 +41,13 @@ class BatchFakeCdp {
   }
 
   describeUnavailable() {
-    return { context: "127.0.0.1:9222", hint: "Start Chrome" };
+    return {
+      context: "127.0.0.1:9222",
+      hint: "Start Chrome",
+      connectionState: "disconnected",
+      chromeState: "not_running",
+      launchCommand: "google-chrome --remote-debugging-port=9222",
+    };
   }
 
   async getTargets(): Promise<CdpTargetInfo[]> {
@@ -487,6 +493,116 @@ describe("POST /batch", () => {
       assert.equal(body.results[0].ok, true);
       assert.equal(body.results[1].ok, true);
       assert.equal(body.results[2].ok, false);
+    });
+  });
+
+  it("drains a chunked oversized /batch upload with 413 (no ECONNRESET) and keeps serving", async () => {
+    const cdp = new BatchFakeCdp();
+
+    await withServer(cdp, async (port) => {
+      const res = await new Promise<HttpResult>((resolve, reject) => {
+        const req = request(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/batch",
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Transfer-Encoding": "chunked",
+            },
+          },
+          (incoming: IncomingMessage) => {
+            const chunks: Buffer[] = [];
+            incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
+            incoming.on("end", () => {
+              const raw = Buffer.concat(chunks).toString("utf8");
+              let parsed: any;
+              try {
+                parsed = JSON.parse(raw);
+              } catch {
+                parsed = undefined;
+              }
+              resolve({ status: incoming.statusCode ?? 0, body: parsed, raw });
+            });
+          },
+        );
+        req.on("error", reject);
+        req.write('{"commands":[{"method":"eval","script":"');
+        const chunk = "a".repeat(64 * 1024);
+        const totalChunks = Math.ceil((MAX_COMMAND_BODY_BYTES + 256 * 1024) / chunk.length);
+        let i = 0;
+        const pump = () => {
+          while (i < totalChunks) {
+            i++;
+            if (!req.write(chunk)) {
+              req.once("drain", pump);
+              return;
+            }
+          }
+          req.end('"}]}');
+        };
+        pump();
+      });
+
+      assert.equal(res.status, 413);
+      assert.match(res.body?.error?.message ?? "", /too large/i);
+
+      const followUp = await postJson(port, "/batch", {
+        commands: [{ method: "open" }],
+      });
+      assert.equal(followUp.status, 200, "server must stay healthy after chunked 413 drain");
+    });
+  });
+
+  it("returns structured 503 payload fields when CDP is unavailable on /batch", async () => {
+    const cdp = new BatchFakeCdp();
+    cdp.connected = false;
+    cdp.connectOnWait = false;
+
+    await withServer(cdp, async (port) => {
+      const res = await postJson(port, "/batch", {
+        commands: [{ method: "tab_list" }],
+      });
+
+      assert.equal(res.status, 503);
+      assert.equal(cdp.waitForCommandWindowCalls, 1);
+      assert.equal(
+        res.body?.error?.message,
+        "Chrome not connected (CDP at 127.0.0.1:9222)\nStart Chrome",
+      );
+      assert.equal(res.body?.error?.hint, "Start Chrome");
+      assert.equal(res.body?.error?.connectionState, "disconnected");
+      assert.equal(res.body?.error?.chromeState, "not_running");
+      assert.equal(
+        res.body?.error?.launchCommand,
+        "google-chrome --remote-debugging-port=9222",
+      );
+    });
+  });
+
+  it("runs 400 body and step validation before waitForCommandWindow on /batch", async () => {
+    const cdp = new BatchFakeCdp();
+    cdp.connected = false;
+    cdp.connectOnWait = false;
+
+    await withServer(cdp, async (port) => {
+      const invalidBodies = [
+        "{bad json",
+        "[]",
+        { commands: [] },
+        { commands: [{ method: "batch" }] },
+        { commands: [{ method: "eval", script: "1", timeoutMs: -1 }] },
+      ];
+      for (const payload of invalidBodies) {
+        const res = await postJson(port, "/batch", payload);
+        assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(payload)}`);
+      }
+      assert.equal(
+        cdp.waitForCommandWindowCalls,
+        0,
+        "invalid /batch payloads must fail with 400 before waiting on CDP",
+      );
     });
   });
 });

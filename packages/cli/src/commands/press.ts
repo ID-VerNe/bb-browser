@@ -8,11 +8,13 @@ import {
   parseKeyCombo,
   type ModifierTypo,
   type Request,
-  type Response,
 } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  resolveDaemonSender,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -22,17 +24,12 @@ import {
 } from "../request-builder-utils.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
-export interface PressOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface PressOptions extends DaemonCommandOptions {
   /** Boolean JS expression awaited before the key is sent. */
   waitFor?: string;
   /** Wait for network idle before sending the key (shared budget with --wait-for). */
   waitNetworkIdle?: boolean;
   timeoutMs?: number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /**
@@ -102,10 +99,7 @@ export async function pressCommand(
 
   // Every argument is validated before this point: a request that can never
   // run must not spawn a daemon (and, on first use, a managed Chrome).
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
+  const send = resolveDaemonSender(options);
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
       tabId: options.tabId,
@@ -118,12 +112,13 @@ export async function pressCommand(
     });
   }
 
-  const response: Response = await send(request);
-  unwrapCommandResponse(response, "press failed", { json: options.json });
+  const { handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "press failed",
+    jsonMode: "pretty",
+    send,
+  });
 
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else {
+  if (!handledJson) {
     const displayKey = key
       ? modifiers.length > 0
         ? `${modifiers.join("+")}+${key}`

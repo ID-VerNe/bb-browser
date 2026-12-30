@@ -3,10 +3,12 @@
  * 用法：bb-browser scroll <direction> [pixels]
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import { getCliLocale, type Locale } from "../i18n.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
@@ -16,15 +18,10 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface ScrollOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface ScrollOptions extends DaemonCommandOptions {
   selector?: string;
   /** Test seam: force a locale instead of reading the CLI resolver. */
   locale?: Locale;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 export type ScrollDirection = "up" | "down" | "left" | "right" | "into-view";
@@ -132,34 +129,30 @@ export async function scrollCommand(
     { defaultTabId: options.tabId },
   );
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
   const locale = options.locale ?? getCliLocale();
-  unwrapCommandResponse(response, "scroll failed", { json: options.json, locale });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "scroll failed",
+    jsonMode: "pretty",
+    locale,
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
+  const copy = SCROLL_COPY[locale];
+  if (request.direction === "into-view") {
+    const target = pixelsOrTarget ?? options.selector ?? "";
+    console.log(copy.intoView(target));
   } else {
-    const copy = SCROLL_COPY[locale];
-    if (request.direction === "into-view") {
-      const target = pixelsOrTarget ?? options.selector ?? "";
-      console.log(copy.intoView(target));
+    const suffix = options.selector ? ` (${options.selector})` : "";
+    // Older daemons omit scrollOffset; treat the missing field as success
+    // to preserve the historical text output. Only an explicit `false`
+    // means the request did not move anything.
+    const scrolled = result.scrollOffset?.scrolled;
+    if (scrolled === false) {
+      console.error(
+        copy.noScroll(direction, request.pixels ?? DEFAULT_PIXELS, suffix),
+      );
     } else {
-      const suffix = options.selector ? ` (${options.selector})` : "";
-      // Older daemons omit scrollOffset; treat the missing field as success
-      // to preserve the historical text output. Only an explicit `false`
-      // means the request did not move anything.
-      const scrolled = response.result?.scrollOffset?.scrolled;
-      if (scrolled === false) {
-        console.error(
-          copy.noScroll(direction, request.pixels ?? DEFAULT_PIXELS, suffix),
-        );
-      } else {
-        console.log(copy.scrolled(direction, request.pixels ?? DEFAULT_PIXELS, suffix));
-      }
+      console.log(copy.scrolled(direction, request.pixels ?? DEFAULT_PIXELS, suffix));
     }
   }
 }

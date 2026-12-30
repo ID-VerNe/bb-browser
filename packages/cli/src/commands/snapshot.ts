@@ -3,10 +3,12 @@
  * 用法：bb-browser snap [-i|--interactive] [-c|--compact] [-d|--depth N] [-s|--selector SEL]
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { Request } from "@bb-browser/shared";
+import {
+  executeDaemonCommand,
+  resolveDaemonSender,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -16,8 +18,7 @@ import {
 } from "../request-builder-utils.js";
 import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
-export interface SnapshotOptions {
-  json?: boolean;
+export interface SnapshotOptions extends DaemonCommandOptions {
   /** 只输出可交互元素 */
   interactive?: boolean;
   /** 移除空结构节点 */
@@ -28,15 +29,11 @@ export interface SnapshotOptions {
   selector?: string;
   /** 与最近一次兼容快照比较并输出增量 */
   diff?: boolean;
-  tabId?: string | number;
   /** Boolean JS expression polled before the snapshot is taken. */
   waitFor?: string;
   /** Wait until the tab has no in-flight network requests for a short window. */
   waitNetworkIdle?: boolean;
   timeoutMs?: number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `snap [-i] [-c] [-d <n>] [-s <sel>]`. */
@@ -75,10 +72,7 @@ export async function snapshotCommand(
 
   const timeoutMs = resolveWaitTimeout(options.timeoutMs);
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
+  const send = resolveDaemonSender(options);
   if (options.waitFor || options.waitNetworkIdle) {
     await waitForCommandReadiness({
       tabId: options.tabId,
@@ -94,43 +88,42 @@ export async function snapshotCommand(
   }
 
   // 发送请求
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "snap failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "snap failed",
+    jsonMode: "pretty",
+    send,
+  });
+  if (handledJson) return;
 
-  // 输出结果
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else {
-    console.log(`标题: ${result.title ?? "(无标题)"}`);
-    console.log(`URL: ${result.url ?? "(未知)"}`);
+  console.log(`标题: ${result.title ?? "(无标题)"}`);
+  console.log(`URL: ${result.url ?? "(未知)"}`);
 
-    const snapshotData = result.snapshotData;
-    if (options.diff) {
-      if (snapshotData?.fallbackReason) {
-        console.log("");
-        console.log(
-          `Note: ${snapshotData.fallbackReason} (returning full snapshot as ${snapshotData.revision ?? "r1"})`,
-        );
-        if (snapshotData.snapshot) {
-          console.log("");
-          console.log(snapshotData.snapshot);
-        }
-      } else if (snapshotData?.changed === false) {
-        console.log("");
-        console.log(
-          `No changes since ${snapshotData.baseRevision ?? snapshotData.revision ?? "previous snapshot"}`,
-        );
-      } else if (snapshotData?.diff !== undefined) {
-        console.log("");
-        console.log(snapshotData.diff);
-      } else if (snapshotData?.snapshot) {
+  const snapshotData = result.snapshotData;
+  if (options.diff) {
+    if (snapshotData?.fallbackReason) {
+      console.log("");
+      console.log(
+        `Note: ${snapshotData.fallbackReason} (returning full snapshot as ${snapshotData.revision ?? "r1"})`,
+      );
+      if (snapshotData.snapshot) {
         console.log("");
         console.log(snapshotData.snapshot);
       }
+    } else if (snapshotData?.changed === false) {
+      console.log("");
+      console.log(
+        `No changes since ${snapshotData.baseRevision ?? snapshotData.revision ?? "previous snapshot"}`,
+      );
+    } else if (snapshotData?.diff !== undefined) {
+      console.log("");
+      console.log(snapshotData.diff);
     } else if (snapshotData?.snapshot) {
-      // 输出 snapshot 文本
       console.log("");
       console.log(snapshotData.snapshot);
     }
+  } else if (snapshotData?.snapshot) {
+    // 输出 snapshot 文本
+    console.log("");
+    console.log(snapshotData.snapshot);
   }
 }

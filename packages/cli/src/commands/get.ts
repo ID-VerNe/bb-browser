@@ -8,10 +8,9 @@
  *   bb-browser get html <ref>   获取元素 HTML
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import { executeDaemonCommand, type DaemonCommandOptions } from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { isRef, parseRef } from "../ref-utils.js";
 import {
@@ -20,13 +19,8 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface GetOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface GetOptions extends DaemonCommandOptions {
   selector?: string;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** 支持的 get 属性类型（内置属性或任意 HTML 属性名） */
@@ -133,17 +127,11 @@ export async function getCommand(
     { defaultTabId: options.tabId },
   );
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "get failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-    return;
-  }
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "get failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
   if (request.attribute === "count") {
     console.log(String(result.count ?? 0));

@@ -5,10 +5,12 @@
  *                          [--mobile] [--scale <n>] [--reset] --tab <tabId>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -16,9 +18,7 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface EmulateOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface EmulateOptions extends DaemonCommandOptions {
   device?: string;
   colorScheme?: string;
   reducedMotion?: string;
@@ -26,9 +26,6 @@ export interface EmulateOptions {
   mobile?: boolean;
   scale?: number;
   reset?: boolean;
-  /** Test seams. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 const VALID_COLOR_SCHEMES: readonly string[] = ["light", "dark", "no-preference"];
@@ -123,17 +120,11 @@ export async function emulateCommand(
     { defaultTabId: options.tabId },
   );
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "emulate failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-    return;
-  }
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "emulate failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
   const emu = result.emulation;
   if (emu?.reset) {

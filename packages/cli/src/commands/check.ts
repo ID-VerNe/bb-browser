@@ -2,9 +2,9 @@
  * check/uncheck 命令 - 勾选/取消勾选复选框
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import { executeDaemonCommand, type DaemonCommandOptions } from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import { parseRef } from "../ref-utils.js";
 import {
@@ -13,13 +13,7 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface CheckOptions {
-  json?: boolean;
-  tabId?: string | number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
-}
+export type CheckOptions = DaemonCommandOptions;
 
 function buildToggleCheckRequest(
   method: "check" | "uncheck",
@@ -49,16 +43,11 @@ export async function checkCommand(ref: string, options: CheckOptions = {}): Pro
     defaultTabId: options.tabId,
   });
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  unwrapCommandResponse(response, "check failed", { json: options.json });
-
-  if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
-  } else {
+  const { handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "check failed",
+    jsonMode: "pretty",
+  });
+  if (!handledJson) {
     console.log("已勾选");
   }
 }
@@ -68,16 +57,11 @@ export async function uncheckCommand(ref: string, options: CheckOptions = {}): P
     defaultTabId: options.tabId,
   });
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  unwrapCommandResponse(response, "uncheck failed", { json: options.json });
-
-  if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
-  } else {
+  const { handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "uncheck failed",
+    jsonMode: "pretty",
+  });
+  if (!handledJson) {
     console.log("已取消勾选");
   }
 }

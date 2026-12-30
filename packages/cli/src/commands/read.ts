@@ -16,7 +16,8 @@ import {
 } from "@bb-browser/shared";
 import { sendCommand } from "../client.js";
 import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { daemonCommand, ensureDaemon } from "../daemon-manager.js";
+import { ensureDaemonReady, type DaemonEnsureFn } from "../daemon-command.js";
+import { daemonCommand } from "../daemon-manager.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -39,7 +40,7 @@ export interface ReadOptions {
   contentBoundaries?: boolean;
   /** Test seams — production uses real daemon client and fetch. */
   send?: (request: Request, timeoutMs?: number) => Promise<Response>;
-  ensure?: () => Promise<void>;
+  ensure?: DaemonEnsureFn;
   fetchImpl?: typeof fetch;
   /** Override running-daemon detection for direct URL mode in tests. */
   isDaemonRunning?: () => boolean | Promise<boolean>;
@@ -281,13 +282,15 @@ export async function readCommand(
     }
   } else {
     // Active-tab mode: requires running daemon + tab
-    const ensure = options.ensure ?? ensureDaemon;
-    await ensure();
-    const send =
-      options.send ??
-      ((req: Request, timeoutMs?: number) =>
-        sendCommand(req, timeoutMs !== undefined ? { timeoutMs } : {}));
-    response = await send(request, options.timeoutMs);
+    if (options.send) {
+      await ensureDaemonReady(options);
+      response = await options.send(request, options.timeoutMs);
+    } else {
+      response = await sendCommand(request, {
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.ensure ? { ensure: options.ensure } : {}),
+      });
+    }
   }
 
   const result = unwrapCommandResponse(response, "read failed", { json: options.json });

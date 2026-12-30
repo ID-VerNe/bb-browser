@@ -655,12 +655,16 @@ export class CdpConnection {
   }
 
   /**
-   * Settle every browser command sent on `socket` (all of them when no socket
-   * is given). Each entry's cleanup cancels its timer and drops its registry
-   * entry, so a dead socket never accumulates waiters across reconnects.
+   * Settle every pending command in `registry` sent on `socket` (all of them
+   * when no socket is given). Each entry's cleanup cancels its timer and drops
+   * its registry entry, so a dead socket never accumulates waiters across
+   * reconnects.
    */
-  private rejectBrowserCommands(socket?: WebSocket): void {
-    const entries = [...this.pending.values()].filter(
+  private rejectPendingCommands<T extends PendingCommand>(
+    registry: Map<number, T>,
+    socket?: WebSocket,
+  ): void {
+    const entries = [...registry.values()].filter(
       (entry) => !socket || entry.socket === socket,
     );
     const error = new Error("CDP connection closed");
@@ -670,20 +674,12 @@ export class CdpConnection {
     }
   }
 
-  /**
-   * Settle every session command sent on `socket` (all of them when no socket
-   * is given). Each entry's cleanup cancels its timer and drops its registry
-   * entry, so a dead socket never accumulates waiters across reconnects.
-   */
+  private rejectBrowserCommands(socket?: WebSocket): void {
+    this.rejectPendingCommands(this.pending, socket);
+  }
+
   private rejectSessionCommands(socket?: WebSocket): void {
-    const entries = [...this.sessionPending.values()].filter(
-      (entry) => !socket || entry.socket === socket,
-    );
-    const error = new Error("CDP connection closed");
-    for (const entry of entries) {
-      entry.cleanup();
-      entry.reject(error);
-    }
+    this.rejectPendingCommands(this.sessionPending, socket);
   }
 
   /**
@@ -1376,29 +1372,7 @@ export class CdpConnection {
    * after Target.detachedFromTarget); ids are unique per connection, so such
    * an error still belongs to that command.
    */
-  private handleCommandResponse(ws: WebSocket, message: JsonObject): void {
-    const id = message.id as number;
-    const p = this.pending.get(id);
-    if (p) {
-      if (p.socket !== ws) return;
-      p.cleanup();
-      if (message.error) {
-        p.reject(
-          new Error(
-            `${p.method}: ${(message.error as JsonObject).message ?? "Unknown CDP error"}`,
-          ),
-        );
-      } else {
-        p.resolve(message.result);
-      }
-      return;
-    }
-
-    const entry = this.sessionPending.get(id);
-    if (!entry) return;
-    if (entry.socket !== ws) return;
-    if (message.sessionId !== undefined && message.sessionId !== entry.sessionId) return;
-
+  private settleCommandResponse(entry: PendingCommand, message: JsonObject): void {
     entry.cleanup();
     if (message.error) {
       entry.reject(
@@ -1409,6 +1383,23 @@ export class CdpConnection {
     } else {
       entry.resolve(message.result);
     }
+  }
+
+  private handleCommandResponse(ws: WebSocket, message: JsonObject): void {
+    const id = message.id as number;
+    const p = this.pending.get(id);
+    if (p) {
+      if (p.socket !== ws) return;
+      this.settleCommandResponse(p, message);
+      return;
+    }
+
+    const entry = this.sessionPending.get(id);
+    if (!entry) return;
+    if (entry.socket !== ws) return;
+    if (message.sessionId !== undefined && message.sessionId !== entry.sessionId) return;
+
+    this.settleCommandResponse(entry, message);
   }
 
   // ---------------------------------------------------------------------------
@@ -1658,6 +1649,58 @@ export class CdpConnection {
     this.rejectSessionCommandsForSession(sessionId, reason);
   }
 
+  private recordDefaultExecutionContext(sessionId: string, params: JsonObject): string | null {
+    const context = params.context as JsonObject | undefined;
+    const auxData = context?.auxData as JsonObject | undefined;
+    const contextId = context?.id;
+    const frameId = auxData?.frameId;
+    if (
+      typeof contextId !== "number" ||
+      auxData?.isDefault !== true ||
+      typeof frameId !== "string"
+    ) {
+      return null;
+    }
+    let byFrame = this.sessionFrameContexts.get(sessionId);
+    if (!byFrame) {
+      byFrame = new Map();
+      this.sessionFrameContexts.set(sessionId, byFrame);
+    }
+    byFrame.set(frameId, contextId);
+    return frameId;
+  }
+
+  private removeExecutionContext(sessionId: string, contextId: unknown): void {
+    const byFrame = this.sessionFrameContexts.get(sessionId);
+    if (!byFrame || typeof contextId !== "number") return;
+    for (const [frameId, id] of byFrame) {
+      if (id === contextId) byFrame.delete(frameId);
+    }
+    if (byFrame.size === 0) this.sessionFrameContexts.delete(sessionId);
+  }
+
+  private recordNavigationTrace(
+    targetId: string,
+    tab: TabState,
+    nextUrl: string | undefined,
+  ): void {
+    const prevUrl = tab.lastUrl;
+    if (nextUrl) tab.lastUrl = nextUrl;
+    if (nextUrl && this.tabManager.isTraced(targetId)) {
+      this.tabManager.tracePush(
+        {
+          seq: this.tabManager.nextSeq(),
+          ts: Date.now(),
+          tab: tab.shortId,
+          type: "navigation",
+          url: nextUrl,
+          ...(prevUrl ? { from: prevUrl } : {}),
+        },
+        this.tabManager.getSessionForTarget(targetId),
+      );
+    }
+  }
+
   private async handleChildSessionEvent(
     child: ChildSessionInfo,
     event: JsonObject,
@@ -1693,21 +1736,8 @@ export class CdpConnection {
     }
 
     if (method === "Runtime.executionContextCreated") {
-      const context = params.context as JsonObject | undefined;
-      const auxData = context?.auxData as JsonObject | undefined;
-      const contextId = context?.id;
-      const frameId = auxData?.frameId;
-      if (
-        typeof contextId === "number" &&
-        auxData?.isDefault === true &&
-        typeof frameId === "string"
-      ) {
-        let byFrame = this.sessionFrameContexts.get(child.sessionId);
-        if (!byFrame) {
-          byFrame = new Map();
-          this.sessionFrameContexts.set(child.sessionId, byFrame);
-        }
-        byFrame.set(frameId, contextId);
+      const frameId = this.recordDefaultExecutionContext(child.sessionId, params);
+      if (frameId) {
         child.frameIds.add(frameId);
         parentTab?.setFrameSession({
           frameId,
@@ -1720,14 +1750,7 @@ export class CdpConnection {
     }
 
     if (method === "Runtime.executionContextDestroyed") {
-      const contextId = params.executionContextId;
-      const byFrame = this.sessionFrameContexts.get(child.sessionId);
-      if (byFrame && typeof contextId === "number") {
-        for (const [frameId, id] of byFrame) {
-          if (id === contextId) byFrame.delete(frameId);
-        }
-        if (byFrame.size === 0) this.sessionFrameContexts.delete(child.sessionId);
-      }
+      this.removeExecutionContext(child.sessionId, params.executionContextId);
       return;
     }
 
@@ -1801,21 +1824,8 @@ export class CdpConnection {
     // Runtime.enable re-emits every existing context before its reply, and a
     // replaced session re-enables Runtime, so the map is complete from attach on.
     if (method === "Runtime.executionContextCreated") {
-      const context = params.context as JsonObject | undefined;
-      const auxData = context?.auxData as JsonObject | undefined;
-      const contextId = context?.id;
-      const frameId = auxData?.frameId;
-      if (
-        typeof contextId === "number" &&
-        auxData?.isDefault === true &&
-        typeof frameId === "string"
-      ) {
-        let byFrame = this.sessionFrameContexts.get(resolvedSessionId);
-        if (!byFrame) {
-          byFrame = new Map();
-          this.sessionFrameContexts.set(resolvedSessionId, byFrame);
-        }
-        byFrame.set(frameId, contextId);
+      const frameId = this.recordDefaultExecutionContext(resolvedSessionId, params);
+      if (frameId) {
         const tab = this.tabManager.getTab(targetId);
         if (tab && !tab.getFrameSession(frameId)?.isOopif) {
           tab.setFrameSession({
@@ -1829,14 +1839,7 @@ export class CdpConnection {
       return;
     }
     if (method === "Runtime.executionContextDestroyed") {
-      const contextId = params.executionContextId;
-      const byFrame = this.sessionFrameContexts.get(resolvedSessionId);
-      if (byFrame && typeof contextId === "number") {
-        for (const [frameId, id] of byFrame) {
-          if (id === contextId) byFrame.delete(frameId);
-        }
-        if (byFrame.size === 0) this.sessionFrameContexts.delete(resolvedSessionId);
-      }
+      this.removeExecutionContext(resolvedSessionId, params.executionContextId);
       return;
     }
     if (method === "Runtime.executionContextsCleared") {
@@ -1902,21 +1905,7 @@ export class CdpConnection {
         tab.refs = {};
         tab.invalidateChallengeCache();
         const nextUrl = typeof frame?.url === "string" ? frame.url : undefined;
-        const prevUrl = tab.lastUrl;
-        if (nextUrl) tab.lastUrl = nextUrl;
-        if (nextUrl && this.tabManager.isTraced(targetId)) {
-          this.tabManager.tracePush(
-            {
-              seq: this.tabManager.nextSeq(),
-              ts: Date.now(),
-              tab: tab.shortId,
-              type: "navigation",
-              url: nextUrl,
-              ...(prevUrl ? { from: prevUrl } : {}),
-            },
-            this.tabManager.getSessionForTarget(targetId),
-          );
-        }
+        this.recordNavigationTrace(targetId, tab, nextUrl);
       }
       return;
     }
@@ -1946,21 +1935,7 @@ export class CdpConnection {
     if (method === "Page.navigatedWithinDocument") {
       tab.invalidateChallengeCache();
       const nextUrl = typeof params.url === "string" ? params.url : undefined;
-      const prevUrl = tab.lastUrl;
-      if (nextUrl) tab.lastUrl = nextUrl;
-      if (nextUrl && this.tabManager.isTraced(targetId)) {
-        this.tabManager.tracePush(
-          {
-            seq: this.tabManager.nextSeq(),
-            ts: Date.now(),
-            tab: tab.shortId,
-            type: "navigation",
-            url: nextUrl,
-            ...(prevUrl ? { from: prevUrl } : {}),
-          },
-          this.tabManager.getSessionForTarget(targetId),
-        );
-      }
+      this.recordNavigationTrace(targetId, tab, nextUrl);
       return;
     }
 
@@ -2704,32 +2679,54 @@ export class CdpConnection {
   // CDP command sending
   // ---------------------------------------------------------------------------
 
-  /** Send a browser-level CDP command. */
-  async browserCommand<T = unknown>(method: string, params: JsonObject = {}): Promise<T> {
-    const socket = this.socket;
-    if (!socket) throw new Error("CDP not connected");
-    if (socket.readyState !== WebSocket.OPEN) {
-      throw new Error("CDP connection closed");
-    }
-    const budget = this.commandTimeoutMs;
+  private dispatchRpcCommand<T>(
+    socket: WebSocket,
+    method: string,
+    params: JsonObject,
+    budget: number,
+    sessionId?: string,
+  ): Promise<T> {
     const id = this.nextId++;
-    const payload = JSON.stringify({ id, method, params });
+    const payload =
+      sessionId !== undefined
+        ? JSON.stringify({ id, method, params, sessionId })
+        : JSON.stringify({ id, method, params });
     return new Promise<T>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = () => {
         if (timer) clearTimeout(timer);
         timer = undefined;
-        this.pending.delete(id);
+        if (sessionId !== undefined) {
+          this.sessionPending.delete(id);
+        } else {
+          this.pending.delete(id);
+        }
       };
 
-      this.pending.set(id, {
-        socket,
-        resolve: resolve as (v: unknown) => void,
-        reject,
-        method,
-        cleanup,
-      });
+      if (sessionId !== undefined) {
+        // The connection's single `message` listener routes the reply here by
+        // id (and sessionId/socket); no per-command socket listener is attached.
+        this.sessionPending.set(id, {
+          socket,
+          sessionId,
+          method,
+          resolve: resolve as (value: unknown) => void,
+          reject,
+          cleanup,
+        });
+      } else {
+        this.pending.set(id, {
+          socket,
+          resolve: resolve as (v: unknown) => void,
+          reject,
+          method,
+          cleanup,
+        });
+      }
 
+      // An abnormal socket that never emits close still gets a bounded wait.
+      // The timer is cleared on every other settling path and unref'd so a
+      // daemon shutdown is not held open by a command budget.
       timer = setTimeout(() => {
         cleanup();
         reject(new Error(`${method}: timed out after ${budget}ms`));
@@ -2743,6 +2740,16 @@ export class CdpConnection {
         reject(error);
       }
     });
+  }
+
+  /** Send a browser-level CDP command. */
+  async browserCommand<T = unknown>(method: string, params: JsonObject = {}): Promise<T> {
+    const socket = this.socket;
+    if (!socket) throw new Error("CDP not connected");
+    if (socket.readyState !== WebSocket.OPEN) {
+      throw new Error("CDP connection closed");
+    }
+    return this.dispatchRpcCommand<T>(socket, method, params, this.commandTimeoutMs);
   }
 
   /**
@@ -2787,43 +2794,13 @@ export class CdpConnection {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error("CDP connection closed"));
     }
-    const budget = timeoutMs ?? this.commandTimeoutMs;
-    const id = this.nextId++;
-    const payload = JSON.stringify({ id, method, params, sessionId });
-    return new Promise<T>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const cleanup = () => {
-        if (timer) clearTimeout(timer);
-        timer = undefined;
-        this.sessionPending.delete(id);
-      };
-
-      // The connection's single `message` listener routes the reply here by
-      // id (and sessionId/socket); no per-command socket listener is attached.
-      this.sessionPending.set(id, {
-        socket,
-        sessionId,
-        method,
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        cleanup,
-      });
-      // An abnormal socket that never emits close still gets a bounded wait.
-      // The timer is cleared on every other settling path and unref'd so a
-      // daemon shutdown is not held open by a command budget.
-      timer = setTimeout(() => {
-        cleanup();
-        reject(new Error(`${method}: timed out after ${budget}ms`));
-      }, budget);
-      timer.unref?.();
-
-      try {
-        socket.send(payload);
-      } catch (error) {
-        cleanup();
-        reject(error);
-      }
-    });
+    return this.dispatchRpcCommand<T>(
+      socket,
+      method,
+      params,
+      timeoutMs ?? this.commandTimeoutMs,
+      sessionId,
+    );
   }
 
   /**
@@ -2913,6 +2890,34 @@ export class CdpConnection {
     return this.sendSessionCommand<T>(sessionId, method, params, timeoutMs);
   }
 
+  private async runRuntimeEvaluate<TResult>(
+    transport: (
+      params: JsonObject,
+    ) => Promise<{
+      result: TResult;
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>,
+    expression: string,
+    returnByValue: boolean,
+    contextId?: number,
+  ): Promise<TResult> {
+    const params: JsonObject = {
+      expression,
+      awaitPromise: true,
+      returnByValue,
+    };
+    if (contextId !== undefined) params.contextId = contextId;
+    const result = await transport(params);
+    if (result.exceptionDetails) {
+      throw new Error(
+        result.exceptionDetails.exception?.description ||
+          result.exceptionDetails.text ||
+          "Runtime.evaluate failed",
+      );
+    }
+    return result.result;
+  }
+
   /**
    * Evaluate JavaScript expression on a target.
    *
@@ -2925,24 +2930,13 @@ export class CdpConnection {
     returnByValue = true,
     contextId?: number,
   ): Promise<T> {
-    const params: JsonObject = {
+    const remote = await this.runRuntimeEvaluate<{ type?: string; value?: T; objectId?: string }>(
+      (params) => this.sessionCommand(targetId, "Runtime.evaluate", params),
       expression,
-      awaitPromise: true,
       returnByValue,
-    };
-    if (contextId !== undefined) params.contextId = contextId;
-    const result = await this.sessionCommand<{
-      result: { type?: string; value?: T; objectId?: string };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(targetId, "Runtime.evaluate", params);
-    if (result.exceptionDetails) {
-      throw new Error(
-        result.exceptionDetails.exception?.description ||
-          result.exceptionDetails.text ||
-          "Runtime.evaluate failed",
-      );
-    }
-    return (result.result.value ?? result.result) as T;
+      contextId,
+    );
+    return (remote.value ?? remote) as T;
   }
 
   /**
@@ -2955,24 +2949,13 @@ export class CdpConnection {
     contextId?: number,
     timeoutMs?: number,
   ): Promise<T> {
-    const params: JsonObject = {
+    const remote = await this.runRuntimeEvaluate<{ type?: string; value?: T; objectId?: string }>(
+      (params) => this.sendToSession(sessionId, "Runtime.evaluate", params, timeoutMs),
       expression,
-      awaitPromise: true,
       returnByValue,
-    };
-    if (contextId !== undefined) params.contextId = contextId;
-    const result = await this.sendToSession<{
-      result: { type?: string; value?: T; objectId?: string };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(sessionId, "Runtime.evaluate", params, timeoutMs);
-    if (result.exceptionDetails) {
-      throw new Error(
-        result.exceptionDetails.exception?.description ||
-          result.exceptionDetails.text ||
-          "Runtime.evaluate failed",
-      );
-    }
-    return (result.result.value ?? result.result) as T;
+      contextId,
+    );
+    return (remote.value ?? remote) as T;
   }
 
   /**
@@ -3013,24 +2996,13 @@ export class CdpConnection {
     contextId?: number,
     timeoutMs?: number,
   ): Promise<unknown> {
-    const params: JsonObject = {
+    const remote = await this.runRuntimeEvaluate<RawRemoteObject>(
+      (params) => this.sessionCommand(targetId, "Runtime.evaluate", params, timeoutMs),
       expression,
-      awaitPromise: true,
-      returnByValue: true,
-    };
-    if (contextId !== undefined) params.contextId = contextId;
-    const result = await this.sessionCommand<{
-      result: RawRemoteObject;
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(targetId, "Runtime.evaluate", params, timeoutMs);
-    if (result.exceptionDetails) {
-      throw new Error(
-        result.exceptionDetails.exception?.description ||
-          result.exceptionDetails.text ||
-          "Runtime.evaluate failed",
-      );
-    }
-    return serializeRemoteObject(result.result);
+      true,
+      contextId,
+    );
+    return serializeRemoteObject(remote);
   }
 
   /**
@@ -3043,23 +3015,12 @@ export class CdpConnection {
     contextId?: number,
     timeoutMs?: number,
   ): Promise<unknown> {
-    const params: JsonObject = {
+    const remote = await this.runRuntimeEvaluate<RawRemoteObject>(
+      (params) => this.sendToSession(sessionId, "Runtime.evaluate", params, timeoutMs),
       expression,
-      awaitPromise: true,
-      returnByValue: true,
-    };
-    if (contextId !== undefined) params.contextId = contextId;
-    const result = await this.sendToSession<{
-      result: RawRemoteObject;
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(sessionId, "Runtime.evaluate", params, timeoutMs);
-    if (result.exceptionDetails) {
-      throw new Error(
-        result.exceptionDetails.exception?.description ||
-          result.exceptionDetails.text ||
-          "Runtime.evaluate failed",
-      );
-    }
-    return serializeRemoteObject(result.result);
+      true,
+      contextId,
+    );
+    return serializeRemoteObject(remote);
   }
 }

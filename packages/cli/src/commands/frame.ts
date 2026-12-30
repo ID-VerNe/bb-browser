@@ -2,10 +2,9 @@
  * frame 命令 - 切换到 iframe 或返回主 frame
  */
 
-import type { FrameListEntry, Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { FrameListEntry, Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import { executeDaemonCommand, type DaemonCommandOptions } from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -13,13 +12,7 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface FrameOptions {
-  json?: boolean;
-  tabId?: string | number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
-}
+export type FrameOptions = DaemonCommandOptions;
 
 /** Pure request builder for `frame <list|main|target>` shared by standalone CLI and batch. */
 export function buildFrameRequest(
@@ -59,23 +52,18 @@ export async function frameCommand(selector: string, options: FrameOptions = {})
     defaultTabId: options.tabId,
   });
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "frame failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "frame failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
+  const frameInfo = result.frameInfo;
+  const originTag = frameInfo?.origin ? ` [${frameInfo.origin}]` : "";
+  if (frameInfo?.url) {
+    console.log(`已切换到 frame: ${selector} (${frameInfo.url})${originTag}`);
   } else {
-    const frameInfo = result.frameInfo;
-    const originTag = frameInfo?.origin ? ` [${frameInfo.origin}]` : "";
-    if (frameInfo?.url) {
-      console.log(`已切换到 frame: ${selector} (${frameInfo.url})${originTag}`);
-    } else {
-      console.log(`已切换到 frame: ${selector}${originTag}`);
-    }
+    console.log(`已切换到 frame: ${selector}${originTag}`);
   }
 }
 
@@ -84,16 +72,11 @@ export async function frameMainCommand(options: FrameOptions = {}): Promise<void
     defaultTabId: options.tabId,
   });
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  unwrapCommandResponse(response, "frame main failed", { json: options.json });
-
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else {
+  const { handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "frame main failed",
+    jsonMode: "pretty",
+  });
+  if (!handledJson) {
     console.log("已返回主 frame");
   }
 }
@@ -112,23 +95,18 @@ export async function frameListCommand(options: FrameOptions = {}): Promise<void
     defaultTabId: options.tabId,
   });
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "frame list failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "frame list failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else {
-    const frames = result.frames ?? [];
-    if (frames.length === 0) {
-      console.log("未找到 frame");
-      return;
-    }
-    for (const frame of frames) {
-      console.log(formatFrameLine(frame));
-    }
+  const frames = result.frames ?? [];
+  if (frames.length === 0) {
+    console.log("未找到 frame");
+    return;
+  }
+  for (const frame of frames) {
+    console.log(formatFrameLine(frame));
   }
 }

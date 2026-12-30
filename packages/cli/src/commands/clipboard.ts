@@ -5,10 +5,9 @@
  *   bb-browser clipboard write <text> --tab <tabId>
  */
 
-import type { Request, Response } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { Request } from "@bb-browser/shared";
+import { CliUsageError } from "../cli-errors.js";
+import { executeDaemonCommand, type DaemonCommandOptions } from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
@@ -16,15 +15,7 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export type ClipboardAction = "read" | "write";
-
-export interface ClipboardOptions {
-  json?: boolean;
-  tabId?: string | number;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
-}
+export type ClipboardOptions = DaemonCommandOptions;
 
 /** Pure request builder for `clipboard <read|write> [text]`. */
 export function buildClipboardRequest(
@@ -58,16 +49,13 @@ export async function clipboardCommand(
     defaultTabId: options.tabId,
   });
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "clipboard failed", { json: options.json });
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
+    fallbackError: "clipboard failed",
+    jsonMode: "pretty",
+  });
+  if (handledJson) return;
 
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else if (action === "read") {
+  if (action === "read") {
     console.log(result.value ?? "");
   } else {
     console.log("已写入剪贴板");

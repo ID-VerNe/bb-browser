@@ -5,9 +5,12 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import type { Request, Response, ResponseData } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliCommandError, CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import type { Request, ResponseData } from "@bb-browser/shared";
+import { CliCommandError, CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type DaemonCommandOptions,
+} from "../daemon-command.js";
 import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -17,9 +20,7 @@ import {
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
 
-export interface PdfOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface PdfOptions extends DaemonCommandOptions {
   landscape?: boolean;
   printBackground?: boolean;
   headerFooter?: boolean;
@@ -32,9 +33,6 @@ export interface PdfOptions {
   marginLeft?: number;
   marginRight?: number;
   pageRanges?: string;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 export interface ValidatedPdfNumbers {
@@ -144,10 +142,6 @@ export async function pdfCommand(
   // Validate before ensure() so an invalid request never spawns a daemon.
   validatePdfOptions(options);
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const filePath = outputPath ? path.resolve(outputPath) : getDefaultPdfPath();
 
   const request = buildPdfRequest(
@@ -168,8 +162,9 @@ export async function pdfCommand(
     { defaultTabId: options.tabId },
   );
 
-  const response: Response = await send(request);
-  const result = unwrapCommandResponse(response, "pdf failed", { json: options.json });
+  const { result } = await executeDaemonCommand(request, options, {
+    fallbackError: "pdf failed",
+  });
 
   if (!result.dataUrl) {
     throw new CliCommandError("PDF generation returned no data");

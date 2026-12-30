@@ -12,10 +12,12 @@ import {
   DaemonTimeoutError,
   formatEvalTimeoutMessage,
   type Request,
-  type Response,
 } from "@bb-browser/shared";
-import { sendCommand, type SendCommandOptions } from "../client.js";
-import { CliUsageError, unwrapCommandResponse } from "../cli-errors.js";
+import { CliUsageError } from "../cli-errors.js";
+import {
+  executeDaemonCommand,
+  type TimedDaemonCommandOptions,
+} from "../daemon-command.js";
 import { getCliLocale, type Locale } from "../i18n.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -297,9 +299,7 @@ export function assertEvalRequestBodyWithinLimit(
   }
 }
 
-export interface EvalOptions {
-  json?: boolean;
-  tabId?: string | number;
+export interface EvalOptions extends TimedDaemonCommandOptions {
   domain?: string;
   args?: string;
   timeoutMs?: number;
@@ -307,9 +307,6 @@ export interface EvalOptions {
   scoped?: boolean;
   /** Locale for size-limit errors (defaults to the resolved CLI locale). */
   locale?: Locale;
-  /** Test seams — production uses the real daemon client and discovery. */
-  send?: (request: Request, options?: { timeoutMs?: number }) => Promise<Response>;
-  ensure?: () => Promise<void>;
 }
 
 /** Pure request builder for `eval <script> [--tab] [--domain] [--args] [--timeout] [--scoped]`. */
@@ -390,19 +387,20 @@ export async function evalCommand(
   // is woken lazily by sendCommand through the ensure option (#345).
   assertEvalRequestBodyWithinLimit(request, options.locale);
 
-  const send =
-    options.send ??
-    ((request: Request, sendOptions?: SendCommandOptions) =>
-      sendCommand(request, { ...sendOptions, ensure: options.ensure }));
   const effectiveTimeoutMs = options.timeoutMs ?? COMMAND_TIMEOUT;
   const transportTimeout = Math.min(
     effectiveTimeoutMs + EVAL_TRANSPORT_GRACE_MS,
     MAX_TIMEOUT_MS,
   );
 
-  let response: Response;
+  let data: Awaited<ReturnType<typeof executeDaemonCommand>>["result"];
+  let handledJson: boolean;
   try {
-    response = await send(request, { timeoutMs: transportTimeout });
+    ({ result: data, handledJson } = await executeDaemonCommand(request, options, {
+      fallbackError: "eval failed",
+      transportOptions: { timeoutMs: transportTimeout },
+      jsonMode: "pretty",
+    }));
   } catch (error) {
     // The daemon did not answer within its own budget plus grace (hung daemon
     // or an older daemon that ignored timeoutMs). Report the same actionable
@@ -416,20 +414,16 @@ export async function evalCommand(
     throw error;
   }
 
-  const data = unwrapCommandResponse(response, "eval failed", { json: options.json });
+  if (handledJson) return;
 
-  if (options.json) {
-    console.log(JSON.stringify(response, null, 2));
-  } else {
-    const result = data.result;
-    if (result !== undefined) {
-      if (typeof result === "object" && result !== null) {
-        console.log(JSON.stringify(result, null, 2));
-      } else {
-        console.log(result);
-      }
+  const result = data.result;
+  if (result !== undefined) {
+    if (typeof result === "object" && result !== null) {
+      console.log(JSON.stringify(result, null, 2));
     } else {
-      console.log("undefined");
+      console.log(result);
     }
+  } else {
+    console.log("undefined");
   }
 }

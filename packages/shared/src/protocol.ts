@@ -138,12 +138,6 @@ export interface Request {
   action?: string;
   /** Search pattern (used by source grep) */
   pattern?: string;
-  /** @deprecated Use action instead */ networkCommand?: string;
-  /** @deprecated Use action instead */ consoleCommand?: string;
-  /** @deprecated Use action instead */ errorsCommand?: string;
-  /** @deprecated Use action instead */ traceCommand?: string;
-  /** @deprecated Use action instead */ sourceCommand?: string;
-  /** @deprecated Use pattern instead */ sourcePattern?: string;
   /** network route 选项 */
   routeOptions?: {
     abort?: boolean;
@@ -304,7 +298,6 @@ export interface Request {
   llms?: "index" | "full";
   /** Fail if Markdown cannot be obtained directly (read command) */
   requireMd?: boolean;
-  // sourceCommand and sourcePattern are declared above with other deprecated aliases
 }
 
 /**
