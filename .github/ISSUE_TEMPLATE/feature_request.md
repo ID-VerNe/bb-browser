@@ -40,7 +40,6 @@ Check anything relevant:
 - [ ] CLI command
 - [ ] Daemon behavior
 - [ ] `site` adapter
-- [ ] OpenClaw integration
 - [ ] JSON output
 
 ## Alternatives Considered / 备选方案

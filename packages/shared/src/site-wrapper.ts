@@ -1,9 +1,8 @@
 /**
  * Runtime error boundary wrapper for site adapter execution.
  *
- * Wraps adapter JS bodies (both the daemon CDP IIFE and the OpenClaw
- * evaluation arrow function) in a `try { return await ... } catch` boundary
- * so uncaught exceptions (such as `SyntaxError` from `resp.json()` on an HTML
+ * Wraps adapter JS bodies (the daemon CDP IIFE) in a
+ * `try { return await ... } catch` boundary so uncaught exceptions (such as `SyntaxError` from `resp.json()` on an HTML
  * login/challenge page or `TypeError` from `fetch`) are converted into
  * structured `{ error, hint, action }` objects instead of raw evaluation
  * crashes.
@@ -17,7 +16,7 @@ export interface SiteWrapperOptions {
   helperScript?: string;
   /** Adapter domain from @meta, used to construct recovery actions. */
   domain?: string;
-  /** Human-readable browser label (e.g. "your browser" or "your OpenClaw browser"). */
+  /** Human-readable browser label (e.g. "your browser"). */
   browserLabel?: string;
 }
 
@@ -133,7 +132,7 @@ function buildCatchBody(domain?: string, browserLabel = "your browser"): string 
 
 /**
  * Build the read-only `__bbCheckHtmlResponse(resp, html, doc)` helper injected
- * into both daemon and OpenClaw adapter wrappers.
+ * into the daemon adapter wrapper.
  *
  * Inspects response status, final URL path/host, challenge selectors, page
  * title, and short body text using the same read-only signals as
@@ -311,18 +310,4 @@ export function buildSiteAdapterScript(
   const wallCheckHelper = buildHtmlWallCheckHelper(options.domain, options.browserLabel);
   const catchBody = buildCatchBody(options.domain, options.browserLabel);
   return `(async function(){try{${wallCheckHelper}\n${helperScript}\nreturn await (${jsBody})(${argsJson});}catch(__err){${catchBody}}})()`;
-}
-
-/**
- * Compose the OpenClaw evaluation arrow function with a runtime error boundary.
- */
-export function buildOpenClawAdapterFn(
-  jsBody: string,
-  argsJson: string,
-  options: SiteWrapperOptions = {},
-): string {
-  const browserLabel = options.browserLabel ?? "your OpenClaw browser";
-  const wallCheckHelper = buildHtmlWallCheckHelper(options.domain, browserLabel);
-  const catchBody = buildCatchBody(options.domain, browserLabel);
-  return `async () => { try { ${wallCheckHelper}\nconst __fn = ${jsBody}; return await __fn(${argsJson}); } catch (__err) {${catchBody}} }`;
 }

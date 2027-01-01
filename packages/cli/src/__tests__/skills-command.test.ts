@@ -119,7 +119,6 @@ describe("skills root resolution and frontmatter", () => {
     const skills = await listSkills(root);
     const names = skills.map((s) => s.name);
     assert.ok(names.includes("bb-browser"));
-    assert.ok(names.includes("bb-browser-openclaw"));
     const bb = skills.find((s) => s.name === "bb-browser")!;
     assert.equal(bb.references, 4);
   });

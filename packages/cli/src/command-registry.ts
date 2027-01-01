@@ -1192,7 +1192,6 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   // Boolean flags (historical `BOOLEAN_FLAGS` order).
   { name: "--json", field: "json", kind: "boolean" },
   { name: "--raw-envelope", field: "rawEnvelope", kind: "boolean" },
-  { name: "--openclaw", field: "openclaw", kind: "boolean" },
   { name: "--help", field: "help", kind: "boolean" },
   { name: "-h", field: "help", kind: "boolean" },
   { name: "--version", field: "version", kind: "boolean" },

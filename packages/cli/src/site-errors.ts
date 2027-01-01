@@ -6,7 +6,7 @@
  * `action`, we classify the error into one of four categories (rate limit,
  * anti-bot / non-JSON parse failure, authentication, or generic bare error)
  * and fill in actionable recovery guidance. Non-auth errors never receive a
- * login hint. `browserLabel` lets the OpenClaw path keep its own wording.
+ * login hint.
  */
 
 export interface SiteAdapterErrorShape {
@@ -33,7 +33,7 @@ const NON_JSON_ERROR_RE =
 const AUTH_ERROR_RE =
   /401|403|unauthorized|forbidden|not.?logged|login.?required|sign.?in|auth/i;
 
-export type SiteBrowserMode = "personal" | "managed" | "openclaw" | "unknown";
+export type SiteBrowserMode = "personal" | "managed" | "unknown";
 
 export interface ResolveSiteErrorOptions {
   browserLabel?: string;
@@ -46,8 +46,6 @@ function defaultBrowserLabelForMode(mode?: SiteBrowserMode): string {
       return "the bb-browser Chrome window (isolated managed profile)";
     case "personal":
       return "your personal Chrome browser";
-    case "openclaw":
-      return "your OpenClaw browser";
     default:
       return "your browser";
   }

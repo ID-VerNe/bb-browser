@@ -1,15 +1,11 @@
 /**
- * #295 CLI-side endpoint resolution and the OpenClaw auto-detect gate.
- * getConfiguredCdpEndpoint is pure (no network); isOpenClawInstalled takes an
- * injectable executor so the `where`/`which` lookup is deterministic.
+ * #295 CLI-side endpoint resolution.
+ * getConfiguredCdpEndpoint is pure (no network).
  */
 
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import {
-  getConfiguredCdpEndpoint,
-  isOpenClawInstalled,
-} from "../cdp-discovery.js";
+import { getConfiguredCdpEndpoint } from "../cdp-discovery.js";
 
 const savedUrl = process.env.BB_BROWSER_CDP_URL;
 
@@ -51,35 +47,5 @@ describe("getConfiguredCdpEndpoint", () => {
     const target = getConfiguredCdpEndpoint({ host: "127.0.0.1" });
     assert.equal(target.host, "127.0.0.1");
     assert.equal(target.port, undefined);
-  });
-});
-
-describe("isOpenClawInstalled", () => {
-  it("returns true when the Windows `where` lookup succeeds", () => {
-    const calls: Array<[string, string[]]> = [];
-    const ok = isOpenClawInstalled("win32", (cmd, args) => {
-      calls.push([cmd, args]);
-      return "";
-    });
-    assert.equal(ok, true);
-    assert.deepEqual(calls[0], ["where", ["openclaw"]]);
-  });
-
-  it("returns false when the lookup throws (not on PATH)", () => {
-    const ok = isOpenClawInstalled("win32", () => {
-      throw new Error("not found");
-    });
-    assert.equal(ok, false);
-  });
-
-  it("returns a boolean on POSIX (PATH lookup is environment-dependent)", () => {
-    let execCalled = false;
-    const ok = isOpenClawInstalled("linux", () => {
-      execCalled = true;
-      return "";
-    });
-    // POSIX uses a direct PATH scan rather than the Windows `where` exec.
-    assert.equal(execCalled, false);
-    assert.equal(typeof ok, "boolean");
   });
 });

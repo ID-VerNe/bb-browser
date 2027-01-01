@@ -84,15 +84,13 @@ bb-browser site twitter/search "AI agent" --count 20
 
 域名匹配规则（`matchTabOrigin`，`site-adapter.ts:299-311`）：协议必须是 http/https；若 `domain` 带显式端口则要求 `host` 完全一致，否则为精确匹配或子域名匹配（如 `x.com` 匹配 `api.x.com`），不区分大小写。
 
-OpenClaw 路径（`--openclaw`）支持 `--tab <id>` 精准匹配 OpenClaw 标签页；新建 tab 时通过 `ocWaitForTabReady` 轮询 `document.readyState` 与 `location.href` 等待页面就绪（默认超时 10 秒、200ms 轮询，不再固定等待 3 秒）。
-
 <!-- 证据来源：packages/daemon/src/site-adapter.ts:63-80 常量与 siteReadyTimeoutMs()、:333-507 executeSiteAdapter()、:299-311 matchTabOrigin() -->
 
 ## 错误处理与登录提示
 
 adapter 返回 `{error: "...", hint: "..."}` 时：
 - **adapter 自带的 `hint` 优先**（只要是非空字符串就直接使用，不会覆盖为通用登录提示）；
-- 仅当 adapter 未提供 `hint` 时，系统用正则 `/401|403|unauthorized|forbidden|not.?logged|login.?required|sign.?in|auth/i` 检测 `error` 是否属于登录/鉴权错误，命中则生成提示：`Please log in to https://<domain> in your browser first, then retry.`（OpenClaw 路径下替换为 `in your OpenClaw browser`）。
+- 仅当 adapter 未提供 `hint` 时，系统用正则 `/401|403|unauthorized|forbidden|not.?logged|login.?required|sign.?in|auth/i` 检测 `error` 是否属于登录/鉴权错误，命中则生成提示：`Please log in to https://<domain> in your browser first, then retry.`。
 
 ```bash
 # 错误示例（adapter 返回 {error: 'HTTP 401'} 且未提供 hint 时）

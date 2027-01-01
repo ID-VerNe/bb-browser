@@ -90,9 +90,9 @@ test("-- 之后的 - 开头 token 作为位置参数透传", () => {
   });
 });
 
-test("派生的 CLI 全局 value/boolean flag（如 --session / --timeout / --openclaw）被跳过", () => {
+test("派生的 CLI 全局 value/boolean flag（如 --session / --timeout / --raw-envelope）被跳过", () => {
   assert.deepEqual(
-    parseSiteArgs(["--session", "work", "--timeout", "15000", "--openclaw", "FAIL"], ARGS),
+    parseSiteArgs(["--session", "work", "--timeout", "15000", "--raw-envelope", "FAIL"], ARGS),
     { status: "FAIL" },
   );
 });

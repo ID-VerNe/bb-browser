@@ -17,9 +17,9 @@ Describe the problem in one or two sentences.
 bb-browser ...
 ```
 
-If relevant, include the exact command you ran and whether you used `--json` or `--openclaw`.
+If relevant, include the exact command you ran and whether you used `--json`.
 
-如果相关，请贴出你实际运行的完整命令，并说明是否使用了 `--json`、`--openclaw`。
+如果相关，请贴出你实际运行的完整命令，并说明是否使用了 `--json`。
 
 ## Steps To Reproduce / 复现步骤
 
@@ -46,7 +46,6 @@ What actually happened?
 - OS:
 - Node.js version:
 - Browser:
-- OpenClaw used? (`yes` / `no`)
 
 ## Logs Or Output / 日志与输出
 

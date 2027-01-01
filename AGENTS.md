@@ -33,7 +33,7 @@ CLI ──HTTP──▶ Daemon ──controlConn CDP──▶ Chrome
 
 | 组件 | 位置 | 职责 |
 |------|------|------|
-| CLI | `packages/cli/` | 命令行入口，HTTP 调 daemon（含本地 site 目录加载与 OpenClaw 直连） |
+| CLI | `packages/cli/` | 命令行入口，HTTP 调 daemon（含本地 site 目录加载） |
 | Daemon | `packages/daemon/` | 控制中心：CDP controlConn（含 OOPIF 子会话与隔离 BrowserContext）、HTTP API（`/command`、`/batch`、`/status`、`/shutdown`）、Hub 连接、site 执行、trace 导出、screencast 录屏、streamer 管理 |
 | Shared | `packages/shared/` | 统一命令定义 (`commands.ts`)、协议类型 (`protocol.ts`)、AES-256-GCM 凭证库 (`auth-vault.ts`)、命名会话 (`session.ts`)、统一 CDP 发现 (`cdp-discovery.ts`)、本地 site 目录 (`site-catalog.ts`)、Pinix carrier 解包 (`pinix-carrier.ts`)、精简 DOM 快照脚本 (`buildDomTree.js`) |
 | Streamer | `bb-viewer` repo | 纯视频 + 实时输入（Go binary，daemon 子进程） |
@@ -109,7 +109,7 @@ HTTP 层状态码：非法 JSON / 非对象 / 非法 `timeoutMs` / 非法 batch 
 
 `open` / `goto` / `eval` / `snap` / `get` 在响应结果中可能附带 `result.warning`（`packages/daemon/src/command-dispatch.ts` 的 `withChallengeWarning`）：`packages/daemon/src/challenge-detection.ts` 的 `detectChallengeWarning` 只读检查页面（按 tab 导航缓存检测结果，限制 DOM 扫描范围，`BODY_TEXT_LIMIT = 4000`、`SHORT_CHALLENGE_TEXT_CHARS = 1200`）识别 Cloudflare/Turnstile 等机器人验证插屏，只检测不绕过、不新增网络请求。CLI 文本模式下 `packages/cli/src/result-warning.ts` 的 `printResultWarning` 把警告打印到 stderr（`提示：${warning}`），`--json` 下不写 stderr、保留 `result.warning`。
 
-`--jq <expr>` 仅支持 `site` 命令（并隐含 `--json`；`packages/cli/src/cli-errors.ts` 的 `JQ_SUPPORTED_COMMANDS`），其它命令带 `--jq` 直接报错（`packages/cli/src/index.ts`）。在 `site` 组内通过 `emitSiteOutput()`（`packages/cli/src/commands/site.ts`）统一对所有 `site` 子命令生效（`site <adapter>`、`site run`（含 `--openclaw` 路径）、`site recommend`、`site list`、`site search`、`site info`、`site update`）。`site list`/`search`/`info` 直接读取本地 adapter 目录（`packages/shared/src/site-catalog.ts`），无需拉起 daemon；`site search` 把多个位置参数合并为一个查询，`matchSiteSearch()` 对空白分词做全部 token 的大小写不敏感 AND 匹配（忽略词序，覆盖 name/description/domain 与参数 key/description），daemon `site_search` 共用同一 matcher（空 query 全命中；CLI 交互层要求至少一个词，空白视为缺 query）。`site <name>` / `site run` 默认解包 `__pinix_site_result` carrier 信封（`--raw-envelope` 可保留原始元数据）。
+`--jq <expr>` 仅支持 `site` 命令（并隐含 `--json`；`packages/cli/src/cli-errors.ts` 的 `JQ_SUPPORTED_COMMANDS`），其它命令带 `--jq` 直接报错（`packages/cli/src/index.ts`）。在 `site` 组内通过 `emitSiteOutput()`（`packages/cli/src/commands/site.ts`）统一对所有 `site` 子命令生效（`site <adapter>`、`site run`、`site recommend`、`site list`、`site search`、`site info`、`site update`）。`site list`/`search`/`info` 直接读取本地 adapter 目录（`packages/shared/src/site-catalog.ts`），无需拉起 daemon；`site search` 把多个位置参数合并为一个查询，`matchSiteSearch()` 对空白分词做全部 token 的大小写不敏感 AND 匹配（忽略词序，覆盖 name/description/domain 与参数 key/description），daemon `site_search` 共用同一 matcher（空 query 全命中；CLI 交互层要求至少一个词，空白视为缺 query）。`site <name>` / `site run` 默认解包 `__pinix_site_result` carrier 信封（`--raw-envelope` 可保留原始元数据）。
 
 快照与调试命令的实际行为：
 - `snap` 的 ref 从 0 起始，输出形如 `button [ref=0]`（`packages/daemon/src/command-dispatch.ts:428-431` 的 `[ref=${refId}]`，`packages/shared/buildDomTree.js:8` 的 `startHighlightIndex: 0`）；CLI 的 ref 类命令接受 `@0` 或 `0`（如 `packages/cli/src/commands/click.ts:18-19`、`fill.ts:15-16`、`get.ts:23-24` 剥掉前导 `@`）。

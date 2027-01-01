@@ -18,13 +18,11 @@
  */
 
 import {
-  buildOpenClawAdapterFn,
   findSite,
   getAllSites,
   matchSiteSearch,
   scanSites,
   unwrapPinixSiteResult,
-  validateSiteArgs,
   type Request,
   type Response,
   type SiteMeta,
@@ -41,13 +39,11 @@ import { getDaemonStatus, tryDaemonCommand } from "../daemon-manager.js";
 import type { DaemonSendSeam } from "../daemon-command.js";
 import { getHistoryDomains } from "../history-sqlite.js";
 import { applyJq } from "../jq.js";
-import type { OCTab, OcWaitForTabReadyOptions } from "../openclaw-bridge.js";
 import { parseSiteArgs, sliceAfter } from "../site-args.js";
 import {
   existsSync,
   mkdirSync,
 } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { resolveSiteErrorHint, type SiteBrowserMode } from "../site-errors.js";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -121,26 +117,16 @@ export function getAdapterReportHint(name: string): string {
 /** detached HEAD 时无法确定要更新的分支 */
 const DETACHED_HEAD_ERROR = "Detached HEAD: 无法确定要更新的分支，请先 git checkout main";
 
-export interface OpenClawBridgeOverrides {
-  ocGetTabs?: () => OCTab[];
-  ocFindTabByDomain?: (tabs: OCTab[], domain: string, strictDomain?: boolean) => OCTab | undefined;
-  ocOpenTab?: (url: string) => string;
-  ocEvaluate?: (targetId: string, fn: string) => unknown;
-  ocWaitForTabReady?: (targetId: string, options?: OcWaitForTabReadyOptions) => Promise<void>;
-}
-
 export interface SiteOptions extends DaemonSendSeam {
   days?: number;
   jq?: string;
   rawEnvelope?: boolean;
-  openclaw?: boolean;
   /** 原始 argv（不含 node 与脚本路径）。全局 parseArgs 会丢弃未识别的 --flag，adapter 参数必须从这里取 */
   rawArgs?: string[];
-  /** Test seams — production uses local catalog loaders, daemon client, and OpenClaw bridge. */
+  /** Test seams — production uses local catalog loaders and daemon client. */
   loadSites?: () => Promise<SiteMeta[]>;
   lookupSite?: (name: string) => Promise<SiteMeta | null>;
   getStatus?: () => Promise<Record<string, unknown> | null>;
-  openclawBridge?: OpenClawBridgeOverrides;
 }
 
 /**
@@ -182,32 +168,6 @@ async function resolveActiveBrowserMode(options: SiteOptions): Promise<SiteBrows
     // Fall back to generic browser wording if daemon status cannot be queried.
   }
   return "unknown";
-}
-
-function resolveOpenClawTabById(tabs: OCTab[], requestedTabId: string | number): OCTab {
-  const wanted = String(requestedTabId).trim();
-  const exact = tabs.find((tab) => tab.targetId === wanted);
-  if (exact) return exact;
-
-  const prefixMatches = tabs.filter((tab) => tab.targetId.startsWith(wanted));
-  if (prefixMatches.length === 1) return prefixMatches[0];
-  if (prefixMatches.length > 1) {
-    throw new CliCommandError(
-      `OpenClaw tab "${wanted}" is ambiguous (${prefixMatches.length} matching tabs).`,
-      {
-        hint: "Pass a longer or full targetId to --tab.",
-        action: "npx openclaw browser tabs --json",
-      },
-    );
-  }
-
-  throw new CliCommandError(
-    `OpenClaw tab "${wanted}" not found.`,
-    {
-      hint: "Run OpenClaw browser tabs to list available tab IDs, or omit --tab to match by domain.",
-      action: "npx openclaw browser tabs --json",
-    },
-  );
 }
 
 /**
@@ -306,7 +266,7 @@ export async function getSiteHintForDomain(
 }
 
 /**
- * Find a site adapter JS file locally by name (for openclaw fallback).
+ * Find a site adapter JS file locally by name.
  * Uses direct file lookup before falling back to a full async scan.
  */
 export async function findLocalSiteFile(
@@ -1061,90 +1021,6 @@ async function siteRun(
       hint: "Run 'bb-browser site list' to see installed adapters or 'bb-browser site update' to fetch community adapters.",
       action: "bb-browser site list",
     });
-  }
-
-  // OpenClaw path — runs directly from local adapter files without starting the daemon
-  if (options.openclaw) {
-    const argMap = parseSiteArgs(args, site.args || {}, name);
-    try {
-      validateSiteArgs(site, argMap);
-    } catch (err) {
-      throw new CliUsageError(
-        err instanceof Error ? err.message : String(err),
-        `Run 'bb-browser site info ${name}' to see adapter usage.`,
-      );
-    }
-
-    const jsContent = await readFile(site.filePath, "utf-8");
-    const jsBody = jsContent.replace(/\/\*\s*@meta[\s\S]*?\*\//, "").trim();
-    const argsJson = JSON.stringify(argMap);
-
-    const bridgeModule = options.openclawBridge ? null : await import("../openclaw-bridge.js");
-    const ocGetTabs = options.openclawBridge?.ocGetTabs ?? bridgeModule!.ocGetTabs;
-    const ocFindTabByDomain = options.openclawBridge?.ocFindTabByDomain ?? bridgeModule!.ocFindTabByDomain;
-    const ocOpenTab = options.openclawBridge?.ocOpenTab ?? bridgeModule!.ocOpenTab;
-    const ocEvaluate = options.openclawBridge?.ocEvaluate ?? bridgeModule!.ocEvaluate;
-    const ocWaitForTabReady = options.openclawBridge?.ocWaitForTabReady ?? bridgeModule!.ocWaitForTabReady;
-
-    let targetId: string;
-
-    if (options.tabId !== undefined) {
-      const tabs = ocGetTabs();
-      const matchedTab = resolveOpenClawTabById(tabs, options.tabId);
-      targetId = matchedTab.targetId;
-    } else if (site.domain) {
-      const tabs = ocGetTabs();
-      const existing = ocFindTabByDomain(tabs, site.domain, site.strictDomain);
-      if (existing) {
-        targetId = existing.targetId;
-      } else {
-        const startPath =
-          typeof site.startPath === "string" && site.startPath.startsWith("/") && !site.startPath.startsWith("//")
-            ? site.startPath
-            : "";
-        targetId = ocOpenTab(`https://${site.domain}${startPath}`);
-        await ocWaitForTabReady(targetId, {
-          expectedDomain: site.domain,
-          strictDomain: site.strictDomain,
-        });
-      }
-    } else {
-      const tabs = ocGetTabs();
-      if (tabs.length === 0) {
-        throw new Error("No tabs open in OpenClaw browser");
-      }
-      targetId = tabs[0].targetId;
-    }
-
-    const wrappedFn = buildOpenClawAdapterFn(jsBody, argsJson, {
-      domain: site.domain,
-      browserLabel: "your OpenClaw browser",
-    });
-    const rawParsed = ocEvaluate(targetId, wrappedFn);
-    const parsed = unwrapPinixSiteResult(rawParsed, options.rawEnvelope === true);
-
-    if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
-      const errObj = parsed as { error: string; hint?: string; action?: string };
-      const { hint, action, reportable } = resolveSiteErrorHint(errObj, site.domain, {
-        browserMode: "openclaw",
-        browserLabel: "your OpenClaw browser",
-      });
-      throw new CliCommandError(errObj.error, {
-        hint,
-        action,
-        ...(reportable ? { reportHint: getAdapterReportHint(name) } : {}),
-      });
-    }
-
-    emitSiteOutput(
-      parsed,
-      options,
-      () => {
-        console.log(JSON.stringify(parsed, null, 2));
-      },
-      { envelope: true },
-    );
-    return;
   }
 
   // --- Main path: parse CLI args locally and send site_run to daemon ---

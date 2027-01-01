@@ -12,7 +12,6 @@ import { traceCommand } from "../commands/trace.js";
 import { networkCommand } from "../commands/network.js";
 import { getHelpText } from "../help-text.js";
 import { resolveSiteErrorHint } from "../site-errors.js";
-import { ocFindTabByDomain } from "../openclaw-bridge.js";
 import { siteCommand } from "../commands/site.js";
 
 async function captureConsole(fn: () => Promise<void>): Promise<{ logs: string[]; errors: string[] }> {
@@ -278,7 +277,7 @@ describe("CLI validators, record --tab, trace, network, and help text", () => {
   });
 });
 
-describe("site CLI discovery, fast-fail, platform filter, error reportability & OpenClaw strictDomain", () => {
+describe("site CLI discovery, fast-fail, platform filter & error reportability", () => {
   it("guides users to run bb-browser site update when catalog is empty and fast-fails siteRun without calling send", async () => {
     const emptyHome = mkdtempSync(path.join(tmpdir(), "bb-empty-sites-"));
     const prevHome = process.env.BB_BROWSER_HOME;
@@ -367,18 +366,5 @@ describe("site CLI discovery, fast-fail, platform filter, error reportability & 
       "example.com",
     );
     assert.equal(brokenAdapter.reportable, true);
-  });
-
-  it("enforces strictDomain in ocFindTabByDomain", () => {
-    const tabs = [
-      { targetId: "t-sub", url: "https://sub.app.example.com/feed", title: "Sub", type: "page" },
-      { targetId: "t-exact", url: "https://app.example.com/home", title: "Exact", type: "page" },
-    ];
-    assert.equal(ocFindTabByDomain(tabs, "app.example.com", false)?.targetId, "t-sub");
-    assert.equal(ocFindTabByDomain(tabs, "app.example.com", true)?.targetId, "t-exact");
-    assert.equal(
-      ocFindTabByDomain([tabs[0]], "app.example.com", true),
-      undefined,
-    );
   });
 });

@@ -108,7 +108,7 @@ export type DaemonCliAction =
   | { kind: "start"; args: string[] }
   | { kind: "run"; args: string[] };
 
-const CLI_ONLY_BOOLEAN_FLAGS = new Set(["--json", "--no-auto-update", "--openclaw"]);
+const CLI_ONLY_BOOLEAN_FLAGS = new Set(["--json", "--no-auto-update"]);
 
 /** Remove CLI-only global flags so the daemon's strict parser never sees them. */
 function stripCliOnlyFlags(argv: readonly string[]): string[] {
