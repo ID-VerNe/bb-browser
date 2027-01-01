@@ -4532,6 +4532,15 @@ export async function dispatchRequest(
         resolveAddresses: options.resolveAddresses,
         contentBoundaryNonce,
       });
+      if (result.adapterError && request.rawEnvelope !== true) {
+        return {
+          error: {
+            message: result.adapterError.message,
+            ...(result.adapterError.hint ? { hint: result.adapterError.hint } : {}),
+            ...(result.adapterError.action ? { action: result.adapterError.action } : {}),
+          },
+        };
+      }
       return ok({
         tab: result.tab,
         result: result.result,

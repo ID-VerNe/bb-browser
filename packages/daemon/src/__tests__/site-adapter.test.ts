@@ -447,24 +447,52 @@ describe("executeSiteAdapter", () => {
     }
   });
 
-  it("accepts a created tab that redirects to another ready http(s) host", async () => {
+  it("accepts a same-root subdomain redirect for non-strict adapters, and closes tab on off-domain redirect", async () => {
     const { dir, filePath } = makeAdapterDir(
       `/* @meta\n{"name":"demo/x","domain":"demo.example","args":{}}\n*/\nasync function() { return { redirected: true }; }`,
     );
     try {
-      const fake = new FakeSiteCdp();
-      fake.createdProbeQueue = [
-        { href: "https://sibling.example/landing", ready: "complete" },
+      // Same-root subdomain redirect succeeds for non-strict adapters
+      const fakeSub = new FakeSiteCdp();
+      fakeSub.createdProbeQueue = [
+        { href: "https://sub.demo.example/landing", ready: "complete" },
       ];
-      const result = await executeSiteAdapter(
-        fake as unknown as CdpConnection,
+      const subResult = await executeSiteAdapter(
+        fakeSub as unknown as CdpConnection,
         "demo/x",
         {},
         undefined,
         { sites: [demoMeta(filePath)], readyTimeoutMs: 100, pollMs: 5 },
       );
-      assert.deepEqual(result.result, { redirected: true });
-      assert.equal(fake.evaluatedScripts[0].targetId, "created-1");
+      assert.deepEqual(subResult.result, { redirected: true });
+      assert.equal(fakeSub.evaluatedScripts[0].targetId, "created-1");
+      assert.equal(
+        fakeSub.browserCalls.filter((c) => c.method === "Target.closeTarget").length,
+        0,
+        "successful created tab should remain open for warm reuse",
+      );
+
+      // Off-domain redirect closes created tab and returns structured login-required error
+      const fakeOff = new FakeSiteCdp();
+      fakeOff.createdProbeQueue = [
+        { href: "https://sibling.example/landing", ready: "complete" },
+      ];
+      const offResult = await executeSiteAdapter(
+        fakeOff as unknown as CdpConnection,
+        "demo/x",
+        {},
+        undefined,
+        { sites: [demoMeta(filePath)], readyTimeoutMs: 100, pollMs: 5 },
+      );
+      assert.equal(fakeOff.evaluatedScripts.length, 0);
+      assert.ok(offResult.adapterError);
+      assert.match(offResult.adapterError.message, /Login required.*redirected off-domain/i);
+      assert.equal(typeof offResult.adapterError.hint, "string");
+      assert.equal(offResult.adapterError.action, "bb-browser open https://demo.example");
+      assert.ok(
+        fakeOff.browserCalls.some((c) => c.method === "Target.closeTarget" && c.params.targetId === "created-1"),
+        "off-domain created tab must be closed",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1676,6 +1704,154 @@ describe("matchTabOrigin strictDomain & off-domain cleanup", () => {
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes createdTargetId on non-retryable evaluate throws, retry readiness failure, and structured adapter errors, while preserving pre-existing tabs", async () => {
+    const { dir, filePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/x","domain":"demo.example","readOnly":true,"args":{}}\n*/\nasync function() { return { ok: true }; }`,
+    );
+    const { dir: errDir, filePath: errFilePath } = makeAdapterDir(
+      `/* @meta\n{"name":"demo/err","domain":"demo.example","args":{}}\n*/\nasync function() { return { error: "401 Unauthorized", hint: "Sign in first", action: "bb-browser open https://demo.example" }; }`,
+    );
+    try {
+      // 1. Non-retryable cdp.evaluate throw closes createdTargetId
+      const fakeThrow = new FakeSiteCdp();
+      fakeThrow.adapterFailures = [new Error("ReferenceError: boom")];
+      await assert.rejects(
+        executeSiteAdapter(fakeThrow as unknown as CdpConnection, "demo/x", {}, undefined, {
+          sites: [demoMeta(filePath, { readOnly: true })],
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        }),
+        /ReferenceError: boom/,
+      );
+      assert.ok(
+        fakeThrow.browserCalls.some((c) => c.method === "Target.closeTarget" && c.params.targetId === "created-1"),
+        "createdTargetId should be closed on non-retryable evaluate throw",
+      );
+
+      // 2. Retry readiness failure closes createdTargetId
+      const fakeRetryFail = new FakeSiteCdp();
+      fakeRetryFail.createdProbeQueue = [
+        { href: "https://demo.example/search", ready: "complete" },
+        ...Array.from({ length: 20 }, () => ({ href: "https://demo.example/search", ready: "loading" })),
+      ];
+      fakeRetryFail.adapterFailures = [new Error("Execution context was destroyed.")];
+      await assert.rejects(
+        executeSiteAdapter(fakeRetryFail as unknown as CdpConnection, "demo/x", {}, undefined, {
+          sites: [demoMeta(filePath, { readOnly: true })],
+          readyTimeoutMs: 25,
+          pollMs: 5,
+        }),
+        /Execution context was destroyed/,
+      );
+      assert.ok(
+        fakeRetryFail.browserCalls.some((c) => c.method === "Target.closeTarget" && c.params.targetId === "created-1"),
+        "createdTargetId should be closed when retry readiness fails",
+      );
+
+      // 3. Structured adapter { error } closes createdTargetId and is NOT wrapped in content boundaries
+      const nonce = generateContentBoundaryNonce();
+      const fakeErr = new FakeSiteCdp();
+      const errRes = await executeSiteAdapter(fakeErr as unknown as CdpConnection, "demo/err", {}, undefined, {
+        sites: [demoMeta(errFilePath, { name: "demo/err" })],
+        contentBoundaryNonce: nonce,
+        readyTimeoutMs: 100,
+        pollMs: 5,
+      });
+      assert.equal(errRes.tab, undefined);
+      assert.deepEqual(errRes.adapterError, {
+        message: "401 Unauthorized",
+        hint: "Sign in first",
+        action: "bb-browser open https://demo.example",
+      });
+      assert.equal(typeof errRes.result, "object");
+      assert.ok(
+        fakeErr.browserCalls.some((c) => c.method === "Target.closeTarget" && c.params.targetId === "created-1"),
+        "createdTargetId should be closed on structured adapter error",
+      );
+
+      // 4. Pre-existing user tab is NEVER closed on evaluate error or structured adapter error
+      const fakeExisting = new FakeSiteCdp();
+      fakeExisting.addPage("user-tab", "https://demo.example/items", {
+        href: "https://demo.example/items",
+        ready: "complete",
+      });
+      const existingErrRes = await executeSiteAdapter(
+        fakeExisting as unknown as CdpConnection,
+        "demo/err",
+        {},
+        undefined,
+        {
+          sites: [demoMeta(errFilePath, { name: "demo/err" })],
+          contentBoundaryNonce: nonce,
+          readyTimeoutMs: 100,
+          pollMs: 5,
+        },
+      );
+      assert.ok(existingErrRes.adapterError);
+      assert.equal(
+        fakeExisting.browserCalls.filter((c) => c.method === "Target.closeTarget").length,
+        0,
+        "pre-existing user tab must never be closed",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(errDir, { recursive: true, force: true });
+    }
+  });
+
+  it("promotes structured adapter errors and off-domain redirects to Response.error in dispatchRequest(site_run) even with --content-boundaries", async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "bb-site-err-promote-"));
+    const localSitesDir = join(fakeHome, "sites", "demo");
+    const prevHome = process.env.BB_BROWSER_HOME;
+    try {
+      await mkdir(localSitesDir, { recursive: true });
+      await writeFile(
+        join(localSitesDir, "fail.js"),
+        `/* @meta\n{"name":"demo/fail","domain":"demo.example","args":{}}\n*/\nasync function() { return { __pinix_site_result: { version: 1 }, data: { error: "Not logged in", hint: "Log in to demo.example", action: "bb-browser open https://demo.example" } }; }\n`,
+        "utf-8",
+      );
+      process.env.BB_BROWSER_HOME = fakeHome;
+      resetSiteCatalogCache();
+
+      const nonce = generateContentBoundaryNonce();
+
+      // 1. Adapter error promoted to Response.error with message, hint, action
+      const fake = new FakeSiteCdp();
+      const resp = await dispatchRequest(
+        fake as unknown as CdpConnection,
+        { method: "site_run", siteName: "demo/fail" } satisfies Request,
+        { source: "cli", contentBoundaryNonce: nonce },
+      );
+      assert.equal(resp.result, undefined);
+      assert.deepEqual(resp.error, {
+        message: "Not logged in",
+        hint: "Log in to demo.example",
+        action: "bb-browser open https://demo.example",
+      });
+
+      // 2. Off-domain redirect promoted to Response.error with message, hint, action
+      const fakeRedirect = new FakeSiteCdp();
+      fakeRedirect.createdProbeQueue = [
+        { href: "https://sso.external.example/login", ready: "complete" },
+      ];
+      const redirectResp = await dispatchRequest(
+        fakeRedirect as unknown as CdpConnection,
+        { method: "site_run", siteName: "demo/fail" } satisfies Request,
+        { source: "cli", contentBoundaryNonce: nonce },
+      );
+      assert.equal(redirectResp.result, undefined);
+      assert.ok(redirectResp.error);
+      assert.match(redirectResp.error.message, /Login required.*redirected off-domain/i);
+      assert.equal(typeof redirectResp.error.hint, "string");
+      assert.equal(redirectResp.error.action, "bb-browser open https://demo.example");
+    } finally {
+      if (prevHome === undefined) delete process.env.BB_BROWSER_HOME;
+      else process.env.BB_BROWSER_HOME = prevHome;
+      resetSiteCatalogCache();
+      rmSync(fakeHome, { recursive: true, force: true });
     }
   });
 });

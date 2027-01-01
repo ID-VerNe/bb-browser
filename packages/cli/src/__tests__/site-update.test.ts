@@ -26,6 +26,7 @@ import { join, resolve } from "node:path";
 import {
   CommunityRepoMigrationError,
   GIT_LOCK_RETRY_DELAY_MS,
+  SILENT_UPDATE_COOLDOWN_MS,
   formatSourceMigration,
   getAdapterReportHint,
   getCommunityRepo,
@@ -37,6 +38,7 @@ import {
   normalizeGitRemoteUrl,
   parseSiteUpdateBranch,
   planRemoteMigration,
+  resolveCommunitySitesBranch,
   runCommunitySitesUpdate,
   runGitWithLockRetry,
   shouldSilentUpdate,
@@ -185,6 +187,83 @@ describe("startSilentUpdate（dispatch 接入点）", () => {
     });
     assert.equal(started, false);
     assert.equal(spawned, 0);
+  });
+
+  it("resolveCommunitySitesBranch 直接读 .git/HEAD（含嵌套分支、detached HEAD 与 gitdir 指针文件）", () => {
+    const dirMain = repoDir();
+    writeFileSync(join(dirMain, ".git", "HEAD"), "ref: refs/heads/main\n");
+    assert.equal(resolveCommunitySitesBranch(dirMain), "main");
+
+    const dirFeature = repoDir();
+    writeFileSync(join(dirFeature, ".git", "HEAD"), "ref: refs/heads/feature/fast-path\n");
+    assert.equal(resolveCommunitySitesBranch(dirFeature), "feature/fast-path");
+
+    const dirDetached = repoDir();
+    writeFileSync(join(dirDetached, ".git", "HEAD"), "8b88d3b98acda100f0e861a7521e258461f30ae4\n");
+    assert.equal(resolveCommunitySitesBranch(dirDetached), null);
+
+    // .git is a gitdir pointer file (e.g. git worktree / submodule)
+    const dirPointer = mkdtempSync(join(tmpdir(), "bb-site-gitfile-"));
+    dirs.push(dirPointer);
+    writeFileSync(join(dirPointer, ".git"), "gitdir: /tmp/somewhere\n");
+    assert.equal(resolveCommunitySitesBranch(dirPointer), null);
+
+    // Missing HEAD file
+    assert.equal(resolveCommunitySitesBranch(repoDir()), null);
+  });
+
+  it("存在 .git/index.lock 时跳过 spawn", () => {
+    const dir = repoDir();
+    writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(dir, ".git", "index.lock"), "locked");
+
+    let spawned = 0;
+    const started = startSilentUpdate("list", {
+      dir,
+      spawn: () => {
+        spawned++;
+        return { unref: () => {} };
+      },
+    });
+    assert.equal(started, false);
+    assert.equal(spawned, 0);
+  });
+
+  it("冷却窗口内抑制重复 spawn，过期后再次触发并刷新时间戳", () => {
+    const dir = repoDir();
+    writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+
+    let now = 1_700_000_000_000;
+    let spawned = 0;
+    const spawnStub = () => {
+      spawned++;
+      return { unref: () => {} };
+    };
+
+    assert.equal(SILENT_UPDATE_COOLDOWN_MS, 15 * 60 * 1000);
+
+    // First call spawns and writes stamp
+    assert.equal(startSilentUpdate("list", { dir, now: () => now, spawn: spawnStub }), true);
+    assert.equal(spawned, 1);
+    assert.equal(existsSync(join(dir, ".git", ".bb-last-silent-update")), true);
+
+    // Subsequent calls within cooldown are suppressed
+    now += SILENT_UPDATE_COOLDOWN_MS - 1;
+    assert.equal(startSilentUpdate("search", { dir, now: () => now, spawn: spawnStub }), false);
+    assert.equal(spawned, 1);
+
+    // After cooldown expires, spawns again
+    now += 1;
+    assert.equal(startSilentUpdate("run", { dir, now: () => now, spawn: spawnStub }), true);
+    assert.equal(spawned, 2);
+
+    // Custom cooldownMs is respected
+    now += 500;
+    assert.equal(startSilentUpdate("info", { dir, now: () => now, cooldownMs: 1_000, spawn: spawnStub }), false);
+    assert.equal(spawned, 2);
+    now += 500;
+    assert.equal(startSilentUpdate("info", { dir, now: () => now, cooldownMs: 1_000, spawn: spawnStub }), true);
+    assert.equal(spawned, 3);
   });
 });
 
@@ -369,13 +448,26 @@ describe("site update 集成（临时 bare repo + clone）", () => {
     assert.throws(() => parseSiteUpdateBranch(branchOutput), DETACHED_HEAD_PATTERN);
   });
 
-  it("runCommunitySitesUpdate 走同一套 fetch+merge", { skip }, () => {
+  it("runCommunitySitesUpdate 走同一套 fetch+merge 并刷新静默更新冷却时间戳", { skip }, () => {
     const result = runCommunitySitesUpdate(cloneDir);
     assert.equal(result.branch, "main");
     assert.deepEqual(result.commands, {
       fetch: ["fetch", "origin", "main"],
       merge: ["merge", "--ff-only", "origin/main"],
     });
+    assert.equal(existsSync(join(cloneDir, ".git", ".bb-last-silent-update")), true);
+    let spawned = 0;
+    assert.equal(
+      startSilentUpdate("list", {
+        dir: cloneDir,
+        spawn: () => {
+          spawned++;
+          return { unref: () => {} };
+        },
+      }),
+      false,
+    );
+    assert.equal(spawned, 0);
   });
 
   // 关键回归：后台 `git pull` 并发持有 ref 锁时，前台 fetch 仍能完成（#120）
