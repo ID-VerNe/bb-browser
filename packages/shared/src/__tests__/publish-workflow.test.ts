@@ -8,9 +8,11 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -251,6 +253,8 @@ describe("publish.yml consolidated release concurrency, timeouts, and preserved 
     const promoteLatest = extractJobBlock(PUBLISH_YML, "promote-latest");
 
     assert.match(PUBLISH_YML, /Security tradeoff:.*contents: write.*id-token: write.*attestations: write/s);
+    assert.match(PUBLISH_YML, /draft GitHub Release creation/i);
+    assert.match(PUBLISH_YML, /promote-latest.*id-token: write.*contents: write/s);
 
     assert.match(release, /contents: write/);
     assert.match(release, /id-token: write/);
@@ -264,7 +268,7 @@ describe("publish.yml consolidated release concurrency, timeouts, and preserved 
 
     assert.match(promoteLatest, /^ {4}needs: release$/m);
     assert.match(promoteLatest, /needs\.release\.outputs\.published == 'true'/);
-    assert.match(promoteLatest, /contents: read/);
+    assert.match(promoteLatest, /contents: write/);
     assert.match(promoteLatest, /id-token: write/);
   });
 });
@@ -321,9 +325,9 @@ describe("Decide whether to publish path filtering", () => {
     }
   }
 
-  it("sets skip=true for skills-only and non-shipped packages test/markdown changes", () => {
+  it("sets skip=true for non-shipped docs, workflows, and packages test/markdown changes", () => {
     assert.equal(
-      runDecideForFiles({ "skills/bb-browser/SKILL.md": "# docs\n" }).skip,
+      runDecideForFiles({ "README.md": "# docs\n", ".github/workflows/ci.yml": "name: CI\n" }).skip,
       "true",
     );
     assert.equal(
@@ -342,10 +346,12 @@ describe("Decide whether to publish path filtering", () => {
     );
   });
 
-  it("sets skip=false for shipped package sources, web assets, and root build files", () => {
+  it("sets skip=false for shipped package sources, skills, web assets, and root build files", () => {
     for (const relPath of [
       "packages/cli/src/index.ts",
       "packages/shared/buildDomTree.js",
+      "skills/bb-browser/SKILL.md",
+      "skills/bb-browser/references/site-system.md",
       "web/view.html",
       "package.json",
     ]) {
@@ -356,21 +362,201 @@ describe("Decide whether to publish path filtering", () => {
       );
     }
   });
+
+  it("sets skip=false for every shipped directory entry in root package.json files (except dist)", () => {
+    const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
+      files: string[];
+    };
+    const shippedDirs = pkg.files.filter((entry) => {
+      if (entry === "dist") return false;
+      const abs = path.join(REPO_ROOT, entry);
+      return existsSync(abs) && statSync(abs).isDirectory();
+    });
+    assert.ok(shippedDirs.includes("skills"), "expected skills in root package.json files");
+    assert.ok(shippedDirs.includes("web"), "expected web in root package.json files");
+
+    for (const dir of shippedDirs) {
+      const samplePath = `${dir}/nested/file.md`;
+      assert.equal(
+        runDecideForFiles({ [samplePath]: "updated\n" }).skip,
+        "false",
+        `expected skip=false for shipped directory entry ${dir} (${samplePath})`,
+      );
+    }
+  });
+});
+
+describe("Create or repair GitHub Release draft and npm visibility guard", () => {
+  const releaseJob = extractJobBlock(PUBLISH_YML, "release");
+  const releaseScript = extractStepRunScript(releaseJob, "Create or repair GitHub Release");
+
+  function runReleaseScript(options: {
+    mode: "normal" | "repair";
+    npmVisible?: boolean;
+    existingRelease?: { isDraft: boolean; assets: string[] } | null;
+  }) {
+    const workDir = mkdtempSync(path.join(tmpdir(), "bb-release-gh-"));
+    try {
+      const binDir = path.join(workDir, "bin");
+      const runnerTemp = path.join(workDir, "temp");
+      const npmLog = path.join(workDir, "npm.log");
+      const ghLog = path.join(workDir, "gh.log");
+      execFileSync("mkdir", ["-p", binDir, runnerTemp]);
+
+      const version = "2026.1230.133406";
+      const tag = `v${version}`;
+      const tarballName = `id-verne-bb-browser-${version}.tgz`;
+      const assetPath = path.join(runnerTemp, tarballName);
+      const checksumPath = path.join(runnerTemp, `${tarballName}.sha256`);
+      writeFileSync(assetPath, "tarball-bytes", "utf8");
+      writeFileSync(checksumPath, "deadbeef  tarball\n", "utf8");
+
+      const npmVisible = options.npmVisible ?? true;
+      writeFileSync(
+        path.join(binDir, "npm"),
+        `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "${npmLog}"
+if [ "$1" = "view" ]; then
+  ${npmVisible ? `echo "${version}"` : "exit 1"}
+  exit 0
+fi
+echo "unexpected npm call: $*" >&2
+exit 1
+`,
+        "utf8",
+      );
+      chmodSync(path.join(binDir, "npm"), 0o755);
+
+      const existing = options.existingRelease ?? null;
+      const assetsOutput = existing ? existing.assets.join("\n") : "";
+      const isDraftOutput = existing ? String(existing.isDraft) : "false";
+      writeFileSync(
+        path.join(binDir, "gh"),
+        `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "${ghLog}"
+if [ "$1" = "release" ] && [ "$2" = "view" ]; then
+  ${existing ? "" : "exit 1"}
+  if [[ "$*" == *"--json assets"* ]]; then
+    printf '%s\\n' "${assetsOutput}"
+    exit 0
+  fi
+  if [[ "$*" == *"--json isDraft"* ]]; then
+    echo "${isDraftOutput}"
+    exit 0
+  fi
+  exit 0
+fi
+exit 0
+`,
+        "utf8",
+      );
+      chmodSync(path.join(binDir, "gh"), 0o755);
+
+      const res = spawnSync("bash", ["-c", releaseScript], {
+        cwd: workDir,
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          RUNNER_TEMP: runnerTemp,
+          GITHUB_REPOSITORY: "ID-VerNe/bb-browser",
+          GH_TOKEN: "test-token",
+          RELEASE_MODE: options.mode,
+          VERSION: version,
+          TAG: tag,
+          COMMIT: "abcdef1234567890",
+          TARBALL_NAME: tarballName,
+          ASSET: assetPath,
+          CHECKSUM: checksumPath,
+        },
+        encoding: "utf8",
+      });
+
+      const npmCalls = existsSync(npmLog)
+        ? readFileSync(npmLog, "utf8").trim().split(/\r?\n/).filter(Boolean)
+        : [];
+      const ghCalls = existsSync(ghLog)
+        ? readFileSync(ghLog, "utf8").trim().split(/\r?\n/).filter(Boolean)
+        : [];
+      return { res, npmCalls, ghCalls, tarballName };
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+
+  it("creates a draft GitHub Release with tarball and checksum in normal mode", () => {
+    const { res, ghCalls, tarballName } = runReleaseScript({ mode: "normal" });
+    assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
+    const createCall = ghCalls.find((c) => c.startsWith("release create "));
+    assert.ok(createCall, `expected gh release create call, got: ${JSON.stringify(ghCalls)}`);
+    assert.match(createCall, /--draft\b/);
+    assert.ok(createCall.includes(tarballName), "tarball must be attached");
+    assert.ok(createCall.includes(`${tarballName}.sha256`), "checksum must be attached");
+  });
+
+  it("fails repair mode loudly without touching GitHub if version is absent on npm", () => {
+    const { res, npmCalls, ghCalls } = runReleaseScript({
+      mode: "repair",
+      npmVisible: false,
+    });
+    assert.notEqual(res.status, 0, "repair mode must fail when npm view returns 404");
+    assert.ok(
+      npmCalls.includes("view @id-verne/bb-browser@2026.1230.133406 version"),
+      `expected npm view check, got: ${JSON.stringify(npmCalls)}`,
+    );
+    assert.equal(ghCalls.length, 0, `expected no gh calls on npm miss, got: ${JSON.stringify(ghCalls)}`);
+    assert.match(res.stdout + res.stderr, /not visible on npm/);
+  });
+
+  it("creates a non-draft GitHub Release in repair mode when npm view succeeds", () => {
+    const { res, npmCalls, ghCalls } = runReleaseScript({
+      mode: "repair",
+      npmVisible: true,
+    });
+    assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
+    assert.ok(npmCalls.includes("view @id-verne/bb-browser@2026.1230.133406 version"));
+    const createCall = ghCalls.find((c) => c.startsWith("release create "));
+    assert.ok(createCall, `expected gh release create call, got: ${JSON.stringify(ghCalls)}`);
+    assert.doesNotMatch(createCall, /--draft\b/);
+  });
+
+  it("publishes an existing draft release in repair mode once npm view succeeds", () => {
+    const tarballName = "id-verne-bb-browser-2026.1230.133406.tgz";
+    const { res, ghCalls } = runReleaseScript({
+      mode: "repair",
+      npmVisible: true,
+      existingRelease: { isDraft: true, assets: [tarballName, `${tarballName}.sha256`] },
+    });
+    assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
+    assert.ok(
+      ghCalls.includes("release edit v2026.1230.133406 --repo ID-VerNe/bb-browser --draft=false"),
+      `expected gh release edit --draft=false, got: ${JSON.stringify(ghCalls)}`,
+    );
+  });
 });
 
 describe("promote-latest monotonic version guard", () => {
   const promoteJob = extractJobBlock(PUBLISH_YML, "promote-latest");
   const promoteScript = extractStepRunScript(promoteJob, "Point latest at the published version");
 
-  function runPromoteScript(targetVersion: string, currentLatest: string | null) {
+  function runPromoteScript(
+    targetVersion: string,
+    currentLatest: string | null,
+    options?: { npmVisible?: boolean },
+  ) {
     const workDir = mkdtempSync(path.join(tmpdir(), "bb-promote-latest-"));
     try {
       const binDir = path.join(workDir, "bin");
       const logFile = path.join(workDir, "npm-calls.log");
+      const ghLogFile = path.join(workDir, "gh-calls.log");
       execFileSync("mkdir", ["-p", binDir]);
 
-      // Mock npm binary: records all calls, returns target version for `npm view <spec> version`,
-      // and returns `currentLatest` (or exits 1 if null) for `npm view <pkg> dist-tags.latest`.
+      const npmVisible = options?.npmVisible ?? true;
+
+      // Mock npm binary: records all calls, returns target version (or exits 1) for
+      // `npm view <spec> version`, and returns `currentLatest` (or exits 1 if null)
+      // for `npm view <pkg> dist-tags.latest`.
       const mockNpmPath = path.join(binDir, "npm");
       const mockNpm = `#!/usr/bin/env bash
 set -euo pipefail
@@ -380,7 +566,7 @@ case "$*" in
     echo "11.21.0"
     ;;
   "view @id-verne/bb-browser@"*" version")
-    echo "${targetVersion}"
+    ${npmVisible ? `echo "${targetVersion}"` : "exit 1"}
     ;;
   "view @id-verne/bb-browser dist-tags.latest")
     ${currentLatest === null ? "exit 1" : `echo "${currentLatest}"`}
@@ -400,18 +586,41 @@ esac
       writeFileSync(mockNpmPath, mockNpm, "utf8");
       chmodSync(mockNpmPath, 0o755);
 
+      const mockGhPath = path.join(binDir, "gh");
+      writeFileSync(
+        mockGhPath,
+        `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "${ghLogFile}"
+`,
+        "utf8",
+      );
+      chmodSync(mockGhPath, 0o755);
+
+      // No-op sleep so the 135-attempt timeout path runs immediately in tests.
+      const mockSleepPath = path.join(binDir, "sleep");
+      writeFileSync(mockSleepPath, "#!/usr/bin/env bash\nexit 0\n", "utf8");
+      chmodSync(mockSleepPath, 0o755);
+
       const res = spawnSync("bash", ["-c", promoteScript], {
         cwd: workDir,
         env: {
           ...process.env,
           PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          GITHUB_REPOSITORY: "ID-VerNe/bb-browser",
+          GH_TOKEN: "test-token",
           VERSION: targetVersion,
         },
         encoding: "utf8",
       });
 
-      const calls = readFileSync(logFile, "utf8").trim().split(/\r?\n/);
-      return { res, calls };
+      const calls = existsSync(logFile)
+        ? readFileSync(logFile, "utf8").trim().split(/\r?\n/).filter(Boolean)
+        : [];
+      const ghCalls = existsSync(ghLogFile)
+        ? readFileSync(ghLogFile, "utf8").trim().split(/\r?\n/).filter(Boolean)
+        : [];
+      return { res, calls, ghCalls };
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
@@ -441,8 +650,8 @@ esac
   ];
 
   for (const tc of skipCases) {
-    it(`skips npm dist-tag add when latest >= target (${tc.name})`, () => {
-      const { res, calls } = runPromoteScript(tc.target, tc.latest);
+    it(`skips npm dist-tag add and publishes draft with --latest=false when latest >= target (${tc.name})`, () => {
+      const { res, calls, ghCalls } = runPromoteScript(tc.target, tc.latest);
       assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
       assert.equal(
         calls.some((line) => line.startsWith("dist-tag add ")),
@@ -450,6 +659,12 @@ esac
         `expected dist-tag add to be skipped, got calls: ${JSON.stringify(calls)}`,
       );
       assert.match(res.stdout, /skipping dist-tag add/);
+      assert.ok(
+        ghCalls.includes(
+          `release edit v${tc.target} --repo ID-VerNe/bb-browser --draft=false --latest=false`,
+        ),
+        `expected gh release edit --draft=false --latest=false, got: ${JSON.stringify(ghCalls)}`,
+      );
     });
   }
 
@@ -482,13 +697,33 @@ esac
   ];
 
   for (const tc of promoteCases) {
-    it(`runs npm dist-tag add when latest < target (${tc.name})`, () => {
-      const { res, calls } = runPromoteScript(tc.target, tc.latest);
+    it(`runs npm dist-tag add and publishes draft with --latest=true when latest < target (${tc.name})`, () => {
+      const { res, calls, ghCalls } = runPromoteScript(tc.target, tc.latest);
       assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
       assert.ok(
         calls.includes(`dist-tag add @id-verne/bb-browser@${tc.target} latest`),
         `expected dist-tag add call, got calls: ${JSON.stringify(calls)}`,
       );
+      assert.ok(
+        ghCalls.includes(
+          `release edit v${tc.target} --repo ID-VerNe/bb-browser --draft=false --latest=true`,
+        ),
+        `expected gh release edit --draft=false --latest=true, got: ${JSON.stringify(ghCalls)}`,
+      );
     });
   }
+
+  it("never publishes the draft release and emits an actionable error when npm view times out", () => {
+    const { res, ghCalls } = runPromoteScript("2026.1230.133406", null, { npmVisible: false });
+    assert.notEqual(res.status, 0, "expected non-zero exit on npm visibility timeout");
+    assert.equal(
+      ghCalls.length,
+      0,
+      `gh release edit must not run on npm timeout, got: ${JSON.stringify(ghCalls)}`,
+    );
+    const output = res.stdout + res.stderr;
+    assert.match(output, /Draft GitHub Release v2026\.1230\.133406 remained unpublished/);
+    assert.match(output, /git push origin :refs\/tags\/v2026\.1230\.133406/);
+    assert.match(output, /repair_tag=v2026\.1230\.133406/);
+  });
 });

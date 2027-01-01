@@ -122,6 +122,23 @@ describe("skills root resolution and frontmatter", () => {
     const bb = skills.find((s) => s.name === "bb-browser")!;
     assert.equal(bb.references, 4);
   });
+
+  it("declares $TURBO_ROOT$/skills/** in turbo.json inputs for CLI test tasks", async () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../../../..");
+    const turboConfig = JSON.parse(
+      await readFile(path.join(repoRoot, "turbo.json"), "utf8"),
+    ) as {
+      tasks: Record<string, { inputs?: string[] }>;
+    };
+    assert.ok(
+      turboConfig.tasks["@bb-browser/cli#test"]?.inputs?.includes("$TURBO_ROOT$/skills/**"),
+      "@bb-browser/cli#test must include $TURBO_ROOT$/skills/** in turbo.json inputs",
+    );
+    assert.ok(
+      turboConfig.tasks["@bb-browser/cli#test:unit"]?.inputs?.includes("$TURBO_ROOT$/skills/**"),
+      "@bb-browser/cli#test:unit must include $TURBO_ROOT$/skills/** in turbo.json inputs",
+    );
+  });
 });
 
 describe("skills get", () => {

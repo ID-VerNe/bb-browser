@@ -297,7 +297,7 @@ pnpm test:browser  # 仅真实浏览器测试（packages/daemon 中的 *.browser
 ```
 
 - **CI / Publish 配置说明**：
-  - `.github/workflows/ci.yml` 运行于 Node 22 + Node 24 Actions（`actions/checkout@v7`、`pnpm/action-setup@v6`、`actions/setup-node@v7`、`actions/cache@v6`），包含 5 个并行 job（`static`、`build-smoke`、`test-unit`、`test-browser`、`docker` 含 Hadolint + 多阶段构建 + `/status` 冒烟）以及汇总门禁 `check`；`turbo.json` 为各包测试声明了显式缓存输入（`Dockerfile`、`web/**`、`packages/daemon/src/**`、`.github/workflows/publish.yml`）。
+  - `.github/workflows/ci.yml` 运行于 Node 22 + Node 24 Actions（`actions/checkout@v7`、`pnpm/action-setup@v6`、`actions/setup-node@v7`、`actions/cache@v6`），包含 5 个并行 job（`static`、`build-smoke`、`test-unit`、`test-browser`、`docker` 含 Hadolint + 多阶段构建 + `/status` 冒烟）以及汇总门禁 `check`；`turbo.json` 为各包测试声明了显式缓存输入（`Dockerfile`、`web/**`、`packages/daemon/src/**`、`skills/**`、`.github/workflows/publish.yml`）。
   - `.github/workflows/publish.yml` 将 `workflow_run` 严格限定为本仓库 `main` 分支的 `push` CI 成功运行并做 `git merge-base --is-ancestor` 校验，且通过按阶段独立并发组将 `promote-latest` 轮询与核心发布路径解耦。
 
 ## 参考
