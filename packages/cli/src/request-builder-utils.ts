@@ -123,9 +123,4 @@ export function rejectBatchOnlyFlags(
       `批处理不支持 --jq 选项（--jq 仅支持独立的 site 命令）`,
     );
   }
-  if (parsed.flags.openclaw) {
-    throw new CliUsageError(
-      `批处理不支持 --openclaw 选项（仅支持独立的 site 命令）`,
-    );
-  }
 }

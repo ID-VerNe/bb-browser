@@ -1,7 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildOpenClawAdapterFn,
   buildSiteAdapterScript,
   parseSiteMetaContent,
   validateSiteArgs,
@@ -42,7 +41,6 @@ describe("site-catalog strictDomain & validateSiteArgs", () => {
 
 describe("site-wrapper __bbCheckHtmlResponse helper", () => {
   function runWallCheck(
-    mode: "daemon" | "openclaw",
     resp: { status?: number; url?: string } | null,
     html: string,
     doc?: { title?: string; body?: { innerText?: string } },
@@ -53,54 +51,44 @@ describe("site-wrapper __bbCheckHtmlResponse helper", () => {
       __html: html,
       __doc: doc,
     });
-    if (mode === "daemon") {
-      const script = buildSiteAdapterScript(adapterCode, argsJson);
-      assert.ok(script.includes("function __bbCheckHtmlResponse("));
-      const fn = new Function(`return (${script});`);
-      return Promise.resolve(fn());
-    }
-    const fnStr = buildOpenClawAdapterFn(adapterCode, argsJson);
-    assert.ok(fnStr.includes("function __bbCheckHtmlResponse("));
-    const fn = new Function(`return (${fnStr})();`);
+    const script = buildSiteAdapterScript(adapterCode, argsJson);
+    assert.ok(script.includes("function __bbCheckHtmlResponse("));
+    const fn = new Function(`return (${script});`);
     return Promise.resolve(fn());
   }
 
-  for (const mode of ["daemon", "openclaw"] as const) {
-    it(`[${mode}] detects HTTP 429 rate-limit responses`, async () => {
-      const result = await runWallCheck(mode, { status: 429, url: "https://example.com/api" }, "<html>Too Many Requests</html>") as Record<string, unknown>;
-      assert.ok(result && typeof result === "object");
-      assert.match(String(result.error), /429|rate.?limit/i);
-      assert.equal(typeof result.hint, "string");
-    });
+  it("detects HTTP 429 rate-limit responses", async () => {
+    const result = await runWallCheck({ status: 429, url: "https://example.com/api" }, "<html>Too Many Requests</html>") as Record<string, unknown>;
+    assert.ok(result && typeof result === "object");
+    assert.match(String(result.error), /429|rate.?limit/i);
+    assert.equal(typeof result.hint, "string");
+  });
 
-    it(`[${mode}] detects HTTP 401/403 authentication walls`, async () => {
-      const result = await runWallCheck(mode, { status: 403, url: "https://example.com/private" }, "<html>Forbidden</html>") as Record<string, unknown>;
-      assert.ok(result && typeof result === "object");
-      assert.match(String(result.error), /403|auth|login|forbidden/i);
-      assert.equal(typeof result.hint, "string");
-    });
+  it("detects HTTP 401/403 authentication walls", async () => {
+    const result = await runWallCheck({ status: 403, url: "https://example.com/private" }, "<html>Forbidden</html>") as Record<string, unknown>;
+    assert.ok(result && typeof result === "object");
+    assert.match(String(result.error), /403|auth|login|forbidden/i);
+    assert.equal(typeof result.hint, "string");
+  });
 
-    it(`[${mode}] detects Cloudflare/Turnstile/captcha challenge pages`, async () => {
-      const result = await runWallCheck(
-        mode,
-        { status: 200, url: "https://example.com/" },
-        "<html><head><title>Just a moment...</title></head><body>cf-turnstile challenge-platform</body></html>",
-      ) as Record<string, unknown>;
-      assert.ok(result && typeof result === "object");
-      assert.match(String(result.error), /captcha|challenge|verify|bot/i);
-      assert.equal(typeof result.hint, "string");
-    });
+  it("detects Cloudflare/Turnstile/captcha challenge pages", async () => {
+    const result = await runWallCheck(
+      { status: 200, url: "https://example.com/" },
+      "<html><head><title>Just a moment...</title></head><body>cf-turnstile challenge-platform</body></html>",
+    ) as Record<string, unknown>;
+    assert.ok(result && typeof result === "object");
+    assert.match(String(result.error), /captcha|challenge|verify|bot/i);
+    assert.equal(typeof result.hint, "string");
+  });
 
-    it(`[${mode}] returns null for normal 200 HTML pages and stays read-only`, async () => {
-      const doc = { title: "Normal Article", body: { innerText: "Hello world" } };
-      const result = await runWallCheck(
-        mode,
-        { status: 200, url: "https://example.com/article" },
-        "<html><head><title>Normal Article</title></head><body><h1>Hello world</h1></body></html>",
-        doc,
-      );
-      assert.equal(result, null);
-      assert.equal(doc.title, "Normal Article");
-    });
-  }
+  it("returns null for normal 200 HTML pages and stays read-only", async () => {
+    const doc = { title: "Normal Article", body: { innerText: "Hello world" } };
+    const result = await runWallCheck(
+      { status: 200, url: "https://example.com/article" },
+      "<html><head><title>Normal Article</title></head><body><h1>Hello world</h1></body></html>",
+      doc,
+    );
+    assert.equal(result, null);
+    assert.equal(doc.title, "Normal Article");
+  });
 });

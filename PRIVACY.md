@@ -119,7 +119,7 @@ the next section.
 | **Config file** | `~/.bb-browser/config.json` (always under `os.homedir()`, written by `bb-browser config set/unset update-interval`, atomic temp file + rename; `packages/cli/src/settings.ts:51,137-168`) | Stores `updateInterval` (default 6h, range 1m ~ 30d; `BB_BROWSER_UPDATE_INTERVAL` overrides it) | Retained until you delete it or `config unset update-interval` removes the key |
 | **Update-check cache** | `~/.bb-browser/update-check.json` (always under `os.homedir()`, not `$BB_BROWSER_HOME`) | CLI update check; holds `checkedAt` and the latest registry version (`null` on refresh failure) | Overwritten on each refresh; kept as the configured update interval throttle (default 6h) |
 | **Auto-update state/log** | `~/.bb-browser/auto-update.json`, `~/.bb-browser/auto-update.lock`, `~/.bb-browser/auto-update.log` (always under `os.homedir()`) | Automatic background npm update of a global install: attempt timestamp, target version, npm output tail | State/log kept (log capped at 16,000 characters; failure message at 2,000); lock removed when the worker finishes, stale locks reclaimed after 10 minutes; failure retry cooldown is fixed at 24h (`RETRY_MS`) |
-| **Temp files** | `<os tmpdir>/bb-history-<timestamp>-<random>.db` (deleted in `finally`); `<os tmpdir>/bb-browser-cdp-cache.json` (OpenClaw CDP cache, 30s TTL) | `site recommend` history copy; OpenClaw CDP discovery | History copy is deleted immediately after query; CDP cache is overwritten on next discovery |
+| **Temp files** | `<os tmpdir>/bb-history-<timestamp>-<random>.db` (deleted in `finally`) | `site recommend` history copy | History copy is deleted immediately after query |
 
 ## What data is NOT collected
 

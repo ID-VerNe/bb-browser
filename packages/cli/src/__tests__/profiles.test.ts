@@ -109,7 +109,7 @@ describe("discoverCdpPort() profile bypass rules", () => {
     }
   });
 
-  it("bypasses default port 9222, personal DevToolsActivePort, and OpenClaw when profile is set", async () => {
+  it("bypasses default port 9222 and personal DevToolsActivePort when profile is set", async () => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), "bb-profile-cdp-"));
     const fakeActivePort = path.join(tmpDir, "DevToolsActivePort");
     writeFileSync(fakeActivePort, "9222\n/devtools/browser/fake-guid", "utf8");
@@ -117,16 +117,11 @@ describe("discoverCdpPort() profile bypass rules", () => {
 
     let probedDefaultPort = false;
     let launchCalled = false;
-    let openclawChecked = false;
 
     const endpoint = await discoverCdpPort({
       profile: "Work",
       probeDefaultPort: async () => {
         probedDefaultPort = true;
-        return true;
-      },
-      openclawAvailable: () => {
-        openclawChecked = true;
         return true;
       },
       launchBrowser: async () => {
@@ -136,7 +131,6 @@ describe("discoverCdpPort() profile bypass rules", () => {
     });
 
     assert.equal(probedDefaultPort, false, "must bypass default 9222 probe when --profile is set");
-    assert.equal(openclawChecked, false, "must bypass OpenClaw when --profile is set");
     assert.equal(launchCalled, true, "must go directly to launchBrowser when --profile is set");
     assert.deepEqual(endpoint, { host: "127.0.0.1", port: 19222 });
   });

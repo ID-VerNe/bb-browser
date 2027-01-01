@@ -54,7 +54,6 @@ describe("parseArgs (#158)", () => {
   it("parses known boolean flags", () => {
     const parsed = parse(
       "--json",
-      "--openclaw",
       "--no-auto-update",
       "-i",
       "-c",
@@ -70,7 +69,6 @@ describe("parseArgs (#158)", () => {
     );
     assert.equal(parsed.command, "snap");
     assert.equal(parsed.flags.json, true);
-    assert.equal(parsed.flags.openclaw, true);
     assert.equal(parsed.flags.noAutoUpdate, true);
     assert.equal(parsed.flags.interactive, true);
     assert.equal(parsed.flags.compact, true);

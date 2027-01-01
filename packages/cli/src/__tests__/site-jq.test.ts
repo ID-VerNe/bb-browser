@@ -5,7 +5,6 @@
  * - Local catalog reads (`site list`, `site search`, `site info`) without starting the daemon
  * - Enriched `site info` metadata (`pattern`, `startPath`, `source`, `filePath`)
  * - User-input `Invalid argument` classification (no bug-report / login hints)
- * - OpenClaw `--tab` matching and bounded readiness polling
  */
 
 import { describe, it, before, after } from "node:test";
@@ -94,7 +93,7 @@ describe("applyJq expanded subset", () => {
   });
 });
 
-describe("site commands: local catalog, --jq, metadata, validation, and OpenClaw", () => {
+describe("site commands: local catalog, --jq, metadata, and validation", () => {
   let tmpDir: string;
   let adapterFilePath: string;
   let demoSite: SiteMeta;
@@ -271,80 +270,5 @@ async function(args) {
     assert.equal(caught.context?.reportHint, undefined);
     assert.doesNotMatch(combined, /gh issue create/);
     assert.doesNotMatch(combined, /Please log in/);
-  });
-
-  it("honors --tab and polls readiness via ocWaitForTabReady in --openclaw mode", async () => {
-    const waitedTargets: string[] = [];
-    let evaluatedTarget: string | undefined;
-    let openedUrls: string[] = [];
-
-    const mockOc = {
-      ocGetTabs: () => [
-        { targetId: "abcdef123456", url: "https://demo.example.com/items", title: "Demo", type: "page" },
-      ],
-      ocFindTabByDomain: (
-        tabs: Array<{ targetId: string; url: string; title: string; type: string }>,
-        domain: string,
-      ) => tabs.find((t) => t.url.includes(domain)),
-      ocOpenTab: (url: string) => {
-        openedUrls.push(url);
-        return "newtab999";
-      },
-      ocEvaluate: (targetId: string) => {
-        evaluatedTarget = targetId;
-        return { id: "42" };
-      },
-      ocWaitForTabReady: async (targetId: string) => {
-        waitedTargets.push(targetId);
-      },
-    };
-
-    const lookupSite = async () => demoSite;
-
-    // 1. Existing tab matched by --tab prefix
-    const matchedOut = await captureOutput(() =>
-      siteCommand(["run", "demo/item", "42"], {
-        openclaw: true,
-        tabId: "abcdef",
-        json: true,
-        lookupSite,
-        openclawBridge: mockOc,
-      }),
-    );
-    assert.equal(evaluatedTarget, "abcdef123456");
-    assert.equal(openedUrls.length, 0);
-    assert.deepEqual(JSON.parse(matchedOut.logs.join("\n")), { result: { id: "42" } });
-
-    // 2. Unknown --tab fails clearly
-    await assert.rejects(
-      () =>
-        captureOutput(() =>
-          siteCommand(["run", "demo/item", "42"], {
-            openclaw: true,
-            tabId: "doesnotexist",
-            lookupSite,
-            openclawBridge: mockOc,
-          }),
-        ),
-      /OpenClaw tab "doesnotexist" not found/,
-    );
-
-    // 3. Newly opened tab polls readiness instead of fixed sleep
-    openedUrls = [];
-    waitedTargets.length = 0;
-    const openedOut = await captureOutput(() =>
-      siteCommand(["run", "demo/item", "42"], {
-        openclaw: true,
-        json: true,
-        lookupSite,
-        openclawBridge: {
-          ...mockOc,
-          ocGetTabs: () => [],
-        },
-      }),
-    );
-    assert.deepEqual(openedUrls, ["https://demo.example.com/items"]);
-    assert.deepEqual(waitedTargets, ["newtab999"]);
-    assert.deepEqual(JSON.parse(openedOut.logs.join("\n")), { result: { id: "42" } });
   });
 });

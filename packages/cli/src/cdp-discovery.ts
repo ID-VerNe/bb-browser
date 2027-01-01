@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -20,7 +20,6 @@ import {
   validateExecutablePath,
   whichOnPath,
 } from "@bb-browser/shared";
-import { parseOpenClawJson } from "./openclaw-json.js";
 import { getCliLocale, type Locale } from "./i18n.js";
 
 export { type CdpEndpoint, defaultDevToolsActivePortFiles, isLocalHost };
@@ -125,16 +124,10 @@ export interface DiscoverCdpOptions {
   /** Suppress non-error fallback notices (also suppressed automatically under `--json`). */
   quiet?: boolean;
   /**
-   * Test seam for the PATH gate on automatic OpenClaw detection (#295).
-   * Defaults to checking `openclaw` on PATH; when false and `--openclaw` was
-   * not passed, the npx probe is skipped so a cold start cannot stall ~30s.
-   */
-  openclawAvailable?: () => boolean;
-  /**
    * Active `--profile` value (or `BB_BROWSER_PROFILE`). When set, unrelated
    * personal `DevToolsActivePort`, default managed port file, `cdp-cache.json`,
-   * OpenClaw, and default port `9222` probes are bypassed so commands never
-   * attach to the wrong browser.
+   * and default port `9222` probes are bypassed so commands never attach to
+   * the wrong browser.
    */
   profile?: string;
 }
@@ -171,18 +164,6 @@ export class CdpHostUnreachableError extends Error {
     super(CDP_DISCOVERY_MESSAGES[locale].hostUnreachable(host, port));
     this.name = "CdpHostUnreachableError";
   }
-}
-
-function execFileAsync(command: string, args: string[], timeout: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(command, args, { encoding: "utf8", timeout }, (error, stdout) => {
-      if (error) {
-        reject(error);
-        return;
-      }
-      resolve(stdout.trim());
-    });
-  });
 }
 
 function getArgValue(flag: string): string | undefined {
@@ -280,48 +261,6 @@ export async function readCdpCache(
   } catch {
     return null;
   }
-}
-
-async function tryOpenClaw(): Promise<CdpEndpoint | null> {
-  try {
-    const raw = await execFileAsync("npx", ["openclaw", "browser", "status", "--json"], 30000);
-    const parsed = parseOpenClawJson<{ cdpUrl?: string; cdpHost?: string; cdpPort?: number | string }>(raw);
-
-    let result: CdpEndpoint | null = null;
-
-    // 优先使用完整的 cdpUrl
-    if (parsed?.cdpUrl) {
-      try {
-        const url = new URL(parsed.cdpUrl);
-        const port = Number(url.port);
-        if (Number.isInteger(port) && port > 0) {
-          result = { host: url.hostname, port };
-        }
-      } catch {
-        // cdpUrl 解析失败，继续尝试其他字段
-      }
-    }
-
-    // 其次使用 cdpHost + cdpPort
-    if (!result) {
-      const port = Number(parsed?.cdpPort);
-      if (Number.isInteger(port) && port > 0) {
-        const host = parsed?.cdpHost || "127.0.0.1";
-        result = { host, port };
-      }
-    }
-
-    // 成功后写入缓存
-    if (result) {
-      try {
-        await writeCdpCache(result);
-      } catch {}
-    }
-
-    return result;
-  } catch {
-  }
-  return null;
 }
 
 export async function canConnect(
@@ -598,7 +537,7 @@ function missingCdpHostMessage(locale: Locale = getCliLocale()): string {
  * fail hard instead of falling back to the local managed browser.
  *
  * Covers `--cdp-host` (both `--cdp-host x` and `--cdp-host=x`), `--port`
- * (both spellings), `--openclaw` and `BB_BROWSER_CDP_URL`. Programmatic
+ * (both spellings), and `BB_BROWSER_CDP_URL`. Programmatic
  * overrides (MCP `setDefaultCdpOptions`) are checked separately.
  */
 export function hasExplicitCdpOverride(
@@ -616,7 +555,6 @@ export function hasExplicitCdpOverride(
     if (arg === "--cdp-url" || arg.startsWith("--cdp-url=")) return true;
     if (arg === "--cdp-headers" || arg.startsWith("--cdp-headers=")) return true;
     if (arg === "--port" || arg.startsWith("--port=")) return true;
-    if (arg === "--openclaw") return true;
   }
   return false;
 }
@@ -718,41 +656,15 @@ export function getConfiguredCdpEndpoint(
   };
 }
 
-/**
- * Whether an `openclaw` executable is already installed on PATH. The POSIX
- * `which` helper does not resolve `.cmd`/`.exe` on Windows, so use `where`
- * there. Best-effort: a lookup failure means "not installed" (the auto-npx
- * probe is then skipped, which is the safe direction for the 30s stall).
- */
-export function isOpenClawInstalled(
-  platform: NodeJS.Platform = process.platform,
-  exec: (cmd: string, args: string[]) => unknown = (cmd, args) =>
-    execFileSync(cmd, args, { stdio: "ignore" }),
-): boolean {
-  try {
-    if (platform === "win32") {
-      exec("where", ["openclaw"]);
-    } else {
-      whichOnPath("openclaw");
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise<CdpEndpoint | null> {
   const launchBrowser = options.launchBrowser ?? launchManagedBrowser;
   const warn = options.warn ?? ((message: string) => console.error(message));
   const messages = CDP_DISCOVERY_MESSAGES[getCliLocale()];
   const probeDefaultPort =
     options.probeDefaultPort ?? (() => canConnect("127.0.0.1", DEFAULT_CDP_PORT));
-  // Automatic npx OpenClaw discovery is gated on a real PATH install (#295);
-  // the explicit `--openclaw` branch above still runs on user request.
-  const openclawAvailable = options.openclawAvailable ?? (() => isOpenClawInstalled());
 
   // 优先级0: 命令行 --cdp-host —— 显式 host 是最硬的边界，命中即终局：
-  // 不再往下走任何本地回退（env / 托管端口文件 / 缓存 / OpenClaw / 拉起浏览器），
+  // 不再往下走任何本地回退（env / 托管端口文件 / 缓存 / 拉起浏览器），
   // 否则「远端连不上」会退化成「静默连上本机另一个 Chrome」。
   // 也正因如此它排在 BB_BROWSER_CDP_URL 之前：显式 flag 被环境变量静默覆盖，
   // 等于这条边界不存在。
@@ -786,8 +698,8 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
         "--profile cannot be combined with --cdp-url / BB_BROWSER_CDP_URL because an explicit CDP endpoint cannot launch a local profile directory.",
       );
     }
-    // Bypass unrelated personal DevToolsActivePort, default port 9222, cache,
-    // and OpenClaw probes so `--profile` never attaches to the wrong browser.
+    // Bypass unrelated personal DevToolsActivePort, default port 9222, and cache
+    // probes so `--profile` never attaches to the wrong browser.
     const launched = await launchBrowser();
     return launched;
   }
@@ -869,21 +781,13 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
   } catch {
   }
 
-  // 优先级3: 文件缓存（避免重复执行 npx openclaw）
+  // 优先级3: 文件缓存
   const cached = await readCdpCache(options.cacheFile);
   if (cached && await canConnect(cached.host, cached.port)) {
     return cached;
   }
 
-  // 优先级4: OpenClaw
-  if (process.argv.includes("--openclaw")) {
-    const viaOpenClaw = await tryOpenClaw();
-    if (viaOpenClaw && await canConnect(viaOpenClaw.host, viaOpenClaw.port)) {
-      return viaOpenClaw;
-    }
-  }
-
-  // 优先级4.5: 本地回环默认端口 9222（例如手动以 --remote-debugging-port=9222 启动的个人 Chrome）
+  // 优先级4: 本地回环默认端口 9222（例如手动以 --remote-debugging-port=9222 启动的个人 Chrome）
   if (await probeDefaultPort()) {
     return { host: "127.0.0.1", port: DEFAULT_CDP_PORT };
   }
@@ -895,15 +799,6 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
       warn(messages.launchedManaged(getManagedUserDataDir()));
     }
     return launched;
-  }
-
-  // 优先级6: 自动检测 OpenClaw（不带 --openclaw 参数且本机已安装时）。
-  // 未安装时跳过 npx 探测，避免冷启动在网络解析/下载上阻塞约 30s (#295)。
-  if (!process.argv.includes("--openclaw") && openclawAvailable()) {
-    const detectedOpenClaw = await tryOpenClaw();
-    if (detectedOpenClaw && await canConnect(detectedOpenClaw.host, detectedOpenClaw.port)) {
-      return detectedOpenClaw;
-    }
   }
 
   return null;

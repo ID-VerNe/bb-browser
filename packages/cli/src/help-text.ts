@@ -145,7 +145,6 @@ Frame / 对话框：
   --proxy-bypass <l>   配置代理绕过列表（也可设 BB_CHROME_PROXY_BYPASS）
   --executable-path <p> 指定自定义 Chrome/Chromium 路径（也可设 BB_CHROME_EXECUTABLE_PATH）
   --profile <name|path> 复用本机命名浏览器配置（只读快照）或自定义持久目录（也可设 BB_BROWSER_PROFILE）
-  --openclaw           优先复用 OpenClaw 浏览器实例
   --jq <expr>          对 adapter JSON 结果应用 jq 过滤（仅 site 命令支持）
   -i, --interactive    只输出可交互元素（snap 命令）
   -c, --compact        移除空结构节点（snap 命令）
@@ -322,7 +321,6 @@ Options:
   --proxy-bypass <l>   Proxy bypass list for managed Chrome (or set BB_CHROME_PROXY_BYPASS)
   --executable-path <p> Custom Chrome/Chromium executable path (or set BB_CHROME_EXECUTABLE_PATH)
   --profile <name|path> Reuse a named local browser profile (lock-safe snapshot) or a custom persistent directory (or set BB_BROWSER_PROFILE)
-  --openclaw           Prefer reusing an OpenClaw browser instance
   --jq <expr>          Apply a jq filter to adapter JSON output (site commands only)
   -i, --interactive    Output only interactive elements (snap)
   -c, --compact        Remove empty structural nodes (snap)

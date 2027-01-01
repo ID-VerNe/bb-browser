@@ -2,7 +2,7 @@
  * Shared async site adapter catalog loader.
  *
  * Used by both the daemon (with an mtime-validated in-memory cache) and the CLI
- * (for direct fallback paths such as `site recommend`, `site update`, `openclaw`,
+ * (for direct fallback paths such as `site recommend`, `site update`,
  * and `open` domain hints when the daemon is unavailable).
  */
 
@@ -37,8 +37,8 @@ export interface SiteMeta {
  * Validate adapter arguments against `@meta` required and regex `pattern` rules
  * (including legacy aliases `keyword`/`q` -> `query` and `max`/`limit` -> `count`).
  *
- * Shared between daemon `executeSiteAdapter` and CLI OpenClaw `siteRun` so both
- * runtimes enforce identical argument checks before any tab operations.
+ * Used by daemon `executeSiteAdapter` to enforce argument checks before any
+ * tab operations.
  */
 export function validateSiteArgs(
   site: Pick<SiteMeta, "name" | "args">,

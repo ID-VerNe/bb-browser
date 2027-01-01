@@ -282,7 +282,7 @@ describe("canUpgradeWebSocket", () => {
 /**
  * #83: `--cdp-host` is a hard boundary. Discovery must stop at the host the
  * user named — falling through the local chain (`BB_BROWSER_CDP_URL`, managed
- * port file, cache, OpenClaw, auto-launch) would silently attach to a
+ * port file, cache, auto-launch) would silently attach to a
  * *different* browser, which is worse than failing.
  */
 describe("discoverCdpPort with an explicit --cdp-host (#83)", () => {

@@ -605,7 +605,6 @@ describe("shared CLI/batch request builder parity contract", () => {
       ["press", "Enter", "--wait-network-idle"],
       ["screenshot", "./shot.png", "--wait-network-idle"],
       ["snap", "--jq", ".data"],
-      ["snap", "--openclaw"],
     ]) {
       assert.throws(
         () => tokensToBatchRequest(tokens),

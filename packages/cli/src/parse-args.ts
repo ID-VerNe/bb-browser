@@ -49,7 +49,6 @@ export interface ParsedArgs {
     days?: number;
     jq?: string;
     rawEnvelope?: boolean;
-    openclaw?: boolean;
     port?: number;
     cdpHost?: string;
     /** Remote/cloud CDP URL (`--cdp-url`, http/https/ws/wss). */

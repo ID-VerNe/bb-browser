@@ -118,17 +118,6 @@ bb-browser site recommend     # see which adapters match your browsing habits (d
 bb-browser site zhihu/hot     # go
 ```
 
-### OpenClaw
-
-If you use [OpenClaw](https://openclaw.ai), catalog lookups (`site list`, `site search`, `site info`) read local adapter files directly and `--openclaw` runs adapter JS directly through OpenClaw's built-in browser — no local daemon or separate browser setup required. `--tab <id>` targets a specific OpenClaw tab and newly opened tabs poll page readiness automatically:
-
-```bash
-bb-browser site reddit/hot --openclaw
-bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[] | {name, changePercent}'
-```
-
-Skill on ClawHub: [bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
-
 ### Agent integration (Claude Code / Cursor)
 
 bb-browser ships a native stdio MCP server via both `bb-browser mcp` and the `--mcp` flag — no extra package required — while also supporting direct CLI usage:
@@ -185,7 +174,7 @@ bb-browser click '@3' --tab 8c08       # click element (quote @ref in PowerShell
 
 ### Bundled Agent skills (offline)
 
-The npm package ships a `skills/` directory (`bb-browser` and `bb-browser-openclaw`).
+The npm package ships a `skills/` directory (`bb-browser`).
 You can inspect or install them into each agent's skills directory offline — no
 daemon or Chrome required:
 

@@ -107,17 +107,6 @@ bb-browser site recommend     # 看看哪些和你的浏览习惯匹配（默认
 bb-browser site zhihu/hot     # 开搞
 ```
 
-### OpenClaw
-
-如果你使用 [OpenClaw](https://openclaw.ai)，目录查询（`site list`、`site search`、`site info`）会直接读取本地 adapter 文件，`--openclaw` 会直接通过 OpenClaw 内置浏览器运行 adapter JS — 无需本地 daemon 或额外浏览器配置。`--tab <id>` 可指定 OpenClaw 标签页，新打开的标签页会自动轮询等待页面就绪：
-
-```bash
-bb-browser site reddit/hot --openclaw
-bb-browser site xueqiu/hot-stock 5 --openclaw --jq '.items[] | {name, changePercent}'
-```
-
-ClawHub Skill：[bb-browser-openclaw](https://clawhub.ai/yan5xu/bb-browser)
-
 ### Agent 接入（Claude Code / Cursor）
 
 bb-browser 原生内置 stdio MCP server，同时支持 `bb-browser mcp` 与 `--mcp` 兼容参数，无需安装额外包，也继续支持直接调用 CLI：
@@ -174,7 +163,7 @@ bb-browser click '@3' --tab 8c08       # 点击元素（PowerShell 下 @ref 需�
 
 ### 内置 Agent skills（离线）
 
-npm 包随附 `skills/` 目录（`bb-browser` 与 `bb-browser-openclaw`），可离线查看或安装到各 Agent 的 skills 目录，**不需要启动 daemon 或 Chrome**：
+npm 包随附 `skills/` 目录（`bb-browser`），可离线查看或安装到各 Agent 的 skills 目录，**不需要启动 daemon 或 Chrome**：
 
 ```bash
 bb-browser skills list                 # 列出内置 skill（名称、描述、参考文件数）
