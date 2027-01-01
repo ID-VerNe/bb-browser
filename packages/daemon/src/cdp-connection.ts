@@ -286,6 +286,8 @@ export interface CdpConnectionOptions {
   protocol?: CdpProtocol;
   /** Custom HTTP/WebSocket headers forwarded on `/json/version` discovery and WS upgrade. */
   headers?: Record<string, string>;
+  /** Optional proxy credentials answered over CDP `Fetch.authRequired` (HTTP/HTTPS proxies). */
+  proxyAuth?: { username: string; password: string };
 }
 
 export class CdpConnection {
@@ -364,6 +366,8 @@ export class CdpConnection {
   private connectionPromise: Promise<void> | null = null;
   private _connected = false;
   private _browserFetchEnabled = false;
+  private readonly proxyAuth: { username: string; password: string } | null;
+  private readonly proxyAuthAttempted = new Set<string>();
 
   /** Last connection error (for diagnostics in 503 responses). */
   lastError: string | null = null;
@@ -424,6 +428,7 @@ export class CdpConnection {
     this.tabManager = tabManager;
     this.autoDialog = options.autoDialog ?? true;
     this.allowedDomains = options.allowedDomains ?? [];
+    this.proxyAuth = options.proxyAuth ? { ...options.proxyAuth } : null;
     this.blockPrivateNetwork = options.blockPrivateNetwork ?? false;
     this.cachedResolveAddresses = createCachedAddressResolver(options.resolveAddresses);
     this.autoReconnect = options.autoReconnect ?? true;
@@ -632,6 +637,7 @@ export class CdpConnection {
     this.socket = null;
     this._connected = false;
     this._browserFetchEnabled = false;
+    this.proxyAuthAttempted?.clear();
     this.socketGeneration += 1;
 
     this.rejectBrowserCommands(socket ?? undefined);
@@ -880,13 +886,17 @@ export class CdpConnection {
       }).catch(() => {});
       this.assertAttemptActive(attemptId);
 
-      // Enable browser-level Fetch interception whenever --allowed-domains is
-      // configured so every tab, initial navigation, redirect, sub-resource,
-      // and out-of-process iframe obeys the allowlist from the first request.
-      // When allowedDomains is empty, skip Fetch.enable for zero overhead.
-      if (this.allowedDomains.length > 0) {
+      // Enable browser-level Fetch interception whenever --allowed-domains or
+      // proxy credentials are configured so every tab, initial navigation,
+      // redirect, sub-resource, and out-of-process iframe obeys the allowlist
+      // and answers proxy auth challenges over CDP. When neither is configured,
+      // skip Fetch.enable for zero overhead.
+      const needAllowedDomainsFetch = this.allowedDomains.length > 0;
+      const needProxyAuthFetch = this.proxyAuth !== null;
+      if (needAllowedDomainsFetch || needProxyAuthFetch) {
         await this.browserCommand("Fetch.enable", {
           patterns: [{ urlPattern: "*", requestStage: "Request" }],
+          ...(needProxyAuthFetch ? { handleAuthRequests: true } : {}),
         });
         this.assertAttemptActive(attemptId);
         this._browserFetchEnabled = true;
@@ -1359,7 +1369,7 @@ export class CdpConnection {
         return;
       }
 
-      // Browser-level Fetch interception (--allowed-domains)
+      // Browser-level Fetch interception (--allowed-domains / proxy auth)
       if (message.method === "Fetch.requestPaused" && typeof message.sessionId !== "string") {
         const params = (message.params ?? {}) as JsonObject;
         const requestId = typeof params.requestId === "string" ? params.requestId : "";
@@ -1367,6 +1377,17 @@ export class CdpConnection {
         const url = typeof requestObj.url === "string" ? requestObj.url : "";
         if (requestId) {
           this.handleBrowserFetchPaused(requestId, url).catch(() => {});
+        }
+        return;
+      }
+
+      if (message.method === "Fetch.authRequired" && typeof message.sessionId !== "string") {
+        const params = (message.params ?? {}) as JsonObject;
+        const requestId = typeof params.requestId === "string" ? params.requestId : "";
+        const authChallenge = (params.authChallenge ?? {}) as JsonObject;
+        const source = typeof authChallenge.source === "string" ? authChallenge.source : "";
+        if (requestId) {
+          this.handleBrowserFetchAuthRequired(requestId, source).catch(() => {});
         }
         return;
       }
@@ -1458,6 +1479,42 @@ export class CdpConnection {
   // ---------------------------------------------------------------------------
   // Session event routing (network, console, errors, dialog)
   // ---------------------------------------------------------------------------
+
+  /**
+   * Answer a `Fetch.authRequired` challenge from browser-level `Fetch.enable`.
+   * Supplies configured credentials only when `authChallenge.source === "Proxy"`,
+   * guarding against repeated 407 loops on the same requestId. Non-proxy
+   * challenges are safely cancelled so proxy credentials are never sent to
+   * origin servers and Chrome never hangs waiting for a response.
+   */
+  private async handleBrowserFetchAuthRequired(requestId: string, source: string): Promise<void> {
+    try {
+      if (source === "Proxy" && this.proxyAuth && !this.proxyAuthAttempted.has(requestId)) {
+        if (this.proxyAuthAttempted.size > 200) {
+          this.proxyAuthAttempted.clear();
+        }
+        this.proxyAuthAttempted.add(requestId);
+        await this.browserCommand("Fetch.continueWithAuth", {
+          requestId,
+          authChallengeResponse: {
+            response: "ProvideCredentials",
+            username: this.proxyAuth.username,
+            password: this.proxyAuth.password,
+          },
+        });
+        return;
+      }
+      this.proxyAuthAttempted.delete(requestId);
+      await this.browserCommand("Fetch.continueWithAuth", {
+        requestId,
+        authChallengeResponse: {
+          response: "CancelAuth",
+        },
+      });
+    } catch {
+      // Request or socket may already be gone.
+    }
+  }
 
   /**
    * Answer a request paused by browser-level `Fetch.enable` (`--allowed-domains`).

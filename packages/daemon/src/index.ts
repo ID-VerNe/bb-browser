@@ -27,9 +27,11 @@ import {
   PROTOCOL_VERSION,
   computeCdpAuthHash,
   formatHostForUrl,
+  hasManagedLaunchFlags,
   isLocalHost,
   parseCdpHeaders,
   parseCdpUrl,
+  parseProxyConfig,
   pruneOrphanedProfileSnapshots,
   redactCdpUrl,
   redactSensitiveText,
@@ -91,6 +93,8 @@ export interface DaemonOptions {
   headless: boolean;
   /** Proxy server URL passed to Chrome (`--proxy-server`). */
   proxy?: string;
+  /** Optional proxy credentials extracted from `proxy` for CDP `Fetch.authRequired`. */
+  proxyAuth?: { username: string; password: string };
   /** Proxy bypass list passed to Chrome (`--proxy-bypass-list`). */
   proxyBypass?: string;
   /** Custom Chromium/Chrome executable path (`--executable-path` / `--chrome-executable`). */
@@ -304,18 +308,20 @@ Hub mode:
   const explicitCdpHost = values["cdp-host"]?.trim() || undefined;
   const explicitCdpPort = values["cdp-port"]?.trim() || undefined;
   const explicitCdpWsUrl = values["cdp-ws-url"]?.trim() || undefined;
+  const envCdpWsUrl = env.BB_BROWSER_CDP_WS_URL?.trim() || undefined;
+  const resolvedCdpWsUrl = explicitCdpWsUrl ?? envCdpWsUrl;
   const explicitCdpProtocol = values["cdp-protocol"]?.trim().toLowerCase() || undefined;
   const rawCdpUrl =
     values["cdp-url"]?.trim() ||
-    (!explicitCdpHost && !explicitCdpWsUrl ? env.BB_BROWSER_CDP_URL?.trim() || "" : "");
+    (!explicitCdpHost && !resolvedCdpWsUrl ? env.BB_BROWSER_CDP_URL?.trim() || "" : "");
 
   let cdpHost = explicitCdpHost ?? "127.0.0.1";
   let cdpPort = parseInt(explicitCdpPort ?? String(DEFAULT_CDP_PORT), 10);
-  let cdpWsUrl = explicitCdpWsUrl;
+  let cdpWsUrl = resolvedCdpWsUrl;
   let cdpProtocol: CdpProtocol =
     explicitCdpProtocol === "https"
       ? "https"
-      : explicitCdpWsUrl?.startsWith("wss://")
+      : resolvedCdpWsUrl?.startsWith("wss://")
         ? "https"
         : "http";
 
@@ -324,7 +330,7 @@ Hub mode:
     cdpHost = parsed.host;
     cdpPort = parsed.port;
     cdpProtocol = parsed.protocol ?? "http";
-    cdpWsUrl = explicitCdpWsUrl ?? parsed.browserWebSocketUrl;
+    cdpWsUrl = explicitCdpWsUrl ?? parsed.browserWebSocketUrl ?? envCdpWsUrl;
   }
 
   const rawCdpHeaders = values["cdp-headers"]?.trim() || env.BB_BROWSER_CDP_HEADERS?.trim() || "";
@@ -342,6 +348,7 @@ Hub mode:
     env.BB_CHROME_HEADLESS === "true";
 
   const proxy = values.proxy?.trim() || env.BB_CHROME_PROXY?.trim() || undefined;
+  const parsedProxy = proxy ? parseProxyConfig(proxy) : undefined;
   const proxyBypass =
     values["proxy-bypass"]?.trim() || env.BB_CHROME_PROXY_BYPASS?.trim() || undefined;
 
@@ -382,6 +389,7 @@ Hub mode:
       env.BB_CONTENT_BOUNDARIES === "true",
     headless,
     proxy,
+    ...(parsedProxy?.credentials ? { proxyAuth: parsedProxy.credentials } : {}),
     proxyBypass,
     executablePath,
     userDataDir: values["user-data-dir"]?.trim() || undefined,
@@ -390,6 +398,40 @@ Hub mode:
     profileKey: values["profile-key"]?.trim() || undefined,
     snapshotCleanup: values["snapshot-cleanup"] === true,
   };
+}
+
+/**
+ * Build the managed-launch metadata fields persisted in `daemon.json`.
+ * Only recorded when the daemon actually launches a managed browser rather
+ * than adopting an external one.
+ */
+export function buildDaemonLaunchMetadata(
+  options: Pick<DaemonOptions, "headless" | "proxy" | "proxyBypass" | "executablePath">,
+  ownsManagedBrowser: boolean,
+): Pick<DaemonInfo, "headless" | "proxy" | "proxyBypass" | "executablePath"> {
+  if (!ownsManagedBrowser) {
+    return {};
+  }
+  const redactedProxy = options.proxy ? redactCdpUrl(options.proxy) : undefined;
+  return {
+    ...(options.headless ? { headless: true } : {}),
+    ...(redactedProxy ? { proxy: redactedProxy } : {}),
+    ...(options.proxyBypass ? { proxyBypass: options.proxyBypass } : {}),
+    ...(options.executablePath ? { executablePath: options.executablePath } : {}),
+  };
+}
+
+/**
+ * Whether the daemon must refuse to adopt an already-running browser on the
+ * target CDP port because managed launch flags require launching a fresh
+ * configured Chrome instance.
+ */
+export function shouldRejectExternalAdoption(
+  manageChrome: boolean,
+  options: Pick<DaemonOptions, "headless" | "proxy" | "proxyBypass" | "executablePath">,
+  chromeAlreadyRunning: boolean,
+): boolean {
+  return manageChrome && chromeAlreadyRunning && hasManagedLaunchFlags(options);
 }
 
 // ---------------------------------------------------------------------------
@@ -584,6 +626,8 @@ async function main(): Promise<void> {
     browserWebSocketUrl: options.cdpWsUrl,
   });
 
+  const managedLaunchActive = hasManagedLaunchFlags(options);
+
   if (manageChrome) {
     // Fast liveness probe only — it must not wait for the binary download. A
     // browser already on the target port is not owned by the daemon: never
@@ -595,6 +639,15 @@ async function main(): Promise<void> {
       );
       chromeAlreadyRunning = resp.ok;
     } catch {}
+
+    if (shouldRejectExternalAdoption(manageChrome, options, chromeAlreadyRunning)) {
+      console.error(
+        `[Daemon] Port ${options.cdpPort} is already in use by another Chrome instance; ` +
+          "cannot apply managed launch flags (--headless/--proxy/--proxy-bypass/--executable-path) " +
+          `to an external browser. Free port ${options.cdpPort} or pass a different --cdp-port.`,
+      );
+      process.exit(1);
+    }
 
     if (chromeAlreadyRunning) {
       console.error(`[Daemon] Chrome already running on port ${options.cdpPort}`);
@@ -661,6 +714,7 @@ async function main(): Promise<void> {
     blockPrivateNetwork,
     protocol: cdpEndpoint.protocol ?? options.cdpProtocol,
     headers: options.cdpHeaders,
+    proxyAuth: options.proxyAuth,
     chromeStatus: () => chromeSupervisor.status,
     onConnectionSuccess: () => {
       startup.markReady();
@@ -731,7 +785,8 @@ async function main(): Promise<void> {
   const redactedWsUrl = cdpEndpoint.browserWebSocketUrl
     ? redactCdpUrl(cdpEndpoint.browserWebSocketUrl)
     : undefined;
-  const redactedProxy = options.proxy ? redactCdpUrl(options.proxy) : undefined;
+  const ownsManagedBrowser = manageChrome && !chromeAlreadyRunning;
+  const launchMetadata = buildDaemonLaunchMetadata(options, ownsManagedBrowser);
 
   try {
     writeDaemonJson({
@@ -746,10 +801,7 @@ async function main(): Promise<void> {
       ...(cdpAuthHash ? { cdpAuthHash } : {}),
       version: BUILD_VERSION,
       protocolVersion: PROTOCOL_VERSION,
-      ...(options.headless ? { headless: true } : {}),
-      ...(redactedProxy ? { proxy: redactedProxy } : {}),
-      ...(options.proxyBypass ? { proxyBypass: options.proxyBypass } : {}),
-      ...(options.executablePath ? { executablePath: options.executablePath } : {}),
+      ...launchMetadata,
       ...(options.profileKey ? { profileKey: options.profileKey } : {}),
       ...(options.userDataDir ? { profileDir: options.userDataDir } : {}),
       ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
@@ -808,7 +860,7 @@ async function main(): Promise<void> {
         options.cdpPort,
         options.cdpWsUrl,
         {
-          skipGlobalFallbacks: Boolean(explicitUserDataDir),
+          skipGlobalFallbacks: Boolean(explicitUserDataDir) || managedLaunchActive,
           protocol: options.cdpProtocol,
           headers: options.cdpHeaders,
         },

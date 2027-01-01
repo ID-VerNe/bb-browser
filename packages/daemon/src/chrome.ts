@@ -29,7 +29,7 @@ import { createWriteStream } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
-import { resolveSystemBrowser, validateExecutablePath, whichOnPath } from "@bb-browser/shared";
+import { parseProxyConfig, resolveSystemBrowser, validateExecutablePath, whichOnPath } from "@bb-browser/shared";
 import { verifyFileSha256 } from "./security.js";
 
 // ---------------------------------------------------------------------------
@@ -792,7 +792,8 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
         process.env.BB_CHROME_HEADLESS === "1" ||
         process.env.BB_CHROME_HEADLESS?.toLowerCase() === "true";
       const headless = options?.headless ?? envHeadless;
-      const proxy = options?.proxy?.trim() || process.env.BB_CHROME_PROXY?.trim() || undefined;
+      const rawProxy = options?.proxy?.trim() || process.env.BB_CHROME_PROXY?.trim() || undefined;
+      const proxyServer = rawProxy ? parseProxyConfig(rawProxy).server : undefined;
       const proxyBypass =
         options?.proxyBypass?.trim() || process.env.BB_CHROME_PROXY_BYPASS?.trim() || undefined;
       const offscreen =
@@ -815,7 +816,7 @@ export function createChromeManager(deps: ChromeManagerDeps = {}): ChromeManager
           ? [`--profile-directory=${options.profileDirectory}`]
           : []),
         ...(headless ? ["--headless=new"] : []),
-        ...(proxy ? [`--proxy-server=${proxy}`] : []),
+        ...(proxyServer ? [`--proxy-server=${proxyServer}`] : []),
         ...(proxyBypass ? [`--proxy-bypass-list=${proxyBypass}`] : []),
         `--window-size=${windowSize}`,
         ...(offscreen ? ["--window-position=-3200,-3200"] : []),

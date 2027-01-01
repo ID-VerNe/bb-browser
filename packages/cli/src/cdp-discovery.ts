@@ -11,9 +11,11 @@ import {
   type CdpProtocol,
   defaultDevToolsActivePortFiles,
   formatHostForUrl,
+  hasManagedLaunchFlags,
   isLocalHost,
   parseCdpHeaders,
   parseCdpUrl,
+  parseProxyConfig,
   redactCdpUrl,
   resolveSystemBrowser,
   tryDevToolsActivePort as tryDevToolsActivePortShared,
@@ -130,6 +132,15 @@ export interface DiscoverCdpOptions {
    * the wrong browser.
    */
   profile?: string;
+  /**
+   * Explicitly override whether managed launch flags (`--headless`, `--proxy`,
+   * `--proxy-bypass`, `--executable-path`, or `BB_CHROME_*`) are active.
+   */
+  managedLaunch?: boolean;
+  headless?: boolean;
+  proxy?: string;
+  proxyBypass?: string;
+  executablePath?: string;
 }
 
 export interface LaunchManagedBrowserOptions {
@@ -459,7 +470,8 @@ export async function launchManagedBrowser(
   const headless =
     opts.headless ??
     (process.env.BB_CHROME_HEADLESS === "1" || process.env.BB_CHROME_HEADLESS === "true");
-  const proxy = opts.proxy?.trim() || process.env.BB_CHROME_PROXY?.trim() || undefined;
+  const rawProxy = opts.proxy?.trim() || process.env.BB_CHROME_PROXY?.trim() || undefined;
+  const proxyServer = rawProxy ? parseProxyConfig(rawProxy).server : undefined;
   const proxyBypass =
     opts.proxyBypass?.trim() || process.env.BB_CHROME_PROXY_BYPASS?.trim() || undefined;
 
@@ -468,7 +480,7 @@ export async function launchManagedBrowser(
     `--user-data-dir=${targetUserDataDir}`,
     ...(opts.profileDirectory ? [`--profile-directory=${opts.profileDirectory}`] : []),
     ...(headless ? ["--headless=new"] : []),
-    ...(proxy ? [`--proxy-server=${proxy}`] : []),
+    ...(proxyServer ? [`--proxy-server=${proxyServer}`] : []),
     ...(proxyBypass ? [`--proxy-bypass-list=${proxyBypass}`] : []),
     "--no-first-run",
     "--no-default-browser-check",
@@ -679,27 +691,78 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
       process.env.BB_BROWSER_PROFILE?.trim(),
   );
 
-  if (profileActive) {
+  let argvHeadless: boolean | undefined;
+  for (const arg of process.argv) {
+    if (arg === "--headless" || arg === "--headless=true") {
+      argvHeadless = true;
+    } else if (arg === "--headless=false") {
+      argvHeadless = false;
+    }
+  }
+  const envHeadlessRaw = process.env.BB_CHROME_HEADLESS?.trim().toLowerCase();
+  const envHeadless =
+    envHeadlessRaw === "1" || envHeadlessRaw === "true"
+      ? true
+      : envHeadlessRaw === "0" || envHeadlessRaw === "false"
+        ? false
+        : undefined;
+  const resolvedHeadless = options.headless ?? argvHeadless ?? envHeadless;
+  const resolvedProxy =
+    options.proxy?.trim() ||
+    readExplicitFlagValue("--proxy") ||
+    process.env.BB_CHROME_PROXY?.trim() ||
+    undefined;
+  const resolvedProxyBypass =
+    options.proxyBypass?.trim() ||
+    readExplicitFlagValue("--proxy-bypass") ||
+    process.env.BB_CHROME_PROXY_BYPASS?.trim() ||
+    undefined;
+  const resolvedExecutablePath =
+    options.executablePath?.trim() ||
+    readExplicitFlagValue("--executable-path") ||
+    process.env.BB_CHROME_EXECUTABLE_PATH?.trim() ||
+    undefined;
+  const managedLaunchActive =
+    options.managedLaunch ??
+    hasManagedLaunchFlags({
+      headless: resolvedHeadless,
+      proxy: resolvedProxy,
+      proxyBypass: resolvedProxyBypass,
+      executablePath: resolvedExecutablePath,
+    });
+
+  if (profileActive || managedLaunchActive) {
+    const label = profileActive
+      ? "--profile"
+      : "managed launch flags (--headless/--proxy/--proxy-bypass/--executable-path)";
+    const reason = profileActive
+      ? "cannot launch a local profile directory"
+      : "cannot apply to an external browser endpoint";
     if (explicitHost && !isLocalHost(explicitHost)) {
       throw new Error(
-        `--profile cannot be combined with non-loopback --cdp-host (${explicitHost}) because remote browsers cannot mount local profile directories.`,
+        `${label} cannot be combined with non-loopback --cdp-host (${explicitHost}) because remote browsers ${profileActive ? "cannot mount local profile directories" : "cannot apply local Chrome launch flags"}.`,
       );
     }
     if (
       process.argv.some((arg) => arg === "--cdp-ws-url" || arg.startsWith("--cdp-ws-url="))
     ) {
       throw new Error(
-        "--profile cannot be combined with --cdp-ws-url because an explicit WebSocket endpoint cannot launch a local profile directory.",
+        `${label} cannot be combined with --cdp-ws-url because an explicit WebSocket endpoint ${reason}.`,
       );
     }
     const remoteCdpUrl = explicitCdpUrl || process.env.BB_BROWSER_CDP_URL?.trim();
     if (remoteCdpUrl) {
       throw new Error(
-        "--profile cannot be combined with --cdp-url / BB_BROWSER_CDP_URL because an explicit CDP endpoint cannot launch a local profile directory.",
+        `${label} cannot be combined with --cdp-url / BB_BROWSER_CDP_URL because an explicit CDP endpoint ${reason}.`,
+      );
+    }
+    if (process.argv.includes("--no-chrome")) {
+      throw new Error(
+        `${label} cannot be combined with --no-chrome because an external browser ${reason}.`,
       );
     }
     // Bypass unrelated personal DevToolsActivePort, default port 9222, and cache
-    // probes so `--profile` never attaches to the wrong browser.
+    // probes so `--profile` and managed launch flags never attach to the wrong browser.
     const launched = await launchBrowser();
     return launched;
   }
