@@ -744,7 +744,7 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       "bb-browser state save [name] --tab <tabId>",
       "bb-browser state load <name> --tab <tabId>",
     ],
-    summary: "保存或恢复 cookies 与 localStorage 快照；文件仅写入 daemon 托管的 state-snapshots 目录。",
+    summary: "保存或恢复 cookies 与 localStorage 快照；文件仅写入 $BB_BROWSER_HOME/state-snapshots/（不通过 Hub DataCommand 暴露）。",
     args: [
       ["save|load", "子命令"],
       ["name", "快照文件名或托管目录内相对路径；save 省略时自动生成"],

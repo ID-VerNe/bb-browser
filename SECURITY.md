@@ -157,6 +157,16 @@ Consequences, by design:
   `BrowserContext` instances so cookies, storage, and tabs are partitioned
   between parallel agents (`session list`, `session close`, `session close-all`).
 
+- **State snapshot isolation (`state` command).** Saved browser state snapshots
+  (cookies and `localStorage`) are stored under `$BB_BROWSER_HOME/state-snapshots/`
+  (default `~/.bb-browser/state-snapshots/`) with `0700` directory and `0600`
+  atomic file permissions — outside the Pinix Hub clip data root
+  (`$PINIX_HOME/data/browser/`). As defense in depth for any pre-upgrade legacy
+  files, `handleDataCommand` (`packages/daemon/src/hub-bridge.ts`) rejects
+  `read`, `write`, `list`, `delete`, and `stat` on `state-snapshots` and omits
+  it from root `list` responses. `state` is also classified in
+  `REMOTE_SENSITIVE_COMMANDS` and refused for Hub callers by default.
+
 - **Artifact output path containment (`trace export`, `record`, `download`).**
   `resolveSafeArtifactPath` (`packages/daemon/src/trace-export.ts`) always
   refuses writes inside `$BB_BROWSER_HOME` (protecting `daemon.json`,

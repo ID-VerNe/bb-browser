@@ -22,13 +22,14 @@ import {
   mkdir as mkdirAsync,
   readdir as readdirAsync,
   readFile as readFileAsync,
+  realpath as realpathAsync,
   stat as statAsync,
   unlink as unlinkAsync,
   writeFile as writeFileAsync,
 } from "node:fs/promises";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { join, dirname, resolve, extname } from "node:path";
+import { join, dirname, resolve, extname, relative, sep } from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
@@ -983,6 +984,39 @@ async function withClipWriteLock<T>(clipDir: string, fn: () => Promise<T>): Prom
   }
 }
 
+function isStateSnapshotsRelPath(relPath: string): boolean {
+  const normalized = relPath.split(sep).join("/").replace(/\\/g, "/");
+  return normalized === "state-snapshots" || normalized.startsWith("state-snapshots/");
+}
+
+async function isBlockedStateSnapshotsPath(dataDir: string, fullPath: string): Promise<boolean> {
+  if (isStateSnapshotsRelPath(relative(dataDir, fullPath))) {
+    return true;
+  }
+  let realRoot: string;
+  try {
+    realRoot = await realpathAsync(dataDir);
+  } catch {
+    return false;
+  }
+  let existing = fullPath;
+  const tailSegments: string[] = [];
+  for (;;) {
+    try {
+      const realExisting = await realpathAsync(existing);
+      const canonicalFull = tailSegments.length > 0
+        ? join(realExisting, ...tailSegments.reverse())
+        : realExisting;
+      return isStateSnapshotsRelPath(relative(realRoot, canonicalFull));
+    } catch {
+      const parent = dirname(existing);
+      if (parent === existing) return false;
+      tailSegments.push(existing.slice(parent.length).replace(/^[/\\]+/, ""));
+      existing = parent;
+    }
+  }
+}
+
 export async function handleDataCommand(
   cmd: DataCommand,
   env: NodeJS.ProcessEnv = process.env,
@@ -999,6 +1033,9 @@ export async function handleDataCommand(
   // (lexical + symlink); no second, weaker path check.
   const dataDir = await clipDataDir(clipName, env);
   const fullPath = dataPath ? await resolveWithinRootAsync(dataDir, dataPath) : dataDir;
+  if (await isBlockedStateSnapshotsPath(dataDir, fullPath)) {
+    throw new Error("Access to state-snapshots via Hub DataCommand is forbidden");
+  }
   const maxFileBytes = getMaxDataFileBytes(env);
 
   switch (operation) {
@@ -1071,11 +1108,15 @@ export async function handleDataCommand(
     case "list": {
       await mkdirAsync(fullPath, { recursive: true });
       const dirEntries = await readdirAsync(fullPath, { withFileTypes: true });
-      const entries: DataCommandEntry[] = await Promise.all(
-        dirEntries.map(async (e) => {
+      const maybeEntries = await Promise.all(
+        dirEntries.map(async (e): Promise<DataCommandEntry | null> => {
+          const entryFullPath = join(fullPath, e.name);
+          if (await isBlockedStateSnapshotsPath(dataDir, entryFullPath)) {
+            return null;
+          }
           const entryPath = dataPath ? `${dataPath}/${e.name}` : e.name;
           let size = 0;
-          try { size = (await statAsync(join(fullPath, e.name))).size; } catch {}
+          try { size = (await statAsync(entryFullPath)).size; } catch {}
           return {
             name: e.name,
             path: `pinix://${clipName}/${entryPath}`,
@@ -1085,6 +1126,7 @@ export async function handleDataCommand(
           };
         }),
       );
+      const entries = maybeEntries.filter((entry): entry is DataCommandEntry => entry !== null);
       return { entries };
     }
     case "delete": {

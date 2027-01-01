@@ -1,8 +1,8 @@
 /**
  * state 命令 - 保存/恢复 cookies 与 localStorage 快照
  *
- * 快照只写入 daemon 托管目录：
- *   <PINIX_HOME>/data/browser/state-snapshots/
+ * 快照只写入 daemon 托管目录（不可通过 Hub DataCommand 访问）：
+ *   $BB_BROWSER_HOME/state-snapshots/（默认 ~/.bb-browser/state-snapshots/）
  *
  * 用法：
  *   bb-browser state save [name] --tab <tabId>

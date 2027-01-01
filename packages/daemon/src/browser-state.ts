@@ -20,6 +20,7 @@ import type {
 } from "@bb-browser/shared";
 import {
   assertDomainAllowed,
+  isHostAllowed,
   resolveWithinRootAsync,
 } from "./security.js";
 
@@ -143,10 +144,15 @@ export function normalizeCookiePath(
 export function normalizeCookieExpires(rawExpires: unknown): number | undefined {
   if (rawExpires === undefined || rawExpires === null || rawExpires === "") return undefined;
   const expires = typeof rawExpires === "number" ? rawExpires : Number(rawExpires);
-  if (!Number.isFinite(expires) || expires < 0 || !Number.isSafeInteger(expires)) {
-    invalid("expires must be a non-negative Unix timestamp in seconds");
+  if (!Number.isFinite(expires)) {
+    invalid("expires must be a finite Unix timestamp in seconds");
   }
-  return expires;
+  if (expires <= 0) return 0;
+  const truncated = Math.floor(expires);
+  if (!Number.isSafeInteger(truncated)) {
+    invalid("expires must be a safe Unix timestamp in seconds");
+  }
+  return truncated;
 }
 
 export function normalizeSameSite(
@@ -162,6 +168,24 @@ export function normalizeSameSite(
 
 export function normalizeCookieDomainForMatch(domain: string): string {
   return normalizeCookieDomain(domain).replace(/^\./, "");
+}
+
+/**
+ * Check whether a cookie domain is permitted by `allowedDomains` using exact
+ * host and strict wildcard subdomain rules (`isHostAllowed`). Fails closed on
+ * malformed or empty cookie domains when an allowlist is active.
+ */
+export function isCookieDomainAllowed(
+  rawDomain: unknown,
+  allowedDomains?: readonly string[],
+): boolean {
+  if (!allowedDomains || allowedDomains.length === 0) return true;
+  try {
+    const host = normalizeCookieDomainForMatch(String(rawDomain ?? ""));
+    return isHostAllowed(host, allowedDomains);
+  } catch {
+    return false;
+  }
 }
 
 export function cookieDomainMatchesHost(cookieDomain: string, host: string): boolean {
@@ -355,8 +379,8 @@ export function isMissingStorageAreaError(error: unknown): boolean {
 }
 
 export function getStateSnapshotDir(env: NodeJS.ProcessEnv = process.env): string {
-  const pinixHome = env.PINIX_HOME || path.join(os.homedir(), ".pinix");
-  return path.join(pinixHome, "data", "browser", "state-snapshots");
+  const browserHome = env.BB_BROWSER_HOME || path.join(os.homedir(), ".bb-browser");
+  return path.join(browserHome, "state-snapshots");
 }
 
 export function defaultStateSnapshotName(now: Date = new Date()): string {
@@ -370,7 +394,8 @@ export async function resolveStateSnapshotPath(
   options: { createParent?: boolean } = {},
 ): Promise<string> {
   const root = getStateSnapshotDir(env);
-  await mkdir(root, { recursive: true });
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  await chmod(root, 0o700).catch(() => undefined);
 
   const name = typeof rawName === "string" && rawName.trim()
     ? rawName.trim()
@@ -380,15 +405,11 @@ export async function resolveStateSnapshotPath(
   // traversal lexically and via the nearest existing symlink ancestor.
   const filePath = await resolveWithinRootAsync(root, name);
   if (options.createParent) {
-    await mkdir(path.dirname(filePath), { recursive: true });
+    const parent = path.dirname(filePath);
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    await chmod(parent, 0o700).catch(() => undefined);
   }
   return filePath;
-}
-
-export function stateSnapshotUri(filePath: string, env: NodeJS.ProcessEnv = process.env): string {
-  const root = getStateSnapshotDir(env);
-  const relative = path.relative(root, filePath).split(path.sep).join("/");
-  return `pinix://browser/state-snapshots/${relative}`;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -493,28 +514,40 @@ export function buildStateSnapshot(input: {
   cookies: CookieInfo[];
   localStorage: StorageEntry[];
   savedAt?: string;
+  allowedDomains?: readonly string[];
 }): BrowserStateSnapshot {
   const origin = new URL(normalizeHttpUrl(input.origin)).origin;
+  assertAllowedHttpOrigin(origin, input.allowedDomains);
   if (input.cookies.length > MAX_STATE_COOKIES) {
     invalid(`Too many cookies to snapshot (max ${MAX_STATE_COOKIES})`);
   }
   if (input.localStorage.length > MAX_STATE_STORAGE_ITEMS) {
     invalid(`Too many storage items to snapshot (max ${MAX_STATE_STORAGE_ITEMS})`);
   }
-  return {
-    version: STATE_SNAPSHOT_VERSION,
-    savedAt: input.savedAt ?? new Date().toISOString(),
-    origin,
-    cookies: input.cookies.map((cookie) => ({
+  const cookies = input.cookies.map((cookie) => {
+    if (input.allowedDomains && input.allowedDomains.length > 0) {
+      if (!isCookieDomainAllowed(cookie.domain, input.allowedDomains)) {
+        invalid(
+          `Cookie domain "${String(cookie.domain)}" is blocked by --allowed-domains (${input.allowedDomains.join(", ")})`,
+        );
+      }
+    }
+    return {
       name: cookie.name,
       value: cookie.value,
       domain: cookie.domain,
       path: cookie.path || "/",
-      expires: cookie.expires ?? 0,
+      expires: normalizeCookieExpires(cookie.expires) ?? 0,
       httpOnly: cookie.httpOnly === true,
       secure: cookie.secure === true,
       ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
-    })),
+    };
+  });
+  return {
+    version: STATE_SNAPSHOT_VERSION,
+    savedAt: input.savedAt ?? new Date().toISOString(),
+    origin,
+    cookies,
     origins: [{
       origin,
       localStorage: input.localStorage.map((item) => ({ name: item.name, value: item.value })),
@@ -526,7 +559,7 @@ export async function writeStateSnapshot(
   filePath: string,
   snapshot: BrowserStateSnapshot,
 ): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tempPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   try {
     await writeFile(tempPath, JSON.stringify(snapshot, null, 2), {

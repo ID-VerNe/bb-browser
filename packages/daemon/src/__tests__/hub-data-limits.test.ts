@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createServer as createHttp2Server, type ServerHttp2Session } from "node:http2";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { create } from "@bufbuild/protobuf";
@@ -604,6 +604,56 @@ describe("HubBridge gRPC ProviderStream size enforcement", () => {
           await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
         }
       });
+    });
+  });
+});
+
+describe("handleDataCommand state-snapshots isolation", () => {
+  it("rejects list, read, write, stat, and delete on state-snapshots and omits it from root list", async () => {
+    await withTempPinixHome(async (pinixHome, clipDir) => {
+      const env = { PINIX_HOME: pinixHome };
+      const legacySnapshotsDir = join(clipDir, "state-snapshots");
+      mkdirSync(legacySnapshotsDir, { recursive: true });
+      const canaryPath = join(legacySnapshotsDir, "canary.json");
+      writeFileSync(canaryPath, JSON.stringify({ version: 1, cookies: [{ name: "bb_canary", value: "secret" }] }));
+      mkdirSync(join(clipDir, "screenshots"), { recursive: true });
+      writeFileSync(join(clipDir, "screenshots", "ok.png"), Buffer.from([1, 2, 3]));
+      symlinkSync(legacySnapshotsDir, join(clipDir, "snap-alias"));
+
+      // Root list must omit state-snapshots (and symlinks pointing to it) while keeping screenshots.
+      const rootList = await handleDataCommand(makeDataCmd({ operation: "list", path: "" }), env);
+      const names = (rootList.entries ?? []).map((e) => e.name);
+      assert.ok(names.includes("screenshots"));
+      assert.equal(names.includes("state-snapshots"), false);
+      assert.equal(names.includes("snap-alias"), false);
+
+      // Every operation against state-snapshots, nested paths, ./ prefixes, and symlinks must be rejected.
+      const blockedCases: Array<DataCmdFields> = [
+        { operation: "list", path: "state-snapshots" },
+        { operation: "list", path: "./state-snapshots" },
+        { operation: "list", path: "snap-alias" },
+        { operation: "read", path: "state-snapshots/canary.json" },
+        { operation: "read", path: "./state-snapshots/canary.json" },
+        { operation: "read", path: "screenshots/../state-snapshots/canary.json" },
+        { operation: "read", path: "snap-alias/canary.json" },
+        { operation: "stat", path: "state-snapshots/canary.json" },
+        { operation: "write", path: "state-snapshots/injected.json", content: new Uint8Array([123, 125]) },
+        { operation: "write", path: "snap-alias/injected.json", content: new Uint8Array([123, 125]) },
+        { operation: "delete", path: "state-snapshots/canary.json" },
+        { operation: "delete", path: "snap-alias/canary.json" },
+      ];
+
+      for (const fields of blockedCases) {
+        await assert.rejects(
+          () => handleDataCommand(makeDataCmd(fields), env),
+          /state-snapshots.*forbidden/i,
+          `expected rejection for ${fields.operation} ${fields.path}`,
+        );
+      }
+
+      // Canary file must remain untouched and injected file must not exist.
+      assert.equal(existsSync(canaryPath), true);
+      assert.equal(existsSync(join(legacySnapshotsDir, "injected.json")), false);
     });
   });
 });
