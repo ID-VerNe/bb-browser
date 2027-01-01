@@ -354,4 +354,204 @@ describe("Remote history and observation private-network guards", () => {
       assert.equal(calls.length, 0, `blocked remote ${req.method} must not execute CDP commands`);
     }
   });
+
+  it("blocks all 14 previously unguarded remote tab handlers on private and disallowed-domain tabs with zero CDP calls", async () => {
+    const scenarios = [
+      {
+        label: "private loopback tab",
+        currentUrl: "http://127.0.0.1:8080/admin",
+        allowedDomains: undefined as string[] | undefined,
+        errorPattern: /Host not allowed for remote callers/,
+      },
+      {
+        label: "disallowed-domain tab",
+        currentUrl: "https://internal.other.example/secret",
+        allowedDomains: ["example.com"],
+        errorPattern: /blocked by --allowed-domains/,
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const { cdp, tab, calls } = createMockCdpForHistory({
+        currentUrl: scenario.currentUrl,
+        currentIndex: 0,
+        historyEntries: [{ id: 1, url: scenario.currentUrl }],
+      });
+      // Also track pageCommand / browserCommand calls to guarantee zero CDP side effects.
+      (cdp as any).pageCommand = async (_targetId: string, method: string, params: Record<string, unknown> = {}) => {
+        calls.push({ method, params });
+        return {};
+      };
+      (cdp as any).browserCommand = async (method: string, params: Record<string, unknown> = {}) => {
+        calls.push({ method, params });
+        return {};
+      };
+
+      const requests: Array<{ name: string; req: Request }> = [
+        { name: "find (read-only)", req: { method: "find", tabId: tab.shortId, findKind: "css", findQuery: "h1" } as Request },
+        { name: "find (delegated click)", req: { method: "find", tabId: tab.shortId, findKind: "css", findQuery: "#act", findAction: "click" } as Request },
+        { name: "frame_list", req: { method: "frame_list", tabId: tab.shortId } as Request },
+        { name: "frame", req: { method: "frame", tabId: tab.shortId, selector: "iframe" } as Request },
+        { name: "dialog", req: { method: "dialog", tabId: tab.shortId, dialogResponse: "status" } as Request },
+        { name: "tab_select", req: { method: "tab_select", tabId: tab.shortId } as Request },
+        { name: "click", req: { method: "click", tabId: tab.shortId, ref: "0" } as Request },
+        { name: "hover", req: { method: "hover", tabId: tab.shortId, ref: "0" } as Request },
+        { name: "fill", req: { method: "fill", tabId: tab.shortId, ref: "0", text: "abc" } as Request },
+        { name: "type", req: { method: "type", tabId: tab.shortId, text: "abc" } as Request },
+        { name: "check", req: { method: "check", tabId: tab.shortId, ref: "0" } as Request },
+        { name: "uncheck", req: { method: "uncheck", tabId: tab.shortId, ref: "0" } as Request },
+        { name: "select", req: { method: "select", tabId: tab.shortId, ref: "0", value: "v1" } as Request },
+        { name: "press", req: { method: "press", tabId: tab.shortId, key: "Enter" } as Request },
+        { name: "scroll", req: { method: "scroll", tabId: tab.shortId, direction: "down", pixels: 100 } as Request },
+      ];
+
+      for (const { name, req } of requests) {
+        calls.length = 0;
+        const res = await dispatchRequest(cdp, req, {
+          source: "hub",
+          resolveAddresses: async () => ["93.184.216.34"],
+          ...(scenario.allowedDomains ? { allowedDomains: scenario.allowedDomains } : {}),
+        });
+        assert.ok(res.error, `expected error for remote ${name} on ${scenario.label}`);
+        assert.match(res.error.message, scenario.errorPattern, `unexpected error for ${name} on ${scenario.label}`);
+        assert.equal(calls.length, 0, `blocked remote ${name} on ${scenario.label} must execute zero CDP commands`);
+      }
+    }
+  });
+
+  it("blocks remote frame switch when resolved iframe URL is private or disallowed", async () => {
+    const tabManager = new TabStateManager();
+    const tab = tabManager.addTab("target-frame-guard");
+    tab.lastUrl = "https://example.com/outer";
+    const cdp = {
+      tabManager,
+      ensurePageTarget: async () => ({
+        id: "target-frame-guard",
+        type: "page",
+        title: "Outer",
+        url: "https://example.com/outer",
+      }),
+      sessionCommand: async (_targetId: string, method: string) => {
+        if (method === "Page.getFrameTree") {
+          return {
+            frameTree: {
+              frame: { id: "main-frame", url: "https://example.com/outer", name: "" },
+              childFrames: [
+                {
+                  frame: { id: "private-frame", url: "http://127.0.0.1:9222/secret", name: "priv" },
+                },
+                {
+                  frame: { id: "disallowed-frame", url: "https://evil.other/embed", name: "evil" },
+                },
+              ],
+            },
+          };
+        }
+        return {};
+      },
+      getFrameExecutionContextId: () => 42,
+    } as unknown as CdpConnection;
+
+    const privRes = await dispatchRequest(
+      cdp,
+      { method: "frame", tabId: tab.shortId, selector: "priv" } as Request,
+      { source: "hub", resolveAddresses: async () => ["93.184.216.34"] },
+    );
+    assert.ok(privRes.error);
+    assert.match(privRes.error.message, /Host not allowed for remote callers/);
+    assert.equal(tab.activeFrameId, null, "activeFrameId must not change when iframe URL is private");
+
+    const disallowedRes = await dispatchRequest(
+      cdp,
+      { method: "frame", tabId: tab.shortId, selector: "evil" } as Request,
+      { source: "hub", allowedDomains: ["example.com"], resolveAddresses: async () => ["93.184.216.34"] },
+    );
+    assert.ok(disallowedRes.error);
+    assert.match(disallowedRes.error.message, /blocked by --allowed-domains/);
+    assert.equal(tab.activeFrameId, null, "activeFrameId must not change when iframe URL is disallowed");
+  });
+
+  it("filters private and disallowed tabs from tab_list for hub callers while preserving CLI behavior", async () => {
+    const tabManager = new TabStateManager();
+    const pubTab = tabManager.addTab("target-pub");
+    tabManager.addTab("target-priv");
+    tabManager.addTab("target-other");
+    const allTargets = [
+      { id: "target-pub", type: "page", title: "Public", url: "https://example.com/" },
+      { id: "target-priv", type: "page", title: "Admin", url: "http://127.0.0.1:8080/admin" },
+      { id: "target-other", type: "page", title: "Other", url: "https://other.example/page" },
+    ];
+    const cdp = {
+      tabManager,
+      currentTargetId: "target-pub",
+      getTargets: async () => allTargets,
+    } as unknown as CdpConnection;
+
+    const hubRes = await dispatchRequest(
+      cdp,
+      { method: "tab_list" } as Request,
+      { source: "hub", allowedDomains: ["example.com"], resolveAddresses: async () => ["93.184.216.34"] },
+    );
+    assert.equal(hubRes.error, undefined);
+    const hubTabs = (hubRes.result as any).tabs as Array<{ tab: string; url: string; index: number }>;
+    assert.equal(hubTabs.length, 1);
+    assert.equal(hubTabs[0].tab, pubTab.shortId);
+    assert.equal(hubTabs[0].url, "https://example.com/");
+    assert.equal(hubTabs[0].index, 0);
+
+    const cliRes = await dispatchRequest(
+      cdp,
+      { method: "tab_list" } as Request,
+      { source: "cli" },
+    );
+    assert.equal(cliRes.error, undefined);
+    assert.equal(((cliRes.result as any).tabs as unknown[]).length, 3);
+  });
+
+  it("keeps open, goto, and close exempt from current-tab guard and honors BB_ALLOW_PRIVATE_NETWORK_REMOTE=1", async () => {
+    const { cdp, tab, calls } = createMockCdpForHistory({
+      currentUrl: "http://127.0.0.1:8080/admin",
+      currentIndex: 0,
+      historyEntries: [{ id: 1, url: "http://127.0.0.1:8080/admin" }],
+    });
+    (cdp as any).pageCommand = async (_targetId: string, method: string, params: Record<string, unknown> = {}) => {
+      calls.push({ method, params });
+      return {};
+    };
+    (cdp as any).browserCommand = async (method: string, params: Record<string, unknown> = {}) => {
+      calls.push({ method, params });
+      return {};
+    };
+
+    const openRes = await dispatchRequest(
+      cdp,
+      { method: "open", tabId: tab.shortId, url: "https://example.com/" } as Request,
+      { source: "hub", resolveAddresses: async () => ["93.184.216.34"] },
+    );
+    assert.equal(openRes.error, undefined);
+    assert.ok(calls.some((c) => c.method === "Page.navigate" && c.params.url === "https://example.com/"));
+
+    calls.length = 0;
+    const closeRes = await dispatchRequest(
+      cdp,
+      { method: "close", tabId: tab.shortId } as Request,
+      { source: "hub", resolveAddresses: async () => ["93.184.216.34"] },
+    );
+    assert.equal(closeRes.error, undefined);
+    assert.ok(calls.some((c) => c.method === "Target.closeTarget"));
+
+    const prevAllow = process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
+    process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE = "1";
+    try {
+      const dialogRes = await dispatchRequest(
+        cdp,
+        { method: "dialog", tabId: tab.shortId, dialogResponse: "status" } as Request,
+        { source: "hub" },
+      );
+      assert.equal(dialogRes.error, undefined);
+    } finally {
+      if (prevAllow === undefined) delete process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE;
+      else process.env.BB_ALLOW_PRIVATE_NETWORK_REMOTE = prevAllow;
+    }
+  });
 });

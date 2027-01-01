@@ -89,7 +89,7 @@ function formatCookieExpires(expires: number): string {
   return new Date(expires * 1000).toISOString().split("T")[0] ?? String(expires);
 }
 
-function printCookieList(data: any): void {
+function printCookieList(data: any, options: { showValues?: boolean } = {}): void {
   const cookies = (data?.cookies ?? []) as Array<Record<string, unknown>>;
   if (cookies.length === 0) {
     console.log("No cookies found");
@@ -103,8 +103,9 @@ function printCookieList(data: any): void {
     if (c.secure) flags.push("secure");
     if (c.sameSite) flags.push(`sameSite=${c.sameSite}`);
     const flagStr = flags.length > 0 ? `  ${flags.join("  ")}` : "";
+    const valueStr = options.showValues ? `  value=${String(c.value ?? "")}` : "";
     console.log(
-      `name=${c.name}  domain=${c.domain}  path=${c.path}${flagStr}  expires=${formatCookieExpires(Number(c.expires ?? 0))}`,
+      `name=${c.name}${valueStr}  domain=${c.domain}  path=${c.path}${flagStr}  expires=${formatCookieExpires(Number(c.expires ?? 0))}`,
     );
   }
 }
@@ -140,5 +141,5 @@ export async function cookiesCommand(
     printMutationResult(data, action);
     return;
   }
-  printCookieList(data);
+  printCookieList(data, { showValues: action === "get" });
 }

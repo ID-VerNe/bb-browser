@@ -621,7 +621,7 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
   },
   state: {
     summary:
-      "Save or restore cookies and localStorage snapshots; files are written only to the daemon-managed state-snapshots directory.",
+      "Save or restore cookies and localStorage snapshots; files are written only to $BB_BROWSER_HOME/state-snapshots/ (inaccessible via Hub DataCommand).",
     args: {
       "save|load": "Subcommand",
       name: "Snapshot filename or a relative path inside the managed directory; auto-generated when omitted on save",
