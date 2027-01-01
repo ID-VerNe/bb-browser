@@ -68,6 +68,8 @@ import {
 } from "./streamer-manifest.js";
 import { dispatchRequest } from "./command-dispatch.js";
 import {
+  DAEMON_ERROR_CODES,
+  DaemonError,
   assertDataCommandTokenUnsupported,
   assertHubCommandAllowed,
   expectedClipToken,
@@ -75,6 +77,34 @@ import {
   sanitizeClipName,
   verifyClipToken,
 } from "./security.js";
+
+/**
+ * Map a thrown daemon error to a structured HubError.code value.
+ * Prefers explicit DaemonError / `.code` properties and falls back to
+ * message matching for errors serialized across dispatchRequest().
+ */
+export function classifyHubErrorCode(err: unknown): string {
+  if (err && typeof err === "object" && "code" in err) {
+    const rawCode = (err as { code?: unknown }).code;
+    if (typeof rawCode === "string" && DAEMON_ERROR_CODES.has(rawCode)) {
+      return rawCode;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const lower = msg.toLowerCase();
+  if (lower.includes("invalid clip token")) return "unauthenticated";
+  if (lower.includes("blocked by --allowed-domains") || lower.includes("domain blocked")) return "domain_blocked";
+  if (lower.includes("chrome not connected") || lower.includes("cdp at ")) return "chrome_disconnected";
+  if (lower.includes("tab not found") || lower.includes("no page target")) return "tab_not_found";
+  if (lower.includes("--no-streamer-download") || lower.includes("bb_no_streamer_download") || lower.includes("automatic download is disabled")) {
+    return "streamer_opt_out";
+  }
+  if (lower.includes("no pre-built bb-viewer")) return "streamer_unsupported_platform";
+  if (lower.includes("sha-256 mismatch") || lower.includes("sha256 checksum failed")) {
+    return "streamer_checksum_mismatch";
+  }
+  return "internal";
+}
 
 // ---------------------------------------------------------------------------
 // Types the hub client does not re-export (#57)
@@ -171,6 +201,9 @@ export type StreamerReadinessState = "idle" | "downloading" | "starting" | "read
 export interface StreamerStatus {
   state: StreamerReadinessState;
   error?: string;
+  error_code?: string;
+  downloadedBytes?: number;
+  totalBytes?: number;
 }
 
 let streamerProcess: ChildProcess | null = null;
@@ -180,15 +213,33 @@ let streamerGeneration = 0;
 let activeHubUrl: string | null = null;
 let streamerState: StreamerReadinessState = "idle";
 let streamerError: string | null = null;
+let streamerErrorCode: string | null = null;
+let streamerDownloadedBytes: number | null = null;
+let streamerTotalBytes: number | null = null;
 const downloadStreamerInFlight = new Map<string, Promise<void>>();
 
 export function getStreamerStatus(): StreamerStatus {
   if (streamerState === "ready" && (!streamerProcess || streamerProcess.killed)) {
     streamerState = "idle";
     streamerError = null;
+    streamerErrorCode = null;
+    streamerDownloadedBytes = null;
+    streamerTotalBytes = null;
+  }
+  if (streamerState === "downloading") {
+    const status: StreamerStatus = { state: "downloading" };
+    if (streamerDownloadedBytes !== null) {
+      status.downloadedBytes = streamerDownloadedBytes;
+    }
+    if (streamerTotalBytes !== null && streamerTotalBytes > 0) {
+      status.totalBytes = streamerTotalBytes;
+    }
+    return status;
   }
   if (streamerState === "error" && streamerError) {
-    return { state: "error", error: streamerError };
+    return streamerErrorCode
+      ? { state: "error", error: streamerError, error_code: streamerErrorCode }
+      : { state: "error", error: streamerError };
   }
   return { state: streamerState };
 }
@@ -367,6 +418,7 @@ export function isStreamerDownloadDisabled(flag?: boolean): boolean {
 export interface DownloadStreamerOptions {
   platformKey?: ViewerPlatformKey | null;
   manifest?: StreamerReleaseManifest;
+  onProgress?: (downloadedBytes: number, totalBytes?: number) => void;
 }
 
 export async function downloadStreamerBinary(
@@ -381,7 +433,12 @@ export async function downloadStreamerBinary(
 
   const run = (async () => {
     const key = options && "platformKey" in options ? options.platformKey : viewerPlatformKey();
-    if (!key) throw new Error(`No pre-built bb-viewer for ${platform()}/${arch()}`);
+    if (!key) {
+      throw new DaemonError(
+        `No pre-built bb-viewer for ${platform()}/${arch()}`,
+        "streamer_unsupported_platform",
+      );
+    }
 
     const manifest = options?.manifest ?? BB_VIEWER_MANIFEST;
     const expectedSha256 = getExpectedStreamerSha256(key, manifest);
@@ -392,6 +449,12 @@ export async function downloadStreamerBinary(
     const resp = await fetch(url, { signal: AbortSignal.timeout(60000) });
     if (!resp.ok || !resp.body) throw new Error(`Failed to download bb-viewer: ${resp.status}`);
 
+    const rawContentLength = resp.headers.get("content-length");
+    const parsedLength = rawContentLength ? Number(rawContentLength) : NaN;
+    const totalBytes = Number.isFinite(parsedLength) && parsedLength > 0 ? parsedLength : undefined;
+    let downloadedBytes = 0;
+    options?.onProgress?.(0, totalBytes);
+
     mkdirSync(dirname(destPath), { recursive: true });
     const tmpPath = `${destPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
 
@@ -400,6 +463,8 @@ export async function downloadStreamerBinary(
       const hasher = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
           hash.update(chunk);
+          downloadedBytes += chunk.length;
+          options?.onProgress?.(downloadedBytes, totalBytes);
           callback(null, chunk);
         },
       });
@@ -414,9 +479,10 @@ export async function downloadStreamerBinary(
       const actualBuf = Buffer.from(actualSha256, "hex");
       const expectedBuf = Buffer.from(expectedSha256, "hex");
       if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
-        throw new Error(
+        throw new DaemonError(
           `SHA-256 mismatch (sha256 checksum failed for bb-viewer-${key} ${manifest.version}): ` +
             `expected ${expectedSha256}, got ${actualSha256}`,
+          "streamer_checksum_mismatch",
         );
       }
 
@@ -473,10 +539,11 @@ export async function ensureStreamerBinary(options?: EnsureStreamerBinaryOptions
 
   // 3. Respect opt-out before making any network request
   if (isStreamerDownloadDisabled(options?.noStreamerDownload)) {
-    throw new Error(
+    throw new DaemonError(
       `bb-viewer binary not found at ${localPath} or on PATH, and automatic download is disabled ` +
         `(--no-streamer-download or BB_NO_STREAMER_DOWNLOAD=1). ` +
         `Install bb-viewer manually to ${localPath} (chmod 0755) or place it on PATH.`,
+      "streamer_opt_out",
     );
   }
 
@@ -520,6 +587,9 @@ export async function ensureStreamer(options?: EnsureStreamerOptions): Promise<v
             assertNotCancelled();
             streamerState = "ready";
             streamerError = null;
+            streamerErrorCode = null;
+            streamerDownloadedBytes = null;
+            streamerTotalBytes = null;
             return;
           }
         } catch {}
@@ -533,13 +603,30 @@ export async function ensureStreamer(options?: EnsureStreamerOptions): Promise<v
       assertNotCancelled();
       streamerState = "starting";
       streamerError = null;
+      streamerErrorCode = null;
+      streamerDownloadedBytes = null;
+      streamerTotalBytes = null;
 
+      const userOnProgress = options?.downloadOptions?.onProgress;
       const bin = await ensureStreamerBinary({
         ...options,
+        downloadOptions: {
+          ...options?.downloadOptions,
+          onProgress: (downloadedBytes, totalBytes) => {
+            if (generation === streamerGeneration) {
+              streamerDownloadedBytes = downloadedBytes;
+              streamerTotalBytes = totalBytes ?? null;
+            }
+            userOnProgress?.(downloadedBytes, totalBytes);
+          },
+        },
         onDownloadStart: () => {
           if (generation === streamerGeneration) {
             streamerState = "downloading";
             streamerError = null;
+            streamerErrorCode = null;
+            streamerDownloadedBytes = 0;
+            streamerTotalBytes = null;
           }
           options?.onDownloadStart?.();
         },
@@ -548,6 +635,9 @@ export async function ensureStreamer(options?: EnsureStreamerOptions): Promise<v
 
       streamerState = "starting";
       streamerError = null;
+      streamerErrorCode = null;
+      streamerDownloadedBytes = null;
+      streamerTotalBytes = null;
 
       // TURN relay for WebRTC NAT traversal.
       // Fetch temporary credentials from Hub API (secret stays server-side).
@@ -635,6 +725,9 @@ export async function ensureStreamer(options?: EnsureStreamerOptions): Promise<v
             if (resp.ok) {
               streamerState = "ready";
               streamerError = null;
+              streamerErrorCode = null;
+              streamerDownloadedBytes = null;
+              streamerTotalBytes = null;
               console.error(`${LOG_PREFIX} Streamer ready at port ${STREAMER_PORT}`);
               return;
             }
@@ -662,6 +755,10 @@ export async function ensureStreamer(options?: EnsureStreamerOptions): Promise<v
       if (generation === streamerGeneration) {
         streamerState = "error";
         streamerError = err instanceof Error ? err.message : String(err);
+        const code = classifyHubErrorCode(err);
+        streamerErrorCode = code !== "internal" ? code : null;
+        streamerDownloadedBytes = null;
+        streamerTotalBytes = null;
       }
       throw err;
     }
@@ -712,6 +809,9 @@ export function stopStreamer(): void {
   streamerCredCleanup = null;
   streamerState = "idle";
   streamerError = null;
+  streamerErrorCode = null;
+  streamerDownloadedBytes = null;
+  streamerTotalBytes = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1447,12 +1547,15 @@ export class HubBridge {
           : getStreamerStatus();
       } else if (clipName === BROWSER_CLIP_ALIAS && command === "stream.start") {
         await ensureStreamer({ noStreamerDownload: this.noStreamerDownload });
-        const cdpUrl = await this.resolveStreamStartCdpUrl(input);
+        const { cdpUrl, tab } = await this.resolveStreamStartTarget(input);
         const resp = await streamerCommand("/command", {
           method: "connect",
           params: { cdpUrl },
         }) as any;
-        result = resp?.result ?? resp;
+        const unwrapped = resp?.result ?? resp;
+        result = tab && unwrapped && typeof unwrapped === "object"
+          ? { ...unwrapped, tab }
+          : unwrapped;
       } else if (clipName === BROWSER_CLIP_ALIAS && command === "stream.answer") {
         const resp = await streamerCommand("/command", {
           method: "answer",
@@ -1508,21 +1611,54 @@ export class HubBridge {
       const parts = [`Chrome not connected (CDP at ${unavailable.context})`];
       if (unavailable.hint) parts.push(unavailable.hint);
       if (unavailable.launchCommand) parts.push(`Launch: ${unavailable.launchCommand}`);
-      throw new Error(parts.join("\n"));
+      throw new DaemonError(parts.join("\n"), "chrome_disconnected");
     }
   }
 
   /**
-   * Resolve the target tab CDP URL for stream.start.
-   * Uses the requested tab when provided, falling back to the current tab otherwise.
+   * Resolve the target tab CDP URL and short tab ID for stream.start.
+   * Uses the requested tab when it exists, falling back to the current open
+   * page target if the requested tab has closed. Throws `tab_not_found` when
+   * no page target exists.
    */
-  private async resolveStreamStartCdpUrl(input: InputObject): Promise<string> {
+  private async resolveStreamStartTarget(input: InputObject): Promise<{ cdpUrl: string; tab?: string }> {
     const rawTab = input.tab;
     const tabRef = rawTab !== undefined && rawTab !== null ? String(rawTab).trim() : "";
     if (tabRef) {
-      return this.getTabCdpUrl(tabRef);
+      try {
+        return await this.getTabTarget(tabRef);
+      } catch (err) {
+        if (classifyHubErrorCode(err) !== "tab_not_found") {
+          throw err;
+        }
+        // Requested tab closed — fall back to the current open page target.
+      }
     }
-    return this.getCurrentTabCdpUrl();
+    return this.getCurrentTabTarget();
+  }
+
+  /**
+   * Resolve the target tab CDP URL for stream.start.
+   * Uses the requested tab when it exists, falling back to the current tab otherwise.
+   */
+  private async resolveStreamStartCdpUrl(input: InputObject): Promise<string> {
+    const target = await this.resolveStreamStartTarget(input);
+    return target.cdpUrl;
+  }
+
+  private async getCurrentTabTarget(): Promise<{ cdpUrl: string; tab: string }> {
+    await this.ensureCdpConnected();
+    const targets = await this.cdp.getTargets();
+    const current = this.cdp.currentTargetId
+      ? targets.find((t) => t.id === this.cdp.currentTargetId && t.type === "page")
+      : undefined;
+    const page = current ?? targets.find((t) => t.type === "page");
+    if (!page) throw new DaemonError("No page target found for streamer", "tab_not_found");
+    const shortId = this.cdp.tabManager?.getShortId?.(page.id) ?? page.id;
+    return {
+      cdpUrl: `ws://${this.cdp.host}:${this.cdp.port}/devtools/page/${page.id}`,
+      tab: shortId,
+    };
   }
 
   /**
@@ -1530,14 +1666,23 @@ export class HubBridge {
    * Used by stream.start to tell the streamer which tab to connect to.
    */
   private async getCurrentTabCdpUrl(): Promise<string> {
+    const target = await this.getCurrentTabTarget();
+    return target.cdpUrl;
+  }
+
+  private async getTabTarget(tabRef: string): Promise<{ cdpUrl: string; tab: string }> {
     await this.ensureCdpConnected();
+    // Resolve short ID to full target ID
+    const resolvedId = this.cdp.tabManager.resolveShortId(tabRef);
+    const targetId = resolvedId || tabRef;
     const targets = await this.cdp.getTargets();
-    const current = this.cdp.currentTargetId
-      ? targets.find((t) => t.id === this.cdp.currentTargetId && t.type === "page")
-      : undefined;
-    const page = current ?? targets.find((t) => t.type === "page");
-    if (!page) throw new Error("No page target found for streamer");
-    return `ws://${this.cdp.host}:${this.cdp.port}/devtools/page/${page.id}`;
+    const page = targets.find((t) => t.id === targetId && t.type === "page");
+    if (!page) throw new DaemonError(`Tab not found: ${tabRef}`, "tab_not_found");
+    const shortId = this.cdp.tabManager?.getShortId?.(page.id) ?? tabRef;
+    return {
+      cdpUrl: `ws://${this.cdp.host}:${this.cdp.port}/devtools/page/${page.id}`,
+      tab: shortId,
+    };
   }
 
   /**
@@ -1545,14 +1690,8 @@ export class HubBridge {
    * Used by stream.switch to tell the streamer which tab to connect to.
    */
   private async getTabCdpUrl(tabRef: string): Promise<string> {
-    await this.ensureCdpConnected();
-    // Resolve short ID to full target ID
-    const resolvedId = this.cdp.tabManager.resolveShortId(tabRef);
-    const targetId = resolvedId || tabRef;
-    const targets = await this.cdp.getTargets();
-    const page = targets.find((t) => t.id === targetId && t.type === "page");
-    if (!page) throw new Error(`Tab not found: ${tabRef}`);
-    return `ws://${this.cdp.host}:${this.cdp.port}/devtools/page/${page.id}`;
+    const target = await this.getTabTarget(tabRef);
+    return target.cdpUrl;
   }
 
   /**
@@ -1823,7 +1962,10 @@ export class HubBridge {
   private send(queue: AsyncMessageQueue<ProviderMessage>, requestId: string, output: Uint8Array | undefined, error: unknown): void {
     try {
       const hubError = error
-        ? create(HubErrorSchema, { code: "internal", message: error instanceof Error ? error.message : String(error) })
+        ? create(HubErrorSchema, {
+            code: classifyHubErrorCode(error),
+            message: error instanceof Error ? error.message : String(error),
+          })
         : undefined;
       queue.push(create(ProviderMessageSchema, {
         payload: {

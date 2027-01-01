@@ -26,6 +26,36 @@ import {
 /** Where a command came from. `cli` = trusted local HTTP, `hub` = remote provider stream. */
 export type InvokeSource = "cli" | "hub";
 
+/** Structured error codes emitted over HubBridge / stream.status for actionable viewer recovery. */
+export type DaemonErrorCode =
+  | "unauthenticated"
+  | "tab_not_found"
+  | "domain_blocked"
+  | "chrome_disconnected"
+  | "streamer_opt_out"
+  | "streamer_unsupported_platform"
+  | "streamer_checksum_mismatch";
+
+export const DAEMON_ERROR_CODES: ReadonlySet<string> = new Set<DaemonErrorCode>([
+  "unauthenticated",
+  "tab_not_found",
+  "domain_blocked",
+  "chrome_disconnected",
+  "streamer_opt_out",
+  "streamer_unsupported_platform",
+  "streamer_checksum_mismatch",
+]);
+
+export class DaemonError extends Error {
+  readonly code: DaemonErrorCode;
+
+  constructor(message: string, code: DaemonErrorCode) {
+    super(message);
+    this.name = "DaemonError";
+    this.code = code;
+  }
+}
+
 /**
  * Commands a remote (Hub) caller may run. **Deny by default**: anything not on
  * this list is refused, so a command added later cannot silently become
@@ -220,7 +250,7 @@ export function verifyClipToken(
   if (!expected) return;
   const candidate = (provided ?? "").trim();
   if (!candidate || !timingSafeStringEqual(candidate, expected)) {
-    throw new Error("Invalid clip token");
+    throw new DaemonError("Invalid clip token", "unauthenticated");
   }
 }
 
@@ -873,8 +903,9 @@ export function assertDomainAllowed(
   const probe = scheme && KNOWN_SCHEMES.has(scheme) ? trimmed : `https://${trimmed}`;
   const hostname = parseHostname(probe);
   if (!hostname || !isHostAllowed(hostname, allowedDomains)) {
-    throw new Error(
+    throw new DaemonError(
       `Domain "${hostname ?? trimmed}" is blocked by --allowed-domains (${allowedDomains.join(", ")})`,
+      "domain_blocked",
     );
   }
 }

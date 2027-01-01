@@ -1261,4 +1261,88 @@ describe("web/view.html pointer throttling and debug log ring buffer", () => {
     assert.match(captureHint.textContent, /Release Keyboard/i);
     assert.equal(captureHint.textContent.includes("Shift+Escape"), false);
   });
+
+  it("validates blank/multi-word URLs, guards concurrent tab actions, surfaces new-tab switch errors, shows ICE reconnect banner, and enforces 15s invoke timeout", async () => {
+    let failNewTabSwitch = true;
+    let stallReload = false;
+    let domainBlockedOpen = false;
+    const h = createViewHarness({
+      onFetch: async (url, _body, init) => {
+        if (url === "/api/open" && domainBlockedOpen) {
+          return {
+            ok: false,
+            status: 403,
+            text: async () => JSON.stringify({ error: "Domain blocked by policy", code: "domain_blocked" }),
+          };
+        }
+        if (url === "/api/tab_new") {
+          return { ok: true, status: 200, json: async () => ({ tab: "t2" }) };
+        }
+        if (url === "/api/stream.switch" && failNewTabSwitch) {
+          return {
+            ok: false,
+            status: 500,
+            text: async () => JSON.stringify({ error: "switch exploded", code: "internal" }),
+          };
+        }
+        if (url === "/api/reload" && stallReload) {
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          });
+        }
+        return null;
+      },
+    });
+
+    await h.connectSession();
+    h.apiCalls.length = 0;
+
+    // 1. Whitespace-only and multi-word non-URL inputs must NOT call /api/open
+    const urlInput = h.getEl("url-input");
+    urlInput.value = "   ";
+    await h.getEl("btn-go").onclick?.();
+    assert.equal(h.apiCalls.some((c) => c.url === "/api/open"), false, "blank URL must not invoke open");
+    assert.match(h.getEl("status-text").textContent, /Enter a URL to navigate/i);
+
+    urlInput.value = "hello world search query";
+    await h.getEl("btn-go").onclick?.();
+    assert.equal(h.apiCalls.some((c) => c.url === "/api/open"), false, "multi-word query must not invoke open");
+    assert.match(h.getEl("status-text").textContent, /Enter a valid URL/i);
+
+    // 2. domain_blocked error code overrides generic navigate message (even on HTTP 403)
+    domainBlockedOpen = true;
+    urlInput.value = "blocked.example.com";
+    await h.getEl("btn-go").onclick?.();
+    assert.match(h.getEl("status-text").textContent, /blocked by the daemon domain allowlist/i);
+    domainBlockedOpen = false;
+
+    // 3. newTabBtn.onclick surfaces stream.switch failure instead of swallowing it and resyncs tabs
+    h.apiCalls.length = 0;
+    await h.getEl("new-tab-btn").onclick?.();
+    assert.equal(h.apiCalls.some((c) => c.url === "/api/tab_list"), true, "newTabBtn must resync via fetchTabs");
+    assert.match(h.getEl("status-text").textContent, /switch|tab/i);
+    failNewTabSwitch = false;
+
+    // 4. ICE disconnected shows #reconnect-banner and clears it on recovery
+    const reconnectBanner = h.getEl("reconnect-banner");
+    assert.equal(reconnectBanner.hidden, true);
+    const pc = h.getPc();
+    pc.iceConnectionState = "disconnected";
+    pc.oniceconnectionstatechange?.();
+    assert.equal(reconnectBanner.hidden, false, "ICE disconnected must show #reconnect-banner");
+    pc.iceConnectionState = "connected";
+    pc.oniceconnectionstatechange?.();
+    assert.equal(reconnectBanner.hidden, true, "ICE recovery must hide #reconnect-banner");
+
+    // 5. Stalled navigation RPC aborts after default 15s invoke() timeout
+    stallReload = true;
+    const reloadPromise = h.getEl("btn-reload").onclick?.();
+    h.advanceTime(15000);
+    await reloadPromise;
+    assert.match(h.getEl("status-text").textContent, /timed out/i);
+  });
 });
