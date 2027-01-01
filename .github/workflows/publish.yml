@@ -46,8 +46,9 @@ permissions:
 # Per-job concurrency instead of a single workflow-wide lock:
 #   - `release` (`publish-release`, `cancel-in-progress: false`, `timeout-minutes: 25`)
 #     serializes tag inspection, build/pack, provenance attestation, npm publish,
-#     git tag push, and GitHub Release creation in one job so back-to-back merges
-#     on `main` cannot read stale `v*` tags before the prior run pushes its tag.
+#     git tag push, and draft GitHub Release creation in one job so back-to-back
+#     merges on `main` cannot read stale `v*` tags before the prior run pushes
+#     its tag.
 #   - Security tradeoff: consolidating into one job grants `contents: write`,
 #     `id-token: write`, and `attestations: write` to the `release` job while
 #     `pnpm install --frozen-lockfile` and `pnpm build` run on verified `main`
@@ -55,8 +56,10 @@ permissions:
 #   - `promote-latest` (`publish-promote-latest`, `cancel-in-progress: true`,
 #     `timeout-minutes: 55`) remains a separate job so its 20-45m npm registry
 #     indexing poll does not block subsequent releases and newer runs supersede
-#     stale polls. A monotonic version guard before `npm dist-tag add` ensures
-#     `latest` never moves backward.
+#     stale polls. It holds `id-token: write` and `contents: write` (without
+#     running repo build/install code) so it can update `dist-tags.latest` with
+#     a monotonic version guard and publish the draft GitHub Release only after
+#     `npm view` confirms the version is visible on npm.
 
 jobs:
   release:
@@ -181,9 +184,10 @@ jobs:
           fi
 
           # Diff against the last release tag. Anything that can change the
-          # tarball counts: package sources, the web UI asset, the bundler
-          # config, the manifest, the lockfile (dependency bumps land there).
-          # Non-shipped test and markdown files under `packages/` are excluded.
+          # tarball counts: package sources, bundled skills, the web UI asset,
+          # the bundler config, the manifest, the lockfile (dependency bumps
+          # land there). Non-shipped test and markdown files under `packages/`
+          # are excluded.
           BASE="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
           if [ -z "$BASE" ]; then
             echo "No release tag yet; first automated publish."
@@ -201,7 +205,7 @@ jobs:
               | grep -Ev '^packages/(.*/)?__tests__/' \
               | grep -Ev '^packages/.*\.(test|spec)\.[cm]?[jt]sx?$' \
               | grep -Ev '^packages/.*\.md$' \
-              | grep -E '^(packages/|web/|(package\.json|pnpm-lock\.yaml|tsup\.config\.ts|tsconfig\.base\.json)$)' \
+              | grep -E '^(packages/|skills/|web/|(package\.json|pnpm-lock\.yaml|tsup\.config\.ts|tsconfig\.base\.json)$)' \
               || true
           )"
 
@@ -402,6 +406,7 @@ jobs:
           }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_MODE: ${{ steps.prepare.outputs.mode }}
           VERSION: ${{ steps.prepare.outputs.version || steps.version.outputs.value }}
           TAG: ${{ steps.prepare.outputs.tag || steps.version.outputs.tag }}
           COMMIT: ${{ steps.pack.outputs.commit }}
@@ -415,6 +420,16 @@ jobs:
             echo "::error::expected release assets not found: $ASSET $CHECKSUM"
             ls -la "${RUNNER_TEMP}"
             exit 1
+          fi
+
+          # In repair mode, refuse to create or publish a non-draft GitHub
+          # Release unless the version is already visible on npm.
+          if [ "${RELEASE_MODE:-normal}" = "repair" ]; then
+            SPEC="@id-verne/bb-browser@${VERSION}"
+            if ! npm view "$SPEC" version >/dev/null 2>&1; then
+              echo "::error::Cannot repair GitHub Release for $TAG: $SPEC is not visible on npm. Wait for npm indexing or publish a new version instead."
+              exit 1
+            fi
           fi
 
           NOTES_FILE="$RUNNER_TEMP/release-notes-$TAG.md"
@@ -431,28 +446,45 @@ jobs:
             echo "Release $TAG already exists"
             ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
             if grep -qxF "$TARBALL_NAME" <<< "$ASSETS" && grep -qxF "$CHECKSUM_NAME" <<< "$ASSETS"; then
-              echo "Assets $TARBALL_NAME and $CHECKSUM_NAME already attached; nothing to do"
-              exit 0
+              echo "Assets $TARBALL_NAME and $CHECKSUM_NAME already attached"
+            else
+              echo "Release exists but assets missing; uploading with --clobber"
+              gh release upload "$TAG" "$ASSET" "$CHECKSUM" --clobber --repo "$GITHUB_REPOSITORY"
             fi
-            echo "Release exists but assets missing; uploading with --clobber"
-            gh release upload "$TAG" "$ASSET" "$CHECKSUM" --clobber --repo "$GITHUB_REPOSITORY"
+            if [ "${RELEASE_MODE:-normal}" = "repair" ]; then
+              IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')"
+              if [ "$IS_DRAFT" = "true" ]; then
+                echo "Publishing repaired draft release $TAG"
+                gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+              fi
+            fi
             exit 0
           fi
 
-          echo "Creating release $TAG for $COMMIT"
-          gh release create "$TAG" "$ASSET" "$CHECKSUM" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$COMMIT" \
-            --title "$TAG" \
+          CREATE_ARGS=(
+            "$TAG" "$ASSET" "$CHECKSUM"
+            --repo "$GITHUB_REPOSITORY"
+            --target "$COMMIT"
+            --title "$TAG"
             --notes-file "$NOTES_FILE"
+          )
+          if [ "${RELEASE_MODE:-normal}" = "normal" ]; then
+            CREATE_ARGS+=(--draft)
+            echo "Creating draft release $TAG for $COMMIT (will be published after npm visibility)"
+          else
+            echo "Creating release $TAG for $COMMIT"
+          fi
+          gh release create "${CREATE_ARGS[@]}"
 
   promote-latest:
     # OIDC `npm publish` records the version but does not move `latest` on its
     # own: changing a dist-tag is a separate registry operation, authorised by
     # the trusted publisher's "Allow npm dist-tag" permission (npm >= 11.21).
-    # Kept as its own job with `cancel-in-progress: true` so a tag-permission
-    # failure does not hide the npm version or the GitHub Release that already
-    # went out, and newer releases supersede stale registry polling loops.
+    # Kept as its own job with `cancel-in-progress: true` so the 20-45m npm
+    # registry polling loop does not block subsequent releases and newer runs
+    # supersede stale polls. Once `npm view` confirms visibility, this job
+    # updates `dist-tags.latest` monotonically and publishes the draft GitHub
+    # Release (`contents: write`) with a matching `--latest` flag.
     needs: release
     runs-on: ubuntu-latest
     concurrency:
@@ -461,7 +493,7 @@ jobs:
     timeout-minutes: 55
     if: ${{ needs.release.result == 'success' && needs.release.outputs.published == 'true' }}
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - name: Set up Node.js
@@ -472,12 +504,14 @@ jobs:
 
       - name: Point latest at the published version
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
           set -euo pipefail
           npm --version
           PKG="@id-verne/bb-browser"
           SPEC="${PKG}@${VERSION}"
+          TAG="v${VERSION}"
 
           # Compare YYYY.MMDD.HHmmss versions numerically by major/minor/patch
           # integers (10# avoids octal interpretation of any leading zeros).
@@ -505,7 +539,7 @@ jobs:
               break
             fi
             if [ "$attempt" -eq "$MAX_ATTEMPTS" ]; then
-              echo "::error::$SPEC is still not visible on the registry after 45 minutes"
+              echo "::error::$SPEC is still not visible on the registry after 45 minutes. Draft GitHub Release $TAG remained unpublished. If npm never indexes it, delete the orphaned tag (git push origin :refs/tags/$TAG) and draft release (gh release delete $TAG --repo $GITHUB_REPOSITORY --yes) before re-dispatching Publish; if it later appears on npm, re-run promote-latest or dispatch repair_tag=$TAG."
               exit 1
             fi
             echo "Attempt $attempt/$MAX_ATTEMPTS: $SPEC not visible on the registry yet; retrying in 20s"
@@ -515,22 +549,30 @@ jobs:
           # Monotonic guard: never downgrade `latest` if a newer (or equal)
           # version has already been promoted by a subsequent release run.
           CURRENT_LATEST="$(npm view "$PKG" dist-tags.latest 2>/dev/null | tr -d '[:space:]' || true)"
+          PROMOTE_LATEST="true"
           if [[ "$CURRENT_LATEST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_gte "$CURRENT_LATEST" "$VERSION"; then
             echo "dist-tags.latest is already $CURRENT_LATEST (>= $VERSION); skipping dist-tag add."
             npm dist-tag ls "$PKG"
-            exit 0
+            PROMOTE_LATEST="false"
+          else
+            # Don't let a transient registry error skip the tag update; a real
+            # permission error fails all three attempts and is printed.
+            for attempt in 1 2 3; do
+              if npm dist-tag add "$SPEC" latest; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                exit 1
+              fi
+              echo "dist-tag add failed (attempt $attempt); retrying in 10s"
+              sleep 10
+            done
+            npm dist-tag ls "$PKG"
           fi
 
-          # Don't let a transient registry error skip the tag update; a real
-          # permission error fails all three attempts and is printed.
-          for attempt in 1 2 3; do
-            if npm dist-tag add "$SPEC" latest; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              exit 1
-            fi
-            echo "dist-tag add failed (attempt $attempt); retrying in 10s"
-            sleep 10
-          done
-          npm dist-tag ls "$PKG"
+          # Publish the draft GitHub Release only after npm visibility is confirmed,
+          # aligning GitHub's Latest badge with the monotonic dist-tags.latest guard.
+          gh release edit "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft=false \
+            --latest="$PROMOTE_LATEST"

@@ -78,7 +78,8 @@
       "dependsOn": ["build"],
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/packages/daemon/src/**"
+        "$TURBO_ROOT$/packages/daemon/src/**",
+        "$TURBO_ROOT$/skills/**"
       ],
       "outputs": []
     },
@@ -86,7 +87,8 @@
       "dependsOn": ["build"],
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/packages/daemon/src/**"
+        "$TURBO_ROOT$/packages/daemon/src/**",
+        "$TURBO_ROOT$/skills/**"
       ],
       "outputs": []
     },

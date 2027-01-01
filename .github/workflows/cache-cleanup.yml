@@ -1,0 +1,198 @@
+name: Cache Cleanup
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: cache-cleanup-${{ github.event.pull_request.number || github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup-pr-caches:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Delete caches for closed pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR_NUMBER: ${PR_NUMBER:-}"
+            exit 1
+          fi
+          REF="refs/pull/${PR_NUMBER}/merge"
+          CACHE_IDS="$(
+            gh api --paginate "repos/${REPO}/actions/caches?ref=${REF}&per_page=100" \
+              --jq '.actions_caches[].id' || true
+          )"
+          if [ -z "$CACHE_IDS" ]; then
+            echo "No caches found for ${REF}"
+            exit 0
+          fi
+          COUNT=0
+          while IFS= read -r id; do
+            [ -z "$id" ] && continue
+            if gh api -X DELETE "repos/${REPO}/actions/caches/${id}" >/dev/null 2>&1; then
+              COUNT=$((COUNT + 1))
+            else
+              echo "Skipping cache ${id} (already deleted or unavailable)"
+            fi
+          done <<< "$CACHE_IDS"
+          echo "Deleted ${COUNT} cache(s) for ${REF}"
+
+  prune-caches:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Prune superseded and stale GitHub Actions caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SOFT_CAP_BYTES: "5368709120"
+          TURBO_KEEP_PER_JOB: "2"
+          BUILDKIT_STALE_HOURS: "72"
+          BUILDKIT_UNACCESSED_HOURS: "24"
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const { execFileSync } = require("node:child_process");
+
+          const repo = process.env.REPO;
+          const softCapBytes = Number(process.env.SOFT_CAP_BYTES || 5 * 1024 * 1024 * 1024);
+          const turboKeepPerJob = Number(process.env.TURBO_KEEP_PER_JOB || 2);
+          const buildkitStaleMs = Number(process.env.BUILDKIT_STALE_HOURS || 72) * 3600 * 1000;
+          const buildkitUnaccessedMs = Number(process.env.BUILDKIT_UNACCESSED_HOURS || 24) * 3600 * 1000;
+          const nowMs = Date.now();
+
+          function ghApiJson(endpoint) {
+            const raw = execFileSync("gh", ["api", "--paginate", "--slurp", endpoint], {
+              encoding: "utf8",
+              maxBuffer: 64 * 1024 * 1024,
+            });
+            return JSON.parse(raw);
+          }
+
+          function deleteCache(cache) {
+            try {
+              execFileSync("gh", ["api", "-X", "DELETE", `repos/${repo}/actions/caches/${cache.id}`], {
+                stdio: "ignore",
+              });
+              return true;
+            } catch {
+              return false;
+            }
+          }
+
+          const cachePages = ghApiJson(`repos/${repo}/actions/caches?per_page=100`);
+          const caches = cachePages.flatMap((page) => page.actions_caches || []);
+
+          const openPrPages = ghApiJson(`repos/${repo}/pulls?state=open&per_page=100`);
+          const openPrNumbers = new Set(
+            openPrPages.flat().map((pr) => String(pr.number)),
+          );
+
+          const toDelete = new Map();
+          const markDelete = (cache, reason) => {
+            if (!toDelete.has(cache.id)) {
+              toDelete.set(cache.id, { cache, reason });
+            }
+          };
+
+          const protectedIds = new Set();
+          const isPnpmCache = (key) => /(^|-)pnpm(-|$)/i.test(key) && !key.startsWith("turbo-");
+          const isBuildkitCache = (key) =>
+            key.startsWith("buildkit-") || key.startsWith("buildx-buildkit-");
+          const turboMainJobMatch = (key) =>
+            key.match(/^turbo-[^-]+-[^-]+-(static|build-smoke|test-unit|test-browser)-/);
+
+          // 1. Delete caches belonging to closed pull requests.
+          for (const cache of caches) {
+            const prMatch = (cache.ref || "").match(/^refs\/pull\/(\d+)\/merge$/);
+            if (prMatch && !openPrNumbers.has(prMatch[1])) {
+              markDelete(cache, "closed-pr");
+            }
+          }
+
+          // 2. Retain only the most recent N main Turborepo caches per job prefix.
+          const turboByJob = new Map();
+          for (const cache of caches) {
+            if (toDelete.has(cache.id) || cache.ref !== "refs/heads/main") continue;
+            const m = turboMainJobMatch(cache.key || "");
+            if (!m) continue;
+            const job = m[1];
+            if (!turboByJob.has(job)) turboByJob.set(job, []);
+            turboByJob.get(job).push(cache);
+          }
+          for (const [job, list] of turboByJob.entries()) {
+            list.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+            if (list.length > 0) protectedIds.add(list[0].id);
+            for (const stale of list.slice(turboKeepPerJob)) {
+              markDelete(stale, `superseded-turbo-${job}`);
+            }
+          }
+
+          // 3. Preserve active pnpm store caches (latest per ref/key prefix).
+          const pnpmCaches = caches
+            .filter((c) => !toDelete.has(c.id) && isPnpmCache(c.key || ""))
+            .sort((a, b) => Date.parse(b.last_accessed_at) - Date.parse(a.last_accessed_at));
+          for (const active of pnpmCaches.slice(0, 4)) {
+            protectedIds.add(active.id);
+          }
+
+          // 4. Prune stale or never-reaccessed BuildKit blobs.
+          for (const cache of caches) {
+            if (toDelete.has(cache.id) || !isBuildkitCache(cache.key || "")) continue;
+            const createdMs = Date.parse(cache.created_at);
+            const accessedMs = Date.parse(cache.last_accessed_at);
+            const sinceAccessMs = nowMs - accessedMs;
+            const neverReaccessed = Math.abs(accessedMs - createdMs) < 60 * 1000;
+            if (sinceAccessMs > buildkitStaleMs || (neverReaccessed && nowMs - createdMs > buildkitUnaccessedMs)) {
+              markDelete(cache, "stale-buildkit");
+            }
+          }
+
+          // 5. Enforce soft total storage cap by deleting oldest least-recently-accessed
+          //    non-protected entries first while preserving active pnpm store caches.
+          const remaining = caches
+            .filter((c) => !toDelete.has(c.id))
+            .sort((a, b) => Date.parse(a.last_accessed_at) - Date.parse(b.last_accessed_at));
+          let remainingBytes = remaining.reduce((sum, c) => sum + (c.size_in_bytes || 0), 0);
+
+          for (const cache of remaining) {
+            if (remainingBytes <= softCapBytes) break;
+            if (protectedIds.has(cache.id)) continue;
+            markDelete(cache, "soft-cap-lru");
+            remainingBytes -= cache.size_in_bytes || 0;
+          }
+
+          let deletedCount = 0;
+          let deletedBytes = 0;
+          for (const { cache } of toDelete.values()) {
+            if (deleteCache(cache)) {
+              deletedCount += 1;
+              deletedBytes += cache.size_in_bytes || 0;
+            }
+          }
+
+          const toMiB = (b) => (b / (1024 * 1024)).toFixed(1);
+          console.log(
+            `Scanned ${caches.length} caches; deleted ${deletedCount} (${toMiB(deletedBytes)} MiB); estimated remaining ${toMiB(remainingBytes)} MiB.`,
+          );
+          EOF
