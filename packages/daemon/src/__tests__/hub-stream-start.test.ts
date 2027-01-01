@@ -10,6 +10,7 @@ interface FakeCdp {
   currentTargetId: string | null;
   tabManager: {
     resolveShortId(shortId: string): string | undefined;
+    getShortId?(targetId: string): string;
   };
   waitForCommandWindow(): Promise<void>;
   getTargets(): Promise<Array<{ id: string; type: string; url: string; title: string }>>;
@@ -17,6 +18,7 @@ interface FakeCdp {
 
 function makeBridge(cdp: FakeCdp): {
   resolveStreamStartCdpUrl(input: Record<string, unknown>): Promise<string>;
+  resolveStreamStartTarget(input: Record<string, unknown>): Promise<{ cdpUrl: string; tab: string }>;
 } {
   const bridge = new HubBridge({
     hubUrl: "https://127.0.0.1:1/none",
@@ -24,6 +26,7 @@ function makeBridge(cdp: FakeCdp): {
   });
   return bridge as unknown as {
     resolveStreamStartCdpUrl(input: Record<string, unknown>): Promise<string>;
+    resolveStreamStartTarget(input: Record<string, unknown>): Promise<{ cdpUrl: string; tab: string }>;
   };
 }
 
@@ -106,7 +109,7 @@ describe("stream.start tab targeting", () => {
     );
   });
 
-  it("throws when an unknown tab is requested", async () => {
+  it("falls back to current open tab when a stale/unknown tab is requested and returns resolved tab ID", async () => {
     const fakeCdp: FakeCdp = {
       connected: true,
       host: "127.0.0.1",
@@ -114,6 +117,7 @@ describe("stream.start tab targeting", () => {
       currentTargetId: "TARGET_DEFAULT",
       tabManager: {
         resolveShortId: () => undefined,
+        getShortId: (targetId) => (targetId === "TARGET_DEFAULT" ? "a1b2" : targetId.slice(0, 4)),
       },
       waitForCommandWindow: async () => {},
       getTargets: async () => [
@@ -122,9 +126,33 @@ describe("stream.start tab targeting", () => {
     };
 
     const internals = makeBridge(fakeCdp);
+    const resolved = await internals.resolveStreamStartTarget({ tab: "missing" });
+    assert.equal(resolved.cdpUrl, "ws://127.0.0.1:9222/devtools/page/TARGET_DEFAULT");
+    assert.equal(resolved.tab, "a1b2");
+  });
+
+  it("throws DaemonError with tab_not_found when no page target exists", async () => {
+    const fakeCdp: FakeCdp = {
+      connected: true,
+      host: "127.0.0.1",
+      port: 9222,
+      currentTargetId: null,
+      tabManager: {
+        resolveShortId: () => undefined,
+        getShortId: (targetId) => targetId.slice(0, 4),
+      },
+      waitForCommandWindow: async () => {},
+      getTargets: async () => [],
+    };
+
+    const internals = makeBridge(fakeCdp);
     await assert.rejects(
       () => internals.resolveStreamStartCdpUrl({ tab: "missing" }),
-      /Tab not found: missing/,
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal((err as { code?: string }).code, "tab_not_found");
+        return true;
+      },
     );
   });
 });

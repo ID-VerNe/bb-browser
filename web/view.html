@@ -94,9 +94,12 @@ html, body { height: 100%; overflow: hidden; background: var(--bg-page); color: 
 #toolbar button.connected:hover { background: var(--btn-disconnect-bg-hover); }
 #toolbar button.connecting { border-color: var(--btn-connecting-border); background: var(--btn-connecting-bg); color: var(--btn-connecting-text); }
 #toolbar button:disabled { opacity: 0.6; cursor: not-allowed; }
-#toolbar #btn-keyboard-capture { border-color: var(--border-control); background: var(--bg-surface); color: var(--text-primary); }
-#toolbar #btn-keyboard-capture:hover:not(:disabled):not(.captured) { background: var(--bg-surface-hover); }
+#toolbar #btn-keyboard-capture,
+#toolbar #btn-token { border-color: var(--border-control); background: var(--bg-surface); color: var(--text-primary); }
+#toolbar #btn-keyboard-capture:hover:not(:disabled):not(.captured),
+#toolbar #btn-token:hover:not(:disabled) { background: var(--bg-surface-hover); }
 #toolbar #btn-keyboard-capture.captured { border-color: var(--focus-accent); background: var(--bg-debug-active); color: #ffffff; }
+#toolbar #btn-token.has-token { border-color: var(--focus-accent); color: #cbe4ff; }
 
 button:focus-visible,
 input:focus-visible,
@@ -112,10 +115,18 @@ a:focus-visible,
 #debug-toggle:focus-visible,
 .debug-action:focus-visible,
 #overlay-primary-btn:focus-visible,
-#overlay-debug-btn:focus-visible {
+#overlay-refresh-tabs-btn:focus-visible,
+#overlay-debug-btn:focus-visible,
+#overlay-token-submit:focus-visible,
+#overlay-token-clear:focus-visible,
+#overlay-token-cancel:focus-visible {
   outline: 2px solid #ffffff;
   outline-offset: 2px;
   box-shadow: 0 0 0 4px #005fcc;
+}
+[aria-busy="true"] {
+  opacity: 0.65;
+  cursor: wait !important;
 }
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -220,13 +231,15 @@ a:focus-visible,
 
 .tab-btn:focus-visible,
 .tab-close:focus-visible,
-#new-tab-btn:focus-visible {
+#new-tab-btn:focus-visible,
+#refresh-tabs-btn:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
   box-shadow: none;
 }
 
-#new-tab-btn {
+#new-tab-btn,
+#refresh-tabs-btn {
   width: 28px;
   height: 28px;
   display: flex;
@@ -242,7 +255,11 @@ a:focus-visible,
   margin-left: 4px;
 }
 
-#new-tab-btn:hover { background: var(--bg-surface-active); color: var(--text-primary); }
+#new-tab-btn:hover,
+#refresh-tabs-btn:hover { background: var(--bg-surface-active); color: var(--text-primary); }
+#new-tab-btn:disabled,
+#refresh-tabs-btn:disabled,
+.nav-btn:disabled { opacity: 0.6; cursor: not-allowed; }
 
 /* URL bar */
 #url-bar {
@@ -325,11 +342,12 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   flex-direction: column;
   align-items: center;
   gap: 14px;
+  width: 100%;
   max-width: 420px;
   text-align: center;
   padding: 20px 24px;
   border-radius: 8px;
-  background: rgba(20, 20, 20, 0.92);
+  background: rgba(20, 20, 20, 0.94);
   border: 1px solid #333;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
 }
@@ -338,14 +356,150 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   border-color: #7a2e2e;
 }
 
+#overlay-progress {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+#overlay-progress[hidden] { display: none; }
+
+#overlay-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: #343538;
+  overflow: hidden;
+}
+#overlay-progress-track[hidden] { display: none; }
+
+#overlay-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--focus-accent);
+  transition: width 0.25s ease;
+}
+
+@keyframes bb-spin {
+  to { transform: rotate(360deg); }
+}
+
+.spinner {
+  width: 24px;
+  height: 24px;
+  border: 2.5px solid rgba(232, 232, 232, 0.22);
+  border-top-color: var(--focus-accent);
+  border-radius: 50%;
+  animation: bb-spin 0.85s linear infinite;
+}
+.spinner[hidden] { display: none; }
+
+.spinner-sm {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(255, 224, 178, 0.3);
+  border-top-color: var(--btn-connecting-text);
+  border-radius: 50%;
+  animation: bb-spin 0.85s linear infinite;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner,
+  .spinner-sm {
+    animation: none;
+    border-top-color: var(--focus-accent);
+    border-right-color: var(--focus-accent);
+  }
+  #overlay-progress-fill {
+    transition: none;
+  }
+}
+
 #overlay-message {
   color: var(--text-primary);
+  font-weight: 600;
   line-height: 1.45;
 }
 
 #video-overlay.error #overlay-message {
   color: #ffb4b4;
 }
+
+#overlay-detail {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+#overlay-detail[hidden] { display: none; }
+
+#overlay-token-form {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+#overlay-token-form[hidden] { display: none; }
+
+.overlay-token-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+#overlay-token-input {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+#overlay-token-input::placeholder { color: var(--text-secondary); opacity: 1; }
+#overlay-token-input:focus { border-color: var(--focus-accent); box-shadow: 0 0 0 1px var(--focus-accent); }
+
+.overlay-token-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+#overlay-token-submit {
+  padding: 6px 14px;
+  border: 1px solid var(--btn-connect-border);
+  border-radius: 4px;
+  background: var(--btn-connect-bg);
+  color: #d8ffd8;
+  cursor: pointer;
+  font-size: 13px;
+}
+#overlay-token-submit:hover { background: var(--btn-connect-bg-hover); }
+
+#overlay-token-clear,
+#overlay-token-cancel,
+#overlay-refresh-tabs-btn {
+  padding: 6px 12px;
+  border: 1px solid var(--border-control);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 12px;
+}
+#overlay-token-clear:hover,
+#overlay-token-cancel:hover,
+#overlay-refresh-tabs-btn:hover { background: var(--bg-surface-active); }
+#overlay-token-clear[hidden],
+#overlay-token-cancel[hidden],
+#overlay-refresh-tabs-btn[hidden] { display: none; }
 
 #overlay-actions {
   display: flex;
@@ -368,6 +522,13 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
 }
 
 #overlay-primary-btn:hover { background: var(--btn-connect-bg-hover); }
+#overlay-primary-btn.secondary {
+  border-color: var(--border-control);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+#overlay-primary-btn.secondary:hover { background: var(--bg-surface-active); }
+#overlay-primary-btn[hidden] { display: none; }
 
 #overlay-debug-btn {
   padding: 6px 12px;
@@ -381,6 +542,26 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
 
 #overlay-debug-btn:hover { background: var(--bg-surface-active); color: var(--text-primary); }
 #overlay-debug-btn[hidden] { display: none; }
+
+#reconnect-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(20, 20, 20, 0.88);
+  border: 1px solid var(--btn-connecting-border);
+  color: var(--btn-connecting-text);
+  font-size: 12px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+#reconnect-banner[hidden] { display: none; }
 
 /* Input overlay (captures pointer events over video) */
 #input-overlay {
@@ -609,12 +790,14 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   <header id="toolbar">
     <h1>Remote Browser</h1>
     <span id="stream-offline-pill" role="status" aria-live="polite">Stream offline</span>
+    <button id="btn-token" type="button" title="Configure clip access token" aria-label="Configure clip access token">Token</button>
     <button id="btn-keyboard-capture" type="button" aria-pressed="false" aria-describedby="capture-hint" title="Capture keyboard input for remote browser (Shift+Escape to release)" disabled>Capture Keyboard</button>
     <button id="btn-connect" type="button">Connect</button>
   </header>
   <nav id="tab-bar" aria-label="Browser tabs">
     <ul id="tab-list" role="list"></ul>
     <button id="new-tab-btn" type="button" title="New tab" aria-label="New tab"><span aria-hidden="true">+</span></button>
+    <button id="refresh-tabs-btn" type="button" title="Refresh tabs" aria-label="Refresh tabs"><span aria-hidden="true">&#8635;</span></button>
   </nav>
   <nav id="url-bar" aria-label="Address bar">
     <button class="nav-btn" id="btn-back" type="button" title="Back" aria-label="Back"><span aria-hidden="true">&#9664;</span></button>
@@ -626,11 +809,32 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
   </nav>
   <main id="video-container">
     <video id="video" autoplay playsinline muted></video>
+    <div id="reconnect-banner" role="status" aria-live="polite" hidden>
+      <span class="spinner-sm" aria-hidden="true"></span>
+      <span>Reconnecting...</span>
+    </div>
     <div id="video-overlay" class="interactive">
       <div class="overlay-card">
+        <div id="overlay-progress" hidden>
+          <div id="overlay-progress-track" role="progressbar" aria-label="Streaming service download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+            <div id="overlay-progress-fill"></div>
+          </div>
+          <div id="overlay-spinner" class="spinner" aria-hidden="true" hidden></div>
+        </div>
         <div id="overlay-message">Click Connect to start</div>
+        <div id="overlay-detail" hidden></div>
+        <form id="overlay-token-form" hidden>
+          <label class="overlay-token-label" for="overlay-token-input">Clip token</label>
+          <input id="overlay-token-input" type="password" autocomplete="off" spellcheck="false" placeholder="Enter BB_CLIP_TOKEN..." />
+          <div class="overlay-token-actions">
+            <button id="overlay-token-submit" type="submit">Save Token &amp; Connect</button>
+            <button id="overlay-token-clear" type="button" hidden>Clear Token</button>
+            <button id="overlay-token-cancel" type="button" hidden>Cancel</button>
+          </div>
+        </form>
         <div id="overlay-actions">
           <button id="overlay-primary-btn" type="button">Connect</button>
+          <button id="overlay-refresh-tabs-btn" type="button" hidden>Refresh Tabs</button>
           <button id="overlay-debug-btn" type="button" hidden>View Debug Log</button>
         </div>
       </div>
@@ -662,23 +866,120 @@ video { max-width: 100%; max-height: 100%; object-fit: contain; background: var(
 </div>
 
 <script type="module">
+// --- Clip token (session memory / sessionStorage only; never localStorage/cookies/URL) ---
+const CLIP_TOKEN_STORAGE_KEY = "bb-clip-token";
+let clipToken = (() => {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      return (sessionStorage.getItem(CLIP_TOKEN_STORAGE_KEY) || "").trim();
+    }
+  } catch {}
+  return "";
+})();
+
+function setClipToken(nextToken) {
+  clipToken = String(nextToken || "").trim();
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      if (clipToken) sessionStorage.setItem(CLIP_TOKEN_STORAGE_KEY, clipToken);
+      else sessionStorage.removeItem(CLIP_TOKEN_STORAGE_KEY);
+    }
+  } catch {}
+  updateTokenButtonUI();
+}
+
+const DEFAULT_INVOKE_TIMEOUT_MS = 15000;
+
+function createTimeoutError(command, timeoutMs) {
+  const err = new Error(`invoke ${command} timed out after ${timeoutMs}ms`);
+  err.name = "TimeoutError";
+  return err;
+}
+
 // invoke() calls the Hub's clip API endpoint. Works in subdomain mode:
 //   browser.hub.pinixai.com/api/stream.start -> Hub proxies to provider invoke
 async function invoke(command, input, options) {
+  const headers = { "Content-Type": "application/json" };
+  if (clipToken) {
+    headers["X-Clip-Token"] = clipToken;
+  }
   const fetchOpts = {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(input || {}),
   };
-  if (options && options.signal) {
-    fetchOpts.signal = options.signal;
+  const callerSignal = options && options.signal ? options.signal : null;
+  const timeoutMs = options && typeof options.timeoutMs === "number"
+    ? options.timeoutMs
+    : DEFAULT_INVOKE_TIMEOUT_MS;
+
+  let timeoutTimer = null;
+  let onCallerAbort = null;
+  let controller = null;
+  let timedOut = false;
+
+  if (typeof AbortController !== "undefined") {
+    controller = new AbortController();
+    fetchOpts.signal = controller.signal;
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort(callerSignal.reason);
+      } else if (typeof callerSignal.addEventListener === "function") {
+        onCallerAbort = () => controller.abort(callerSignal.reason);
+        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+  } else if (callerSignal) {
+    fetchOpts.signal = callerSignal;
   }
-  const resp = await fetch(`/api/${command}`, fetchOpts);
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(`invoke ${command} failed (${resp.status}): ${text}`);
+
+  if (timeoutMs > 0 && controller) {
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try { controller.abort(createTimeoutError(command, timeoutMs)); } catch {}
+    }, timeoutMs);
   }
-  return resp.json();
+
+  try {
+    const resp = await fetch(`/api/${command}`, fetchOpts);
+    if (!resp.ok) {
+      const text = await resp.text();
+      let parsedCode = null;
+      let parsedMessage = text;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object") {
+          if (parsed.error && typeof parsed.error === "object") {
+            if (typeof parsed.error.code === "string") parsedCode = parsed.error.code;
+            if (typeof parsed.error.message === "string") parsedMessage = parsed.error.message;
+          } else {
+            if (typeof parsed.code === "string") parsedCode = parsed.code;
+            if (typeof parsed.message === "string") parsedMessage = parsed.message;
+            else if (typeof parsed.error === "string") parsedMessage = parsed.error;
+          }
+        }
+      } catch {}
+      const err = new Error(`invoke ${command} failed (${resp.status}): ${parsedMessage}`);
+      err.status = resp.status;
+      if (parsedCode) err.code = parsedCode;
+      err.rawMessage = parsedMessage;
+      throw err;
+    }
+    return resp.json();
+  } catch (err) {
+    if (timedOut) {
+      throw createTimeoutError(command, timeoutMs);
+    }
+    throw err;
+  } finally {
+    if (timeoutTimer !== null) {
+      clearTimeout(timeoutTimer);
+      timeoutTimer = null;
+    }
+    if (callerSignal && onCallerAbort && typeof callerSignal.removeEventListener === "function") {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
 }
 
 // --- State ---
@@ -716,16 +1017,31 @@ function isConnected() {
 
 let videoEl = document.getElementById("video");
 let btnConnect = document.getElementById("btn-connect");
+let btnToken = document.getElementById("btn-token");
 let btnKeyboardCapture = document.getElementById("btn-keyboard-capture");
 let imeInput = document.getElementById("ime-input");
 let videoContainer = document.getElementById("video-container");
+let reconnectBanner = document.getElementById("reconnect-banner");
 let videoOverlay = document.getElementById("video-overlay");
+let overlayProgress = document.getElementById("overlay-progress");
+let overlayProgressTrack = document.getElementById("overlay-progress-track");
+let overlayProgressFill = document.getElementById("overlay-progress-fill");
+let overlaySpinner = document.getElementById("overlay-spinner");
 let overlayMessage = document.getElementById("overlay-message");
+let overlayDetail = document.getElementById("overlay-detail");
+let overlayTokenForm = document.getElementById("overlay-token-form");
+let overlayTokenInput = document.getElementById("overlay-token-input");
+let overlayTokenSubmit = document.getElementById("overlay-token-submit");
+let overlayTokenClear = document.getElementById("overlay-token-clear");
+let overlayTokenCancel = document.getElementById("overlay-token-cancel");
 let overlayActions = document.getElementById("overlay-actions");
 let overlayPrimaryBtn = document.getElementById("overlay-primary-btn");
+let overlayRefreshTabsBtn = document.getElementById("overlay-refresh-tabs-btn");
 let overlayDebugBtn = document.getElementById("overlay-debug-btn");
 let inputOverlay = document.getElementById("input-overlay");
 let isComposing = false;
+let manualTokenPromptOpen = false;
+let lastOverlayErrorInfo = null;
 
 // UI elements
 const toolbar = document.getElementById("toolbar");
@@ -741,10 +1057,25 @@ const urlBar = document.getElementById("url-bar");
 const streamOfflinePill = document.getElementById("stream-offline-pill");
 const tabList = document.getElementById("tab-list");
 const newTabBtn = document.getElementById("new-tab-btn");
+const refreshTabsBtn = document.getElementById("refresh-tabs-btn");
 const backBtn = document.getElementById("btn-back");
 const forwardBtn = document.getElementById("btn-forward");
 const reloadBtn = document.getElementById("btn-reload");
 const goBtn = document.getElementById("btn-go");
+
+function updateTokenButtonUI() {
+  if (!btnToken) return;
+  const hasToken = Boolean(clipToken);
+  btnToken.classList.toggle("has-token", hasToken);
+  btnToken.setAttribute("aria-pressed", manualTokenPromptOpen ? "true" : "false");
+  btnToken.title = hasToken
+    ? "Clip access token is configured (click to update or clear)"
+    : "Configure clip access token";
+  if (overlayTokenClear) {
+    overlayTokenClear.hidden = !hasToken;
+  }
+}
+updateTokenButtonUI();
 const debugToggleBtn = document.getElementById("debug-toggle");
 const debugPanel = document.getElementById("debug-panel");
 const debugLogEl = document.getElementById("debug-log");
@@ -1216,46 +1547,182 @@ function setStatus(state, text) {
   }
 }
 
-function formatUserError(err, context) {
+function classifyError(err, context) {
   const raw = err && typeof err === "object" && "message" in err
     ? String(err.message || "")
     : String(err || "");
+  const code = err && typeof err === "object" && typeof err.code === "string"
+    ? err.code
+    : "";
+  const status = err && typeof err === "object" && typeof err.status === "number"
+    ? err.status
+    : 0;
   const lower = raw.toLowerCase();
 
-  if (context === "tabs") return "Could not refresh tabs. Showing the last known list.";
-  if (context === "back") return "Could not go back.";
-  if (context === "forward") return "Could not go forward.";
-  if (context === "reload") return "Could not reload the page.";
-  if (context === "navigate") return "Could not open that page.";
-  if (context === "tab_close") return "Could not close the tab.";
-  if (context === "tab_select") return "Could not switch to that tab.";
-  if (context === "tab_new") return "Could not open a new tab.";
+  // 1. Structured error codes (root-cause errors take priority over HTTP status / context strings)
+  if (code === "domain_blocked" || lower.includes("blocked by --allowed-domains")) {
+    const domainMatch = raw.match(/Domain\s+"([^"]+)"/i);
+    const domainLabel = domainMatch ? `"${domainMatch[1]}"` : "This domain";
+    return {
+      code: "domain_blocked",
+      recovery: "retry",
+      message: `${domainLabel} is blocked by the daemon domain allowlist (--allowed-domains).`,
+      detail: "Allow the domain in --allowed-domains / BB_ALLOWED_DOMAINS on the daemon to visit this page.",
+    };
+  }
 
-  if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("aborterror")) {
-    return "Connection timed out. Please try again.";
+  if (
+    code === "unauthenticated" ||
+    status === 401 ||
+    status === 403 ||
+    lower.includes("invalid clip token") ||
+    lower.includes("401") ||
+    lower.includes("403") ||
+    lower.includes("unauthorized") ||
+    lower.includes("forbidden") ||
+    lower.includes("token")
+  ) {
+    return {
+      code: "unauthenticated",
+      recovery: "auth",
+      message: "Authentication required. Enter your BB_CLIP_TOKEN to continue.",
+      detail: "This daemon is protected by a clip access token. Enter the token below to authenticate.",
+    };
   }
-  if (lower.includes("401") || lower.includes("403") || lower.includes("unauthorized") || lower.includes("forbidden") || lower.includes("token")) {
-    return "Authentication failed. Check your access token and try again.";
+
+  if (
+    code === "streamer_opt_out" ||
+    lower.includes("--no-streamer-download") ||
+    lower.includes("bb_no_streamer_download") ||
+    lower.includes("automatic download is disabled")
+  ) {
+    return {
+      code: "streamer_opt_out",
+      recovery: "permanent",
+      message: "Automatic streaming service download is disabled.",
+      detail: "Restart the daemon without --no-streamer-download (or unset BB_NO_STREAMER_DOWNLOAD=1), or install bb-viewer manually to ~/.bb-browser/bin/bb-viewer (chmod 0755) or on PATH.",
+    };
   }
-  if (lower.includes("no page target") || lower.includes("tab not found") || lower.includes("404")) {
-    return "The selected tab is no longer available. Refresh tabs and try again.";
+
+  if (code === "streamer_unsupported_platform" || lower.includes("no pre-built bb-viewer")) {
+    return {
+      code: "streamer_unsupported_platform",
+      recovery: "permanent",
+      message: "Streaming is not supported on this host platform.",
+      detail: "Pre-built bb-viewer binaries are available for macOS (arm64/x64) and Linux (x64). Build bb-viewer from source and place it on PATH to enable streaming.",
+    };
   }
-  if (lower.includes("failed to fetch") || lower.includes("networkerror") || lower.includes("network error") || lower.includes("load failed") || lower.includes("econnrefused")) {
-    return "Could not reach the browser service. Check your connection and try again.";
+
+  if (
+    code === "streamer_checksum_mismatch" ||
+    lower.includes("sha-256 mismatch") ||
+    lower.includes("sha256 checksum failed")
+  ) {
+    return {
+      code: "streamer_checksum_mismatch",
+      recovery: "permanent",
+      message: "Streaming service integrity check failed (SHA-256 mismatch).",
+      detail: "The downloaded bb-viewer binary did not match the pinned SHA-256 checksum. Verify your network/proxy or update bb-browser before starting the daemon again.",
+    };
   }
-  if (lower.includes("chrome not connected") || lower.includes("cdp at")) {
-    return "Chrome is not connected. Launch or reconnect Chrome and try again.";
+
+  if (
+    code === "chrome_disconnected" ||
+    lower.includes("chrome not connected") ||
+    lower.includes("cdp at ")
+  ) {
+    return {
+      code: "chrome_disconnected",
+      recovery: "retry",
+      message: "Chrome is not connected. Launch or reconnect Chrome and try again.",
+      detail: "Verify Chrome is running and reachable by the daemon over CDP.",
+    };
   }
+
+  if (
+    code === "tab_not_found" ||
+    lower.includes("no page target") ||
+    lower.includes("tab not found") ||
+    status === 404 ||
+    lower.includes("404")
+  ) {
+    return {
+      code: "tab_not_found",
+      recovery: "refresh_tabs",
+      message: "The selected tab is no longer available. Refresh tabs and try again.",
+      detail: "Click Refresh Tabs to reload open browser tabs, then reconnect.",
+    };
+  }
+
+  if (
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("aborterror") ||
+    (err && typeof err === "object" && (err.name === "TimeoutError" || err.name === "AbortError"))
+  ) {
+    return {
+      code: "timeout",
+      recovery: "retry",
+      message: context && context !== "connect"
+        ? "Request timed out. Please try again."
+        : "Connection timed out. Please try again.",
+    };
+  }
+
+  if (
+    lower.includes("failed to fetch") ||
+    lower.includes("networkerror") ||
+    lower.includes("network error") ||
+    lower.includes("load failed") ||
+    lower.includes("econnrefused")
+  ) {
+    return {
+      code: "network",
+      recovery: "retry",
+      message: "Could not reach the browser service. Check your connection and try again.",
+    };
+  }
+
+  // 2. Context-specific fallbacks for generic errors
+  if (context === "tabs") return { code: "tabs", recovery: "refresh_tabs", message: "Could not refresh tabs. Showing the last known list." };
+  if (context === "back") return { code: "back", recovery: "retry", message: "Could not go back." };
+  if (context === "forward") return { code: "forward", recovery: "retry", message: "Could not go forward." };
+  if (context === "reload") return { code: "reload", recovery: "retry", message: "Could not reload the page." };
+  if (context === "navigate") return { code: "navigate", recovery: "retry", message: "Could not open that page." };
+  if (context === "tab_close") return { code: "tab_close", recovery: "retry", message: "Could not close the tab." };
+  if (context === "tab_select") return { code: "tab_select", recovery: "refresh_tabs", message: "Could not switch to that tab." };
+  if (context === "tab_new") return { code: "tab_new", recovery: "retry", message: "Could not open a new tab." };
+
   if (lower.includes("500") || lower.includes("502") || lower.includes("503") || lower.includes("504") || lower.includes("streamer") || lower.includes("healthy")) {
-    return "The browser streaming service is temporarily unavailable. Please try again.";
+    return {
+      code: "streamer_unavailable",
+      recovery: "retry",
+      message: "The browser streaming service is temporarily unavailable. Please try again.",
+    };
   }
   if (context === "ice" || lower.includes("ice") || lower.includes("disconnected")) {
-    return "Could not establish a video connection. Check your network and try again.";
+    return {
+      code: "ice",
+      recovery: "retry",
+      message: "Could not establish a video connection. Check your network and try again.",
+    };
   }
   if (lower.includes("sdp") || lower.includes("offer") || lower.includes("answer") || lower.includes("remotedescription") || lower.includes("localdescription")) {
-    return "Could not negotiate the video stream. Please try again.";
+    return {
+      code: "sdp",
+      recovery: "retry",
+      message: "Could not negotiate the video stream. Please try again.",
+    };
   }
-  return "Could not connect to the remote browser. Please try again.";
+  return {
+    code: "internal",
+    recovery: "retry",
+    message: "Could not connect to the remote browser. Please try again.",
+  };
+}
+
+function formatUserError(err, context) {
+  return classifyError(err, context).message;
 }
 
 function showActionError(message) {
@@ -1266,6 +1733,84 @@ function showActionError(message) {
 function clearActionErrorIfConnected() {
   if (connState === "connected" && statusDot.classList.contains("error")) {
     setStatus("connected", "Connected");
+  }
+}
+
+function formatBytesMB(bytes) {
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function setOverlayProgress(progress) {
+  if (!progress) {
+    overlayProgress.hidden = true;
+    overlayProgressTrack.hidden = true;
+    overlaySpinner.hidden = true;
+    overlayProgressFill.style.width = "0%";
+    overlayProgressTrack.setAttribute("aria-valuenow", "0");
+    return;
+  }
+  overlayProgress.hidden = false;
+  const hasTotal = typeof progress.totalBytes === "number" && progress.totalBytes > 0;
+  const downloaded = typeof progress.downloadedBytes === "number" && progress.downloadedBytes >= 0
+    ? progress.downloadedBytes
+    : 0;
+  if (hasTotal) {
+    const pct = Math.max(0, Math.min(100, Math.round((downloaded / progress.totalBytes) * 100)));
+    overlayProgressTrack.hidden = false;
+    overlaySpinner.hidden = true;
+    overlayProgressFill.style.width = pct + "%";
+    overlayProgressTrack.setAttribute("aria-valuenow", String(pct));
+    overlayDetail.textContent = `${formatBytesMB(downloaded)} of ${formatBytesMB(progress.totalBytes)} (${pct}%)`;
+    overlayDetail.hidden = false;
+    return pct;
+  }
+  overlayProgressTrack.hidden = true;
+  overlaySpinner.hidden = false;
+  if (typeof progress.downloadedBytes === "number" && progress.downloadedBytes > 0) {
+    overlayDetail.textContent = `${formatBytesMB(downloaded)} downloaded`;
+    overlayDetail.hidden = false;
+  } else {
+    overlayDetail.textContent = "";
+    overlayDetail.hidden = true;
+  }
+  return null;
+}
+
+function setReconnectBannerVisible(visible) {
+  if (!reconnectBanner) return;
+  reconnectBanner.hidden = !visible;
+}
+
+function openTokenPrompt() {
+  manualTokenPromptOpen = true;
+  updateTokenButtonUI();
+  videoOverlay.classList.remove("hidden");
+  videoOverlay.classList.add("interactive");
+  videoOverlay.classList.toggle("error", connState === "error");
+  setOverlayProgress(null);
+  overlayMessage.textContent = clipToken ? "Update clip access token" : "Enter clip access token";
+  overlayDetail.textContent = "Stored only in this browser session (sessionStorage) and sent as X-Clip-Token.";
+  overlayDetail.hidden = false;
+  overlayTokenForm.hidden = false;
+  overlayTokenInput.value = clipToken;
+  overlayTokenSubmit.textContent = isConnected() ? "Save Token" : "Save Token & Connect";
+  overlayTokenClear.hidden = !clipToken;
+  overlayTokenCancel.hidden = false;
+  overlayActions.hidden = true;
+  overlayTokenInput.focus();
+}
+
+function closeTokenPrompt(restoreFocus) {
+  if (!manualTokenPromptOpen) return;
+  manualTokenPromptOpen = false;
+  updateTokenButtonUI();
+  setConnectionState(connState, {
+    errorInfo: lastOverlayErrorInfo,
+    overlayText: lastOverlayErrorInfo ? lastOverlayErrorInfo.message : undefined,
+    statusText: lastOverlayErrorInfo ? lastOverlayErrorInfo.message : undefined,
+  });
+  if (restoreFocus && isElementVisibleAndFocusable(btnToken)) {
+    btnToken.focus({ preventScroll: true });
   }
 }
 
@@ -1284,12 +1829,23 @@ function setConnectionState(nextState, opts) {
   const activeBefore = document.activeElement;
   const focusInOverlay = Boolean(activeBefore && videoOverlay.contains(activeBefore));
   connState = nextState;
+  manualTokenPromptOpen = false;
+  if (nextState !== "error") {
+    lastOverlayErrorInfo = null;
+  } else if (options.errorInfo) {
+    lastOverlayErrorInfo = options.errorInfo;
+  }
+  updateTokenButtonUI();
   debugLog("lifecycle", "state_change", { state: nextState, reason: options.reason || null });
 
   const isLive = nextState === "connected";
   const isConnecting = nextState === "connecting";
   const isError = nextState === "error";
   const isDisconnected = nextState === "disconnected";
+
+  if (!isLive) {
+    setReconnectBannerVisible(false);
+  }
 
   if (isConnecting) {
     overlayConnectFocusPending = activeBefore === overlayPrimaryBtn;
@@ -1312,41 +1868,96 @@ function setConnectionState(nextState, opts) {
   // Reset explicit keyboard capture on connection state change
   setKeyboardCaptured(false, { trigger: isLive ? "connect" : (options.reason || nextState) });
 
-  // Move focus out of overlay before hiding #video-overlay or #overlay-actions
-  if ((isConnecting || isLive) && focusInOverlay) {
+  // Move focus out of overlay before hiding #video-overlay on live connection
+  if (isLive && focusInOverlay) {
     btnConnect.focus({ preventScroll: true });
   }
 
-  // Video overlay
+  // Video overlay (stays interactive during connecting so inline Cancel works)
   videoOverlay.classList.toggle("hidden", isLive);
   videoOverlay.classList.toggle("error", isError);
-  videoOverlay.classList.toggle("interactive", !isLive && !isConnecting);
+  videoOverlay.classList.toggle("interactive", !isLive);
+
+  // Reset transient overlay controls
+  overlayTokenForm.hidden = true;
+  overlayTokenCancel.hidden = true;
+  overlayRefreshTabsBtn.hidden = true;
+  overlayPrimaryBtn.hidden = false;
+  overlayPrimaryBtn.classList.remove("secondary");
 
   if (!isLive) {
     if (isConnecting) {
       overlayMessage.textContent = options.overlayText || "Connecting...";
-      overlayActions.hidden = true;
+      setOverlayProgress(options.progress || { indeterminate: true });
+      overlayPrimaryBtn.textContent = "Cancel";
+      overlayPrimaryBtn.classList.add("secondary");
+      overlayActions.hidden = false;
       overlayDebugBtn.hidden = true;
     } else if (isError) {
-      overlayMessage.textContent = options.overlayText || OVERLAY_MESSAGES.network;
-      overlayPrimaryBtn.textContent = "Retry";
-      overlayActions.hidden = false;
-      overlayDebugBtn.hidden = false;
-      const currentActive = document.activeElement;
-      if (
-        overlayConnectFocusPending &&
-        (currentActive === btnConnect || !currentActive || currentActive === document.body)
-      ) {
-        overlayPrimaryBtn.focus({ preventScroll: true });
+      setOverlayProgress(null);
+      const errInfo = options.errorInfo || {
+        code: options.reason || "error",
+        recovery: "retry",
+        message: options.overlayText || OVERLAY_MESSAGES.network,
+      };
+      overlayMessage.textContent = options.overlayText || errInfo.message || OVERLAY_MESSAGES.network;
+      if (errInfo.detail) {
+        overlayDetail.textContent = errInfo.detail;
+        overlayDetail.hidden = false;
+      } else {
+        overlayDetail.textContent = "";
+        overlayDetail.hidden = true;
+      }
+
+      if (errInfo.recovery === "auth") {
+        overlayTokenForm.hidden = false;
+        overlayTokenInput.value = clipToken;
+        overlayTokenSubmit.textContent = "Save Token & Connect";
+        overlayTokenClear.hidden = !clipToken;
+        overlayPrimaryBtn.hidden = true;
+        overlayActions.hidden = false;
+        overlayDebugBtn.hidden = false;
+        if (focusInOverlay || overlayConnectFocusPending) {
+          overlayTokenInput.focus({ preventScroll: true });
+        }
+      } else if (errInfo.recovery === "permanent") {
+        overlayPrimaryBtn.hidden = true;
+        overlayActions.hidden = false;
+        overlayDebugBtn.hidden = false;
+        const currentActive = document.activeElement;
+        if (
+          (focusInOverlay || overlayConnectFocusPending) &&
+          (currentActive === overlayPrimaryBtn || currentActive === btnConnect || !currentActive || currentActive === document.body)
+        ) {
+          overlayDebugBtn.focus({ preventScroll: true });
+        }
+      } else {
+        overlayPrimaryBtn.textContent = "Retry";
+        overlayRefreshTabsBtn.hidden = errInfo.recovery !== "refresh_tabs";
+        overlayActions.hidden = false;
+        overlayDebugBtn.hidden = false;
+        const currentActive = document.activeElement;
+        if (
+          overlayConnectFocusPending &&
+          (currentActive === btnConnect || currentActive === overlayPrimaryBtn || !currentActive || currentActive === document.body)
+        ) {
+          overlayPrimaryBtn.focus({ preventScroll: true });
+        }
       }
       overlayConnectFocusPending = false;
     } else if (isDisconnected) {
+      setOverlayProgress(null);
+      overlayDetail.textContent = "";
+      overlayDetail.hidden = true;
       overlayMessage.textContent = options.overlayText || OVERLAY_MESSAGES[options.reason] || OVERLAY_MESSAGES.user;
       overlayPrimaryBtn.textContent = "Connect";
       overlayActions.hidden = false;
       overlayDebugBtn.hidden = false;
       overlayConnectFocusPending = false;
     } else {
+      setOverlayProgress(null);
+      overlayDetail.textContent = "";
+      overlayDetail.hidden = true;
       overlayMessage.textContent = options.overlayText || OVERLAY_MESSAGES.init;
       overlayPrimaryBtn.textContent = "Connect";
       overlayActions.hidden = false;
@@ -1354,6 +1965,9 @@ function setConnectionState(nextState, opts) {
       overlayConnectFocusPending = false;
     }
   } else {
+    setOverlayProgress(null);
+    overlayDetail.textContent = "";
+    overlayDetail.hidden = true;
     overlayConnectFocusPending = false;
   }
 
@@ -1403,7 +2017,45 @@ videoEl.addEventListener("resize", () => {
 });
 
 // --- Tab management ---
+let tabActionInFlight = false;
+let navActionInFlight = false;
+const closingTabs = new Set();
+
+function setControlBusy(el, busy, opts) {
+  if (!el) return;
+  const preserveFocus = Boolean(opts && opts.preserveFocus);
+  if (preserveFocus) {
+    if (busy) {
+      el.setAttribute("aria-disabled", "true");
+    } else {
+      el.removeAttribute("aria-disabled");
+    }
+  } else {
+    el.disabled = Boolean(busy);
+  }
+  if (busy) {
+    el.setAttribute("aria-busy", "true");
+  } else {
+    el.removeAttribute("aria-busy");
+  }
+}
+
+function getTabElementById(tabId) {
+  const idStr = String(tabId);
+  const els = tabList.querySelectorAll(".tab");
+  for (const el of els) {
+    if (el.dataset.id === idStr) return el;
+  }
+  return null;
+}
+
 async function closeTab(tabId) {
+  const idStr = String(tabId);
+  if (closingTabs.has(idStr)) return;
+  closingTabs.add(idStr);
+  const tabEl = getTabElementById(tabId);
+  const closeBtn = tabEl ? tabEl.querySelector(".tab-close") : null;
+  setControlBusy(closeBtn, true, { preserveFocus: true });
   const wasActive = tabId === activeTabId;
   debugLog("tab", "close_click", { tab: tabId, wasActive });
   try {
@@ -1422,6 +2074,9 @@ async function closeTab(tabId) {
   } catch (err) {
     debugLog("tab", "close_failed", { tab: tabId, message: err.message });
     showActionError(formatUserError(err, "tab_close"));
+  } finally {
+    closingTabs.delete(idStr);
+    setControlBusy(closeBtn, false, { preserveFocus: true });
   }
 }
 
@@ -1593,9 +2248,11 @@ tabList.addEventListener("keydown", (e) => {
   }
 });
 
-async function fetchTabs() {
+async function fetchTabs(opts) {
+  const manual = Boolean(opts && opts.manual);
+  if (manual) setControlBusy(refreshTabsBtn, true);
   try {
-    debugLog("api", "fetch_tabs_start", { activeTabId });
+    debugLog("api", "fetch_tabs_start", { activeTabId, manual });
     const result = await invoke("tab_list", {});
     const tabs = (result.tabs || []).map((t, i) => ({ ...t, tab: t.tab || t.id, index: i }));
     lastTabs = tabs;
@@ -1625,13 +2282,29 @@ async function fetchTabs() {
     debugLog("api", "fetch_tabs_failed", { message: err.message });
     // Don't clear existing tabs on error
     renderTabs(lastTabs);
-    showActionError(formatUserError(err, "tabs"));
+    const classified = classifyError(err, "tabs");
+    if (classified.recovery === "auth" && !isConnected() && connState !== "connecting") {
+      setConnectionState("error", {
+        reason: "auth",
+        statusText: classified.message,
+        overlayText: classified.message,
+        errorInfo: classified,
+      });
+    } else {
+      showActionError(classified.message);
+    }
     return lastTabs;
+  } finally {
+    if (manual) setControlBusy(refreshTabsBtn, false);
   }
 }
 
 async function selectTab(tabId) {
-  if (tabId === activeTabId) return;
+  if (tabId === activeTabId || tabActionInFlight) return;
+  tabActionInFlight = true;
+  const tabEl = getTabElementById(tabId);
+  const tabBtn = tabEl ? tabEl.querySelector(".tab-btn") : null;
+  setControlBusy(tabBtn, true, { preserveFocus: true });
   const prevTabId = activeTabId;
   const prevUrl = urlInput.value;
   debugLog("tab", "select_click", { tab: tabId, previous: prevTabId });
@@ -1644,9 +2317,9 @@ async function selectTab(tabId) {
   try {
     if (isConnected()) {
       await invoke("stream.switch", { tab: tabId });
+      await fetchTabs();
     }
     debugLog("tab", "select_done", { tab: tabId });
-    await fetchTabs();
   } catch (err) {
     activeTabId = prevTabId;
     if (document.activeElement !== urlInput) {
@@ -1655,6 +2328,9 @@ async function selectTab(tabId) {
     renderTabs(lastTabs);
     debugLog("tab", "select_failed", { tab: tabId, message: err.message });
     showActionError(formatUserError(err, "tab_select"));
+  } finally {
+    tabActionInFlight = false;
+    setControlBusy(tabBtn, false, { preserveFocus: true });
   }
 }
 
@@ -1666,20 +2342,46 @@ function scrollActiveTabIntoView() {
 }
 
 newTabBtn.onclick = async () => {
+  if (tabActionInFlight) return;
+  tabActionInFlight = true;
+  setControlBusy(newTabBtn, true);
   debugLog("tab", "new_click", { activeTabId });
   try {
     const result = await invoke("tab_new", {});
-    activeTabId = result.tab || result.id;
-    debugLog("tab", "new_done", { tab: result.tab });
-    // Switch streamer to the new tab
-    if (isConnected() && activeTabId) {
-      try { await invoke("stream.switch", { tab: activeTabId }); } catch {}
+    const createdTabId = result.tab || result.id;
+    activeTabId = createdTabId;
+    debugLog("tab", "new_done", { tab: createdTabId });
+    // Switch streamer to the new tab and surface switch failures instead of swallowing them
+    let switchError = null;
+    if (isConnected() && createdTabId) {
+      try {
+        await invoke("stream.switch", { tab: createdTabId });
+      } catch (err) {
+        switchError = err;
+        debugLog("tab", "new_switch_failed", { tab: createdTabId, message: err.message });
+      }
     }
     await fetchTabs();
     scrollActiveTabIntoView();
+    if (switchError) {
+      showActionError(formatUserError(switchError, "tab_select"));
+    }
   } catch (err) {
     debugLog("tab", "new_failed", { message: err.message });
     showActionError(formatUserError(err, "tab_new"));
+  } finally {
+    tabActionInFlight = false;
+    setControlBusy(newTabBtn, false);
+  }
+};
+
+refreshTabsBtn.onclick = async () => {
+  if (tabActionInFlight) return;
+  tabActionInFlight = true;
+  try {
+    await fetchTabs({ manual: true });
+  } finally {
+    tabActionInFlight = false;
   }
 };
 
@@ -1698,22 +2400,42 @@ function stopTabPolling() {
 
 // --- URL bar navigation ---
 function normalizeURL(url) {
-  url = url.trim();
+  url = String(url || "").trim();
+  if (!url) return null;
   if (/^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])(?::|\/|$)/i.test(url)) {
     return "http://" + url;
   }
   if (/^(https?|about|chrome|file|data|devtools):/i.test(url)) {
+    if (/^https?:\/\/\s*$/i.test(url)) return null;
     return url;
   }
+  // Reject multi-word non-URL strings (search queries are out of scope)
+  if (/\s/.test(url)) return null;
   return "https://" + url;
 }
 
-async function navigateToURL(url) {
-  if (!url) {
+function restoreActiveTabUrl() {
+  const activeTab = lastTabs.find(t => t.tab === activeTabId);
+  urlInput.value = activeTab && activeTab.url ? activeTab.url : "";
+}
+
+async function navigateToURL(rawUrl) {
+  if (navActionInFlight) return false;
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) {
     debugLog("nav", "ignored", { reason: "empty_url" });
-    return;
+    showActionError("Enter a URL to navigate.");
+    return false;
   }
-  url = normalizeURL(url);
+  const url = normalizeURL(trimmed);
+  if (!url) {
+    debugLog("nav", "ignored", { reason: "invalid_url", value: trimmed });
+    showActionError("Enter a valid URL (e.g. example.com or https://example.com).");
+    return false;
+  }
+  navActionInFlight = true;
+  setControlBusy(goBtn, true);
+  urlInput.setAttribute("aria-busy", "true");
   urlInput.value = url;
   debugLog("nav", "trigger", { url, tab: activeTabId, trigger: "url_bar" });
   try {
@@ -1722,15 +2444,24 @@ async function navigateToURL(url) {
     const result = await invoke("open", params);
     debugLog("nav", "done", { url, result });
     clearActionErrorIfConnected();
-    // Refresh tabs after navigation to update titles
+    // Refresh tabs after navigation to update titles & redirected URLs
     setTimeout(() => fetchTabs(), 1000);
+    return true;
   } catch (err) {
     debugLog("nav", "failed", { url, message: err.message });
     showActionError(formatUserError(err, "navigate"));
+    return false;
+  } finally {
+    navActionInFlight = false;
+    setControlBusy(goBtn, false);
+    urlInput.removeAttribute("aria-busy");
   }
 }
 
 backBtn.onclick = async () => {
+  if (navActionInFlight) return;
+  navActionInFlight = true;
+  setControlBusy(backBtn, true);
   debugLog("nav", "back_click");
   const params = activeTabId ? { tab: activeTabId } : {};
   try {
@@ -1740,9 +2471,15 @@ backBtn.onclick = async () => {
   } catch (err) {
     debugLog("nav", "back_failed", { message: err.message });
     showActionError(formatUserError(err, "back"));
+  } finally {
+    navActionInFlight = false;
+    setControlBusy(backBtn, false);
   }
 };
 forwardBtn.onclick = async () => {
+  if (navActionInFlight) return;
+  navActionInFlight = true;
+  setControlBusy(forwardBtn, true);
   debugLog("nav", "forward_click");
   const params = activeTabId ? { tab: activeTabId } : {};
   try {
@@ -1752,9 +2489,15 @@ forwardBtn.onclick = async () => {
   } catch (err) {
     debugLog("nav", "forward_failed", { message: err.message });
     showActionError(formatUserError(err, "forward"));
+  } finally {
+    navActionInFlight = false;
+    setControlBusy(forwardBtn, false);
   }
 };
 reloadBtn.onclick = async () => {
+  if (navActionInFlight) return;
+  navActionInFlight = true;
+  setControlBusy(reloadBtn, true);
   debugLog("nav", "reload_click");
   const params = activeTabId ? { tab: activeTabId } : {};
   try {
@@ -1764,18 +2507,31 @@ reloadBtn.onclick = async () => {
   } catch (err) {
     debugLog("nav", "reload_failed", { message: err.message });
     showActionError(formatUserError(err, "reload"));
+  } finally {
+    navActionInFlight = false;
+    setControlBusy(reloadBtn, false);
   }
 };
 goBtn.onclick = () => navigateToURL(urlInput.value);
 
 // Prevent URL input keystrokes from being forwarded to remote,
-// AND handle Enter for navigation — single capture-phase listener.
+// AND handle Enter (submit + blur so redirects sync) and Escape (revert + blur) — single capture-phase listener.
 urlInput.addEventListener("keydown", (e) => {
   e.stopPropagation();
   if (e.key === "Enter" && !e.isComposing) {
     e.preventDefault();
     debugLog("nav", "enter", { value: urlInput.value });
+    const valid = normalizeURL(urlInput.value) !== null;
     navigateToURL(urlInput.value);
+    if (valid && typeof urlInput.blur === "function") {
+      urlInput.blur();
+    }
+  } else if (e.key === "Escape" && !e.isComposing) {
+    e.preventDefault();
+    restoreActiveTabUrl();
+    if (typeof urlInput.blur === "function") {
+      urlInput.blur();
+    }
   }
 }, true);
 urlInput.addEventListener("keyup", (e) => {
@@ -2328,7 +3084,13 @@ function onContextMenu(e) {
 
 function isLocalControlFocused() {
   const active = document.activeElement;
-  return active === urlInput || active === btnConnect || tabBar.contains(active);
+  return (
+    active === urlInput ||
+    active === btnConnect ||
+    active === btnKeyboardCapture ||
+    active === btnToken ||
+    tabBar.contains(active)
+  );
 }
 
 function isPrintableNonAsciiKey(key) {
@@ -2342,7 +3104,7 @@ function isPrintableNonAsciiKey(key) {
 function onKeyDown(e) {
   if (!isConnected() || !keyboardCaptured) return;
   if (isComposing || e.isComposing || e.keyCode === 229) return;
-  // Don't capture if URL input, connect button, or tab bar is focused
+  // Don't capture if URL input, connect button, keyboard capture toggle, token button, or tab bar is focused
   if (isLocalControlFocused()) return;
   if (e.key === "Dead" || e.key === "Process") return;
   const ks = keyToKeysym(e);
@@ -2463,14 +3225,17 @@ function startConnectTimeout(attemptId, timeoutMs, phase) {
 
 const STREAMER_STATES = new Set(["idle", "downloading", "starting", "ready", "error"]);
 
-function setConnectingPhase(text) {
+function setConnectingPhase(text, progress) {
   if (connState !== "connecting") return;
   overlayMessage.textContent = text;
-  setStatus("connecting", text);
+  const pct = setOverlayProgress(progress || { indeterminate: true });
+  const statusLabel = typeof pct === "number" ? `${text} (${pct}%)` : text;
+  setStatus("connecting", statusLabel);
 }
 
 function cleanupResources(reason) {
   debugLog("webrtc", "cleanup", { reason: reason || "internal" });
+  setReconnectBannerVisible(false);
   cancelPendingMouseMove();
   releaseAllPressedButtons("cleanup");
   wheelAccumX = 0;
@@ -2509,16 +3274,20 @@ function cleanupResources(reason) {
   stopTabPolling();
 }
 
-function failConnection(attemptId, userMessage, reason) {
+function failConnection(attemptId, userMessageOrInfo, reason) {
   if (attemptId !== connectAttemptId) return;
   connectAttemptId++;
   abortActiveConnect();
   invoke("stream.close", {}).catch(() => {});
   cleanupResources(reason || "error");
+  const isObj = userMessageOrInfo && typeof userMessageOrInfo === "object";
+  const userMessage = isObj ? userMessageOrInfo.message : String(userMessageOrInfo || OVERLAY_MESSAGES.network);
+  const errorInfo = isObj ? userMessageOrInfo : { code: reason || "error", recovery: "retry", message: userMessage };
   setConnectionState("error", {
-    reason: reason || "error",
+    reason: reason || errorInfo.code || "error",
     statusText: userMessage,
     overlayText: userMessage,
+    errorInfo,
   });
 }
 
@@ -2531,10 +3300,13 @@ async function waitForStreamerReady(attemptId, signal) {
     const msg = String(err && err.message ? err.message : err || "").toLowerCase();
     // Backward compatibility: older daemons or mocks without stream.status
     if (
-      msg.includes("404") ||
-      msg.includes("not classified as remote-safe") ||
-      msg.includes("unknown command") ||
-      msg.includes("not found")
+      (err && err.code !== "tab_not_found") &&
+      (
+        msg.includes("404") ||
+        msg.includes("not classified as remote-safe") ||
+        msg.includes("unknown command") ||
+        msg.includes("not found")
+      )
     ) {
       debugLog("webrtc", "stream_status_fallback", { attemptId, reason: msg });
       return true;
@@ -2549,12 +3321,17 @@ async function waitForStreamerReady(attemptId, signal) {
   while (status.state !== "ready") {
     if (attemptId !== connectAttemptId || (signal && signal.aborted)) return false;
     if (status.state === "error") {
-      throw new Error(status.error || "Streaming service failed to start");
+      const err = new Error(status.error || "Streaming service failed to start");
+      if (status.error_code) err.code = status.error_code;
+      throw err;
     }
     if (status.state === "downloading") {
-      setConnectingPhase("Downloading streaming service...");
+      setConnectingPhase("Downloading streaming service...", {
+        downloadedBytes: status.downloadedBytes,
+        totalBytes: status.totalBytes,
+      });
     } else {
-      setConnectingPhase("Starting streaming service...");
+      setConnectingPhase("Starting streaming service...", { indeterminate: true });
     }
     await sleepWithSignal(PROVISION_POLL_INTERVAL_MS, signal);
     if (attemptId !== connectAttemptId || (signal && signal.aborted)) return false;
@@ -2582,6 +3359,7 @@ async function connect() {
   setConnectionState("connecting", {
     statusText: "Starting streaming service...",
     overlayText: "Starting streaming service...",
+    progress: { indeterminate: true },
   });
   debugLog("webrtc", "connect_start", { attemptId, tab: activeTabId });
   startConnectTimeout(attemptId, PROVISION_TIMEOUT_MS, "provisioning");
@@ -2594,10 +3372,15 @@ async function connect() {
     setConnectingPhase("Establishing video connection...");
 
     const startParams = activeTabId ? { tab: activeTabId } : {};
-    const offer = await invoke("stream.start", startParams, { signal });
+    const offer = await invoke("stream.start", startParams, { signal, timeoutMs: HANDSHAKE_TIMEOUT_MS });
     if (attemptId !== connectAttemptId) return;
+    if (offer && offer.tab && offer.tab !== activeTabId) {
+      activeTabId = offer.tab;
+      fetchTabs();
+    }
     debugLog("webrtc", "offer_received", {
       attemptId,
+      tab: offer.tab || activeTabId,
       sdpBytes: offer.offer_sdp ? offer.offer_sdp.length : 0,
       candidates: (offer.candidates || []).length,
     });
@@ -2664,31 +3447,39 @@ async function connect() {
       debugLog("webrtc", "ice_state", { attemptId, state });
       if (state === "connected" || state === "completed") {
         clearIceDisconnectTimer();
+        setReconnectBannerVisible(false);
         if (connState === "connected") {
           setStatus("connected", "Connected");
         } else if (connState === "connecting") {
-          setStatus("connecting", "Opening input channel...");
+          setConnectingPhase("Opening input channel...");
         }
       } else if (state === "failed") {
         clearIceDisconnectTimer();
-        failConnection(attemptId, formatUserError("ICE failed", "ice"), "network");
+        setReconnectBannerVisible(false);
+        failConnection(attemptId, classifyError("ICE failed", "ice"), "network");
       } else if (state === "disconnected") {
-        setStatus("connecting", "Reconnecting...");
+        if (connState === "connected") {
+          setReconnectBannerVisible(true);
+          setStatus("connecting", "Reconnecting...");
+        } else {
+          setConnectingPhase("Reconnecting...");
+        }
         if (iceDisconnectTimer === null) {
           iceDisconnectTimer = setTimeout(() => {
             iceDisconnectTimer = null;
             if (attemptId !== connectAttemptId) return;
             debugLog("webrtc", "ice_disconnect_timeout", { attemptId, graceMs: ICE_DISCONNECT_GRACE_MS });
-            failConnection(attemptId, formatUserError("ICE disconnected", "ice"), "network");
+            setReconnectBannerVisible(false);
+            failConnection(attemptId, classifyError("ICE disconnected", "ice"), "network");
           }, ICE_DISCONNECT_GRACE_MS);
         }
       } else if (state === "checking" && connState === "connecting") {
-        setStatus("connecting", "Establishing video connection...");
+        setConnectingPhase("Establishing video connection...");
       }
     };
 
     // Set remote offer
-    setStatus("connecting", "Setting up connection...");
+    setConnectingPhase("Setting up connection...");
     await peer.setRemoteDescription({ type: "offer", sdp: offer.offer_sdp });
     if (attemptId !== connectAttemptId) return;
     debugLog("webrtc", "set_remote_description_done", { attemptId });
@@ -2710,7 +3501,7 @@ async function connect() {
     if (attemptId !== connectAttemptId) return;
 
     // Create answer
-    setStatus("connecting", "Finalizing connection...");
+    setConnectingPhase("Finalizing connection...");
     const answer = await peer.createAnswer();
     if (attemptId !== connectAttemptId) return;
     await peer.setLocalDescription(answer);
@@ -2748,20 +3539,20 @@ async function connect() {
     debugLog("webrtc", "ice_gathering_done", { attemptId, candidates: localCandidates.length });
 
     // Send answer
-    setStatus("connecting", "Finishing connection...");
+    setConnectingPhase("Finishing connection...");
     await invoke("stream.answer", {
       answer_sdp: peer.localDescription.sdp,
       candidates: localCandidates,
-    }, { signal });
+    }, { signal, timeoutMs: HANDSHAKE_TIMEOUT_MS });
     if (attemptId !== connectAttemptId) return;
     debugLog("webrtc", "answer_sent", { attemptId });
 
-    setStatus("connecting", "Waiting for video stream...");
+    setConnectingPhase("Waiting for video stream...");
   } catch (err) {
     if (attemptId !== connectAttemptId) return;
     const rawMessage = err && err.message ? err.message : String(err);
-    debugLog("webrtc", "connect_failed", { attemptId, message: rawMessage });
-    failConnection(attemptId, formatUserError(err, "connect"), "error");
+    debugLog("webrtc", "connect_failed", { attemptId, code: err && err.code ? err.code : null, message: rawMessage });
+    failConnection(attemptId, classifyError(err, "connect"), "error");
   }
 }
 
@@ -2894,8 +3685,70 @@ document.addEventListener("focusin", (e) => {
 });
 
 overlayPrimaryBtn.addEventListener("click", () => {
-  connect();
+  if (connState === "connecting") cancelConnect();
+  else connect();
 });
+
+overlayRefreshTabsBtn.addEventListener("click", async () => {
+  if (tabActionInFlight) return;
+  tabActionInFlight = true;
+  setControlBusy(overlayRefreshTabsBtn, true);
+  try {
+    await fetchTabs({ manual: true });
+  } finally {
+    tabActionInFlight = false;
+    setControlBusy(overlayRefreshTabsBtn, false);
+  }
+});
+
+btnToken.addEventListener("click", () => {
+  if (manualTokenPromptOpen) {
+    closeTokenPrompt(true);
+  } else {
+    openTokenPrompt();
+  }
+});
+
+overlayTokenForm.addEventListener("submit", async (e) => {
+  if (e && typeof e.preventDefault === "function") e.preventDefault();
+  const value = String(overlayTokenInput.value || "").trim();
+  if (!value) {
+    overlayDetail.textContent = "Enter a non-empty clip token.";
+    overlayDetail.hidden = false;
+    overlayTokenInput.focus();
+    return;
+  }
+  setClipToken(value);
+  manualTokenPromptOpen = false;
+  updateTokenButtonUI();
+  if (isConnected()) {
+    setConnectionState("connected");
+    await fetchTabs();
+  } else {
+    await fetchTabs();
+    connect();
+  }
+});
+
+overlayTokenClear.addEventListener("click", () => {
+  setClipToken("");
+  overlayTokenInput.value = "";
+  overlayDetail.textContent = "Clip token cleared for this session.";
+  overlayDetail.hidden = false;
+  overlayTokenInput.focus();
+});
+
+overlayTokenCancel.addEventListener("click", () => {
+  closeTokenPrompt(true);
+});
+
+overlayTokenInput.addEventListener("keydown", (e) => {
+  e.stopPropagation();
+  if (e.key === "Escape" && manualTokenPromptOpen) {
+    e.preventDefault();
+    closeTokenPrompt(true);
+  }
+}, true);
 
 overlayDebugBtn.addEventListener("click", () => {
   setDebugEnabled(true, "overlay");

@@ -24,6 +24,7 @@ import {
 } from "../streamer-manifest.js";
 import { EventEmitter } from "node:events";
 import {
+  classifyHubErrorCode,
   downloadStreamerBinary,
   ensureStreamer,
   ensureStreamerBinary,
@@ -32,6 +33,7 @@ import {
   prepareStreamer,
   stopStreamer,
 } from "../hub-bridge.js";
+import { DaemonError } from "../security.js";
 
 function sha256Hex(data: Buffer | string): string {
   return createHash("sha256").update(data).digest("hex");
@@ -427,6 +429,108 @@ describe("streamer readiness state machine and concurrent deduplication", () => 
 
     const status = getStreamerStatus();
     assert.equal(status.state, "error");
+    assert.equal(status.error_code, "streamer_opt_out");
     assert.match(status.error ?? "", /automatic download is disabled/i);
+  });
+
+  it("reports downloadedBytes and totalBytes via onProgress when Content-Length is present", async () => {
+    const dir = makeTempDir("bb-streamer-progress-");
+    const destPath = path.join(dir, "bin", "bb-viewer");
+    const payload = Buffer.from("chunk-one-chunk-two-chunk-three");
+    const manifest = makeManifest({ "linux-amd64": sha256Hex(payload) });
+
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload.subarray(0, 10));
+          controller.enqueue(payload.subarray(10));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Length": String(payload.length) },
+      });
+    }) as typeof fetch;
+
+    const updates: Array<{ downloadedBytes: number; totalBytes?: number }> = [];
+    await downloadStreamerBinary(destPath, {
+      platformKey: "linux-amd64",
+      manifest,
+      onProgress: (downloadedBytes, totalBytes) => {
+        updates.push({ downloadedBytes, totalBytes });
+      },
+    });
+
+    assert.ok(updates.length >= 2, "expected multiple progress updates");
+    assert.equal(updates[0].totalBytes, payload.length);
+    assert.equal(updates[updates.length - 1].downloadedBytes, payload.length);
+    assert.equal(updates[updates.length - 1].totalBytes, payload.length);
+  });
+
+  it("omits totalBytes when Content-Length header is absent", async () => {
+    const dir = makeTempDir("bb-streamer-progress-unknown-");
+    const destPath = path.join(dir, "bin", "bb-viewer");
+    const payload = Buffer.from("unknown-length-binary");
+    const manifest = makeManifest({ "linux-amd64": sha256Hex(payload) });
+
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload);
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as typeof fetch;
+
+    const updates: Array<{ downloadedBytes: number; totalBytes?: number }> = [];
+    await downloadStreamerBinary(destPath, {
+      platformKey: "linux-amd64",
+      manifest,
+      onProgress: (downloadedBytes, totalBytes) => {
+        updates.push({ downloadedBytes, totalBytes });
+      },
+    });
+
+    assert.ok(updates.length >= 1);
+    assert.equal(updates[updates.length - 1].downloadedBytes, payload.length);
+    assert.equal(updates[updates.length - 1].totalBytes, undefined);
+  });
+
+  it("records streamer_checksum_mismatch error_code on getStreamerStatus()", async () => {
+    stopStreamer();
+    const dir = makeTempDir("bb-streamer-checksum-code-");
+    const localPath = path.join(dir, "bin", "bb-viewer");
+    const manifest = makeManifest({ "linux-amd64": sha256Hex("expected") });
+    globalThis.fetch = (async () => new Response(Buffer.from("tampered"), { status: 200 })) as typeof fetch;
+
+    await assert.rejects(
+      ensureStreamer({
+        localPath,
+        findInPath: () => null,
+        downloadOptions: { platformKey: "linux-amd64", manifest },
+      }),
+      /SHA-256 mismatch/,
+    );
+
+    const status = getStreamerStatus();
+    assert.equal(status.state, "error");
+    assert.equal(status.error_code, "streamer_checksum_mismatch");
+  });
+
+  it("classifies DaemonError and fallback error messages into structured HubError codes", () => {
+    assert.equal(classifyHubErrorCode(new DaemonError("bad token", "unauthenticated")), "unauthenticated");
+    assert.equal(classifyHubErrorCode(new DaemonError("blocked", "domain_blocked")), "domain_blocked");
+    assert.equal(classifyHubErrorCode(new DaemonError("missing tab", "tab_not_found")), "tab_not_found");
+    assert.equal(classifyHubErrorCode(new DaemonError("no chrome", "chrome_disconnected")), "chrome_disconnected");
+    assert.equal(classifyHubErrorCode(new DaemonError("opt out", "streamer_opt_out")), "streamer_opt_out");
+    assert.equal(classifyHubErrorCode(new DaemonError("win32", "streamer_unsupported_platform")), "streamer_unsupported_platform");
+    assert.equal(classifyHubErrorCode(new DaemonError("sha", "streamer_checksum_mismatch")), "streamer_checksum_mismatch");
+    assert.equal(classifyHubErrorCode(new Error("Invalid clip token")), "unauthenticated");
+    assert.equal(classifyHubErrorCode(new Error("Tab not found: xyz")), "tab_not_found");
+    assert.equal(classifyHubErrorCode(new Error("Domain blocked by policy")), "domain_blocked");
+    assert.equal(classifyHubErrorCode(new Error("Chrome not connected")), "chrome_disconnected");
+    assert.equal(classifyHubErrorCode(new Error("some unexpected failure")), "internal");
   });
 });

@@ -278,7 +278,7 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
       type: "keyDown",
       key: params.key,
       code: params.code,
-      text: params.key === "Enter" ? "\r" : undefined,
+      text: params.key === "Enter" ? "\r" : params.key === " " ? " " : undefined,
       windowsVirtualKeyCode: params.windowsVirtualKeyCode,
       nativeVirtualKeyCode: params.windowsVirtualKeyCode,
       modifiers,
@@ -462,7 +462,7 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
     assert.ok(connectedVisited.includes("debug-toggle"), "Tab order must reach #debug-toggle");
   });
 
-  it("keeps focus in #url-input on Enter and allows Tab/Shift+Tab to chrome controls", async (t: TestContext) => {
+  it("blurs #url-input cleanly on Enter, reverts on Escape, and allows Tab/Shift+Tab to chrome controls", async (t: TestContext) => {
     if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
     await loadFreshView();
     openCalls.length = 0;
@@ -481,10 +481,17 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
       async () => openCalls.includes("https://example.org"),
       "/api/open called",
     );
+    await waitUntil(
+      () => evalPage<boolean>(`!document.getElementById("btn-go").disabled`),
+      "#btn-go no longer busy",
+    );
 
     const activeAfterEnter = await evalPage<string>(`document.activeElement?.id || ""`);
-    assert.equal(activeAfterEnter, "url-input", "pressing Enter in #url-input must not blur into a trap");
+    assert.notEqual(activeAfterEnter, "url-input", "pressing Enter in #url-input must blur so fetchTabs can sync redirects");
+    assert.notEqual(activeAfterEnter, "ime-input", "pressing Enter in #url-input must not blur into #ime-input");
 
+    // Re-focus #url-input and verify Tab/Shift+Tab and Escape revert
+    await evalPage(`document.getElementById("url-input").focus()`);
     await dispatchKey({ key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
     const afterTab = await evalPage<string>(`document.activeElement?.id || ""`);
     assert.equal(afterTab, "btn-go");
@@ -493,6 +500,16 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
     await dispatchKey({ key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, modifiers: 8 });
     const afterShiftTab = await evalPage<string>(`document.activeElement?.id || ""`);
     assert.equal(afterShiftTab, "btn-reload");
+
+    // Escape reverts edits to active tab URL and blurs #url-input
+    await evalPage(`(() => { const el = document.getElementById("url-input"); el.focus(); el.value = "unsaved-edit.test"; })()`);
+    await dispatchKey({ key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    const afterEsc = await evalPage<{ value: string; activeId: string }>(`({
+      value: document.getElementById("url-input").value,
+      activeId: document.activeElement?.id || "",
+    })`);
+    assert.equal(afterEsc.value, "https://example.com");
+    assert.notEqual(afterEsc.activeId, "url-input");
   });
 
   it("captures keyboard via toolbar toggle & overlay click, forwards Tab/Escape, releases via Shift+Escape, preserves Ctrl+Shift+D and CJK IME, and resets on disconnect", async (t: TestContext) => {
@@ -1448,7 +1465,7 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
         "successful overlay connect must move focus to #btn-connect without dropping to BODY",
       );
 
-      // 4. Mid-connect: focus is on #btn-connect (Cancel); pressing Enter cancels and keeps focus on #btn-connect
+      // 4. Mid-connect: #overlay-primary-btn turns into inline Cancel and keeps focus; pressing Enter cancels cleanly
       await evalPage(`document.getElementById("btn-connect").click()`); // Disconnect
       await waitUntil(
         () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Connect"`),
@@ -1474,10 +1491,15 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
         () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Cancel"`),
         "connecting state",
       );
+      const connectingOverlayBtn = await evalPage<{ activeId: string; text: string }>(`({
+        activeId: document.activeElement?.id || "",
+        text: document.getElementById("overlay-primary-btn").textContent || "",
+      })`);
+      assert.equal(connectingOverlayBtn.text, "Cancel", "inline overlay action must show Cancel during connecting");
       assert.equal(
-        await evalPage<string>(`document.activeElement?.id || ""`),
-        "btn-connect",
-        "focus must move to #btn-connect (Cancel) immediately when #overlay-actions hides",
+        connectingOverlayBtn.activeId,
+        "overlay-primary-btn",
+        "focus must remain on inline #overlay-primary-btn (Cancel) during connecting",
       );
       await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
       await waitUntil(
@@ -1486,8 +1508,8 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
       );
       assert.equal(
         await evalPage<string>(`document.activeElement?.id || ""`),
-        "btn-connect",
-        "cancelling from #btn-connect must keep focus on #btn-connect",
+        "overlay-primary-btn",
+        "cancelling from inline #overlay-primary-btn must keep focus on #overlay-primary-btn",
       );
 
       // 5. Tabbing away to #url-input mid-connect must NOT have focus stolen on error
@@ -1582,6 +1604,273 @@ describe("web/view.html explicit keyboard capture mode (WCAG 2.2 SC 2.1.2 & 2.4.
       assert.equal(touchResult.hintAfterCapture.includes("Shift+Escape"), false);
     } finally {
       await cdp.sessionCommand(targetId, "Emulation.clearDeviceMetricsOverride", {});
+    }
+  });
+
+  it("allows Enter, Space, Tab, and Shift+Tab on focused #btn-keyboard-capture while captured (WCAG 2.1.1)", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    await loadFreshView();
+
+    await evalPage(`document.getElementById("btn-connect").click()`);
+    await waitUntil(
+      () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Disconnect"`),
+      "connected",
+    );
+
+    // 1. Capture via click, then release with Enter while focused on #btn-keyboard-capture
+    await evalPage(`(() => {
+      const btn = document.getElementById("btn-keyboard-capture");
+      btn.click();
+      btn.focus();
+      window.__sentPackets.length = 0;
+    })()`);
+    assert.equal(
+      await evalPage<string | null>(`document.getElementById("btn-keyboard-capture").getAttribute("aria-pressed")`),
+      "true",
+    );
+
+    await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    const afterEnter = await evalPage<{ pressed: string | null; activeId: string; enterPackets: number }>(`({
+      pressed: document.getElementById("btn-keyboard-capture").getAttribute("aria-pressed"),
+      activeId: document.activeElement?.id || "",
+      enterPackets: window.__sentPackets.filter((p) => p.keysym === 0xff0d).length,
+    })`);
+    assert.equal(afterEnter.pressed, "false", "Enter on focused #btn-keyboard-capture must release capture");
+    assert.equal(afterEnter.activeId, "btn-keyboard-capture");
+    assert.equal(afterEnter.enterPackets, 0, "Enter on focused #btn-keyboard-capture must not forward 0xff0d to remote");
+
+    // 2. Re-capture via Enter, re-focus #btn-keyboard-capture, then release with Space (native button activates on keyup)
+    await dispatchKey({ key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    assert.equal(
+      await evalPage<string | null>(`document.getElementById("btn-keyboard-capture").getAttribute("aria-pressed")`),
+      "true",
+    );
+    await evalPage(`(() => { document.getElementById("btn-keyboard-capture").focus(); window.__sentPackets.length = 0; })()`);
+    await dispatchKey({ key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+    const afterSpace = await evalPage<{ pressed: string | null; activeId: string; spacePackets: number }>(`({
+      pressed: document.getElementById("btn-keyboard-capture").getAttribute("aria-pressed"),
+      activeId: document.activeElement?.id || "",
+      spacePackets: window.__sentPackets.filter((p) => p.keysym === 0x0020).length,
+    })`);
+    assert.equal(afterSpace.pressed, "false", "Space on focused #btn-keyboard-capture must release capture");
+    assert.equal(afterSpace.activeId, "btn-keyboard-capture");
+    assert.equal(afterSpace.spacePackets, 0, "Space on focused #btn-keyboard-capture must not forward 0x0020 to remote");
+
+    // 3. Re-capture via Space, re-focus #btn-keyboard-capture, then Tab moves focus forward and exits capture without sending 0xff09
+    await dispatchKey({ key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+    assert.equal(
+      await evalPage<string | null>(`document.getElementById("btn-keyboard-capture").getAttribute("aria-pressed")`),
+      "true",
+    );
+    await evalPage(`(() => { document.getElementById("btn-keyboard-capture").focus(); window.__sentPackets.length = 0; })()`);
+    await dispatchKey({ key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+    const afterTab = await evalPage<{ pressed: string | null; activeId: string; tabPackets: number }>(`({
+      pressed: document.getElementById("btn-keyboard-capture").getAttribute("aria-pressed"),
+      activeId: document.activeElement?.id || "",
+      tabPackets: window.__sentPackets.filter((p) => p.keysym === 0xff09).length,
+    })`);
+    assert.equal(afterTab.pressed, "false", "Tab out of #btn-keyboard-capture must release capture");
+    assert.equal(afterTab.activeId, "btn-connect");
+    assert.equal(afterTab.tabPackets, 0, "Tab out of #btn-keyboard-capture must not forward 0xff09 to remote");
+
+    // 4. Re-capture and Shift+Tab moves focus backward to #btn-token and exits capture
+    await evalPage(`(() => {
+      const btn = document.getElementById("btn-keyboard-capture");
+      btn.click();
+      btn.focus();
+      window.__sentPackets.length = 0;
+    })()`);
+    await dispatchKey({ key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, modifiers: 8 });
+    const afterShiftTab = await evalPage<{ pressed: string | null; activeId: string; tabPackets: number }>(`({
+      pressed: document.getElementById("btn-keyboard-capture").getAttribute("aria-pressed"),
+      activeId: document.activeElement?.id || "",
+      tabPackets: window.__sentPackets.filter((p) => p.keysym === 0xff09).length,
+    })`);
+    assert.equal(afterShiftTab.pressed, "false", "Shift+Tab out of #btn-keyboard-capture must release capture");
+    assert.equal(afterShiftTab.activeId, "btn-token");
+    assert.equal(afterShiftTab.tabPackets, 0, "Shift+Tab must not forward 0xff09 to remote");
+
+    // 5. Modifier keyup while focused on #btn-keyboard-capture still forwards remote keyUp (opcode 0x04)
+    await evalPage(`(() => {
+      const btn = document.getElementById("btn-keyboard-capture");
+      btn.click();
+      btn.focus();
+      window.__sentPackets.length = 0;
+      document.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", code: "ShiftLeft", bubbles: true, cancelable: true }));
+    })()`);
+    const modKeyUpPackets = await evalPage<number>(
+      `window.__sentPackets.filter((p) => p.opcode === 0x04 && p.keysym === 0xffe1).length`,
+    );
+    assert.equal(modKeyUpPackets, 1, "modifier keyup must still release remote modifier when #btn-keyboard-capture is focused");
+  });
+
+  it("renders determinate download progress bar with inline Cancel and supports token auth & permanent error recovery", async (t: TestContext) => {
+    if (launchUnavailableReason) { t.skip(launchUnavailableReason); return; }
+    await loadFreshView();
+
+    // 1. Determinate download progress + inline Cancel
+    try {
+      await evalPage(`(() => {
+        const origFetch = window.fetch;
+        window.__restoreFetch = () => { window.fetch = origFetch; };
+        window.fetch = (url, init) => {
+          if (String(url).includes("/api/stream.status")) {
+            return Promise.resolve(new Response(JSON.stringify({
+              state: "downloading",
+              downloadedBytes: 11 * 1024 * 1024,
+              totalBytes: 25 * 1024 * 1024,
+            }), { status: 200, headers: { "Content-Type": "application/json" } }));
+          }
+          return origFetch(url, init);
+        };
+      })()`);
+
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`!document.getElementById("overlay-progress").hidden && (document.getElementById("overlay-detail").textContent || "").includes("44%")`),
+        "determinate download progress rendered",
+      );
+
+      const progressSnapshot = await evalPage<{
+        label: string;
+        fillWidth: string;
+        overlayMsg: string;
+        statusText: string;
+        primaryBtnText: string;
+      }>(`({
+        label: document.getElementById("overlay-detail").textContent || "",
+        fillWidth: document.getElementById("overlay-progress-fill").style.width,
+        overlayMsg: document.getElementById("overlay-message").textContent || "",
+        statusText: document.getElementById("status-text").textContent || "",
+        primaryBtnText: document.getElementById("overlay-primary-btn").textContent || "",
+      })`);
+      assert.equal(progressSnapshot.label, "11.0 MB of 25.0 MB (44%)");
+      assert.equal(progressSnapshot.fillWidth, "44%");
+      assert.equal(progressSnapshot.overlayMsg, "Downloading streaming service...");
+      assert.equal(progressSnapshot.statusText, "Downloading streaming service... (44%)");
+      assert.equal(progressSnapshot.primaryBtnText, "Cancel");
+
+      // Cancel via inline overlay button
+      await evalPage(`document.getElementById("overlay-primary-btn").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Connect"`),
+        "cancelled via inline Cancel",
+      );
+
+      // 2. Token auth recovery flow (X-Clip-Token, sessionStorage only, never localStorage)
+      await evalPage(`(() => {
+        const origFetch = window.__restoreFetch ? (window.__restoreFetch(), window.fetch) : window.fetch;
+        window.__restoreFetch = () => { window.fetch = origFetch; };
+        window.__seenAuthTokens = [];
+        window.fetch = (url, init) => {
+          const u = String(url);
+          if (u.includes("/api/")) {
+            const hdrs = (init && init.headers) || {};
+            const token = hdrs["X-Clip-Token"] || hdrs["x-clip-token"] || "";
+            window.__seenAuthTokens.push(token);
+            if (token !== "secret-clip-42") {
+              return Promise.resolve(new Response(JSON.stringify({
+                error: "Invalid clip token",
+                code: "unauthenticated",
+              }), { status: 401, headers: { "Content-Type": "application/json" } }));
+            }
+          }
+          return origFetch(url, init);
+        };
+      })()`);
+
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`!document.getElementById("overlay-token-form").hidden`),
+        "inline token form displayed on unauthenticated error",
+      );
+      assert.equal(
+        await evalPage<boolean>(`document.getElementById("overlay-primary-btn").hidden`),
+        true,
+        "generic Retry button must be hidden when inline token form is shown",
+      );
+
+      // Submit token via inline form
+      await evalPage(`(() => {
+        document.getElementById("overlay-token-input").value = "secret-clip-42";
+        document.getElementById("overlay-token-submit").click();
+      })()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Disconnect"`),
+        "connected after submitting clip token",
+      );
+
+      const tokenStorageCheck = await evalPage<{
+        sessionVal: string | null;
+        localKeys: string[];
+        seenTokens: string[];
+      }>(`({
+        sessionVal: sessionStorage.getItem("bb-clip-token"),
+        localKeys: Object.keys(localStorage),
+        seenTokens: window.__seenAuthTokens || [],
+      })`);
+      assert.equal(tokenStorageCheck.sessionVal, "secret-clip-42");
+      assert.equal(
+        tokenStorageCheck.localKeys.some((k) => k.toLowerCase().includes("token")),
+        false,
+        "clip token must never be stored in localStorage",
+      );
+      assert.ok(tokenStorageCheck.seenTokens.includes("secret-clip-42"));
+
+      // 3. Permanent streamer error hides Retry button and highlights View Debug Log
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("btn-connect").textContent === "Connect"`),
+        "disconnected before permanent error check",
+      );
+      await evalPage(`(() => {
+        const origFetch = window.__restoreFetch ? (window.__restoreFetch(), window.fetch) : window.fetch;
+        window.__restoreFetch = () => { window.fetch = origFetch; };
+        window.fetch = (url, init) => {
+          if (String(url).includes("/api/stream.status")) {
+            return Promise.resolve(new Response(JSON.stringify({
+              state: "error",
+              error_code: "streamer_opt_out",
+              error: "Streamer auto-download is disabled by BB_NO_STREAMER=1",
+            }), { status: 200, headers: { "Content-Type": "application/json" } }));
+          }
+          return origFetch(url, init);
+        };
+      })()`);
+
+      await evalPage(`document.getElementById("btn-connect").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`document.getElementById("video-overlay").classList.contains("error")`),
+        "permanent streamer error shown",
+      );
+      const permanentState = await evalPage<{
+        primaryHidden: boolean;
+        debugHidden: boolean;
+        message: string;
+        detail: string;
+      }>(`({
+        primaryHidden: document.getElementById("overlay-primary-btn").hidden,
+        debugHidden: document.getElementById("overlay-debug-btn").hidden,
+        message: document.getElementById("overlay-message").textContent || "",
+        detail: document.getElementById("overlay-detail").textContent || "",
+      })`);
+      assert.equal(permanentState.primaryHidden, true, "Retry button must be hidden on permanent streamer error");
+      assert.equal(permanentState.debugHidden, false, "View Debug Log must be visible on permanent streamer error");
+      assert.match(permanentState.message, /disabled/i);
+      assert.match(permanentState.detail, /BB_NO_STREAMER/i);
+
+      // 4. Manual Refresh Tabs button reloads tab list while disconnected
+      await evalPage(`window.__restoreFetch && window.__restoreFetch()`);
+      mockTabs = [
+        { tab: "t9", title: "Refreshed Tab", url: "https://refreshed.example", active: true },
+      ];
+      await evalPage(`document.getElementById("refresh-tabs-btn").click()`);
+      await waitUntil(
+        () => evalPage<boolean>(`(document.querySelector("#tab-list .tab-title")?.textContent || "") === "Refreshed Tab"`),
+        "manual Refresh Tabs reloaded tab list",
+      );
+    } finally {
+      await evalPage(`window.__restoreFetch && window.__restoreFetch(); sessionStorage.removeItem("bb-clip-token");`).catch(() => {});
     }
   });
 });
