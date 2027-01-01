@@ -18,13 +18,21 @@ import os from "node:os";
 import path from "node:path";
 import {
   type CdpEndpoint,
+  type CdpProtocol,
+  type DaemonInfo,
   BUILD_VERSION,
   DAEMON_HOST,
   DAEMON_LOG,
   DAEMON_PORT,
   PROTOCOL_VERSION,
+  computeCdpAuthHash,
+  formatHostForUrl,
   isLocalHost,
+  parseCdpHeaders,
+  parseCdpUrl,
   pruneOrphanedProfileSnapshots,
+  redactCdpUrl,
+  redactSensitiveText,
   removeProfileSnapshot,
   tryDevToolsActivePortSync,
   writeSnapshotOwner,
@@ -68,7 +76,9 @@ export interface DaemonOptions {
   portExplicit: boolean;
   cdpHost: string;
   cdpPort: number;
+  cdpProtocol: CdpProtocol;
   cdpWsUrl?: string;
+  cdpHeaders?: Record<string, string>;
   token: string;
   hubUrl?: string;
   hubToken?: string;
@@ -77,11 +87,19 @@ export interface DaemonOptions {
   noAutoDialog: boolean;
   allowedDomains: string[];
   contentBoundaries: boolean;
+  /** Run managed Chrome in headless mode (`--headless=new`). */
+  headless: boolean;
+  /** Proxy server URL passed to Chrome (`--proxy-server`). */
+  proxy?: string;
+  /** Proxy bypass list passed to Chrome (`--proxy-bypass-list`). */
+  proxyBypass?: string;
+  /** Custom Chromium/Chrome executable path (`--executable-path` / `--chrome-executable`). */
+  executablePath?: string;
   /** Explicit Chrome `--user-data-dir` (custom persistent profile or temporary snapshot). */
   userDataDir?: string;
   /** Optional Chrome `--profile-directory` name (for named profile snapshots). */
   profileDirectory?: string;
-  /** Optional browser executable path matched to the target profile's browser. */
+  /** Alias for `executablePath` preserved for profile-launch compatibility. */
   chromeExecutable?: string;
   /** Canonical profile key recorded in daemon.json for mismatch detection. */
   profileKey?: string;
@@ -110,13 +128,23 @@ export function parseOptions(
       },
       "cdp-host": {
         type: "string",
-        default: "127.0.0.1",
       },
       "cdp-port": {
         type: "string",
-        default: String(DEFAULT_CDP_PORT),
+      },
+      "cdp-protocol": {
+        type: "string",
+        default: "",
+      },
+      "cdp-url": {
+        type: "string",
+        default: "",
       },
       "cdp-ws-url": {
+        type: "string",
+        default: "",
+      },
+      "cdp-headers": {
         type: "string",
         default: "",
       },
@@ -151,6 +179,22 @@ export function parseOptions(
       "content-boundaries": {
         type: "boolean",
         default: false,
+      },
+      headless: {
+        type: "boolean",
+        default: false,
+      },
+      proxy: {
+        type: "string",
+        default: "",
+      },
+      "proxy-bypass": {
+        type: "string",
+        default: "",
+      },
+      "executable-path": {
+        type: "string",
+        default: "",
       },
       "user-data-dir": {
         type: "string",
@@ -193,7 +237,20 @@ Options:
                              free port when taken; explicit values never move)
       --cdp-host <host>      Chrome CDP host (default: 127.0.0.1)
       --cdp-port <port>      Chrome CDP port (default: ${DEFAULT_CDP_PORT})
+      --cdp-protocol <p>     CDP HTTP discovery protocol: http or https (default: http)
+      --cdp-url <url>        Remote/cloud CDP URL (http://, https://, ws://, wss://)
+                             (also honours BB_BROWSER_CDP_URL)
       --cdp-ws-url <url>     Browser-level CDP WebSocket URL
+      --cdp-headers <hdrs>   Custom HTTP/WebSocket headers for remote CDP (JSON or
+                             comma-separated Key:Value; prefer BB_BROWSER_CDP_HEADERS env)
+      --headless             Launch managed Chrome in headless mode (--headless=new)
+                             (also honours BB_CHROME_HEADLESS=1)
+      --proxy <url>          Proxy server URL for managed Chrome (--proxy-server)
+                             (also honours BB_CHROME_PROXY)
+      --proxy-bypass <list>  Comma/semicolon-separated proxy bypass list
+                             (also honours BB_CHROME_PROXY_BYPASS)
+      --executable-path <p>  Custom Chromium/Chrome binary path (validated before spawn)
+                             (also honours BB_CHROME_EXECUTABLE_PATH)
       --token <token>        Bearer auth token (auto-generated if empty)
       --hub <url>            Pinix Hub gRPC URL (enables Hub mode)
       --hub-token <token>    Pinix Hub auth token (or BB_BROWSER_HUB_TOKEN /
@@ -244,13 +301,59 @@ Hub mode:
     hubUrl = url.toString().replace(/\/$/, "");
   }
 
+  const explicitCdpHost = values["cdp-host"]?.trim() || undefined;
+  const explicitCdpPort = values["cdp-port"]?.trim() || undefined;
+  const explicitCdpWsUrl = values["cdp-ws-url"]?.trim() || undefined;
+  const explicitCdpProtocol = values["cdp-protocol"]?.trim().toLowerCase() || undefined;
+  const rawCdpUrl =
+    values["cdp-url"]?.trim() ||
+    (!explicitCdpHost && !explicitCdpWsUrl ? env.BB_BROWSER_CDP_URL?.trim() || "" : "");
+
+  let cdpHost = explicitCdpHost ?? "127.0.0.1";
+  let cdpPort = parseInt(explicitCdpPort ?? String(DEFAULT_CDP_PORT), 10);
+  let cdpWsUrl = explicitCdpWsUrl;
+  let cdpProtocol: CdpProtocol =
+    explicitCdpProtocol === "https"
+      ? "https"
+      : explicitCdpWsUrl?.startsWith("wss://")
+        ? "https"
+        : "http";
+
+  if (rawCdpUrl) {
+    const parsed = parseCdpUrl(rawCdpUrl);
+    cdpHost = parsed.host;
+    cdpPort = parsed.port;
+    cdpProtocol = parsed.protocol ?? "http";
+    cdpWsUrl = explicitCdpWsUrl ?? parsed.browserWebSocketUrl;
+  }
+
+  const rawCdpHeaders = values["cdp-headers"]?.trim() || env.BB_BROWSER_CDP_HEADERS?.trim() || "";
+  const cdpHeaders = rawCdpHeaders ? parseCdpHeaders(rawCdpHeaders) : undefined;
+
+  const executablePath =
+    values["executable-path"]?.trim() ||
+    values["chrome-executable"]?.trim() ||
+    env.BB_CHROME_EXECUTABLE_PATH?.trim() ||
+    undefined;
+
+  const headless =
+    values.headless === true ||
+    env.BB_CHROME_HEADLESS === "1" ||
+    env.BB_CHROME_HEADLESS === "true";
+
+  const proxy = values.proxy?.trim() || env.BB_CHROME_PROXY?.trim() || undefined;
+  const proxyBypass =
+    values["proxy-bypass"]?.trim() || env.BB_CHROME_PROXY_BYPASS?.trim() || undefined;
+
   return {
     host: values.host ?? DAEMON_HOST,
     port: parseInt(values.port ?? String(DAEMON_PORT), 10),
     portExplicit: values.port !== undefined,
-    cdpHost: values["cdp-host"] ?? "127.0.0.1",
-    cdpPort: parseInt(values["cdp-port"] ?? String(DEFAULT_CDP_PORT), 10),
-    cdpWsUrl: values["cdp-ws-url"]?.trim() || undefined,
+    cdpHost,
+    cdpPort,
+    cdpProtocol,
+    cdpWsUrl,
+    cdpHeaders,
     token,
     hubUrl,
     hubToken:
@@ -277,9 +380,13 @@ Hub mode:
       values["content-boundaries"] === true ||
       env.BB_CONTENT_BOUNDARIES === "1" ||
       env.BB_CONTENT_BOUNDARIES === "true",
+    headless,
+    proxy,
+    proxyBypass,
+    executablePath,
     userDataDir: values["user-data-dir"]?.trim() || undefined,
     profileDirectory: values["profile-directory"]?.trim() || undefined,
-    chromeExecutable: values["chrome-executable"]?.trim() || undefined,
+    chromeExecutable: executablePath,
     profileKey: values["profile-key"]?.trim() || undefined,
     snapshotCleanup: values["snapshot-cleanup"] === true,
   };
@@ -288,21 +395,6 @@ Hub mode:
 // ---------------------------------------------------------------------------
 // daemon.json management
 // ---------------------------------------------------------------------------
-
-interface DaemonInfo {
-  pid: number;
-  host: string;
-  port: number;
-  token: string;
-  cdpHost: string;
-  cdpPort: number;
-  cdpWsUrl?: string;
-  version?: string;
-  protocolVersion?: number;
-  profileKey?: string;
-  profileDir?: string;
-  profileDirectory?: string;
-}
 
 function writeDaemonJson(info: DaemonInfo): void {
   // Errors must propagate to main(): a daemon that cannot record its own
@@ -328,23 +420,33 @@ async function discoverCdpPort(
   host: string,
   port: number,
   browserWebSocketUrl?: string,
-  options: { skipGlobalFallbacks?: boolean } = {},
+  options: {
+    skipGlobalFallbacks?: boolean;
+    protocol?: CdpProtocol;
+    headers?: Record<string, string>;
+  } = {},
 ): Promise<CdpEndpoint> {
+  const protocol: CdpProtocol =
+    options.protocol ?? (browserWebSocketUrl?.startsWith("wss://") ? "https" : "http");
+
   if (browserWebSocketUrl) {
-    return { host, port, browserWebSocketUrl };
+    return { host, port, protocol, browserWebSocketUrl };
   }
+
+  const formattedHost = formatHostForUrl(host);
 
   // Try connecting to the specified port first
   try {
-    const response = await fetch(`http://${host}:${port}/json/version`, {
+    const response = await fetch(`${protocol}://${formattedHost}:${port}/json/version`, {
+      headers: options.headers,
       signal: AbortSignal.timeout(2000),
     });
     if (response.ok) {
-      return { host, port };
+      return { host, port, protocol };
     }
   } catch {}
 
-  if (!options.skipGlobalFallbacks) {
+  if (!options.skipGlobalFallbacks && protocol === "http" && isLocalHost(host)) {
     const activePortEndpoint = tryDevToolsActivePortSync(host, port);
     if (activePortEndpoint) {
       return activePortEndpoint;
@@ -355,31 +457,29 @@ async function discoverCdpPort(
     // rescuing it with a 127.0.0.1 browser here would attach to the wrong machine
     // (#83). The CLI normally refuses before spawning us, but a remote that goes
     // away between the CLI probe and this probe must not end up here either.
-    if (isLocalHost(host)) {
-      const managedPortFile = path.join(DAEMON_DIR, "browser", "cdp-port");
-      try {
-        const rawPort = readFileSync(managedPortFile, "utf8").trim();
-        const managedPort = parseInt(rawPort, 10);
-        if (Number.isInteger(managedPort) && managedPort > 0) {
-          try {
-            const response = await fetch(`http://127.0.0.1:${managedPort}/json/version`, {
-              signal: AbortSignal.timeout(2000),
-            });
-            if (response.ok) {
-              return { host: "127.0.0.1", port: managedPort };
-            }
-          } catch {}
-          const managedActivePortEndpoint = tryDevToolsActivePortSync("127.0.0.1", managedPort);
-          if (managedActivePortEndpoint) {
-            return managedActivePortEndpoint;
+    const managedPortFile = path.join(DAEMON_DIR, "browser", "cdp-port");
+    try {
+      const rawPort = readFileSync(managedPortFile, "utf8").trim();
+      const managedPort = parseInt(rawPort, 10);
+      if (Number.isInteger(managedPort) && managedPort > 0) {
+        try {
+          const response = await fetch(`http://127.0.0.1:${managedPort}/json/version`, {
+            signal: AbortSignal.timeout(2000),
+          });
+          if (response.ok) {
+            return { host: "127.0.0.1", port: managedPort, protocol: "http" };
           }
+        } catch {}
+        const managedActivePortEndpoint = tryDevToolsActivePortSync("127.0.0.1", managedPort);
+        if (managedActivePortEndpoint) {
+          return managedActivePortEndpoint;
         }
-      } catch {}
-    }
+      }
+    } catch {}
   }
 
   throw new Error(
-    `Cannot connect to Chrome CDP at ${host}:${port}. ` +
+    `Cannot connect to Chrome CDP at ${protocol}://${formattedHost}:${port}. ` +
     `Make sure Chrome is running with --remote-debugging-port=${port}`,
   );
 }
@@ -424,17 +524,22 @@ async function main(): Promise<void> {
     );
   }
 
-  // A remote --cdp-host can never be served by a locally launched Chrome, so
-  // the ownership decision comes before `ensureBinary()` — otherwise a WSL2
-  // run against Windows-side Chrome downloads Chrome for Testing first (#83).
+  // A remote --cdp-host or HTTPS CDP endpoint can never be served by a locally
+  // launched Chrome, so the ownership decision comes before `ensureBinary()` —
+  // otherwise a WSL2 or cloud run downloads Chrome for Testing first (#83).
   const manageChrome = shouldManageChrome({
     noChrome: options.noChrome,
     cdpWsUrl: options.cdpWsUrl,
     cdpHost: options.cdpHost,
+    cdpProtocol: options.cdpProtocol,
   });
   if (!manageChrome && !options.noChrome && !options.cdpWsUrl) {
+    const reason =
+      options.cdpProtocol === "https"
+        ? "HTTPS remote CDP endpoint configured"
+        : `--cdp-host ${options.cdpHost} is not loopback`;
     console.error(
-      `[Daemon] --cdp-host ${options.cdpHost} is not loopback — skipping managed Chrome ` +
+      `[Daemon] ${reason} — skipping managed Chrome ` +
         "(it would launch locally and connect to the wrong browser)",
     );
   }
@@ -456,7 +561,10 @@ async function main(): Promise<void> {
     port: options.cdpPort,
     userDataDir: chromeUserDataDir,
     profileDirectory: options.profileDirectory,
-    executablePath: options.chromeExecutable ?? null,
+    executablePath: options.executablePath ?? null,
+    headless: options.headless,
+    proxy: options.proxy,
+    proxyBypass: options.proxyBypass,
     managed: manageChrome,
     // External mode still benefits from a copy-pasteable manual command.
     binaryPath: manageChrome ? null : findSystemChrome(),
@@ -472,6 +580,7 @@ async function main(): Promise<void> {
   const placeholderEndpoint = (): CdpEndpoint => ({
     host: options.cdpHost,
     port: options.cdpPort,
+    protocol: options.cdpProtocol,
     browserWebSocketUrl: options.cdpWsUrl,
   });
 
@@ -480,9 +589,10 @@ async function main(): Promise<void> {
     // browser already on the target port is not owned by the daemon: never
     // kill it or claim its process exit.
     try {
-      const resp = await fetch(`http://${options.cdpHost}:${options.cdpPort}/json/version`, {
-        signal: AbortSignal.timeout(2000),
-      });
+      const resp = await fetch(
+        `http://${formatHostForUrl(options.cdpHost)}:${options.cdpPort}/json/version`,
+        { signal: AbortSignal.timeout(2000) },
+      );
       chromeAlreadyRunning = resp.ok;
     } catch {}
 
@@ -494,7 +604,10 @@ async function main(): Promise<void> {
         chromeSupervisor.markExternal();
       }
       try {
-        cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl);
+        cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl, {
+          protocol: options.cdpProtocol,
+          headers: options.cdpHeaders,
+        });
       } catch {
         cdpEndpoint = placeholderEndpoint();
       }
@@ -507,10 +620,13 @@ async function main(): Promise<void> {
     // Explicit remote / external / --no-chrome endpoints preserve fail-fast: an
     // unreachable initial CDP target exits before the HTTP surface is bound.
     try {
-      cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl);
+      cdpEndpoint = await discoverCdpPort(options.cdpHost, options.cdpPort, options.cdpWsUrl, {
+        protocol: options.cdpProtocol,
+        headers: options.cdpHeaders,
+      });
     } catch (error) {
       console.error(
-        `[Daemon] ${error instanceof Error ? error.message : String(error)}`,
+        `[Daemon] ${redactSensitiveText(error instanceof Error ? error.message : String(error))}`,
       );
       process.exit(1);
     }
@@ -543,6 +659,8 @@ async function main(): Promise<void> {
     autoDialog: !options.noAutoDialog,
     allowedDomains: options.allowedDomains,
     blockPrivateNetwork,
+    protocol: cdpEndpoint.protocol ?? options.cdpProtocol,
+    headers: options.cdpHeaders,
     chromeStatus: () => chromeSupervisor.status,
     onConnectionSuccess: () => {
       startup.markReady();
@@ -609,6 +727,12 @@ async function main(): Promise<void> {
   // failure (read-only home, disk full, permission) must tear down the HTTP
   // listener and exit non-zero instead of leaving an orphaned server the CLI
   // cannot discover (#295).
+  const cdpAuthHash = computeCdpAuthHash(options.cdpWsUrl, options.cdpHeaders);
+  const redactedWsUrl = cdpEndpoint.browserWebSocketUrl
+    ? redactCdpUrl(cdpEndpoint.browserWebSocketUrl)
+    : undefined;
+  const redactedProxy = options.proxy ? redactCdpUrl(options.proxy) : undefined;
+
   try {
     writeDaemonJson({
       pid: process.pid,
@@ -617,15 +741,21 @@ async function main(): Promise<void> {
       token: options.token,
       cdpHost: cdpEndpoint.host,
       cdpPort: cdpEndpoint.port,
-      cdpWsUrl: cdpEndpoint.browserWebSocketUrl,
+      cdpProtocol: cdpEndpoint.protocol ?? options.cdpProtocol,
+      ...(redactedWsUrl ? { cdpWsUrl: redactedWsUrl } : {}),
+      ...(cdpAuthHash ? { cdpAuthHash } : {}),
       version: BUILD_VERSION,
       protocolVersion: PROTOCOL_VERSION,
+      ...(options.headless ? { headless: true } : {}),
+      ...(redactedProxy ? { proxy: redactedProxy } : {}),
+      ...(options.proxyBypass ? { proxyBypass: options.proxyBypass } : {}),
+      ...(options.executablePath ? { executablePath: options.executablePath } : {}),
       ...(options.profileKey ? { profileKey: options.profileKey } : {}),
       ...(options.userDataDir ? { profileDir: options.userDataDir } : {}),
       ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
     console.error(`[Daemon] Fatal: failed to write ${DAEMON_JSON}: ${message}`);
     await httpServer.stop().catch(() => {});
     cleanupDaemonJson();
@@ -640,84 +770,108 @@ async function main(): Promise<void> {
   // Phase 2: provision the managed browser (download/launch) and connect to
   // CDP. The HTTP surface and daemon.json are already live, so the CLI polls
   // startupPhase and shows progress instead of a fixed startup timeout.
+  let fatalBinaryError = false;
   if (manageChrome && !chromeAlreadyRunning) {
     startup.setPhase("downloading");
     try {
       await chromeSupervisor.ensureBinary();
     } catch (error) {
-      console.error(`[Daemon] Failed to get headless-shell: ${error instanceof Error ? error.message : String(error)}`);
-      console.error("[Daemon] Falling back to external Chrome. Use --no-chrome to suppress this.");
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
+      if (options.executablePath) {
+        // Explicit --executable-path / BB_CHROME_EXECUTABLE_PATH must fail fast
+        // instead of silently downloading managed Chrome or falling back.
+        fatalBinaryError = true;
+        console.error(`[Daemon] Invalid Chrome executable path: ${message}`);
+        startup.fail(message);
+      } else {
+        console.error(`[Daemon] Failed to get headless-shell: ${message}`);
+        console.error("[Daemon] Falling back to external Chrome. Use --no-chrome to suppress this.");
+      }
     }
 
-    startup.setPhase("launching");
-    // The supervisor keeps retrying in the background if the first launch or
-    // CDP readiness wait fails; start() resolves after the first attempt.
-    await chromeSupervisor.start();
+    if (!fatalBinaryError) {
+      startup.setPhase("launching");
+      // The supervisor keeps retrying in the background if the first launch or
+      // CDP readiness wait fails; start() resolves after the first attempt.
+      await chromeSupervisor.start();
+    }
   }
 
   // Resolve the real endpoint after launch. The managed port file rescue can
   // yield a different port than the configured placeholder; update both the
   // CDP connection and the /status host/port before connecting.
-  startup.setPhase("connecting");
-  try {
-    const resolved = await discoverCdpPort(
-      options.cdpHost,
-      options.cdpPort,
-      options.cdpWsUrl,
-      { skipGlobalFallbacks: Boolean(explicitUserDataDir) },
-    );
-    if (
-      resolved.host !== cdpEndpoint.host ||
-      resolved.port !== cdpEndpoint.port ||
-      resolved.browserWebSocketUrl !== cdpEndpoint.browserWebSocketUrl
-    ) {
-      cdp.updateEndpoint(resolved.host, resolved.port, resolved.browserWebSocketUrl);
-      httpServer.updateEndpoint(resolved.host, resolved.port);
-      cdpEndpoint = resolved;
+  if (!fatalBinaryError) {
+    startup.setPhase("connecting");
+    try {
+      const resolved = await discoverCdpPort(
+        options.cdpHost,
+        options.cdpPort,
+        options.cdpWsUrl,
+        {
+          skipGlobalFallbacks: Boolean(explicitUserDataDir),
+          protocol: options.cdpProtocol,
+          headers: options.cdpHeaders,
+        },
+      );
+      if (
+        resolved.host !== cdpEndpoint.host ||
+        resolved.port !== cdpEndpoint.port ||
+        resolved.protocol !== cdpEndpoint.protocol ||
+        resolved.browserWebSocketUrl !== cdpEndpoint.browserWebSocketUrl
+      ) {
+        cdp.updateEndpoint(
+          resolved.host,
+          resolved.port,
+          resolved.browserWebSocketUrl,
+          resolved.protocol,
+        );
+        httpServer.updateEndpoint(resolved.host, resolved.port);
+        cdpEndpoint = resolved;
+      }
+    } catch (error) {
+      // Managed mode keeps the daemon/HTTP surface alive while the supervisor
+      // and CDP reconnect loop recover the dedicated browser.
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
+      console.error(`[Daemon] Initial CDP discovery failed: ${message}`);
+      console.error("[Daemon] HTTP server is running; Chrome recovery continues in the background.");
+      if (!cdp.everConnected) {
+        startup.setPhase("connecting", message);
+      }
     }
-  } catch (error) {
-    // Managed mode keeps the daemon/HTTP surface alive while the supervisor
-    // and CDP reconnect loop recover the dedicated browser.
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`[Daemon] Initial CDP discovery failed: ${message}`);
-    console.error("[Daemon] HTTP server is running; Chrome recovery continues in the background.");
-    if (!cdp.everConnected) {
-      startup.setPhase("connecting", message);
-    }
-  }
 
-  console.error(
-    `[Daemon] Connecting to Chrome CDP at ${cdpEndpoint.host}:${cdpEndpoint.port}...`,
-  );
-
-  try {
-    await cdp.connect();
-    startup.markReady();
-    const tabCount = tabManager.tabCount;
     console.error(
-      `[Daemon] CDP connected, monitoring ${tabCount} tab(s)`,
+      `[Daemon] Connecting to Chrome CDP at ${cdpEndpoint.protocol ?? options.cdpProtocol}://${formatHostForUrl(cdpEndpoint.host)}:${cdpEndpoint.port}...`,
     );
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(
-      `[Daemon] Failed to connect to CDP: ${message}`,
-    );
-    console.error("[Daemon] HTTP server is running, but commands will fail until CDP connects.");
 
-    // A terminal managed-Chrome launch failure (fatal launch error, no retry
-    // scheduled) is reported as `failed` so the CLI can fail fast with the
-    // root cause instead of waiting out its poll budget. Transient recovery
-    // keeps the phase as `connecting`; after a successful boot a lost
-    // connection is represented by cdpReconnecting and never moves phase
-    // backwards.
-    if (
-      manageChrome &&
-      !cdp.everConnected &&
-      chromeSupervisor.status.state === "failed"
-    ) {
-      startup.fail(chromeSupervisor.status.lastError ?? message);
-    } else if (!cdp.everConnected) {
-      startup.setPhase("connecting", message);
+    try {
+      await cdp.connect();
+      startup.markReady();
+      const tabCount = tabManager.tabCount;
+      console.error(
+        `[Daemon] CDP connected, monitoring ${tabCount} tab(s)`,
+      );
+    } catch (error) {
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
+      console.error(
+        `[Daemon] Failed to connect to CDP: ${message}`,
+      );
+      console.error("[Daemon] HTTP server is running, but commands will fail until CDP connects.");
+
+      // A terminal managed-Chrome launch failure (fatal launch error, no retry
+      // scheduled) is reported as `failed` so the CLI can fail fast with the
+      // root cause instead of waiting out its poll budget. Transient recovery
+      // keeps the phase as `connecting`; after a successful boot a lost
+      // connection is represented by cdpReconnecting and never moves phase
+      // backwards.
+      if (
+        manageChrome &&
+        !cdp.everConnected &&
+        chromeSupervisor.status.state === "failed"
+      ) {
+        startup.fail(redactSensitiveText(chromeSupervisor.status.lastError ?? message));
+      } else if (!cdp.everConnected) {
+        startup.setPhase("connecting", message);
+      }
     }
   }
 

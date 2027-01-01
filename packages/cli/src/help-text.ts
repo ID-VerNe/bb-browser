@@ -138,6 +138,12 @@ Frame / 对话框：
   --json               以 JSON 格式输出
   --port <n>           指定 Chrome CDP 端口
   --cdp-host <host>    指定 Chrome CDP host（默认 127.0.0.1；WSL2 连 Windows 侧 Chrome）
+  --cdp-url <url>      指定远程/云端 CDP URL（http/https/ws/wss，也可设 BB_BROWSER_CDP_URL）
+  --cdp-headers <hdrs> 指定远程 CDP 自定义请求头（JSON 或 Key:Value，也可设 BB_BROWSER_CDP_HEADERS）
+  --headless           以无头模式启动受管 Chrome（--headless=new，也可设 BB_CHROME_HEADLESS=1）
+  --proxy <url>        为受管 Chrome 配置代理服务器（也可设 BB_CHROME_PROXY）
+  --proxy-bypass <l>   配置代理绕过列表（也可设 BB_CHROME_PROXY_BYPASS）
+  --executable-path <p> 指定自定义 Chrome/Chromium 路径（也可设 BB_CHROME_EXECUTABLE_PATH）
   --profile <name|path> 复用本机命名浏览器配置（只读快照）或自定义持久目录（也可设 BB_BROWSER_PROFILE）
   --openclaw           优先复用 OpenClaw 浏览器实例
   --jq <expr>          对 adapter JSON 结果应用 jq 过滤（仅 site 命令支持）
@@ -309,6 +315,12 @@ Options:
   --json               Output as JSON
   --port <n>           Chrome CDP port
   --cdp-host <host>    Chrome CDP host (default 127.0.0.1; WSL2 connecting to Windows-side Chrome)
+  --cdp-url <url>      Remote/cloud CDP URL (http/https/ws/wss; or set BB_BROWSER_CDP_URL)
+  --cdp-headers <hdrs> Custom HTTP/WebSocket headers for remote CDP (JSON or Key:Value; or set BB_BROWSER_CDP_HEADERS)
+  --headless           Launch managed Chrome in headless mode (--headless=new; or set BB_CHROME_HEADLESS=1)
+  --proxy <url>        Proxy server URL for managed Chrome (or set BB_CHROME_PROXY)
+  --proxy-bypass <l>   Proxy bypass list for managed Chrome (or set BB_CHROME_PROXY_BYPASS)
+  --executable-path <p> Custom Chrome/Chromium executable path (or set BB_CHROME_EXECUTABLE_PATH)
   --profile <name|path> Reuse a named local browser profile (lock-safe snapshot) or a custom persistent directory (or set BB_BROWSER_PROFILE)
   --openclaw           Prefer reusing an OpenClaw browser instance
   --jq <expr>          Apply a jq filter to adapter JSON output (site commands only)

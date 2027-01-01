@@ -20,8 +20,10 @@ import {
   PROTOCOL_VERSION,
   DaemonHttpError,
   DaemonTimeoutError,
+  computeCdpAuthHash,
   createProfileSnapshot,
   isDaemonStartupInProgress,
+  redactCdpUrl,
   type DaemonInfo,
   type DaemonStartupPhase,
   type ResolvedProfileSpec,
@@ -49,10 +51,20 @@ import {
 // Cached state
 // ---------------------------------------------------------------------------
 
+export interface DaemonLaunchOptions {
+  headless?: boolean;
+  proxy?: string;
+  proxyBypass?: string;
+  executablePath?: string;
+  cdpUrl?: string;
+  cdpHeaders?: Record<string, string>;
+}
+
 let cachedInfo: DaemonInfo | null = null;
 let daemonReady = false;
 let defaultCdpOptions: Pick<DiscoverCdpOptions, "host" | "port" | "quiet"> = {};
 let defaultProfileSpec: ResolvedProfileSpec | null = null;
+let defaultLaunchOptions: DaemonLaunchOptions = {};
 
 export function setDefaultCdpOptions(
   options: Pick<DiscoverCdpOptions, "host" | "port" | "quiet">,
@@ -72,12 +84,30 @@ export function getDefaultProfileOptions(): ResolvedProfileSpec | null {
   return defaultProfileSpec;
 }
 
+export function setDefaultLaunchOptions(options: DaemonLaunchOptions): void {
+  defaultLaunchOptions = {
+    ...(options.headless ? { headless: true } : {}),
+    ...(options.proxy ? { proxy: options.proxy } : {}),
+    ...(options.proxyBypass ? { proxyBypass: options.proxyBypass } : {}),
+    ...(options.executablePath ? { executablePath: options.executablePath } : {}),
+    ...(options.cdpUrl ? { cdpUrl: options.cdpUrl } : {}),
+    ...(options.cdpHeaders && Object.keys(options.cdpHeaders).length > 0
+      ? { cdpHeaders: { ...options.cdpHeaders } }
+      : {}),
+  };
+}
+
+export function getDefaultLaunchOptions(): DaemonLaunchOptions {
+  return { ...defaultLaunchOptions };
+}
+
 /** Test-only deterministic cold-cache reset. */
 export function resetDaemonCacheForTests(): void {
   cachedInfo = null;
   daemonReady = false;
   defaultCdpOptions = {};
   defaultProfileSpec = null;
+  defaultLaunchOptions = {};
 }
 
 function isProfileMatch(
@@ -85,6 +115,26 @@ function isProfileMatch(
   requestedProfileKey?: string,
 ): boolean {
   return (info?.profileKey ?? undefined) === (requestedProfileKey ?? undefined);
+}
+
+function isLaunchOptionsMatch(
+  info: Pick<DaemonInfo, "headless" | "proxy" | "proxyBypass" | "executablePath"> | null,
+  launch: DaemonLaunchOptions,
+): boolean {
+  if (!info) return false;
+  if (Boolean(info.headless) !== Boolean(launch.headless)) return false;
+  const expectedProxy = launch.proxy ? redactCdpUrl(launch.proxy) : undefined;
+  if ((info.proxy ?? undefined) !== expectedProxy) return false;
+  if ((info.proxyBypass ?? undefined) !== (launch.proxyBypass ?? undefined)) return false;
+  if ((info.executablePath ?? undefined) !== (launch.executablePath ?? undefined)) return false;
+  return true;
+}
+
+function hasExplicitLaunchOverride(launch: DaemonLaunchOptions): boolean {
+  return Boolean(
+    launch.cdpUrl ||
+      (launch.cdpHeaders && Object.keys(launch.cdpHeaders).length > 0),
+  );
 }
 
 /**
@@ -125,10 +175,12 @@ export function canUseFileWarmPath(
   if (options.forceFullHealthCheck) return false;
   if (options.daemonArgs && options.daemonArgs.length > 0) return false;
   if (hasExplicitCdpOverride()) return false;
+  if (hasExplicitLaunchOverride(defaultLaunchOptions)) return false;
   if (defaultCdpOptions.host || defaultCdpOptions.port) return false;
   if (!isProcessAlive(info.pid)) return false;
   if (!isDaemonVersionMatch({ version: info.version })) return false;
   if (!isProfileMatch(info, defaultProfileSpec?.profileKey)) return false;
+  if (!isLaunchOptionsMatch(info, defaultLaunchOptions)) return false;
   return true;
 }
 
@@ -159,6 +211,7 @@ export async function resolveWarmDaemonInfo(
   const explicit =
     options.explicitCdpOverride ??
     (hasExplicitCdpOverride() ||
+      hasExplicitLaunchOverride(defaultLaunchOptions) ||
       Boolean(defaultCdpOptions.host || defaultCdpOptions.port));
   if (explicit) return null;
 
@@ -171,6 +224,9 @@ export async function resolveWarmDaemonInfo(
   const requestedProfileKey =
     options.profileKey !== undefined ? options.profileKey : defaultProfileSpec?.profileKey;
   if (!isProfileMatch(info, requestedProfileKey)) {
+    return null;
+  }
+  if (!isLaunchOptionsMatch(info, defaultLaunchOptions)) {
     return null;
   }
   return info;
@@ -376,17 +432,49 @@ export interface ReusableDaemonStatus {
  * left alone — restarting them over an absent field would be a regression.
  */
 export function hasCdpEndpointMoved(
-  info: Pick<DaemonInfo, "cdpPort" | "cdpWsUrl" | "cdpHost" | "profileKey"> | null,
+  info: Pick<
+    DaemonInfo,
+    | "cdpPort"
+    | "cdpWsUrl"
+    | "cdpHost"
+    | "cdpProtocol"
+    | "cdpAuthHash"
+    | "profileKey"
+    | "headless"
+    | "proxy"
+    | "proxyBypass"
+    | "executablePath"
+  > | null,
   cdp: CdpEndpoint,
   requestedProfileKey?: string,
+  launchOptions?: DaemonLaunchOptions,
 ): boolean {
   if (!info) return false;
   if ((info.profileKey ?? undefined) !== (requestedProfileKey ?? undefined)) {
     return true;
   }
+  if (launchOptions && !isLaunchOptionsMatch(info, launchOptions)) {
+    return true;
+  }
+  const expectedProtocol = cdp.protocol ?? "http";
+  const recordedProtocol = info.cdpProtocol ?? "http";
+  if (recordedProtocol !== expectedProtocol) {
+    return true;
+  }
+  const expectedRedactedWsUrl = cdp.browserWebSocketUrl
+    ? redactCdpUrl(cdp.browserWebSocketUrl)
+    : undefined;
+  if ((info.cdpWsUrl ?? undefined) !== expectedRedactedWsUrl) {
+    return true;
+  }
+  if (launchOptions !== undefined) {
+    const expectedAuthHash = computeCdpAuthHash(cdp.browserWebSocketUrl, launchOptions.cdpHeaders);
+    if ((info.cdpAuthHash ?? undefined) !== expectedAuthHash) {
+      return true;
+    }
+  }
   return (
     info.cdpPort !== cdp.port ||
-    info.cdpWsUrl !== cdp.browserWebSocketUrl ||
     (info.cdpHost !== undefined && info.cdpHost !== cdp.host)
   );
 }
@@ -851,10 +939,20 @@ export function assertDaemonPolicyMatch(
   }
 }
 
+function hasProxyCredentials(proxyUrl: string): boolean {
+  try {
+    const parsed = new URL(proxyUrl);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return proxyUrl.includes("@");
+  }
+}
+
 /**
  * Build the arguments and environment for spawning the detached daemon.
- * Hub tokens are passed via BB_BROWSER_HUB_TOKEN in child env rather than
- * `--hub-token` argv so they are never exposed in process listings.
+ * Secrets (Hub tokens, `--cdp-headers`, proxy credentials) are passed via child
+ * environment variables rather than argv so they are never exposed in process
+ * listings (`ps`).
  */
 export function buildDaemonSpawnSpec(
   daemonPath: string,
@@ -862,17 +960,44 @@ export function buildDaemonSpawnSpec(
   env: NodeJS.ProcessEnv = process.env,
   daemonArgs: readonly string[] = [],
   profileLaunch?: DaemonProfileLaunchSpec,
+  launchOptions?: DaemonLaunchOptions,
 ): DaemonSpawnSpec {
   const args = [daemonPath, "--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port)];
+  if (cdpInfo.protocol === "https") {
+    args.push("--cdp-protocol", "https");
+  }
   if (cdpInfo.browserWebSocketUrl) {
     args.push("--cdp-ws-url", cdpInfo.browserWebSocketUrl);
   }
+
+  const childEnv: NodeJS.ProcessEnv = { ...env };
+
+  if (launchOptions?.headless) {
+    args.push("--headless");
+  }
+  if (launchOptions?.proxy) {
+    if (hasProxyCredentials(launchOptions.proxy)) {
+      childEnv.BB_CHROME_PROXY = launchOptions.proxy;
+    } else {
+      args.push("--proxy", launchOptions.proxy);
+    }
+  }
+  if (launchOptions?.proxyBypass) {
+    args.push("--proxy-bypass", launchOptions.proxyBypass);
+  }
+  if (launchOptions?.executablePath) {
+    args.push("--executable-path", launchOptions.executablePath);
+  }
+  if (launchOptions?.cdpHeaders && Object.keys(launchOptions.cdpHeaders).length > 0) {
+    childEnv.BB_BROWSER_CDP_HEADERS = JSON.stringify(launchOptions.cdpHeaders);
+  }
+
   if (profileLaunch) {
     args.push("--user-data-dir", profileLaunch.userDataDir);
     if (profileLaunch.profileDirectory) {
       args.push("--profile-directory", profileLaunch.profileDirectory);
     }
-    if (profileLaunch.chromeExecutable) {
+    if (profileLaunch.chromeExecutable && !launchOptions?.executablePath) {
       args.push("--chrome-executable", profileLaunch.chromeExecutable);
     }
     args.push("--profile-key", profileLaunch.profileKey);
@@ -887,7 +1012,6 @@ export function buildDaemonSpawnSpec(
     env.BB_BROWSER_HUB_TOKEN?.trim() ||
     env.PINIX_HUB_TOKEN?.trim() ||
     env.PINIX_TOKEN?.trim();
-  const childEnv: NodeJS.ProcessEnv = { ...env };
   if (hubUrl) {
     args.push("--hub", hubUrl);
     if (hubToken) {
@@ -911,6 +1035,23 @@ export function buildDaemonSpawnSpec(
       const tokenValue = arg.slice("--hub-token=".length).trim();
       if (tokenValue) {
         childEnv.BB_BROWSER_HUB_TOKEN = tokenValue;
+      }
+      continue;
+    }
+    if (arg === "--cdp-headers") {
+      const headersValue = daemonArgs[i + 1];
+      if (headersValue !== undefined) {
+        if (headersValue.trim()) {
+          childEnv.BB_BROWSER_CDP_HEADERS = headersValue.trim();
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith("--cdp-headers=")) {
+      const headersValue = arg.slice("--cdp-headers=".length).trim();
+      if (headersValue) {
+        childEnv.BB_BROWSER_CDP_HEADERS = headersValue;
       }
       continue;
     }
@@ -1026,13 +1167,20 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
     try {
       cdpInfo = await discoverFn({
         ...defaultCdpOptions,
+        ...(defaultLaunchOptions.cdpUrl ? { cdpUrl: defaultLaunchOptions.cdpUrl } : {}),
+        ...(defaultLaunchOptions.cdpHeaders ? { cdpHeaders: defaultLaunchOptions.cdpHeaders } : {}),
         ...(activeProfile ? { profile: activeProfile.input } : {}),
         launchBrowser: async () => null,
       });
     } catch (error) {
-      // An explicit --cdp-host / programmatic host failure must stay hard:
+      // An explicit --cdp-host / --cdp-url / programmatic host failure must stay hard:
       // never silently fall back to the daemon's managed browser (#83).
-      if (hasExplicitCdpOverride() || defaultCdpOptions.host || activeProfile) {
+      if (
+        hasExplicitCdpOverride() ||
+        hasExplicitLaunchOverride(defaultLaunchOptions) ||
+        defaultCdpOptions.host ||
+        activeProfile
+      ) {
         throw error;
       }
       cdpInfo = null;
@@ -1046,7 +1194,10 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
     // When `--profile` is active and port 9222 is already occupied (for example
     // by the user's everyday Chrome), allocate a free loopback port so commands
     // never attach to the wrong browser.
-    const configured = getConfiguredCdpEndpoint(defaultCdpOptions);
+    const configured = getConfiguredCdpEndpoint({
+      ...defaultCdpOptions,
+      ...(defaultLaunchOptions.cdpUrl ? { cdpUrl: defaultLaunchOptions.cdpUrl } : {}),
+    });
     let targetPort = configured.port ?? DEFAULT_CDP_PORT;
     if (activeProfile && configured.port === undefined && (await isPortInUse(DAEMON_HOST, targetPort))) {
       targetPort = await findFreeLoopbackPort();
@@ -1054,14 +1205,20 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
     cdpInfo = {
       host: configured.host ?? DAEMON_HOST,
       port: targetPort,
+      ...(configured.protocol ? { protocol: configured.protocol } : {}),
       ...(configured.browserWebSocketUrl
         ? { browserWebSocketUrl: configured.browserWebSocketUrl }
         : {}),
     };
   }
 
-  // If existing daemon has wrong CDP endpoint or different profile, stop it and respawn.
-  const cdpEndpointMoved = hasCdpEndpointMoved(info, cdpInfo, requestedProfileKey);
+  // If existing daemon has wrong CDP endpoint, launch mode, or different profile, stop it and respawn.
+  const cdpEndpointMoved = hasCdpEndpointMoved(
+    info,
+    cdpInfo,
+    requestedProfileKey,
+    defaultLaunchOptions,
+  );
   if (cdpEndpointMoved) {
     await stopExistingDaemon(info?.pid);
     info = null;
@@ -1185,6 +1342,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
     process.env,
     options.daemonArgs,
     profileLaunch,
+    defaultLaunchOptions,
   );
 
   // Redirect the detached daemon's stderr to a bounded, rotated log so an

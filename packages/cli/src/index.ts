@@ -5,6 +5,8 @@
 import {
   BUILD_VERSION,
   isLocalHost,
+  parseCdpHeaders,
+  parseCdpUrl,
   resolveProfileSpec,
   resolveSessionName,
 } from "@bb-browser/shared";
@@ -60,6 +62,7 @@ import { profilesCommand } from "./commands/profiles.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import {
   getDaemonPath,
+  setDefaultLaunchOptions,
   setDefaultProfileOptions,
   setProtocolWarningSuppressed,
 } from "./daemon-manager.js";
@@ -259,7 +262,63 @@ async function main(): Promise<void> {
         parsed.args[0] === "shutdown" ||
         parsed.args[0] === "status");
 
+    // Resolve global launch and remote CDP options before contacting daemon.
+    const effectiveHeadless = Boolean(
+      parsed.flags.headless ||
+        process.env.BB_CHROME_HEADLESS === "1" ||
+        process.env.BB_CHROME_HEADLESS === "true",
+    );
+    const effectiveProxy =
+      parsed.flags.proxy?.trim() || process.env.BB_CHROME_PROXY?.trim() || undefined;
+    const effectiveProxyBypass =
+      parsed.flags.proxyBypass?.trim() ||
+      process.env.BB_CHROME_PROXY_BYPASS?.trim() ||
+      undefined;
+    const effectiveExecutablePath =
+      parsed.flags.executablePath?.trim() ||
+      process.env.BB_CHROME_EXECUTABLE_PATH?.trim() ||
+      undefined;
+    const effectiveCdpUrl = parsed.flags.cdpUrl?.trim() || undefined;
+    const rawCdpHeaders =
+      parsed.flags.cdpHeaders?.trim() ||
+      process.env.BB_BROWSER_CDP_HEADERS?.trim() ||
+      "";
+    let effectiveCdpHeaders: Record<string, string> | undefined;
+    if (!nonBrowserCommands.has(parsed.command) && !isDaemonStopOrStatus) {
+      if (effectiveCdpUrl) {
+        try {
+          parseCdpUrl(effectiveCdpUrl);
+        } catch (error) {
+          throw new CliUsageError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
+      if (rawCdpHeaders) {
+        try {
+          effectiveCdpHeaders = parseCdpHeaders(rawCdpHeaders);
+        } catch (error) {
+          throw new CliUsageError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
+    }
+    setDefaultLaunchOptions({
+      headless: effectiveHeadless,
+      proxy: effectiveProxy,
+      proxyBypass: effectiveProxyBypass,
+      executablePath: effectiveExecutablePath,
+      cdpUrl: effectiveCdpUrl,
+      cdpHeaders: effectiveCdpHeaders,
+    });
+
     if (effectiveProfile && !nonBrowserCommands.has(parsed.command) && !isDaemonStopOrStatus) {
+      if (effectiveCdpUrl) {
+        throw new CliUsageError(
+          "--profile cannot be combined with --cdp-url because an explicit CDP endpoint cannot launch a local profile directory.",
+        );
+      }
       if (parsed.flags.cdpHost && !isLocalHost(parsed.flags.cdpHost)) {
         throw new CliUsageError(
           `--profile cannot be combined with non-loopback --cdp-host (${parsed.flags.cdpHost}) because remote browsers cannot mount local profile directories.`,
@@ -798,8 +857,31 @@ async function main(): Promise<void> {
 
         const daemonPath = getDaemonPath();
         const { spawn } = await import("node:child_process");
-        const child = spawn(process.execPath, [daemonPath, ...action.args], {
+        const fgArgs: string[] = [];
+        const fgEnv: NodeJS.ProcessEnv = { ...process.env };
+        if (effectiveCdpHeaders) {
+          fgEnv.BB_BROWSER_CDP_HEADERS = JSON.stringify(effectiveCdpHeaders);
+        }
+        for (let i = 0; i < action.args.length; i += 1) {
+          const arg = action.args[i];
+          if (arg === "--cdp-headers") {
+            const val = action.args[i + 1];
+            if (val !== undefined) {
+              if (val.trim()) fgEnv.BB_BROWSER_CDP_HEADERS = val.trim();
+              i += 1;
+            }
+            continue;
+          }
+          if (arg.startsWith("--cdp-headers=")) {
+            const val = arg.slice("--cdp-headers=".length).trim();
+            if (val) fgEnv.BB_BROWSER_CDP_HEADERS = val;
+            continue;
+          }
+          fgArgs.push(arg);
+        }
+        const child = spawn(process.execPath, [daemonPath, ...fgArgs], {
           stdio: "inherit",
+          env: fgEnv,
         });
         child.on("exit", (code, signal) => {
           if (signal) {

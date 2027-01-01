@@ -836,7 +836,13 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       ["--host <host>", "HTTP 监听地址（透传 daemon）"],
       ["--cdp-port <port>", "Chrome CDP 端口（透传 daemon）"],
       ["--cdp-host <host>", "Chrome CDP host（透传 daemon）"],
+      ["--cdp-url <url>", "远程/云端 CDP URL（http://、https://、ws://、wss://，也可设 BB_BROWSER_CDP_URL）"],
       ["--cdp-ws-url <url>", "Browser-level CDP WebSocket URL"],
+      ["--cdp-headers <headers>", "远程 CDP 自定义请求头（JSON 或逗号分隔 Key:Value，也可设 BB_BROWSER_CDP_HEADERS）"],
+      ["--headless", "以无头模式启动受管 Chrome（--headless=new，也可设 BB_CHROME_HEADLESS=1）"],
+      ["--proxy <url>", "为受管 Chrome 配置代理服务器（--proxy-server，也可设 BB_CHROME_PROXY）"],
+      ["--proxy-bypass <list>", "代理绕过规则列表（--proxy-bypass-list，也可设 BB_CHROME_PROXY_BYPASS）"],
+      ["--executable-path <path>", "指定自定义 Chrome/Chromium 可执行文件路径（也可设 BB_CHROME_EXECUTABLE_PATH）"],
       ["--no-chrome", "不自动管理 Chrome"],
       ["--token <token>", "Bearer 认证 token（透传 daemon）"],
       ["--hub <url>", "启用 Hub 模式（透传 daemon）"],
@@ -1114,6 +1120,11 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--jq", field: "jq", kind: "string", alsoJson: true },
   { name: "--port", field: "port", kind: "int" },
   { name: "--cdp-host", field: "cdpHost", kind: "string" },
+  { name: "--cdp-url", field: "cdpUrl", kind: "string" },
+  { name: "--cdp-headers", field: "cdpHeaders", kind: "string" },
+  { name: "--proxy", field: "proxy", kind: "string" },
+  { name: "--proxy-bypass", field: "proxyBypass", kind: "string" },
+  { name: "--executable-path", field: "executablePath", kind: "string" },
   { name: "--profile", field: "profile", kind: "string" },
   { name: "--depth", field: "depth", kind: "int" },
   { name: "-d", field: "depth", kind: "int" },
@@ -1223,6 +1234,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--http-only", field: "httpOnly", kind: "boolean" },
   { name: "--all", field: "all", kind: "boolean" },
   { name: "--exact", field: "exact", kind: "boolean" },
+  { name: "--headless", field: "headless", kind: "boolean" },
 ];
 
 export interface ValueFlagSpec {

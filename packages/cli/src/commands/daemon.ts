@@ -207,9 +207,35 @@ export async function statusCommand(
     typeof status.lastError === "string" && status.lastError
       ? redactLogLine(status.lastError)
       : status.lastError;
+  const safeLastCdpError =
+    typeof status.lastCdpError === "string" && status.lastCdpError
+      ? redactLogLine(status.lastCdpError)
+      : status.lastCdpError;
+  const rawChrome = status.chrome as Record<string, unknown> | null | undefined;
+  const safeChrome =
+    rawChrome && typeof rawChrome === "object"
+      ? {
+          ...rawChrome,
+          ...(typeof rawChrome.lastError === "string" && rawChrome.lastError
+            ? { lastError: redactLogLine(rawChrome.lastError) }
+            : {}),
+        }
+      : status.chrome;
 
   if (options.json) {
-    console.log(JSON.stringify({ ...status, lastError: safeLastError, address }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          ...status,
+          lastError: safeLastError,
+          ...(status.lastCdpError !== undefined ? { lastCdpError: safeLastCdpError } : {}),
+          ...(status.chrome !== undefined ? { chrome: safeChrome } : {}),
+          address,
+        },
+        null,
+        2,
+      ),
+    );
     return;
   }
 
@@ -264,7 +290,9 @@ export async function statusCommand(
   }
   if (!status.cdpConnected && status.cdpReconnecting) {
     console.log(`CDP reconnecting: attempt ${status.cdpReconnectAttempts ?? 0}`);
-    if (status.lastCdpError) console.log(`CDP last error:   ${status.lastCdpError}`);
+    if (typeof safeLastCdpError === "string" && safeLastCdpError) {
+      console.log(`CDP last error:   ${safeLastCdpError}`);
+    }
   }
   console.log(`Uptime:         ${formatUptime(status.uptime as number)}`);
   console.log(`Global seq:     ${status.currentSeq ?? "N/A"}`);
@@ -333,7 +361,9 @@ export async function statusCommand(
       console.log(m.closedNotice(closedCopy));
     } else if (chrome?.state === "failed") {
       console.log(
-        m.autoRecoverFailed(chrome.lastError ?? m.unknownError),
+        m.autoRecoverFailed(
+          chrome.lastError ? redactLogLine(chrome.lastError) : m.unknownError,
+        ),
       );
     } else if (reconnecting) {
       console.log(m.reconnecting);

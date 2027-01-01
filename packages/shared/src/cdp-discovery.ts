@@ -7,15 +7,20 @@
  */
 
 import { execSync, type ExecSyncOptionsWithStringEncoding } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserKind } from "./browser-paths.js";
 
+export type CdpProtocol = "http" | "https";
+
 export interface CdpEndpoint {
   host: string;
   port: number;
+  /** HTTP discovery protocol (`"http"` or `"https"`). Defaults to `"http"` when omitted. */
+  protocol?: CdpProtocol;
   browserWebSocketUrl?: string;
 }
 
@@ -28,6 +33,296 @@ export interface ChromiumUserDataRoot {
 /** Loopback-only check shared by discovery and Chrome ownership decisions. */
 export function isLocalHost(host: string): boolean {
   return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+/** Format host for URL interpolation, bracketing bare IPv6 literals. */
+export function formatHostForUrl(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+const SENSITIVE_QUERY_KEY_RE =
+  /^(api[_-]?key|token|access[_-]?token|auth|authorization|key|secret|password|passwd|jwt|bearer|session|sig|signature|credential|credentials)$/i;
+
+/**
+ * Redact embedded URL credentials (`user:pass@`) and sensitive query parameter
+ * values (such as `?apiKey=...` or `?token=...`) for safe logging and errors.
+ */
+export function redactCdpUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const hasAuth = Boolean(parsed.username || parsed.password);
+    let queryModified = false;
+    const redactedParams: string[] = [];
+    for (const [key, value] of parsed.searchParams.entries()) {
+      if (SENSITIVE_QUERY_KEY_RE.test(key)) {
+        redactedParams.push(`${encodeURIComponent(key)}=<redacted>`);
+        queryModified = true;
+      } else {
+        redactedParams.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+      }
+    }
+    if (!hasAuth && !queryModified) {
+      return trimmed;
+    }
+    const authPrefix = hasAuth ? "<redacted>@" : "";
+    const portPart = parsed.port ? `:${parsed.port}` : "";
+    const searchPart = redactedParams.length > 0 ? `?${redactedParams.join("&")}` : "";
+    return `${parsed.protocol}//${authPrefix}${parsed.hostname}${portPart}${parsed.pathname}${searchPart}${parsed.hash}`;
+  } catch {
+    return redactSensitiveText(trimmed);
+  }
+}
+
+const SENSITIVE_TEXT_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/Bearer\s+[A-Za-z0-9._~+/=-]{4,}/gi, "Bearer <redacted>"],
+  [/Basic\s+[A-Za-z0-9+/=]{4,}/gi, "Basic <redacted>"],
+  [/([a-z][a-z0-9+.-]*:\/\/)([^/\s@:]+:[^/\s@]*@)/gi, "$1<redacted>@"],
+  [
+    /([?&](?:api[_-]?key|token|access[_-]?token|auth|authorization|key|secret|password|passwd|jwt|bearer|session|sig|signature|credential|credentials)=)[^&\s"'<>]+/gi,
+    "$1<redacted>",
+  ],
+  [
+    /(proxy-authorization|authorization|x-api-key|api[_-]?key|token|password|passwd|secret|cookie)(\s*[:=]\s*)(?!bearer\b|basic\b)["']?[^\s"';,}]+/gi,
+    "$1$2<redacted>",
+  ],
+];
+
+/** Redact auth headers, URL credentials, and sensitive query tokens from arbitrary text. */
+export function redactSensitiveText(text: string): string {
+  let out = text;
+  for (const [pattern, replacement] of SENSITIVE_TEXT_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
+/**
+ * Parse and validate an explicit CDP URL (`http://`, `https://`, `ws://`, `wss://`).
+ * Resolves default ports (`443` for `https:`/`wss:`, `80` for `http:`/`ws:`)
+ * when `url.port` is empty and preserves the HTTP discovery protocol.
+ */
+export function parseCdpUrl(rawUrl: string): CdpEndpoint {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error(
+      "CDP URL is empty. Provide a valid http://, https://, ws://, or wss:// URL via --cdp-url or BB_BROWSER_CDP_URL.",
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(
+      `Malformed CDP URL: ${JSON.stringify(redactCdpUrl(trimmed))}. Expected an http://, https://, ws://, or wss:// URL.`,
+    );
+  }
+
+  const scheme = parsed.protocol.toLowerCase();
+  if (scheme !== "http:" && scheme !== "https:" && scheme !== "ws:" && scheme !== "wss:") {
+    throw new Error(
+      `Unsupported CDP URL scheme "${parsed.protocol}" in ${redactCdpUrl(trimmed)}. Expected http://, https://, ws://, or wss://.`,
+    );
+  }
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (!host) {
+    throw new Error(
+      `CDP URL is missing a hostname: ${redactCdpUrl(trimmed)}.`,
+    );
+  }
+
+  let port: number;
+  if (parsed.port) {
+    if (!/^\d+$/.test(parsed.port)) {
+      throw new Error(
+        `Invalid port "${parsed.port}" in CDP URL ${redactCdpUrl(trimmed)}.`,
+      );
+    }
+    port = Number.parseInt(parsed.port, 10);
+  } else {
+    port = scheme === "https:" || scheme === "wss:" ? 443 : 80;
+  }
+
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(
+      `Invalid port ${port} in CDP URL ${redactCdpUrl(trimmed)} (must be between 1 and 65535).`,
+    );
+  }
+
+  const protocol: CdpProtocol = scheme === "https:" || scheme === "wss:" ? "https" : "http";
+  const isWs = scheme === "ws:" || scheme === "wss:";
+
+  return {
+    host,
+    port,
+    protocol,
+    ...(isWs ? { browserWebSocketUrl: trimmed } : {}),
+  };
+}
+
+/**
+ * Parse a JSON object of custom HTTP/WebSocket headers for CDP connections
+ * (`--cdp-headers` / `BB_BROWSER_CDP_HEADERS`). Never echoes secret values in errors.
+ */
+export function parseCdpHeaders(raw: string | undefined): Record<string, string> | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  let entries: Array<[string, unknown]>;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error(
+        "Invalid --cdp-headers / BB_BROWSER_CDP_HEADERS value: expected a valid JSON object of string key/value pairs (e.g. '{\"Authorization\":\"Bearer ...\"}' ) or comma-separated 'Key: Value' pairs.",
+      );
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(
+        "Invalid --cdp-headers / BB_BROWSER_CDP_HEADERS value: expected a JSON object mapping header names to string values.",
+      );
+    }
+    entries = Object.entries(parsed as Record<string, unknown>);
+  } else {
+    entries = [];
+    for (const part of trimmed.split(",")) {
+      const piece = part.trim();
+      if (!piece) continue;
+      const colonIdx = piece.indexOf(":");
+      if (colonIdx <= 0) {
+        throw new Error(
+          "Invalid --cdp-headers / BB_BROWSER_CDP_HEADERS value: expected a JSON object or comma-separated 'Key: Value' pairs.",
+        );
+      }
+      const key = piece.slice(0, colonIdx).trim();
+      const value = piece.slice(colonIdx + 1).trim();
+      entries.push([key, value]);
+    }
+  }
+
+  const headers: Record<string, string> = {};
+  for (const [key, value] of entries) {
+    const trimmedKey = key.trim();
+    if (!trimmedKey || /[\r\n\0:]/.test(trimmedKey)) {
+      throw new Error(
+        `Invalid header name in --cdp-headers / BB_BROWSER_CDP_HEADERS: ${JSON.stringify(key)}.`,
+      );
+    }
+    if (typeof value !== "string") {
+      throw new Error(
+        `Invalid header value for "${trimmedKey}" in --cdp-headers / BB_BROWSER_CDP_HEADERS: expected a string.`,
+      );
+    }
+    if (/[\r\n\0]/.test(value)) {
+      throw new Error(
+        `Invalid header value for "${trimmedKey}" in --cdp-headers / BB_BROWSER_CDP_HEADERS: control characters are not allowed.`,
+      );
+    }
+    headers[trimmedKey] = value;
+  }
+
+  return Object.keys(headers).length > 0 ? headers : undefined;
+}
+
+/**
+ * Compute a non-reversible SHA-256 fingerprint of sensitive CDP auth material
+ * (raw WebSocket URL query tokens + custom headers) so daemon reuse checks can
+ * detect auth changes without storing secrets in daemon.json.
+ */
+export function computeCdpAuthHash(
+  cdpWsUrl?: string,
+  headers?: Record<string, string>,
+): string | undefined {
+  const hasHeaders = Boolean(headers && Object.keys(headers).length > 0);
+  const redactedWs = cdpWsUrl ? redactCdpUrl(cdpWsUrl) : undefined;
+  const wsHasSecrets = Boolean(cdpWsUrl && redactedWs !== cdpWsUrl.trim());
+  if (!hasHeaders && !wsHasSecrets) {
+    return undefined;
+  }
+  const hash = createHash("sha256");
+  if (cdpWsUrl) {
+    hash.update("ws:");
+    hash.update(cdpWsUrl.trim());
+    hash.update("\0");
+  }
+  if (headers) {
+    const sortedKeys = Object.keys(headers).sort();
+    for (const key of sortedKeys) {
+      hash.update("hdr:");
+      hash.update(key.toLowerCase());
+      hash.update("=");
+      hash.update(headers[key]);
+      hash.update("\0");
+    }
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Validate a user-supplied browser executable path (`--executable-path` /
+ * `BB_CHROME_EXECUTABLE_PATH`) before spawning Chrome. Fails fast with an
+ * actionable ENOENT/EACCES error instead of silently downloading managed Chrome.
+ */
+export function validateExecutablePath(
+  executablePath: string,
+  options: { platform?: NodeJS.Platform } = {},
+): string {
+  const trimmed = executablePath.trim();
+  if (!trimmed) {
+    const err = new Error(
+      "Chrome executable path is empty. Provide a valid binary path via --executable-path or BB_CHROME_EXECUTABLE_PATH.",
+    ) as NodeJS.ErrnoException;
+    err.code = "ENOENT";
+    throw err;
+  }
+
+  if (!existsSync(trimmed)) {
+    const err = new Error(
+      `Chrome executable not found at "${trimmed}". Check --executable-path or BB_CHROME_EXECUTABLE_PATH.`,
+    ) as NodeJS.ErrnoException;
+    err.code = "ENOENT";
+    throw err;
+  }
+
+  let stat;
+  try {
+    stat = statSync(trimmed);
+  } catch (cause) {
+    const err = new Error(
+      `Cannot access Chrome executable at "${trimmed}": ${cause instanceof Error ? cause.message : String(cause)}`,
+    ) as NodeJS.ErrnoException;
+    err.code = (cause as NodeJS.ErrnoException | null)?.code ?? "EACCES";
+    throw err;
+  }
+
+  if (!stat.isFile()) {
+    const err = new Error(
+      `Chrome executable path "${trimmed}" is not a regular file. Provide the path to the Chromium/Chrome binary.`,
+    ) as NodeJS.ErrnoException;
+    err.code = "EACCES";
+    throw err;
+  }
+
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") {
+    try {
+      accessSync(trimmed, fsConstants.X_OK);
+    } catch {
+      const err = new Error(
+        `Chrome executable at "${trimmed}" is not executable. Check file permissions (for example: chmod +x "${trimmed}").`,
+      ) as NodeJS.ErrnoException;
+      err.code = "EACCES";
+      throw err;
+    }
+  }
+
+  return trimmed;
 }
 
 export interface DevToolsActivePortFilesOptions {

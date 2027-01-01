@@ -5,12 +5,19 @@ import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:f
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import {
   type CdpEndpoint,
+  type CdpProtocol,
   defaultDevToolsActivePortFiles,
+  formatHostForUrl,
   isLocalHost,
+  parseCdpHeaders,
+  parseCdpUrl,
+  redactCdpUrl,
   resolveSystemBrowser,
   tryDevToolsActivePort as tryDevToolsActivePortShared,
+  validateExecutablePath,
   whichOnPath,
 } from "@bb-browser/shared";
 import { parseOpenClawJson } from "./openclaw-json.js";
@@ -103,6 +110,10 @@ export interface DiscoverCdpOptions {
   host?: string;
   /** Explicit `--port`. Still falls back locally when no host is given. */
   port?: number;
+  /** Explicit `--cdp-url` (http/https/ws/wss). Fail-fast when malformed or unreachable. */
+  cdpUrl?: string;
+  /** Custom HTTP/WebSocket headers forwarded on remote CDP discovery/upgrade. */
+  cdpHeaders?: Record<string, string>;
   /** Step 5 of the fallback chain; a stub proves it was never reached. */
   launchBrowser?: () => Promise<CdpEndpoint | null>;
   /** Sink for one-line warnings; tests capture it instead of stderr. */
@@ -136,6 +147,12 @@ export interface LaunchManagedBrowserOptions {
   profileDirectory?: string;
   /** Explicit browser executable matched to the target profile's browser family. */
   executablePath?: string | null;
+  /** Run managed browser in headless mode (`--headless=new`). */
+  headless?: boolean;
+  /** Proxy server URL (`--proxy-server`). */
+  proxy?: string;
+  /** Proxy bypass list (`--proxy-bypass-list`). */
+  proxyBypass?: string;
   /**
    * Whether to pass `--use-mock-keychain`. Defaults to `true` for the default
    * managed profile; set to `false` when reusing cloned cookies so OS keychain
@@ -307,9 +324,16 @@ async function tryOpenClaw(): Promise<CdpEndpoint | null> {
   return null;
 }
 
-export async function canConnect(host: string, port: number): Promise<boolean> {
+export async function canConnect(
+  host: string,
+  port: number,
+  options: { protocol?: CdpProtocol; headers?: Record<string, string> } = {},
+): Promise<boolean> {
+  const protocol: CdpProtocol = options.protocol ?? "http";
+  const formattedHost = formatHostForUrl(host);
   try {
-    const response = await fetch(`http://${host}:${port}/json/version`, {
+    const response = await fetch(`${protocol}://${formattedHost}:${port}/json/version`, {
+      headers: options.headers,
       signal: AbortSignal.timeout(1200),
     });
     return response.ok;
@@ -342,6 +366,7 @@ const ACTIVE_PORT_PROBE_TIMEOUT_MS = 1500;
 export async function canUpgradeWebSocket(
   url: string,
   timeoutMs = ACTIVE_PORT_PROBE_TIMEOUT_MS,
+  headers?: Record<string, string>,
 ): Promise<boolean> {
   let parsed: URL;
   try {
@@ -350,14 +375,33 @@ export async function canUpgradeWebSocket(
     return false;
   }
 
+  const isSecure = parsed.protocol === "wss:";
   const host = parsed.hostname.replace(/^\[|\]$/g, "");
-  const port = Number(parsed.port || (parsed.protocol === "wss:" ? 443 : 80));
+  const port = Number(parsed.port || (isSecure ? 443 : 80));
   if (!host || !Number.isInteger(port) || port <= 0) return false;
+
+  const extraHeaderLines: string[] = [];
+  if (headers) {
+    const reserved = new Set([
+      "host",
+      "upgrade",
+      "connection",
+      "sec-websocket-key",
+      "sec-websocket-version",
+    ]);
+    for (const [k, v] of Object.entries(headers)) {
+      if (!reserved.has(k.toLowerCase())) {
+        extraHeaderLines.push(`${k}: ${v}\r\n`);
+      }
+    }
+  }
 
   return new Promise<boolean>((resolve) => {
     let settled = false;
     let buffer = "";
-    const socket = net.connect({ host, port });
+    const socket = isSecure
+      ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host })
+      : net.connect({ host, port });
 
     const done = (ok: boolean) => {
       if (settled) return;
@@ -369,17 +413,21 @@ export async function canUpgradeWebSocket(
 
     const timer = setTimeout(() => done(false), timeoutMs);
 
-    socket.setEncoding("utf8");
-    socket.on("connect", () => {
+    const onReady = () => {
       socket.write(
         `GET ${parsed.pathname}${parsed.search} HTTP/1.1\r\n` +
-        `Host: ${host}:${port}\r\n` +
+        `Host: ${formatHostForUrl(host)}:${port}\r\n` +
         `Upgrade: websocket\r\n` +
         `Connection: Upgrade\r\n` +
         `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}\r\n` +
-        `Sec-WebSocket-Version: 13\r\n\r\n`,
+        `Sec-WebSocket-Version: 13\r\n` +
+        extraHeaderLines.join("") +
+        `\r\n`,
       );
-    });
+    };
+
+    socket.setEncoding("utf8");
+    socket.on(isSecure ? "secureConnect" : "connect", onReady);
     socket.on("data", (chunk: string) => {
       buffer += chunk;
       // Anything but `101` means we reached a server that is not a DevTools
@@ -425,9 +473,16 @@ export async function launchManagedBrowser(
   const opts: LaunchManagedBrowserOptions =
     typeof portOrOptions === "number" ? { port: portOrOptions } : portOrOptions;
   const requestedPort = opts.port ?? DEFAULT_CDP_PORT;
-  const executable =
-    (opts.executablePath && existsSync(opts.executablePath) ? opts.executablePath : null) ??
-    findBrowserExecutable();
+  const explicitExecutable =
+    opts.executablePath?.trim() || process.env.BB_CHROME_EXECUTABLE_PATH?.trim() || undefined;
+  let executable: string | null;
+  if (explicitExecutable) {
+    // Explicit --executable-path / BB_CHROME_EXECUTABLE_PATH must be validated
+    // and fail fast rather than silently falling back to a different browser.
+    executable = validateExecutablePath(explicitExecutable);
+  } else {
+    executable = findBrowserExecutable();
+  }
   if (!executable) {
     return null;
   }
@@ -462,11 +517,20 @@ export async function launchManagedBrowser(
       : requestedPort;
 
   const useMockKeychain = opts.useMockKeychain ?? isDefaultManaged;
+  const headless =
+    opts.headless ??
+    (process.env.BB_CHROME_HEADLESS === "1" || process.env.BB_CHROME_HEADLESS === "true");
+  const proxy = opts.proxy?.trim() || process.env.BB_CHROME_PROXY?.trim() || undefined;
+  const proxyBypass =
+    opts.proxyBypass?.trim() || process.env.BB_CHROME_PROXY_BYPASS?.trim() || undefined;
 
   const args = [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${targetUserDataDir}`,
     ...(opts.profileDirectory ? [`--profile-directory=${opts.profileDirectory}`] : []),
+    ...(headless ? ["--headless=new"] : []),
+    ...(proxy ? [`--proxy-server=${proxy}`] : []),
+    ...(proxyBypass ? [`--proxy-bypass-list=${proxyBypass}`] : []),
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-sync",
@@ -544,12 +608,35 @@ export function hasExplicitCdpOverride(
   if (env.BB_BROWSER_CDP_URL && env.BB_BROWSER_CDP_URL.trim()) {
     return true;
   }
+  if (env.BB_BROWSER_CDP_HEADERS && env.BB_BROWSER_CDP_HEADERS.trim()) {
+    return true;
+  }
   for (const arg of argv) {
     if (arg === "--cdp-host" || arg.startsWith("--cdp-host=")) return true;
+    if (arg === "--cdp-url" || arg.startsWith("--cdp-url=")) return true;
+    if (arg === "--cdp-headers" || arg.startsWith("--cdp-headers=")) return true;
     if (arg === "--port" || arg.startsWith("--port=")) return true;
     if (arg === "--openclaw") return true;
   }
   return false;
+}
+
+function readExplicitFlagValue(flag: string): string | undefined {
+  const prefix = `${flag}=`;
+  const inlineArg = process.argv.find((arg) => arg.startsWith(prefix));
+  const flagIndex = process.argv.indexOf(flag);
+  if (!inlineArg && flagIndex < 0) return undefined;
+  return (inlineArg ? inlineArg.slice(prefix.length) : process.argv[flagIndex + 1])?.trim();
+}
+
+function readExplicitCdpUrl(): string | undefined {
+  const raw = readExplicitFlagValue("--cdp-url");
+  return raw || undefined;
+}
+
+function readOptionalCdpHeaders(): Record<string, string> | undefined {
+  const raw = readExplicitFlagValue("--cdp-headers") || process.env.BB_BROWSER_CDP_HEADERS?.trim();
+  return raw ? parseCdpHeaders(raw) : undefined;
 }
 
 /**
@@ -573,49 +660,60 @@ function readExplicitHost(): string | undefined {
 export interface ConfiguredCdpTarget {
   host?: string;
   port?: number;
+  protocol?: CdpProtocol;
   browserWebSocketUrl?: string;
 }
 
 /**
  * Pure parse of the explicitly configured CDP target (no network probes):
- * programmatic options, `--cdp-host`, `--port`, and `BB_BROWSER_CDP_URL`.
+ * programmatic options, `--cdp-url`, `--cdp-host`, `--port`, and `BB_BROWSER_CDP_URL`.
  *
  * Used by `ensureDaemon` when discovery finds no live endpoint: the daemon
  * still needs the configured `--cdp-host/--cdp-port` (or WebSocket URL) to
  * spawn against, while managed mode keeps provisioning Chrome itself (#295).
- * Throws on a malformed `--cdp-host`, matching the hard fail-fast path.
+ * Throws on a malformed `--cdp-host` or `--cdp-url`, matching the hard fail-fast path.
  */
 export function getConfiguredCdpEndpoint(
-  options: { host?: string; port?: number } = {},
+  options: { host?: string; port?: number; cdpUrl?: string } = {},
 ): ConfiguredCdpTarget {
+  const explicitCdpUrl = options.cdpUrl?.trim() || readExplicitCdpUrl();
+  if (explicitCdpUrl) {
+    const parsed = parseCdpUrl(explicitCdpUrl);
+    return {
+      host: parsed.host,
+      port: parsed.port,
+      protocol: parsed.protocol,
+      ...(parsed.browserWebSocketUrl ? { browserWebSocketUrl: parsed.browserWebSocketUrl } : {}),
+    };
+  }
+
   let host = options.host ?? readExplicitHost();
   let port =
     typeof options.port === "number" && Number.isInteger(options.port) && options.port > 0
       ? options.port
       : Number.parseInt(getArgValue("--port") ?? "", 10);
 
+  let protocol: CdpProtocol | undefined;
   let browserWebSocketUrl: string | undefined;
   const envUrl = process.env.BB_BROWSER_CDP_URL?.trim();
   if (envUrl && !host) {
     try {
-      const url = new URL(envUrl);
-      if (url.protocol === "ws:" || url.protocol === "wss:") {
-        browserWebSocketUrl = envUrl;
+      const parsed = parseCdpUrl(envUrl);
+      host = parsed.host;
+      if (!Number.isInteger(port) || port <= 0) {
+        port = parsed.port;
       }
-      if (!host && url.hostname) {
-        host = url.hostname;
-      }
-      if ((!Number.isInteger(port) || port <= 0) && url.port) {
-        port = Number(url.port);
-      }
+      protocol = parsed.protocol;
+      browserWebSocketUrl = parsed.browserWebSocketUrl;
     } catch {
-      // Malformed env URL: ignore; discovery reports the problem elsewhere.
+      // Malformed env URL: ignore here; discovery reports the error on the fail-fast path.
     }
   }
 
   return {
     ...(host ? { host } : {}),
     ...(Number.isInteger(port) && port > 0 ? { port } : {}),
+    ...(protocol ? { protocol } : {}),
     ...(browserWebSocketUrl ? { browserWebSocketUrl } : {}),
   };
 }
@@ -658,6 +756,8 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
   // 否则「远端连不上」会退化成「静默连上本机另一个 Chrome」。
   // 也正因如此它排在 BB_BROWSER_CDP_URL 之前：显式 flag 被环境变量静默覆盖，
   // 等于这条边界不存在。
+  const explicitCdpUrl = options.cdpUrl?.trim() || readExplicitCdpUrl();
+  const cdpHeaders = options.cdpHeaders ?? readOptionalCdpHeaders();
   const explicitHost = options.host ?? readExplicitHost();
   const explicitPort = options.port ?? Number.parseInt(getArgValue("--port") ?? "", 10);
   const profileActive = Boolean(
@@ -680,10 +780,35 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
         "--profile cannot be combined with --cdp-ws-url because an explicit WebSocket endpoint cannot launch a local profile directory.",
       );
     }
+    const remoteCdpUrl = explicitCdpUrl || process.env.BB_BROWSER_CDP_URL?.trim();
+    if (remoteCdpUrl) {
+      throw new Error(
+        "--profile cannot be combined with --cdp-url / BB_BROWSER_CDP_URL because an explicit CDP endpoint cannot launch a local profile directory.",
+      );
+    }
     // Bypass unrelated personal DevToolsActivePort, default port 9222, cache,
     // and OpenClaw probes so `--profile` never attaches to the wrong browser.
     const launched = await launchBrowser();
     return launched;
+  }
+
+  // Priority 0a: explicit `--cdp-url` (fail-fast; never fall back to local Chrome).
+  if (explicitCdpUrl) {
+    const parsed = parseCdpUrl(explicitCdpUrl);
+    if (parsed.browserWebSocketUrl) {
+      return parsed;
+    }
+    if (await canConnect(parsed.host, parsed.port, { protocol: parsed.protocol, headers: cdpHeaders })) {
+      return parsed;
+    }
+    if (parsed.protocol === "http" && isLocalHost(parsed.host)) {
+      const viaActivePort = await tryDevToolsActivePort(parsed.host, parsed.port);
+      if (viaActivePort) return viaActivePort;
+    }
+    throw new Error(
+      `bb-browser: cannot reach CDP endpoint configured by --cdp-url (${redactCdpUrl(explicitCdpUrl)}). ` +
+        "When --cdp-url is set, bb-browser does not fall back to a local browser.",
+    );
   }
 
   if (explicitHost) {
@@ -696,23 +821,24 @@ export async function discoverCdpPort(options: DiscoverCdpOptions = {}): Promise
     return resolveExplicitHost(explicitHost, explicitPort);
   }
 
-  // 优先级1: 环境变量 BB_BROWSER_CDP_URL（最快，零延迟）
-  const envUrl = process.env.BB_BROWSER_CDP_URL;
+  // 优先级1: 环境变量 BB_BROWSER_CDP_URL（显式远端/云端端点，畸形或不可达时快速失败，不静默回退本地）
+  const envUrl = process.env.BB_BROWSER_CDP_URL?.trim();
   if (envUrl) {
-    try {
-      const url = new URL(envUrl);
-      const port = Number(url.port);
-      if ((url.protocol === "ws:" || url.protocol === "wss:") && Number.isInteger(port) && port > 0) {
-        return { host: url.hostname, port, browserWebSocketUrl: envUrl };
-      }
-      if (Number.isInteger(port) && port > 0 && await canConnect(url.hostname, port)) {
-        return { host: url.hostname, port };
-      }
-      if (Number.isInteger(port) && port > 0) {
-        const viaActivePort = await tryDevToolsActivePort(url.hostname, port);
-        if (viaActivePort) return viaActivePort;
-      }
-    } catch {}
+    const parsed = parseCdpUrl(envUrl);
+    if (parsed.browserWebSocketUrl) {
+      return parsed;
+    }
+    if (await canConnect(parsed.host, parsed.port, { protocol: parsed.protocol, headers: cdpHeaders })) {
+      return parsed;
+    }
+    if (parsed.protocol === "http" && isLocalHost(parsed.host)) {
+      const viaActivePort = await tryDevToolsActivePort(parsed.host, parsed.port);
+      if (viaActivePort) return viaActivePort;
+    }
+    throw new Error(
+      `bb-browser: cannot reach CDP endpoint configured by BB_BROWSER_CDP_URL (${redactCdpUrl(envUrl)}). ` +
+        "When BB_BROWSER_CDP_URL is set, bb-browser does not fall back to a local browser.",
+    );
   }
 
   // 优先级2: 命令行 --port（探不到就继续往下走 —— 与 --cdp-host 的硬失败不同）

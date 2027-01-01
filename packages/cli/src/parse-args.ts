@@ -52,6 +52,18 @@ export interface ParsedArgs {
     openclaw?: boolean;
     port?: number;
     cdpHost?: string;
+    /** Remote/cloud CDP URL (`--cdp-url`, http/https/ws/wss). */
+    cdpUrl?: string;
+    /** Custom HTTP/WebSocket headers for remote CDP (`--cdp-headers`). */
+    cdpHeaders?: string;
+    /** Launch managed Chrome in headless mode (`--headless`). */
+    headless?: boolean;
+    /** Proxy server URL for managed Chrome (`--proxy`). */
+    proxy?: string;
+    /** Proxy bypass list for managed Chrome (`--proxy-bypass`). */
+    proxyBypass?: string;
+    /** Custom Chrome/Chromium executable path (`--executable-path`). */
+    executablePath?: string;
     /** Global Chromium profile name or custom persistent directory (`--profile`). */
     profile?: string;
     since?: string;

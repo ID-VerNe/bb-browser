@@ -8,7 +8,7 @@
  * used to cost a full download and then still fail to connect.
  */
 
-import { isLocalHost } from "@bb-browser/shared";
+import { isLocalHost, type CdpProtocol } from "@bb-browser/shared";
 
 export { isLocalHost };
 
@@ -17,6 +17,7 @@ export { isLocalHost };
  *
  * - `--no-chrome` / `BB_BROWSER_NO_CHROME=1` — caller asked for no management.
  * - `--cdp-ws-url` — an explicit browser-level endpoint means an external browser.
+ * - `https` CDP protocol — local managed Chrome only serves plain HTTP CDP.
  * - non-loopback `--cdp-host` — managed Chrome always listens on the local
  *   machine, so it can never serve a remote host (#83).
  */
@@ -24,8 +25,10 @@ export function shouldManageChrome(options: {
   noChrome: boolean;
   cdpWsUrl?: string;
   cdpHost: string;
+  cdpProtocol?: CdpProtocol;
 }): boolean {
   if (options.noChrome) return false;
   if (options.cdpWsUrl) return false;
+  if (options.cdpProtocol === "https") return false;
   return isLocalHost(options.cdpHost);
 }

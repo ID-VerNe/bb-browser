@@ -14,7 +14,7 @@
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
-import { DAEMON_LOG } from "@bb-browser/shared";
+import { DAEMON_LOG, redactSensitiveText } from "@bb-browser/shared";
 
 /** Rotate once at this size (~1 MiB); the previous file becomes `.1`. */
 export const DAEMON_LOG_MAX_BYTES = 1_000_000;
@@ -32,7 +32,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
 
 /** Redact a single log line. Never throws on odd input. */
 export function redactLogLine(line: string): string {
-  let out = line;
+  let out = redactSensitiveText(line);
   for (const [pattern, replacement] of SECRET_PATTERNS) {
     out = out.replace(pattern, replacement);
   }
