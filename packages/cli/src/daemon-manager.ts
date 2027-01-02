@@ -63,11 +63,29 @@ export interface DaemonLaunchOptions {
   cdpHeaders?: Record<string, string>;
 }
 
+/**
+ * Resolved daemon configuration defaults from layered config files / env / CLI.
+ * Only keys that were explicitly configured (non-default) should be populated
+ * so unset defaults never trigger spurious mismatch warnings or override flags.
+ */
+export interface DaemonConfigDefaults {
+  cdpHost?: string;
+  cdpPort?: number;
+  cdpWsUrl?: string;
+  allowedDomains?: string[];
+  contentBoundaries?: boolean;
+  noChrome?: boolean;
+  noAutoDialog?: boolean;
+  noStreamerDownload?: boolean;
+}
+
 let cachedInfo: DaemonInfo | null = null;
 let daemonReady = false;
 let defaultCdpOptions: Pick<DiscoverCdpOptions, "host" | "port" | "quiet"> = {};
 let defaultProfileSpec: ResolvedProfileSpec | null = null;
 let defaultLaunchOptions: DaemonLaunchOptions = {};
+let defaultDaemonConfigOptions: DaemonConfigDefaults = {};
+let defaultCommandTimeoutMs: number | undefined;
 
 export function setDefaultCdpOptions(
   options: Pick<DiscoverCdpOptions, "host" | "port" | "quiet">,
@@ -81,6 +99,42 @@ export function getDefaultCdpOptions(): Pick<DiscoverCdpOptions, "host" | "port"
 
 export function setDefaultProfileOptions(spec: ResolvedProfileSpec | null): void {
   defaultProfileSpec = spec;
+}
+
+export function setDefaultDaemonConfigOptions(options: DaemonConfigDefaults): void {
+  defaultDaemonConfigOptions = {
+    ...(options.cdpHost !== undefined ? { cdpHost: options.cdpHost } : {}),
+    ...(options.cdpPort !== undefined ? { cdpPort: options.cdpPort } : {}),
+    ...(options.cdpWsUrl !== undefined ? { cdpWsUrl: options.cdpWsUrl } : {}),
+    ...(options.allowedDomains !== undefined
+      ? { allowedDomains: [...options.allowedDomains] }
+      : {}),
+    ...(options.contentBoundaries !== undefined
+      ? { contentBoundaries: options.contentBoundaries }
+      : {}),
+    ...(options.noChrome !== undefined ? { noChrome: options.noChrome } : {}),
+    ...(options.noAutoDialog !== undefined ? { noAutoDialog: options.noAutoDialog } : {}),
+    ...(options.noStreamerDownload !== undefined
+      ? { noStreamerDownload: options.noStreamerDownload }
+      : {}),
+  };
+}
+
+export function getDefaultDaemonConfigOptions(): DaemonConfigDefaults {
+  return {
+    ...defaultDaemonConfigOptions,
+    ...(defaultDaemonConfigOptions.allowedDomains !== undefined
+      ? { allowedDomains: [...defaultDaemonConfigOptions.allowedDomains] }
+      : {}),
+  };
+}
+
+export function setDefaultCommandTimeout(timeoutMs: number | undefined): void {
+  defaultCommandTimeoutMs = timeoutMs;
+}
+
+export function getDefaultCommandTimeout(): number | undefined {
+  return defaultCommandTimeoutMs;
 }
 
 export function setDefaultLaunchOptions(options: DaemonLaunchOptions): void {
@@ -103,6 +157,16 @@ export function resetDaemonCacheForTests(): void {
   defaultCdpOptions = {};
   defaultProfileSpec = null;
   defaultLaunchOptions = {};
+  defaultDaemonConfigOptions = {};
+  defaultCommandTimeoutMs = undefined;
+  warnedContainmentMismatches.clear();
+}
+
+function hasConfiguredContainment(config: DaemonConfigDefaults): boolean {
+  return (
+    config.allowedDomains !== undefined ||
+    config.contentBoundaries !== undefined
+  );
 }
 
 function isProfileMatch(
@@ -240,6 +304,7 @@ export function canUseFileWarmPath(
   if (hasExplicitCdpOverride()) return false;
   if (hasExplicitLaunchOverride(defaultLaunchOptions)) return false;
   if (defaultCdpOptions.host || defaultCdpOptions.port) return false;
+  if (hasConfiguredContainment(defaultDaemonConfigOptions)) return false;
   if (!isProcessAlive(info.pid)) return false;
   if (!isDaemonVersionMatch({ version: info.version })) return false;
   if (!isProfileMatch(info, defaultProfileSpec?.profileKey)) return false;
@@ -275,7 +340,8 @@ export async function resolveWarmDaemonInfo(
     options.explicitCdpOverride ??
     (hasExplicitCdpOverride() ||
       hasExplicitLaunchOverride(defaultLaunchOptions) ||
-      Boolean(defaultCdpOptions.host || defaultCdpOptions.port));
+      Boolean(defaultCdpOptions.host || defaultCdpOptions.port) ||
+      hasConfiguredContainment(defaultDaemonConfigOptions));
   if (explicit) return null;
 
   const info = options.info ?? cachedInfo ?? (await readDaemonJson());
@@ -607,6 +673,7 @@ interface DaemonManagerMessages {
   absentVersionLabel: string;
   versionMismatchWarning: (observed: string, expected: string) => string;
   protocolMismatchWarning: (observed: string, expected: number) => string;
+  containmentMismatchWarning: (details: string) => string;
 }
 
 const DAEMON_MANAGER_MESSAGES: Record<Locale, DaemonManagerMessages> = {
@@ -633,6 +700,8 @@ const DAEMON_MANAGER_MESSAGES: Record<Locale, DaemonManagerMessages> = {
       `bb-browser: daemon version mismatch (daemon: ${observed}, CLI: ${expected}); restarting daemon to load the current build.`,
     protocolMismatchWarning: (observed, expected) =>
       `bb-browser: daemon protocol version mismatch (daemon: ${observed}, CLI: ${expected}). Continuing with the current daemon; run bb-browser daemon stop so the next command starts a fresh daemon.`,
+    containmentMismatchWarning: (details) =>
+      `bb-browser: warning: reusing running daemon with different containment settings: ${details}. Run "bb-browser daemon stop" to restart with the configured settings.`,
   },
   "zh-CN": {
     startupFailedHeader: (reason) => `bb-browser: 守护进程启动失败：${reason}`,
@@ -657,6 +726,8 @@ const DAEMON_MANAGER_MESSAGES: Record<Locale, DaemonManagerMessages> = {
     protocolMismatchWarning: (observed, expected) =>
       `bb-browser: daemon 协议版本不匹配（daemon: ${observed}, CLI: ${expected}）。当前命令仍用这个 daemon；` +
       "建议先运行 bb-browser daemon stop，下次命令会自动启动新 daemon。",
+    containmentMismatchWarning: (details) =>
+      `bb-browser: 警告：复用的运行中 daemon 安全边界设置与当前配置不一致：${details}。请运行 "bb-browser daemon stop" 重启以应用当前配置。`,
   },
 };
 
@@ -937,6 +1008,82 @@ export function warnIfDaemonVersionMismatch(
       expected,
     ),
   );
+  return true;
+}
+
+/** Containment mismatch keys already announced in this CLI process. */
+const warnedContainmentMismatches = new Set<string>();
+
+/**
+ * Warn on stderr when reusing an already-running daemon whose active
+ * containment settings (`allowedDomains`, `contentBoundaries`) differ from the
+ * resolved configuration.
+ */
+export function warnIfDaemonContainmentMismatch(
+  status: ReusableDaemonStatus,
+  configured: Pick<DaemonConfigDefaults, "allowedDomains" | "contentBoundaries"> = defaultDaemonConfigOptions,
+  warn: (message: string) => void = (message) => console.error(message),
+  locale: Locale = getCliLocale(),
+): boolean {
+  if (!status.running) return false;
+  if (
+    configured.allowedDomains === undefined &&
+    configured.contentBoundaries === undefined
+  ) {
+    return false;
+  }
+
+  const mismatches: string[] = [];
+
+  if (configured.allowedDomains !== undefined) {
+    const requested = normalizeDomainList(configured.allowedDomains);
+    const active = Array.isArray(status.allowedDomains)
+      ? normalizeDomainList(status.allowedDomains)
+      : null;
+    const same =
+      active !== null &&
+      active.length === requested.length &&
+      active.every((domain, idx) => domain === requested[idx]);
+    if (!same) {
+      const activeLabel =
+        active === null
+          ? "unknown"
+          : active.length > 0
+            ? active.join(", ")
+            : "(unrestricted)";
+      const requestedLabel =
+        requested.length > 0 ? requested.join(", ") : "(unrestricted)";
+      mismatches.push(
+        `allowedDomains (running: ${activeLabel}, configured: ${requestedLabel})`,
+      );
+    }
+  }
+
+  if (configured.contentBoundaries !== undefined) {
+    const active =
+      typeof status.contentBoundaries === "boolean"
+        ? status.contentBoundaries
+        : null;
+    if (active !== configured.contentBoundaries) {
+      const activeLabel =
+        active === null ? "unknown" : active ? "enabled" : "disabled";
+      const requestedLabel = configured.contentBoundaries
+        ? "enabled"
+        : "disabled";
+      mismatches.push(
+        `contentBoundaries (running: ${activeLabel}, configured: ${requestedLabel})`,
+      );
+    }
+  }
+
+  if (mismatches.length === 0) return false;
+
+  const details = mismatches.join("; ");
+  if (warnedContainmentMismatches.has(details)) return false;
+  warnedContainmentMismatches.add(details);
+
+  const m = pickLocale(DAEMON_MANAGER_MESSAGES, locale);
+  warn(m.containmentMismatchWarning(details));
   return true;
 }
 
@@ -1243,6 +1390,68 @@ export function extractDaemonSecretArgs(
   return { args, env: childEnv };
 }
 
+function hasDaemonFlag(daemonArgs: readonly string[], flag: string): boolean {
+  const prefix = `${flag}=`;
+  return daemonArgs.some((arg) => arg === flag || arg.startsWith(prefix));
+}
+
+function appendDaemonConfigDefaults(
+  args: string[],
+  childEnv: NodeJS.ProcessEnv,
+  existingArgs: readonly string[],
+  configDefaults?: DaemonConfigDefaults,
+  options: { includeCdpHostPort?: boolean } = {},
+): void {
+  if (!configDefaults) return;
+  if (options.includeCdpHostPort) {
+    if (configDefaults.cdpHost && !hasDaemonFlag(existingArgs, "--cdp-host")) {
+      args.push("--cdp-host", configDefaults.cdpHost);
+    }
+    if (configDefaults.cdpPort !== undefined && !hasDaemonFlag(existingArgs, "--cdp-port")) {
+      args.push("--cdp-port", String(configDefaults.cdpPort));
+    }
+  }
+  if (
+    configDefaults.cdpWsUrl &&
+    !childEnv.BB_BROWSER_CDP_WS_URL &&
+    !hasDaemonFlag(existingArgs, "--cdp-ws-url")
+  ) {
+    // Keep WebSocket URLs out of argv in case they embed query tokens.
+    childEnv.BB_BROWSER_CDP_WS_URL = configDefaults.cdpWsUrl;
+  }
+  if (
+    configDefaults.allowedDomains &&
+    configDefaults.allowedDomains.length > 0 &&
+    !hasDaemonFlag(existingArgs, "--allowed-domains")
+  ) {
+    args.push("--allowed-domains", configDefaults.allowedDomains.join(","));
+  }
+  if (
+    configDefaults.contentBoundaries === true &&
+    !hasDaemonFlag(existingArgs, "--content-boundaries")
+  ) {
+    args.push("--content-boundaries");
+  }
+  if (
+    configDefaults.noChrome === true &&
+    !hasDaemonFlag(existingArgs, "--no-chrome")
+  ) {
+    args.push("--no-chrome");
+  }
+  if (
+    configDefaults.noAutoDialog === true &&
+    !hasDaemonFlag(existingArgs, "--no-auto-dialog")
+  ) {
+    args.push("--no-auto-dialog");
+  }
+  if (
+    configDefaults.noStreamerDownload === true &&
+    !hasDaemonFlag(existingArgs, "--no-streamer-download")
+  ) {
+    args.push("--no-streamer-download");
+  }
+}
+
 /**
  * Build the arguments and environment for foreground daemon startup
  * (`bb-browser daemon --foreground` / `bb-browser daemon run`), moving all
@@ -1253,14 +1462,20 @@ export function buildForegroundDaemonSpawnSpec(
   daemonArgs: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
   cdpHeaders?: Record<string, string>,
+  configDefaults?: DaemonConfigDefaults,
 ): DaemonSpawnSpec {
   const baseEnv: NodeJS.ProcessEnv = { ...env };
   if (cdpHeaders && Object.keys(cdpHeaders).length > 0) {
     baseEnv.BB_BROWSER_CDP_HEADERS = JSON.stringify(cdpHeaders);
   }
   const extracted = extractDaemonSecretArgs(daemonArgs, baseEnv);
+  const args = [daemonPath];
+  appendDaemonConfigDefaults(args, extracted.env, daemonArgs, configDefaults, {
+    includeCdpHostPort: true,
+  });
+  args.push(...extracted.args);
   return {
-    args: [daemonPath, ...extracted.args],
+    args,
     env: extracted.env,
   };
 }
@@ -1279,6 +1494,7 @@ export function buildDaemonSpawnSpec(
   daemonArgs: readonly string[] = [],
   profileLaunch?: DaemonProfileLaunchSpec,
   launchOptions?: DaemonLaunchOptions,
+  configDefaults?: DaemonConfigDefaults,
 ): DaemonSpawnSpec {
   const args = [daemonPath, "--cdp-host", cdpInfo.host, "--cdp-port", String(cdpInfo.port)];
   if (cdpInfo.protocol === "https") {
@@ -1336,6 +1552,8 @@ export function buildDaemonSpawnSpec(
       childEnv.BB_BROWSER_HUB_TOKEN = hubToken;
     }
   }
+
+  appendDaemonConfigDefaults(args, childEnv, daemonArgs, configDefaults);
 
   const extracted = extractDaemonSecretArgs(daemonArgs, childEnv);
   args.push(...extracted.args);
@@ -1405,6 +1623,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
         // Warn only when we actually keep it — a daemon about to be stopped
         // would make the "still in use" advice false.
         warnIfProtocolMismatch(status);
+        warnIfDaemonContainmentMismatch(status, defaultDaemonConfigOptions);
         return;
       }
       warnIfDaemonVersionMismatch(status);
@@ -1593,6 +1812,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
         if (isDaemonVersionMatch(status)) {
           assertDaemonPolicyMatch(status, options.daemonArgs);
           warnIfProtocolMismatch(status);
+          warnIfDaemonContainmentMismatch(status, defaultDaemonConfigOptions);
           cachedInfo = activeInfo;
           daemonReady = true;
           return;
@@ -1663,6 +1883,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
     options.daemonArgs,
     profileLaunch,
     defaultLaunchOptions,
+    defaultDaemonConfigOptions,
   );
 
   // Redirect the detached daemon's stderr to a bounded, rotated log so an
@@ -1709,7 +1930,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
  */
 export async function daemonCommand(
   request: Request,
-  timeoutMs: number = COMMAND_TIMEOUT,
+  timeoutMs: number = defaultCommandTimeoutMs ?? COMMAND_TIMEOUT,
 ): Promise<Response> {
   if (!cachedInfo) {
     cachedInfo = await readDaemonJson();
@@ -1725,7 +1946,7 @@ export async function daemonCommand(
  */
 export async function daemonBatch(
   request: BatchRequest,
-  timeoutMs: number = COMMAND_TIMEOUT,
+  timeoutMs: number = defaultCommandTimeoutMs ?? COMMAND_TIMEOUT,
 ): Promise<BatchResponse> {
   if (!cachedInfo) {
     cachedInfo = await readDaemonJson();

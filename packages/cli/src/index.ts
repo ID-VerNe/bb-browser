@@ -4,13 +4,17 @@
 
 import {
   BUILD_VERSION,
+  ConfigError,
   hasManagedLaunchFlags,
   isLocalHost,
   parseCdpHeaders,
   parseCdpUrl,
+  parseConfigAllowedDomains,
   parseProxyConfig,
+  resolveConfig,
   resolveProfileSpec,
   resolveSessionName,
+  type PartialConfigValues,
 } from "@bb-browser/shared";
 import { openCommand } from "./commands/open.js";
 import { batchCommand } from "./commands/batch.js";
@@ -65,9 +69,13 @@ import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "
 import {
   buildForegroundDaemonSpawnSpec,
   getDaemonPath,
+  setDefaultCdpOptions,
+  setDefaultCommandTimeout,
+  setDefaultDaemonConfigOptions,
   setDefaultLaunchOptions,
   setDefaultProfileOptions,
   setProtocolWarningSuppressed,
+  type DaemonConfigDefaults,
 } from "./daemon-manager.js";
 import { getCommandHelp } from "./command-help.js";
 import { isTabRequired, isTabOrDomainCommand } from "./command-registry.js";
@@ -155,20 +163,6 @@ async function main(): Promise<void> {
 
   const isMcpMode = parsed.command === "mcp";
 
-  setCliJsonOutputMode(parsed.flags.json || Boolean(parsed.flags.jq) || isMcpMode);
-  setProtocolWarningSuppressed(parsed.flags.json || isMcpMode);
-
-  // Surface a non-fatal invalid-locale/config warning once at entry for
-  // every command except `config`, which resolves and prints its own
-  // per-subcommand warnings. JSON mode and MCP stdio stay stderr-clean.
-  if (!parsed.flags.json && !isMcpMode && parsed.command !== "config") {
-    const localeResolution = resolveLocale();
-    if (localeResolution.warning) {
-      const prefix = pickLocale(INDEX_MESSAGES, localeResolution.value).hintPrefix;
-      console.error(`${prefix}${localeResolution.warning}`);
-    }
-  }
-
   // Global --tab / --since come from the parser so `--tab=<id>`, `--since=<seq>`
   // and duplicate flags (last wins) behave consistently (#158).
   const globalTabId = parsed.flags.tab || undefined;
@@ -209,6 +203,155 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Build CLI-layer overrides from parsed flags before resolving layered config.
+  const cliConfigFlags: PartialConfigValues = {};
+  if (parsed.explicitFlags?.has("json")) {
+    cliConfigFlags.json = parsed.flags.json;
+  }
+  if (parsed.explicitFlags?.has("noAutoUpdate")) {
+    cliConfigFlags.noAutoUpdate = Boolean(parsed.flags.noAutoUpdate);
+  }
+  if (parsed.flags.cdpHost !== undefined) {
+    cliConfigFlags.cdpHost = parsed.flags.cdpHost;
+  }
+  if (parsed.flags.port !== undefined && Number.isInteger(parsed.flags.port)) {
+    cliConfigFlags.cdpPort = parsed.flags.port;
+  }
+  if (parsed.explicitFlags?.has("contentBoundaries")) {
+    cliConfigFlags.contentBoundaries = Boolean(parsed.flags.contentBoundaries);
+  }
+  if (parsed.flags.allowedDomains !== undefined) {
+    const parsedDomains = parseConfigAllowedDomains(parsed.flags.allowedDomains);
+    if (parsedDomains.ok) {
+      cliConfigFlags.allowedDomains = parsedDomains.value;
+    }
+  }
+  if (parsed.flags.timeoutRaw !== undefined) {
+    const trimmedTimeout = parsed.flags.timeoutRaw.trim();
+    const numTimeout = Number(trimmedTimeout);
+    if (trimmedTimeout !== "" && Number.isSafeInteger(numTimeout) && numTimeout >= 0) {
+      cliConfigFlags.timeout = numTimeout;
+    }
+  }
+  if (parsed.flags.session !== undefined && parsed.flags.session.length > 0) {
+    cliConfigFlags.session = parsed.flags.session;
+  }
+
+  let resolvedConfig: ReturnType<typeof resolveConfig>;
+  try {
+    resolvedConfig = resolveConfig({
+      cliFlags: cliConfigFlags,
+      env: process.env,
+      cwd: process.cwd(),
+      explicitConfigPath: parsed.flags.config,
+    });
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      const usageErr = new CliUsageError(error.message);
+      process.exitCode = reportCliUsageError(usageErr, parsed.flags.json || argvWantsJson(process.argv));
+      return;
+    }
+    throw error;
+  }
+
+  // Apply resolved `json` default unless explicitly overridden on the CLI.
+  if (!parsed.explicitFlags?.has("json") && resolvedConfig.values.json) {
+    parsed.flags.json = true;
+  }
+
+  setCliJsonOutputMode(parsed.flags.json || Boolean(parsed.flags.jq) || isMcpMode);
+  setProtocolWarningSuppressed(parsed.flags.json || isMcpMode);
+
+  // Route all non-fatal config warnings to stderr (even under --json so stdout
+  // remains strictly valid JSON). `config` command emits its own warnings.
+  if (parsed.command !== "config") {
+    const seenWarnings = new Set<string>();
+    const prefix = pickLocale(INDEX_MESSAGES, resolvedConfig.values.lang).hintPrefix;
+    for (const warning of resolvedConfig.warnings) {
+      if (!seenWarnings.has(warning)) {
+        seenWarnings.add(warning);
+        console.error(`${prefix}${warning}`);
+      }
+    }
+    // Also surface any locale-specific warning when not in JSON/MCP mode.
+    if (!parsed.flags.json && !isMcpMode) {
+      const localeResolution = resolveLocale();
+      if (localeResolution.warning && !seenWarnings.has(localeResolution.warning)) {
+        console.error(`${prefix}${localeResolution.warning}`);
+      }
+    }
+  }
+
+  // Apply resolved non-default timeout, containment, and CDP defaults.
+  if (
+    parsed.flags.timeoutRaw === undefined &&
+    resolvedConfig.entries.timeout.source !== "default"
+  ) {
+    parsed.flags.timeoutRaw = String(resolvedConfig.values.timeout);
+    setDefaultCommandTimeout(resolvedConfig.values.timeout);
+  } else {
+    setDefaultCommandTimeout(undefined);
+  }
+
+  if (
+    parsed.flags.allowedDomains === undefined &&
+    resolvedConfig.entries.allowedDomains.source !== "default" &&
+    resolvedConfig.values.allowedDomains.length > 0
+  ) {
+    parsed.flags.allowedDomains = resolvedConfig.values.allowedDomains.join(",");
+  }
+  if (
+    !parsed.explicitFlags?.has("contentBoundaries") &&
+    resolvedConfig.entries.contentBoundaries.source !== "default"
+  ) {
+    parsed.flags.contentBoundaries = resolvedConfig.values.contentBoundaries;
+  }
+  if (
+    parsed.flags.cdpHost === undefined &&
+    resolvedConfig.entries.cdpHost.source !== "default"
+  ) {
+    parsed.flags.cdpHost = resolvedConfig.values.cdpHost;
+  }
+  if (
+    parsed.flags.port === undefined &&
+    resolvedConfig.entries.cdpPort.source !== "default"
+  ) {
+    parsed.flags.port = resolvedConfig.values.cdpPort;
+  }
+
+  const daemonConfigDefaults: DaemonConfigDefaults = {
+    ...(resolvedConfig.entries.cdpHost.source !== "default"
+      ? { cdpHost: resolvedConfig.values.cdpHost }
+      : {}),
+    ...(resolvedConfig.entries.cdpPort.source !== "default"
+      ? { cdpPort: resolvedConfig.values.cdpPort }
+      : {}),
+    ...(resolvedConfig.entries.cdpWsUrl.source !== "default" && resolvedConfig.values.cdpWsUrl
+      ? { cdpWsUrl: resolvedConfig.values.cdpWsUrl }
+      : {}),
+    ...(resolvedConfig.entries.allowedDomains.source !== "default"
+      ? { allowedDomains: resolvedConfig.values.allowedDomains }
+      : {}),
+    ...(resolvedConfig.entries.contentBoundaries.source !== "default"
+      ? { contentBoundaries: resolvedConfig.values.contentBoundaries }
+      : {}),
+    ...(resolvedConfig.entries.noChrome.source !== "default"
+      ? { noChrome: resolvedConfig.values.noChrome }
+      : {}),
+    ...(resolvedConfig.entries.noAutoDialog.source !== "default"
+      ? { noAutoDialog: resolvedConfig.values.noAutoDialog }
+      : {}),
+    ...(resolvedConfig.entries.noStreamerDownload.source !== "default"
+      ? { noStreamerDownload: resolvedConfig.values.noStreamerDownload }
+      : {}),
+  };
+  setDefaultDaemonConfigOptions(daemonConfigDefaults);
+  setDefaultCdpOptions({
+    ...(daemonConfigDefaults.cdpHost ? { host: daemonConfigDefaults.cdpHost } : {}),
+    ...(daemonConfigDefaults.cdpPort !== undefined ? { port: daemonConfigDefaults.cdpPort } : {}),
+    quiet: parsed.flags.json || isMcpMode,
+  });
+
   // Reserve stdout strictly for MCP JSON-RPC frames in MCP mode: never run
   // checkForUpdate() or background self-update hooks when serving stdio MCP.
   // `doctor` is strictly read-only (#291): it must not perform the update
@@ -220,10 +363,10 @@ async function main(): Promise<void> {
     // in a detached worker; --json output stays clean and the foreground command
     // never waits for npm.
     const autoUpdateAllowed =
-      !parsed.flags.noAutoUpdate && !isAutoUpdateDisabled();
+      !resolvedConfig.values.noAutoUpdate && !isAutoUpdateDisabled();
     checkForUpdate({
       currentVersion: VERSION,
-      intervalMs: resolveUpdateInterval().ms,
+      intervalMs: resolvedConfig.updateIntervalMs ?? resolveUpdateInterval().ms,
       ...updateCheckFlags(parsed.flags, process.stderr.isTTY),
       ...(autoUpdateAllowed
         ? {
@@ -235,10 +378,12 @@ async function main(): Promise<void> {
   }
 
   try {
-    // Resolve and validate --session / BB_BROWSER_SESSION before contacting daemon.
+    // Resolve and validate --session / BB_BROWSER_SESSION / config session before contacting daemon.
     let resolvedSession: string | undefined;
     try {
-      resolvedSession = resolveSessionName(parsed.flags.session);
+      resolvedSession = resolveSessionName(
+        parsed.flags.session ?? resolvedConfig.values.session,
+      );
     } catch (error) {
       throw new CliUsageError(
         error instanceof Error ? error.message : String(error),
@@ -839,6 +984,7 @@ async function main(): Promise<void> {
           action.args,
           process.env,
           effectiveCdpHeaders,
+          daemonConfigDefaults,
         );
         const child = spawn(process.execPath, fgSpec.args, {
           stdio: "inherit",
@@ -1192,7 +1338,12 @@ async function main(): Promise<void> {
       }
 
       case "config": {
-        configCommand(parsed.args, { json: parsed.flags.json });
+        configCommand(parsed.args, {
+          json: parsed.flags.json,
+          project: parsed.flags.project,
+          explicitConfigPath: parsed.flags.config,
+          cliFlags: cliConfigFlags,
+        });
         break;
       }
 

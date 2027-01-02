@@ -75,8 +75,9 @@ export interface LoadConfigResult {
   invalidLang?: string;
 }
 
-export function defaultConfigPath(): string {
-  return join(homedir(), ".bb-browser", "config.json");
+export function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const home = env.BB_BROWSER_HOME?.trim() || join(homedir(), ".bb-browser");
+  return join(home, "config.json");
 }
 
 /**
@@ -308,7 +309,7 @@ export function resolveUpdateInterval(
   options: ResolveUpdateIntervalOptions = {},
 ): UpdateIntervalResolution {
   const env = options.env ?? process.env;
-  const configPath = options.configPath ?? defaultConfigPath();
+  const configPath = options.configPath ?? defaultConfigPath(env);
   const locale = getCliLocale({ env, configPath });
   const warnings: string[] = [];
 

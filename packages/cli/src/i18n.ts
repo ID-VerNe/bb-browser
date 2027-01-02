@@ -41,8 +41,9 @@ export interface ResolveLocaleOptions {
   configPath?: string;
 }
 
-export function defaultLocaleConfigPath(): string {
-  return join(homedir(), ".bb-browser", "config.json");
+export function defaultLocaleConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const home = env.BB_BROWSER_HOME?.trim() || join(homedir(), ".bb-browser");
+  return join(home, "config.json");
 }
 
 /**
@@ -132,7 +133,7 @@ function formatWarning(
  */
 export function resolveLocale(options: ResolveLocaleOptions = {}): LocaleResolution {
   const env = options.env ?? process.env;
-  const configPath = options.configPath ?? defaultLocaleConfigPath();
+  const configPath = options.configPath ?? defaultLocaleConfigPath(env);
   const pendingWarnings: Array<{ kind: WarningKind; detail: string }> = [];
 
   const finalize = (value: Locale, source: LocaleSource): LocaleResolution => {

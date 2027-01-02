@@ -135,6 +135,7 @@ Frame / 对话框：
   skills install [name|all]    安装到 .agents/skills（--target claude|all、--global、--dir、--force）
 
 选项：
+  --config <path>      指定配置文件路径（也可设 BB_BROWSER_CONFIG；否则自动发现 ./bb-browser.json）
   --json               以 JSON 格式输出
   --port <n>           指定 Chrome CDP 端口
   --cdp-host <host>    指定 Chrome CDP host（默认 127.0.0.1；WSL2 连 Windows 侧 Chrome）
@@ -311,6 +312,7 @@ Built-in skills (offline; no daemon/Chrome needed):
   skills install [name|all]    Install into .agents/skills (--target claude|all, --global, --dir, --force)
 
 Options:
+  --config <path>      Path to an explicit config file (or set BB_BROWSER_CONFIG; otherwise auto-discovers ./bb-browser.json)
   --json               Output as JSON
   --port <n>           Chrome CDP port
   --cdp-host <host>    Chrome CDP host (default 127.0.0.1; WSL2 connecting to Windows-side Chrome)
