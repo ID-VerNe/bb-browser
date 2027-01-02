@@ -182,6 +182,16 @@ export interface ParsedArgs {
     format?: string;
     /** screenshot: JPEG/WebP quality 0-100. */
     quality?: number;
+    /** screenshot: compare with cached tab baseline and skip saving if unchanged. */
+    ifChanged?: boolean;
+    /** screenshot / diff: pixel change ratio threshold in [0, 1] (raw string for strict validation). */
+    threshold?: string;
+    /** diff screenshot: local baseline PNG file path. */
+    baseline?: string;
+    /** diff: output file path for the red-highlighted diff PNG. */
+    output?: string;
+    /** diff url: capture and visually diff screenshots of both URLs. */
+    screenshot?: boolean;
     /** pdf: landscape orientation. */
     landscape?: boolean;
     /** pdf: print background graphics. */

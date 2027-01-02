@@ -378,12 +378,35 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
         "JPEG/WebP compression quality; PNG is lossless and does not support this option",
       "--annotate":
         "Overlay interactive element numbers on the screenshot and print a ref legend",
+      "--if-changed":
+        "Compare against this tab's previous baseline PNG and skip saving when unchanged",
+      "--threshold <0-1>":
+        "Pixel change ratio threshold (0-1, default 0) used with --if-changed",
       "--wait-for <js>":
         "Poll a boolean JS expression before capturing until true",
       "--wait-network-idle":
         "Wait for network idle before capturing (500ms with no in-flight requests)",
       "--timeout <ms>":
         "Total timeout for --wait-for/--wait-network-idle, default 5000, max 2147483647",
+    },
+  },
+  diff: {
+    summary:
+      "Compare the current page screenshot against a baseline PNG or visually diff two URLs at the pixel level.",
+    args: {
+      subcommand: "screenshot | url",
+      url1: "First target URL (used only by diff url)",
+      url2: "Second target URL (used only by diff url)",
+    },
+    options: {
+      "--baseline <file>": "Local baseline PNG file path (required for diff screenshot)",
+      "--output <diff.png>": "Output path for the red-highlighted diff PNG (defaults to the system temp directory)",
+      "--threshold <0-1>": "Pixel change ratio threshold (0-1, default 0)",
+      "--screenshot": "Capture and visually diff screenshots of both URLs (required for diff url)",
+      "--full": "Capture the full page (including off-viewport content); mutually exclusive with --ref / --selector",
+      "--ref <ref>": "Capture only the specified element (diff screenshot); mutually exclusive with --full / --selector",
+      "--selector <sel>": "Capture only the element matching a CSS selector (diff screenshot); mutually exclusive with --full / --ref",
+      "--tab <tabId>": "Tab short ID (required for diff screenshot, omitted for diff url)",
     },
   },
   pdf: {

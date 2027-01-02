@@ -333,6 +333,7 @@ describe("shared CLI/batch request builder parity contract", () => {
     state: ["state", "save", "batch.json"],
     source: ["source", "grep", "token"],
     auth: ["auth", "login", "demo", "--tab", "abcd"],
+    diff: ["diff", "url", "https://a.example", "https://b.example", "--screenshot"],
   };
 
   it("covers every non-disallowed method in shared COMMANDS with a registered builder", () => {

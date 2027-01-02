@@ -440,10 +440,34 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       ["--format <png|jpeg|webp>", "输出图片格式，默认 png（jpeg 也接受 jpg 别名）"],
       ["--quality <0-100>", "JPEG/WebP 压缩质量；PNG 无损，不支持该选项"],
       ["--annotate", "在截图上叠加可交互元素编号并输出 ref 图例"],
+      ["--if-changed", "与该标签页上次基线 PNG 做像素比对，无变化时跳过落盘并省略 dataUrl"],
+      ["--threshold <0-1>", "像素变化比例阈值（0-1，默认 0），配合 --if-changed 使用"],
       ["--wait-for <js>", "截图前轮询布尔 JS 表达式，直到为真"],
       ["--wait-network-idle", "截图前等待网络空闲（连续 500ms 无在途请求）"],
       ["--timeout <ms>", "--wait-for / --wait-network-idle 的总超时，默认 5000，最大 2147483647"],
       TAB_OPTION,
+    ],
+  },
+  diff: {
+    usage: [
+      "bb-browser diff screenshot --baseline <file> [--output <diff.png>] [--threshold <0-1>] [--full|--ref <ref>|--selector <sel>] --tab <tabId>",
+      "bb-browser diff url <url1> <url2> --screenshot [--output <diff.png>] [--threshold <0-1>] [--full]",
+    ],
+    summary: "在像素级比对当前页面截图与基线 PNG，或比对两个 URL 的视觉渲染差异并输出红色高亮差异图。",
+    args: [
+      ["subcommand", "screenshot | url"],
+      ["url1", "第一个目标 URL（仅 diff url 使用）"],
+      ["url2", "第二个目标 URL（仅 diff url 使用）"],
+    ],
+    options: [
+      ["--baseline <file>", "本地基线 PNG 文件路径（diff screenshot 必需）"],
+      ["--output <diff.png>", "红色高亮差异图 PNG 的输出路径（默认写入系统临时目录）"],
+      ["--threshold <0-1>", "像素变化比例阈值（0-1，默认 0）"],
+      ["--screenshot", "对两个 URL 执行视觉截图比对（diff url 必需）"],
+      ["--full", "截取整页（包含视口外内容）；与 --ref / --selector 互斥"],
+      ["--ref <ref>", "只截取指定元素（diff screenshot）；与 --full / --selector 互斥"],
+      ["--selector <sel>", "只截取匹配 CSS 选择器的元素（diff screenshot）；与 --full / --ref 互斥"],
+      ["--tab <tabId>", "标签页短 ID（diff screenshot 必需，diff url 不需要）"],
     ],
   },
   pdf: {
@@ -966,7 +990,7 @@ const TAB_OR_DOMAIN_NAMES = new Set(["eval"]);
  * `auth login` enforces its own tab requirement inside `commands/auth.ts`.
  */
 const OPTIONAL_TAB_NAMES = new Set([
-  "open", "batch", "read", "tab", "auth", "trace", "record", "site",
+  "open", "batch", "read", "tab", "auth", "trace", "record", "site", "diff",
 ]);
 
 /** Commands supporting `--jq` output filtering (currently only `site`). */
@@ -985,12 +1009,14 @@ const CLI_ONLY_NAMES = new Set(["mcp", "skills", "wait", "doctor", "profiles"]);
 /** Declared subcommands for commands that have them (help/discovery only). */
 const SUBCOMMANDS: Record<string, readonly string[]> = {
   skills: ["list", "get", "install"],
+  diff: ["screenshot", "url"],
 };
 
 /** Subcommands that require `--tab` in standalone CLI mode. */
 const SUBCOMMAND_TAB_REQUIRED: Record<string, readonly string[]> = {
   record: ["start"],
   auth: ["login"],
+  diff: ["screenshot"],
 };
 
 /** Commands whose argv after the command token is forwarded verbatim. */
@@ -1184,6 +1210,9 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--media", field: "media", kind: "string" },
   { name: "--format", field: "format", kind: "string" },
   { name: "--quality", field: "quality", kind: "int" },
+  { name: "--threshold", field: "threshold", kind: "string" },
+  { name: "--baseline", field: "baseline", kind: "string" },
+  { name: "--output", field: "output", kind: "string" },
   { name: "--paper-width", field: "paperWidth", kind: "positive-number" },
   { name: "--paper-height", field: "paperHeight", kind: "positive-number" },
   { name: "--margin-top", field: "marginTop", kind: "nonnegative-number" },
@@ -1212,6 +1241,8 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--diff", field: "diff", kind: "boolean" },
   { name: "--full", field: "full", kind: "boolean" },
   { name: "--annotate", field: "annotate", kind: "boolean" },
+  { name: "--if-changed", field: "ifChanged", kind: "boolean" },
+  { name: "--screenshot", field: "screenshot", kind: "boolean" },
   { name: "--scoped", field: "scoped", kind: "boolean" },
   { name: "--wait-network-idle", field: "waitNetworkIdle", kind: "boolean" },
   { name: "--exclude-static", field: "excludeStatic", kind: "boolean" },

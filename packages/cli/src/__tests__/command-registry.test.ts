@@ -54,14 +54,14 @@ const EXPECTED_TAB_OR_DOMAIN = ["eval"] as const;
 
 /** Commands accepting/forwarding `--tab` without a global requirement. */
 const EXPECTED_TAB_OPTIONAL = [
-  "open", "batch", "read", "tab", "auth", "trace", "record", "site",
+  "open", "batch", "read", "tab", "auth", "trace", "record", "site", "diff",
 ] as const;
 
-/** All 56 user-facing CLI commands (matches command-help.test.ts). */
+/** All 57 user-facing CLI commands (matches command-help.test.ts). */
 const EXPECTED_COMMAND_NAMES = [
   "open", "batch", "goto", "snap", "click", "dblclick", "drag", "mouse",
   "hover", "fill", "type", "get", "read", "find",
-  "screenshot", "pdf", "press", "scroll", "resize", "emulate", "back", "forward",
+  "screenshot", "diff", "pdf", "press", "scroll", "resize", "emulate", "back", "forward",
   "reload", "close",
   "check", "uncheck", "select", "upload", "download", "clipboard", "eval",
   "wait",
@@ -73,7 +73,7 @@ const EXPECTED_COMMAND_NAMES = [
 describe("command registry coverage", () => {
   it("registers every user-facing CLI command with help metadata", () => {
     assert.deepEqual([...COMMAND_NAMES].sort(), [...EXPECTED_COMMAND_NAMES].sort());
-    assert.equal(COMMAND_NAMES.length, 56);
+    assert.equal(COMMAND_NAMES.length, 57);
 
     for (const name of COMMAND_NAMES) {
       const entry = COMMAND_REGISTRY[name];
@@ -214,10 +214,10 @@ describe("global flag table", () => {
     // value and --exact boolean flags for `find`; #356 added eval --file
     // (the --stdin boolean flag already existed for batch); read added --llms
     // value flag and --outline/--raw/--require-md boolean flags).
-    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 70);
-    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 44);
-    assert.equal(Object.keys(VALUE_FLAGS).length, 70);
-    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 44);
+    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 73);
+    assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 46);
+    assert.equal(Object.keys(VALUE_FLAGS).length, 73);
+    assert.equal(Object.keys(BOOLEAN_FLAGS).length, 46);
 
     for (const spec of FLAG_SPECS) {
       assert.ok(spec.name.startsWith("--") || spec.name.startsWith("-"), "flag needs dashes");

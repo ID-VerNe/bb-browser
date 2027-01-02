@@ -21,7 +21,7 @@ export default defineConfig({
   splitting: true,  // 共享代码会被提取到 chunk
   outDir: "dist",
   banner: {
-    js: "#!/usr/bin/env node",
+    js: "#!/usr/bin/env node\nimport { createRequire as __bbCreateRequire } from 'node:module';\nconst require = __bbCreateRequire(import.meta.url);",
   },
   define: {
     __BB_BROWSER_VERSION__: JSON.stringify(packageJson.version),
