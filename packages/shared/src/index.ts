@@ -52,6 +52,7 @@ export {
   DAEMON_HOST,
   DAEMON_PORT,
   MAX_TIMEOUT_MS,
+  MIN_NODE_VERSION,
   PROTOCOL_VERSION,
   formatEvalTimeoutMessage,
 } from "./constants.js";
@@ -148,7 +149,6 @@ export {
   parseLocalStateProfiles,
   pruneOrphanedProfileSnapshots,
   removeProfileSnapshot,
-  removeProfileSnapshotAsync,
   resolveProfileSpec,
   writeSnapshotOwner,
 } from "./chrome-profiles.js";

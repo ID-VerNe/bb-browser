@@ -162,4 +162,118 @@ describe("daemon-command helper", () => {
     assert.equal(jsonOut.stderr.length, 0);
     assert.equal(JSON.parse(jsonOut.stdout.join("\n")).result.warning, "Challenge detected");
   });
+
+  it("readiness phase 'before' waits before dispatching the primary daemon request", async () => {
+    const calls: Request[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      calls.push(request);
+      if (request.method === "eval") {
+        return { result: { result: true } };
+      }
+      return { result: { tab: "t1", title: "Ready" } };
+    };
+
+    const { result } = await executeDaemonCommand(
+      { method: "click", ref: "1", tabId: "t1" },
+      { tabId: "t1", waitFor: "window.__ready", timeoutMs: 1000, send },
+      { fallbackError: "click failed", readiness: { phase: "before" } },
+    );
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].method, "eval");
+    assert.equal(calls[0].tabId, "t1");
+    assert.equal(calls[1].method, "click");
+    assert.equal(result.title, "Ready");
+  });
+
+  it("readiness phase 'after' waits using result.tab and emits JSON only after wait succeeds", async () => {
+    const events: string[] = [];
+    const send = async (request: Request): Promise<Response> => {
+      events.push(`send:${request.method}:${String(request.tabId ?? "")}`);
+      if (request.method === "open") {
+        return { result: { tab: "t-new", url: "https://example.com" } };
+      }
+      if (request.method === "eval") {
+        return { result: { result: true } };
+      }
+      return { result: {} };
+    };
+
+    const jsonOut = await captureConsole(async () => {
+      const res = await executeDaemonCommand(
+        { method: "open", url: "https://example.com" },
+        { json: true, waitFor: "document.readyState === 'complete'", timeoutMs: 1000, send },
+        { fallbackError: "open failed", jsonMode: "pretty", readiness: { phase: "after" } },
+      );
+      assert.equal(res.handledJson, true);
+    });
+
+    assert.deepEqual(events, ["send:open:", "send:eval:t-new"]);
+    assert.equal(JSON.parse(jsonOut.stdout.join("\n")).result.tab, "t-new");
+  });
+
+  it("readiness validates timeoutMs up front before sending any daemon request", async () => {
+    let sent = 0;
+    const send = async (): Promise<Response> => {
+      sent += 1;
+      return { result: {} };
+    };
+
+    await assert.rejects(
+      () =>
+        executeDaemonCommand(
+          { method: "click", ref: "1" },
+          { timeoutMs: 0, send },
+          { fallbackError: "click failed", readiness: { phase: "before" } },
+        ),
+      /timeout/i,
+    );
+
+    assert.equal(sent, 0);
+  });
+
+  it("readiness supports resolveTabId and onWaitError without emitting JSON on wait failure", async () => {
+    const seenWaitTabs: Array<string | number | undefined> = [];
+    const send = async (request: Request): Promise<Response> => {
+      if (request.method === "open") {
+        return { result: { tab: "t-opened", url: "https://example.com" } };
+      }
+      seenWaitTabs.push(request.tabId);
+      return { result: { result: false } };
+    };
+
+    const out = await captureConsole(async () => {
+      await assert.rejects(
+        () =>
+          executeDaemonCommand(
+            { method: "open", url: "https://example.com" },
+            { json: true, waitFor: "false", timeoutMs: 120, send },
+            {
+              fallbackError: "open failed",
+              jsonMode: "pretty",
+              readiness: {
+                phase: "after",
+                resolveTabId: (result) => `resolved-${String(result.tab)}`,
+                onWaitError: (error, _result, tabId) => {
+                  const message = error instanceof Error ? error.message : String(error);
+                  throw new CliCommandError(`${message} (tab=${String(tabId)})`, {
+                    hint: `Close orphan tab ${String(tabId)}`,
+                  });
+                },
+              },
+            },
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof CliCommandError);
+          assert.match(err.message, /resolved-t-opened/);
+          assert.match(err.context.hint ?? "", /resolved-t-opened/);
+          return true;
+        },
+      );
+    });
+
+    assert.ok(seenWaitTabs.length >= 1);
+    assert.equal(seenWaitTabs[0], "resolved-t-opened");
+    assert.equal(out.stdout.length, 0);
+  });
 });

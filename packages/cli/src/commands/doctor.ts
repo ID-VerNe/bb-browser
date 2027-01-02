@@ -21,18 +21,28 @@ import path from "node:path";
 import {
   BUILD_VERSION,
   DAEMON_PORT,
+  MIN_NODE_VERSION,
   PROTOCOL_VERSION,
+  formatHostForUrl,
   isLocalHost,
   isProcessAlive,
+  parseCdpHeaders,
+  parseCdpUrl,
+  redactCdpUrl,
+  redactSensitiveText,
   resolveSystemBrowser,
+  type CdpProtocol,
   type DaemonInfo,
+  type DaemonStartupPhase,
 } from "@bb-browser/shared";
 import {
   canConnect,
   canUpgradeWebSocket,
   tryDevToolsActivePort,
 } from "../cdp-discovery.js";
+import { redactLogLine } from "../daemon-log.js";
 import {
+  STARTUP_PHASE_LABELS,
   findPortOccupant,
   getDaemonStatus,
   isDaemonAnswered,
@@ -83,6 +93,11 @@ export interface DoctorReport {
 export interface DoctorDeps {
   cdpHost?: string;
   cdpPort?: number;
+  cdpUrl?: string;
+  cdpHeaders?: string;
+  executablePath?: string;
+  proxy?: string;
+  profile?: string;
   env?: NodeJS.ProcessEnv;
   /** Explicit home directory (defaults to `BB_BROWSER_HOME` or `~/.bb-browser`). */
   home?: string;
@@ -97,8 +112,16 @@ export interface DoctorDeps {
   execSync?: typeof execSync;
   resolveExecutable?: (name: string) => string | null;
 
-  canConnect?: (host: string, port: number) => Promise<boolean>;
-  canUpgradeWebSocket?: (url: string) => Promise<boolean>;
+  canConnect?: (
+    host: string,
+    port: number,
+    options?: { protocol?: CdpProtocol; headers?: Record<string, string> },
+  ) => Promise<boolean>;
+  canUpgradeWebSocket?: (
+    url: string,
+    timeoutMs?: number,
+    headers?: Record<string, string>,
+  ) => Promise<boolean>;
   tryActivePort?: (host: string, port?: number) => Promise<{ port: number } | null>;
   readManagedPort?: (home: string) => Promise<number | null>;
 
@@ -120,7 +143,6 @@ export interface DoctorCommandOptions extends DoctorDeps {
 // Small helpers
 // ---------------------------------------------------------------------------
 
-const NODE_MIN_MAJOR = 18;
 const DEFAULT_CDP_PORT = 9222;
 
 function errorMessage(error: unknown): string {
@@ -129,10 +151,15 @@ function errorMessage(error: unknown): string {
 
 function compareSemver(current: string, minimum: string): number {
   const parse = (v: string): [number, number, number] => {
-    const parts = v.trim().replace(/^v/, "").split(/[.\-+]/)[0].split(".").map((n) => {
-      const n2 = Number.parseInt(n, 10);
-      return Number.isFinite(n2) ? n2 : 0;
-    });
+    const parts = v
+      .trim()
+      .replace(/^v/, "")
+      .split(/[-+]/)[0]
+      .split(".")
+      .map((n) => {
+        const n2 = Number.parseInt(n, 10);
+        return Number.isFinite(n2) ? n2 : 0;
+      });
     return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
   };
   const a = parse(current);
@@ -238,30 +265,6 @@ function isWslEnvironment(env: NodeJS.ProcessEnv, procVersion: string | null): b
   return Boolean(procVersion && /microsoft/i.test(procVersion));
 }
 
-/** Strip credentials and query/path from a CDP URL for safe display. */
-function sanitizeCdpUrl(raw: string): { host: string; port: number; probeUrl?: string; display: string } | null {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (!host) return null;
-  const defaultPort =
-    url.protocol === "wss:" || url.protocol === "https:" ? 443 : 80;
-  const port = Number(url.port) || defaultPort;
-  const isWs = url.protocol === "ws:" || url.protocol === "wss:";
-  return {
-    host,
-    port,
-    // The raw URL (possibly with credentials) is only used for the local WS
-    // handshake and is never rendered.
-    probeUrl: isWs ? raw : undefined,
-    display: `${url.protocol}//${host}:${port}`,
-  };
-}
-
 async function safeCheck(
   id: string,
   group: string,
@@ -285,20 +288,20 @@ async function safeCheck(
 
 function checkNode(deps: ResolvedDeps): DoctorCheck {
   const current = deps.nodeVersion;
-  if (compareSemver(current, `${NODE_MIN_MAJOR}.0.0`) < 0) {
+  if (compareSemver(current, MIN_NODE_VERSION) < 0) {
     return {
       id: "env.node",
       group: "env",
       status: "fail",
-      message: `Node.js 版本过低：当前 ${current}，要求 >= ${NODE_MIN_MAJOR}.0.0。`,
-      hint: "请升级到 Node.js 18 或更高版本（推荐 22 LTS）。",
+      message: `Node.js 版本过低：当前 ${current}，要求 >= ${MIN_NODE_VERSION}。`,
+      hint: `请升级到 Node.js ${MIN_NODE_VERSION} 或更高版本（推荐 22 LTS）。`,
     };
   }
   return {
     id: "env.node",
     group: "env",
     status: "ok",
-    message: `Node.js ${current}（要求 >= ${NODE_MIN_MAJOR}.0.0）。`,
+    message: `Node.js ${current}（要求 >= ${MIN_NODE_VERSION}）。`,
   };
 }
 
@@ -406,7 +409,59 @@ function checkUnzip(deps: ResolvedDeps): DoctorCheck {
   };
 }
 
-function checkBrowser(deps: ResolvedDeps): DoctorCheck {
+async function checkBrowser(deps: ResolvedDeps): Promise<DoctorCheck> {
+  const configuredExecutable =
+    deps.executablePath?.trim() || deps.env.BB_CHROME_EXECUTABLE_PATH?.trim();
+  if (configuredExecutable) {
+    let st: Awaited<ReturnType<typeof deps.fs.stat>>;
+    try {
+      st = await deps.fs.stat(configuredExecutable);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      const missing = code === "ENOENT";
+      return {
+        id: "browser.binary",
+        group: "browser",
+        status: "fail",
+        message: missing
+          ? `指定的浏览器可执行文件不存在：${configuredExecutable}`
+          : `无法访问指定的浏览器可执行文件：${configuredExecutable}（${errorMessage(error)}）`,
+        hint: "请检查 --executable-path 或 BB_CHROME_EXECUTABLE_PATH 是否指向有效的 Chrome/Chromium 可执行文件。",
+      };
+    }
+
+    if (!st.isFile()) {
+      return {
+        id: "browser.binary",
+        group: "browser",
+        status: "fail",
+        message: `指定的浏览器路径不是常规文件：${configuredExecutable}`,
+        hint: "请将 --executable-path 或 BB_CHROME_EXECUTABLE_PATH 指向浏览器可执行文件本身，而不是目录。",
+      };
+    }
+
+    if (deps.platform !== "win32") {
+      try {
+        await deps.fs.access(configuredExecutable, fsConstants.X_OK);
+      } catch {
+        return {
+          id: "browser.binary",
+          group: "browser",
+          status: "fail",
+          message: `指定的浏览器文件不可执行：${configuredExecutable}`,
+          hint: `请检查文件权限（例如：chmod +x "${configuredExecutable}"）。`,
+        };
+      }
+    }
+
+    return {
+      id: "browser.binary",
+      group: "browser",
+      status: "ok",
+      message: `指定的浏览器可执行文件可用：${configuredExecutable}`,
+    };
+  }
+
   const systemBrowser = resolveSystemBrowser(deps.platform, {
     exists: deps.existsSync,
     which: (name) => deps.resolveExecutable(name),
@@ -453,18 +508,28 @@ function checkBrowser(deps: ResolvedDeps): DoctorCheck {
 
 async function probeReachable(
   deps: ResolvedDeps,
-  host: string,
-  port: number,
-  probeUrl?: string,
+  target: ExplicitCdpTarget,
 ): Promise<boolean> {
   try {
-    if (await deps.canConnect(host, port)) return true;
+    const connectOptions =
+      target.protocol === "https" || target.headers
+        ? {
+            protocol: target.protocol,
+            ...(target.headers ? { headers: target.headers } : {}),
+          }
+        : undefined;
+    const connected = connectOptions
+      ? await deps.canConnect(target.host, target.port, connectOptions)
+      : await deps.canConnect(target.host, target.port);
+    if (connected) return true;
   } catch {
     // fall through to WS handshake
   }
-  if (probeUrl) {
+  if (target.probeUrl) {
     try {
-      return await deps.canUpgradeWebSocket(probeUrl);
+      return target.headers
+        ? await deps.canUpgradeWebSocket(target.probeUrl, undefined, target.headers)
+        : await deps.canUpgradeWebSocket(target.probeUrl);
     } catch {
       return false;
     }
@@ -473,18 +538,24 @@ async function probeReachable(
 }
 
 async function checkCdp(deps: ResolvedDeps, isWsl: boolean): Promise<DoctorCheck> {
-  // Priority mirrors discoverCdpPort(): explicit --cdp-host > BB_BROWSER_CDP_URL
-  // > explicit --port. When nothing is explicit we only do local read-only
-  // discovery and never launch a browser.
+  // Priority mirrors discoverCdpPort(): --cdp-url > --cdp-host >
+  // BB_BROWSER_CDP_URL > --port. Headers resolve from --cdp-headers >
+  // BB_BROWSER_CDP_HEADERS. When nothing is explicit we only do local
+  // read-only discovery and never launch a browser.
   const explicit = resolveExplicitCdp(deps);
 
   if (explicit) {
-    const reachable = await probeReachable(
-      deps,
-      explicit.host,
-      explicit.port,
-      explicit.probeUrl,
-    );
+    if (explicit.kind === "error") {
+      return {
+        id: "cdp.reachability",
+        group: "cdp",
+        status: "fail",
+        message: `指定的 CDP 配置无效：${explicit.message}`,
+        hint: explicit.hint,
+      };
+    }
+
+    const reachable = await probeReachable(deps, explicit);
     if (reachable) {
       return {
         id: "cdp.reachability",
@@ -494,10 +565,29 @@ async function checkCdp(deps: ResolvedDeps, isWsl: boolean): Promise<DoctorCheck
       };
     }
 
-    const hintParts = [
-      `请确认 Chrome 以 --remote-debugging-port=${explicit.port} 启动；远程访问还需 --remote-debugging-address=0.0.0.0。`,
-      `可先验证：curl http://${explicit.host}:${explicit.port}/json/version`,
-    ];
+    const formattedHost = formatHostForUrl(explicit.host);
+    const hasHeaders = Boolean(explicit.headers && Object.keys(explicit.headers).length > 0);
+    const hintParts: string[] = [];
+    if (explicit.isWs) {
+      hintParts.push(
+        `请确认远端 WebSocket CDP 端点可用、路径正确，并检查防火墙/TLS 证书${hasHeaders ? "与自定义鉴权请求头" : ""}。`,
+        `目标（已脱敏）：${explicit.display}`,
+      );
+    } else if (explicit.protocol === "https") {
+      hintParts.push(
+        `请确认远端 HTTPS CDP 网关在线、TLS 证书受信任${hasHeaders ? "且自定义鉴权请求头有效" : ""}。`,
+        hasHeaders
+          ? `可先验证：curl -H '<header>: <redacted>' https://${formattedHost}:${explicit.port}/json/version`
+          : `可先验证：curl https://${formattedHost}:${explicit.port}/json/version`,
+      );
+    } else {
+      hintParts.push(
+        `请确认 Chrome 以 --remote-debugging-port=${explicit.port} 启动；远程访问还需 --remote-debugging-address=0.0.0.0。`,
+        hasHeaders
+          ? `可先验证：curl -H '<header>: <redacted>' http://${formattedHost}:${explicit.port}/json/version`
+          : `可先验证：curl http://${formattedHost}:${explicit.port}/json/version`,
+      );
+    }
     if (isWsl && !isLocalHost(explicit.host)) {
       hintParts.push(
         "WSL2 连接 Windows 侧 Chrome 时，在 Windows 管理员 PowerShell 配置端口转发（connectaddress 填 WSL 网关 IP）：",
@@ -552,40 +642,96 @@ async function checkCdp(deps: ResolvedDeps, isWsl: boolean): Promise<DoctorCheck
   };
 }
 
-interface ExplicitCdp {
+interface ExplicitCdpTarget {
+  kind: "target";
   host: string;
   port: number;
+  protocol: CdpProtocol;
+  isWs: boolean;
   display: string;
   probeUrl?: string;
+  headers?: Record<string, string>;
 }
 
-function resolveExplicitCdp(deps: ResolvedDeps): ExplicitCdp | null {
+interface ExplicitCdpError {
+  kind: "error";
+  message: string;
+  hint: string;
+}
+
+type ExplicitCdpResolution = ExplicitCdpTarget | ExplicitCdpError;
+
+function resolveExplicitCdp(deps: ResolvedDeps): ExplicitCdpResolution | null {
+  const rawHeaders =
+    deps.cdpHeaders !== undefined ? deps.cdpHeaders : deps.env.BB_BROWSER_CDP_HEADERS;
+  let headers: Record<string, string> | undefined;
+  if (rawHeaders !== undefined && rawHeaders.trim().length > 0) {
+    try {
+      headers = parseCdpHeaders(rawHeaders);
+    } catch (error) {
+      return {
+        kind: "error",
+        message: redactSensitiveText(errorMessage(error)),
+        hint: "请提供合法的 JSON 对象（如 '{\"Authorization\":\"Bearer ...\"}'）或逗号分隔的 'Key: Value' 请求头。",
+      };
+    }
+  }
+
+  const parseExplicitUrl = (rawUrl: string): ExplicitCdpResolution => {
+    try {
+      const endpoint = parseCdpUrl(rawUrl);
+      const protocol: CdpProtocol = endpoint.protocol ?? "http";
+      const isWs = Boolean(endpoint.browserWebSocketUrl);
+      return {
+        kind: "target",
+        host: endpoint.host,
+        port: endpoint.port,
+        protocol,
+        isWs,
+        display: redactCdpUrl(rawUrl),
+        probeUrl: endpoint.browserWebSocketUrl,
+        ...(headers ? { headers } : {}),
+      };
+    } catch (error) {
+      return {
+        kind: "error",
+        message: redactSensitiveText(errorMessage(error)),
+        hint: "请提供合法的 http://、https://、ws:// 或 wss:// CDP URL（--cdp-url 或 BB_BROWSER_CDP_URL）。",
+      };
+    }
+  };
+
+  if (deps.cdpUrl !== undefined && deps.cdpUrl.trim().length > 0) {
+    return parseExplicitUrl(deps.cdpUrl);
+  }
+
   if (deps.cdpHost) {
+    const port = deps.cdpPort ?? DEFAULT_CDP_PORT;
     return {
+      kind: "target",
       host: deps.cdpHost,
-      port: deps.cdpPort ?? DEFAULT_CDP_PORT,
-      display: `${deps.cdpHost}:${deps.cdpPort ?? DEFAULT_CDP_PORT}`,
+      port,
+      protocol: "http",
+      isWs: false,
+      display: `${deps.cdpHost}:${port}`,
+      ...(headers ? { headers } : {}),
     };
   }
 
   const envUrl = deps.env.BB_BROWSER_CDP_URL?.trim();
   if (envUrl) {
-    const sanitized = sanitizeCdpUrl(envUrl);
-    if (sanitized) {
-      return {
-        host: sanitized.host,
-        port: sanitized.port,
-        display: sanitized.display,
-        probeUrl: sanitized.probeUrl,
-      };
-    }
+    return parseExplicitUrl(envUrl);
   }
 
   if (Number.isInteger(deps.cdpPort) && (deps.cdpPort as number) > 0) {
     return {
+      kind: "target",
       host: "127.0.0.1",
       port: deps.cdpPort as number,
+      protocol: "http",
+      isWs: false,
       display: `127.0.0.1:${deps.cdpPort}`,
+      ...(headers ? { headers } : {}),
     };
   }
 
@@ -655,6 +801,33 @@ async function checkDaemon(deps: ResolvedDeps): Promise<DoctorCheck> {
     };
   }
 
+  const startupPhase =
+    typeof status.startupPhase === "string" ? status.startupPhase : null;
+  const safeLastError =
+    typeof status.lastError === "string" && status.lastError.trim()
+      ? redactLogLine(status.lastError)
+      : undefined;
+  const logFile =
+    typeof status.logFile === "string" && status.logFile.trim()
+      ? status.logFile.trim()
+      : undefined;
+
+  if (startupPhase === "failed") {
+    const label = STARTUP_PHASE_LABELS.failed;
+    return {
+      id: "daemon.state",
+      group: "daemon",
+      status: "fail",
+      message: safeLastError
+        ? `daemon ${label}：${safeLastError}`
+        : `daemon ${label}。`,
+      detail: `${host}:${port} PID ${info.pid}${logFile ? ` log=${logFile}` : ""}`,
+      hint: logFile
+        ? `可查看日志文件 ${logFile} 排查原因；修复后可执行 bb-browser daemon stop 再重试。`
+        : "修复启动问题后可执行 bb-browser daemon stop 再重试。",
+    };
+  }
+
   const problems: string[] = [];
   if (
     typeof status.version === "string" &&
@@ -670,7 +843,11 @@ async function checkDaemon(deps: ResolvedDeps): Promise<DoctorCheck> {
       `协议版本不一致（daemon ${status.protocolVersion}，CLI ${PROTOCOL_VERSION}）`,
     );
   }
-  if (status.cdpConnected === false) {
+  if (startupPhase && startupPhase !== "ready") {
+    const label =
+      STARTUP_PHASE_LABELS[startupPhase as DaemonStartupPhase] ?? startupPhase;
+    problems.push(`启动阶段：${label}`);
+  } else if (status.cdpConnected === false) {
     problems.push(
       status.cdpReconnecting === true ? "Chrome CDP 正在重连" : "Chrome CDP 未连接",
     );
@@ -682,7 +859,7 @@ async function checkDaemon(deps: ResolvedDeps): Promise<DoctorCheck> {
       group: "daemon",
       status: "warn",
       message: `daemon 运行中，但有待处理项：${problems.join("；")}。`,
-      detail: `${host}:${port} PID ${info.pid}`,
+      detail: `${host}:${port} PID ${info.pid}${logFile ? ` log=${logFile}` : ""}`,
       hint: "doctor 不会自动重启或停止 daemon；如需加载当前版本代码，可执行 bb-browser daemon stop 后再运行命令。",
     };
   }
@@ -784,6 +961,11 @@ async function checkLocalSites(deps: ResolvedDeps): Promise<DoctorCheck> {
 interface ResolvedDeps {
   cdpHost?: string;
   cdpPort?: number;
+  cdpUrl?: string;
+  cdpHeaders?: string;
+  executablePath?: string;
+  proxy?: string;
+  profile?: string;
   env: NodeJS.ProcessEnv;
   home: string;
   platform: NodeJS.Platform;
@@ -793,8 +975,16 @@ interface ResolvedDeps {
   fs: typeof fs;
   existsSync: (p: string) => boolean;
   resolveExecutable: (name: string) => string | null;
-  canConnect: (host: string, port: number) => Promise<boolean>;
-  canUpgradeWebSocket: (url: string) => Promise<boolean>;
+  canConnect: (
+    host: string,
+    port: number,
+    options?: { protocol?: CdpProtocol; headers?: Record<string, string> },
+  ) => Promise<boolean>;
+  canUpgradeWebSocket: (
+    url: string,
+    timeoutMs?: number,
+    headers?: Record<string, string>,
+  ) => Promise<boolean>;
   tryActivePort: (host: string, port?: number) => Promise<{ port: number } | null>;
   readManagedPort: (home: string) => Promise<number | null>;
   readDaemonInfo: (home: string) => Promise<DaemonInfo | null>;
@@ -816,6 +1006,11 @@ export async function runDoctor(options: DoctorDeps = {}): Promise<DoctorReport>
   const deps: ResolvedDeps = {
     cdpHost: options.cdpHost,
     cdpPort: options.cdpPort,
+    cdpUrl: options.cdpUrl,
+    cdpHeaders: options.cdpHeaders,
+    executablePath: options.executablePath,
+    proxy: options.proxy,
+    profile: options.profile,
     env,
     home,
     platform,
@@ -848,7 +1043,7 @@ export async function runDoctor(options: DoctorDeps = {}): Promise<DoctorReport>
     () => Promise.resolve(checkNode(deps)),
     () => checkHome(deps),
     () => Promise.resolve(checkUnzip(deps)),
-    () => Promise.resolve(checkBrowser(deps)),
+    () => checkBrowser(deps),
     () => checkCdp(deps, wsl),
     () => checkDaemon(deps),
     () => Promise.resolve(checkGit(deps)),

@@ -26,7 +26,6 @@ export type LocaleSource = "env" | "config" | "lc_all" | "lang_env" | "default";
 export const DEFAULT_LOCALE: Locale = "zh-CN";
 export const LOCALE_ENV = "BB_BROWSER_LANG";
 export const LOCALE_KEY = "lang";
-export const SUPPORTED_LOCALES: readonly Locale[] = ["en", "zh-CN"];
 
 export interface LocaleResolution {
   value: Locale;
@@ -191,12 +190,4 @@ export function resolveLocale(options: ResolveLocaleOptions = {}): LocaleResolut
 
 export function getCliLocale(options?: ResolveLocaleOptions): Locale {
   return resolveLocale(options).value;
-}
-
-/** Pick a locale-specific catalog entry; defaults to the resolved CLI locale. */
-export function pickLocale<T>(
-  catalog: Record<Locale, T>,
-  locale: Locale = getCliLocale(),
-): T {
-  return catalog[locale];
 }

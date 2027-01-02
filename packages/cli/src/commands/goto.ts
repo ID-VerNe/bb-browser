@@ -9,26 +9,17 @@ import { normalizeNavigationUrl, type Request } from "@bb-browser/shared";
 import { CliUsageError } from "../cli-errors.js";
 import {
   executeDaemonCommand,
-  resolveDaemonSender,
   type DaemonCommandOptions,
+  type ReadinessWaitOptions,
 } from "../daemon-command.js";
-import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
   resolveTabId,
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
-import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
-export interface GotoOptions extends DaemonCommandOptions {
-  /** Poll a boolean JS expression after navigation completes. */
-  waitFor?: string;
-  /** Wait for network idle after navigation. */
-  waitNetworkIdle?: boolean;
-  /** Shared timeout budget for the wait flags (default 5000ms). */
-  timeoutMs?: number;
-}
+export interface GotoOptions extends DaemonCommandOptions, ReadinessWaitOptions {}
 
 /** Pure request builder for `goto <url> [--tab <tabId>]`. */
 export function buildGotoRequest(
@@ -52,35 +43,19 @@ export function buildGotoRequest(
 
 export async function gotoCommand(
   url: string,
-  options: GotoOptions = {}
+  options: GotoOptions = {},
 ): Promise<void> {
   const request = buildGotoRequest(createParsedArgs("goto", url ? [url] : []), {
     defaultTabId: options.tabId,
   });
 
-  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-
-  const send = resolveDaemonSender(options);
-  const { response, result } = await executeDaemonCommand(request, options, {
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
     fallbackError: "goto failed",
-    send,
+    jsonMode: "pretty",
+    readiness: { phase: "after" },
   });
 
-  if (options.waitFor || options.waitNetworkIdle) {
-    await waitForCommandReadiness({
-      tabId: result.tab ?? options.tabId,
-      timeoutMs,
-      send,
-      waitFor: options.waitFor,
-      waitNetworkIdle: options.waitNetworkIdle,
-      retryTransientErrors: true,
-      json: options.json,
-    });
-  }
-
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else {
+  if (!handledJson) {
     console.log(`tab: ${result.tab}`);
     console.log(`url: ${result.url}`);
   }

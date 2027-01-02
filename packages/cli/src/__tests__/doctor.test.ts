@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { PROTOCOL_VERSION } from "@bb-browser/shared";
+import { getCommandHelp } from "../command-help.js";
 import {
   doctorCommand,
   formatDoctorTable,
@@ -28,6 +29,7 @@ function createMockFs(opts: {
   dirs?: string[];
   files?: Record<string, string>;
   writable?: string[];
+  executable?: string[];
   children?: Record<string, string[]>;
   symlinkDirs?: string[];
   throwOnWrite?: boolean;
@@ -35,6 +37,7 @@ function createMockFs(opts: {
   const dirs = new Set(opts.dirs ?? []);
   const files = new Map(Object.entries(opts.files ?? {}));
   const writable = new Set(opts.writable ?? [...dirs]);
+  const executable = opts.executable ? new Set(opts.executable) : null;
   const children = new Map(Object.entries(opts.children ?? {}));
   const symlinkDirs = new Set(opts.symlinkDirs ?? []);
   const mutatingCalls: string[] = [];
@@ -81,6 +84,11 @@ function createMockFs(opts: {
       const exists = dirs.has(p) || files.has(p);
       if (!exists) throw notFound(p);
       if ((mode ?? 0) & 2 && !writable.has(p)) {
+        const error = new Error(`EACCES: permission denied, access '${p}'`);
+        (error as NodeJS.ErrnoException).code = "EACCES";
+        throw error;
+      }
+      if ((mode ?? 0) & 1 && executable !== null && !executable.has(p)) {
         const error = new Error(`EACCES: permission denied, access '${p}'`);
         (error as NodeJS.ErrnoException).code = "EACCES";
         throw error;
@@ -484,5 +492,241 @@ describe("doctor output and exit code", () => {
     assert.equal(process.exitCode, 0);
     const parsed = JSON.parse(chunks[0]);
     assert.equal(parsed.result.ok, true);
+  });
+});
+
+describe("doctor Node floor, remote CDP, custom browser, and daemon startup phases", () => {
+  it("enforces Node >=22.13.0 including minor/patch and prerelease metadata", async () => {
+    for (const bad of ["22.12.9", "20.18.0", "18.20.4"]) {
+      const { deps } = makeDeps({ nodeVersion: bad });
+      const report = await runDoctor(deps);
+      const nodeCheck = check(report, "env.node");
+      assert.equal(nodeCheck.status, "fail", `expected fail for ${bad}`);
+      assert.equal(report.ok, false);
+      assert.match(nodeCheck.message, /22\.13\.0/);
+      assert.match(nodeCheck.hint ?? "", /22\.13\.0/);
+    }
+
+    for (const good of ["22.13.0", "22.13.1-rc.1", "v22.13.0+build.1", "24.0.0"]) {
+      const { deps } = makeDeps({ nodeVersion: good });
+      const report = await runDoctor(deps);
+      assert.equal(check(report, "env.node").status, "ok", `expected ok for ${good}`);
+    }
+  });
+
+  it("probes HTTPS --cdp-url with parsed --cdp-headers and respects precedence over --cdp-host and env", async () => {
+    const calls: Array<{
+      host: string;
+      port: number;
+      options?: { protocol?: string; headers?: Record<string, string> };
+    }> = [];
+    const { deps } = makeDeps({
+      cdpUrl: "https://cdp.example.com:8443",
+      cdpHeaders: '{"Authorization":"Bearer TOP-SECRET-999"}',
+      cdpHost: "ignored-host.local",
+      env: {
+        BB_BROWSER_CDP_URL: "http://ignored-env.local:9222",
+        BB_BROWSER_CDP_HEADERS: '{"Authorization":"Bearer ENV-IGNORED"}',
+      },
+      canConnect: async (host, port, options) => {
+        calls.push({ host, port, options });
+        return true;
+      },
+    });
+
+    const report = await runDoctor(deps);
+    assert.equal(check(report, "cdp.reachability").status, "ok");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], {
+      host: "cdp.example.com",
+      port: 8443,
+      options: {
+        protocol: "https",
+        headers: { Authorization: "Bearer TOP-SECRET-999" },
+      },
+    });
+    assert.ok(!JSON.stringify(report).includes("TOP-SECRET-999"));
+  });
+
+  it("probes WSS endpoints with headers from BB_BROWSER_CDP_HEADERS and redacts URL secrets", async () => {
+    const wsCalls: Array<{
+      url: string;
+      timeoutMs?: number;
+      headers?: Record<string, string>;
+    }> = [];
+    const { deps } = makeDeps({
+      env: {
+        BB_BROWSER_CDP_URL: "wss://user:pass-secret@ws.example.com/devtools/browser/1?apiKey=KEY-SECRET",
+        BB_BROWSER_CDP_HEADERS: "X-Custom-Auth: HEADER-SECRET",
+      },
+      canConnect: async () => false,
+      canUpgradeWebSocket: async (url, timeoutMs, headers) => {
+        wsCalls.push({ url, timeoutMs, headers });
+        return true;
+      },
+    });
+
+    const report = await runDoctor(deps);
+    const cdpCheck = check(report, "cdp.reachability");
+    assert.equal(cdpCheck.status, "ok");
+    assert.equal(wsCalls.length, 1);
+    assert.deepEqual(wsCalls[0].headers, { "X-Custom-Auth": "HEADER-SECRET" });
+
+    const serialized = JSON.stringify(report);
+    assert.ok(!serialized.includes("pass-secret"), "must redact URL password");
+    assert.ok(!serialized.includes("KEY-SECRET"), "must redact query apiKey");
+    assert.ok(!serialized.includes("HEADER-SECRET"), "must redact header value");
+  });
+
+  it("tailors failure hints for unreachable HTTPS and WSS endpoints without leaking secrets", async () => {
+    const httpsRun = makeDeps({
+      cdpUrl: "https://remote.example:9443",
+      cdpHeaders: '{"Authorization":"Bearer HIDDEN-TOKEN"}',
+      canConnect: async () => false,
+    });
+    const httpsReport = await runDoctor(httpsRun.deps);
+    const httpsCheck = check(httpsReport, "cdp.reachability");
+    assert.equal(httpsCheck.status, "fail");
+    assert.match(httpsCheck.hint ?? "", /https:\/\/remote\.example:9443\/json\/version/);
+    assert.doesNotMatch(httpsCheck.hint ?? "", /--remote-debugging-port/);
+    assert.ok(!JSON.stringify(httpsReport).includes("HIDDEN-TOKEN"));
+
+    const wssRun = makeDeps({
+      cdpUrl: "wss://remote.example/devtools/browser/abc?token=WSS-SECRET",
+      canConnect: async () => false,
+      canUpgradeWebSocket: async () => false,
+    });
+    const wssReport = await runDoctor(wssRun.deps);
+    const wssCheck = check(wssReport, "cdp.reachability");
+    assert.equal(wssCheck.status, "fail");
+    assert.match(wssCheck.hint ?? "", /WebSocket/i);
+    assert.doesNotMatch(wssCheck.hint ?? "", /--remote-debugging-port/);
+    assert.ok(!JSON.stringify(wssReport).includes("WSS-SECRET"));
+  });
+
+  it("fails cdp.reachability on malformed --cdp-url or --cdp-headers without local fallback or secret leaks", async () => {
+    let localProbed = false;
+    const badUrl = makeDeps({
+      cdpUrl: "ftp://user:SECRET-PASS@cdp.example.com:9222?token=QUERY-SECRET",
+      canConnect: async () => {
+        localProbed = true;
+        return true;
+      },
+    });
+    const badUrlReport = await runDoctor(badUrl.deps);
+    assert.equal(check(badUrlReport, "cdp.reachability").status, "fail");
+    assert.equal(localProbed, false, "must not fall back to local Chrome");
+    assert.ok(!JSON.stringify(badUrlReport).includes("SECRET-PASS"));
+    assert.ok(!JSON.stringify(badUrlReport).includes("QUERY-SECRET"));
+
+    const badHeaders = makeDeps({
+      cdpUrl: "https://cdp.example.com",
+      cdpHeaders: '{"Authorization":"Bearer BROKEN-SECRET"',
+      canConnect: async () => {
+        localProbed = true;
+        return true;
+      },
+    });
+    const badHeadersReport = await runDoctor(badHeaders.deps);
+    assert.equal(check(badHeadersReport, "cdp.reachability").status, "fail");
+    assert.equal(localProbed, false, "must not probe when headers are malformed");
+    assert.ok(!JSON.stringify(badHeadersReport).includes("BROKEN-SECRET"));
+  });
+
+  it("validates --executable-path and BB_CHROME_EXECUTABLE_PATH first in checkBrowser", async () => {
+    const customBin = "/opt/custom/chrome";
+    const validMock = createMockFs({
+      dirs: [HOME],
+      files: { [customBin]: "elf" },
+      executable: [customBin],
+    });
+    const validRun = makeDeps({
+      platform: "linux",
+      arch: "x64",
+      fs: validMock,
+      executablePath: customBin,
+      resolveExecutable: () => null,
+    });
+    const validReport = await runDoctor(validRun.deps);
+    assert.equal(check(validReport, "browser.binary").status, "ok");
+    assert.match(check(validReport, "browser.binary").message, /\/opt\/custom\/chrome/);
+    assert.deepEqual(validMock.mutatingCalls, []);
+
+    const missingRun = makeDeps({
+      platform: "linux",
+      env: { BB_CHROME_EXECUTABLE_PATH: "/opt/missing/chrome" },
+    });
+    const missingReport = await runDoctor(missingRun.deps);
+    assert.equal(check(missingReport, "browser.binary").status, "fail");
+
+    const nonExecMock = createMockFs({
+      dirs: [HOME],
+      files: { [customBin]: "elf" },
+      executable: [],
+    });
+    const nonExecRun = makeDeps({
+      platform: "linux",
+      fs: nonExecMock,
+      executablePath: customBin,
+    });
+    const nonExecReport = await runDoctor(nonExecRun.deps);
+    assert.equal(check(nonExecReport, "browser.binary").status, "fail");
+    assert.match(check(nonExecReport, "browser.binary").hint ?? "", /chmod \+x/);
+  });
+
+  it("surfaces two-phase daemon startup phases and marks failed boot as fail with redacted lastError", async () => {
+    const baseDaemon = {
+      readDaemonInfo: async () => ({
+        pid: 4321,
+        host: "127.0.0.1",
+        port: 19824,
+        token: DAEMON_TOKEN,
+      }),
+      isProcessAlive: () => true,
+    };
+
+    const booting = makeDeps({
+      ...baseDaemon,
+      getDaemonStatus: async () => ({
+        version: "test-291",
+        protocolVersion: PROTOCOL_VERSION,
+        cdpConnected: false,
+        startupPhase: "downloading",
+        logFile: "/tmp/daemon.log",
+      }),
+    });
+    const bootReport = await runDoctor(booting.deps);
+    const bootCheck = check(bootReport, "daemon.state");
+    assert.equal(bootCheck.status, "warn");
+    assert.match(bootCheck.message, /下载 Chrome for Testing/);
+    assert.doesNotMatch(bootCheck.message, /Chrome CDP 未连接/);
+
+    const failed = makeDeps({
+      ...baseDaemon,
+      getDaemonStatus: async () => ({
+        version: "test-291",
+        protocolVersion: PROTOCOL_VERSION,
+        cdpConnected: false,
+        startupPhase: "failed",
+        lastError: "Failed with Authorization: Bearer DAEMON-SECRET-XYZ",
+        logFile: "/tmp/daemon-failed.log",
+      }),
+    });
+    const failedReport = await runDoctor(failed.deps);
+    const failedCheck = check(failedReport, "daemon.state");
+    assert.equal(failedCheck.status, "fail");
+    assert.equal(failedReport.ok, false);
+    assert.match(failedCheck.message, /启动失败/);
+    assert.match(failedCheck.hint ?? "", /\/tmp\/daemon-failed\.log/);
+    assert.ok(!JSON.stringify(failedReport).includes("DAEMON-SECRET-XYZ"));
+  });
+
+  it("documents --cdp-url and --cdp-headers in doctor help for both zh-CN and en", () => {
+    const zh = getCommandHelp("doctor", "zh-CN") ?? "";
+    const en = getCommandHelp("doctor", "en") ?? "";
+    assert.match(zh, /--cdp-url/);
+    assert.match(zh, /--cdp-headers/);
+    assert.match(en, /--cdp-url/);
+    assert.match(en, /--cdp-headers/);
   });
 });

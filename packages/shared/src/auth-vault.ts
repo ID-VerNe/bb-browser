@@ -167,15 +167,35 @@ export function resolveVaultPath(options: VaultOptions = {}): string {
   return path.join(resolveVaultDir(options), VAULT_FILE_NAME);
 }
 
-/**
- * Fail closed on POSIX if a secret-bearing file is readable/writable by group
- * or others (anything wider than `0600`).
- */
-export function assertStrictPosixFileMode(filePath: string): void {
-  if (process.platform === "win32") return;
-  if (!existsSync(filePath)) return;
-  const st = statSync(filePath);
-  const perms = st.mode & 0o777;
+const SCRYPT_KEY_LENGTH = 32;
+const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1 } as const;
+
+interface OsKeychainCommand {
+  file: string;
+  args: string[];
+  input?: string;
+}
+
+interface ParsedVaultEnvelope {
+  salt: Buffer;
+  iv: Buffer;
+  tag: Buffer;
+  ciphertext: Buffer;
+}
+
+interface ValidatedSaveProfileInput {
+  name: string;
+  url: string;
+  origin: string;
+  username: string;
+  password: string;
+  usernameSelector?: string;
+  passwordSelector?: string;
+  submitSelector?: string;
+}
+
+function assertStrictPosixModeBits(filePath: string, mode: number): void {
+  const perms = mode & 0o777;
   if ((perms & 0o077) !== 0) {
     const octal = perms.toString(8).padStart(4, "0");
     throw new Error(
@@ -185,24 +205,210 @@ export function assertStrictPosixFileMode(filePath: string): void {
   }
 }
 
-function tryReadOsKeychain(): string | null {
+function getOsKeychainReadCommand(): OsKeychainCommand | null {
+  if (process.platform === "darwin") {
+    return {
+      file: "security",
+      args: ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
+    };
+  }
+  if (process.platform === "linux") {
+    return {
+      file: "secret-tool",
+      args: ["lookup", "service", KEYCHAIN_SERVICE, "account", KEYCHAIN_ACCOUNT],
+    };
+  }
+  return null;
+}
+
+function getOsKeychainWriteCommand(secretHex: string): OsKeychainCommand | null {
+  if (process.platform === "darwin") {
+    return {
+      file: "security",
+      args: [
+        "add-generic-password",
+        "-U",
+        "-s",
+        KEYCHAIN_SERVICE,
+        "-a",
+        KEYCHAIN_ACCOUNT,
+        "-w",
+        secretHex,
+      ],
+    };
+  }
+  if (process.platform === "linux") {
+    return {
+      file: "secret-tool",
+      args: [
+        "store",
+        "--label",
+        "bb-browser auth vault key",
+        "service",
+        KEYCHAIN_SERVICE,
+        "account",
+        KEYCHAIN_ACCOUNT,
+      ],
+      input: secretHex,
+    };
+  }
+  return null;
+}
+
+function getEnvMasterSecret(env: NodeJS.ProcessEnv): string | undefined {
+  return env.BB_AUTH_VAULT_KEY?.trim() || env.BB_BROWSER_VAULT_KEY?.trim() || undefined;
+}
+
+function isKeychainAllowed(options: VaultOptions, env: NodeJS.ProcessEnv): boolean {
+  return !options.disableKeychain && env.BB_AUTH_NO_KEYCHAIN !== "1";
+}
+
+function sealVaultPayload(
+  payload: VaultPayload,
+  key: Buffer,
+  salt: Buffer,
+  iv: Buffer,
+): string {
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+
+  const envelope: EncryptedVaultEnvelope = {
+    version: VAULT_VERSION,
+    alg: "aes-256-gcm",
+    kdf: "scrypt",
+    salt: salt.toString("base64"),
+    iv: iv.toString("base64"),
+    tag: tag.toString("base64"),
+    ciphertext: encrypted.toString("base64"),
+  };
+  return JSON.stringify(envelope, null, 2);
+}
+
+function parseVaultEnvelope(raw: string): ParsedVaultEnvelope {
+  let envelope: EncryptedVaultEnvelope;
   try {
-    if (process.platform === "darwin") {
-      const out = execFileSync(
-        "security",
-        ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
-        { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] },
-      ).trim();
-      return out || null;
-    }
-    if (process.platform === "linux") {
-      const out = execFileSync(
-        "secret-tool",
-        ["lookup", "service", KEYCHAIN_SERVICE, "account", KEYCHAIN_ACCOUNT],
-        { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] },
-      ).trim();
-      return out || null;
-    }
+    envelope = JSON.parse(raw) as EncryptedVaultEnvelope;
+  } catch {
+    throw new Error("Vault file is corrupted (invalid JSON envelope)");
+  }
+  if (
+    !envelope ||
+    envelope.version !== VAULT_VERSION ||
+    envelope.alg !== "aes-256-gcm" ||
+    typeof envelope.salt !== "string" ||
+    typeof envelope.iv !== "string" ||
+    typeof envelope.tag !== "string" ||
+    typeof envelope.ciphertext !== "string"
+  ) {
+    throw new Error("Vault file has an unsupported or corrupted envelope format");
+  }
+  return {
+    salt: Buffer.from(envelope.salt, "base64"),
+    iv: Buffer.from(envelope.iv, "base64"),
+    tag: Buffer.from(envelope.tag, "base64"),
+    ciphertext: Buffer.from(envelope.ciphertext, "base64"),
+  };
+}
+
+function openVaultEnvelope(parsed: ParsedVaultEnvelope, key: Buffer): VaultPayload {
+  const decipher = createDecipheriv("aes-256-gcm", key, parsed.iv);
+  decipher.setAuthTag(parsed.tag);
+
+  let plaintext: string;
+  try {
+    plaintext = Buffer.concat([decipher.update(parsed.ciphertext), decipher.final()]).toString(
+      "utf8",
+    );
+  } catch {
+    throw new Error(
+      "Failed to decrypt auth vault: wrong key (check BB_AUTH_VAULT_KEY) or tampered vault file",
+    );
+  }
+
+  let payload: VaultPayload;
+  try {
+    payload = JSON.parse(plaintext) as VaultPayload;
+  } catch {
+    throw new Error("Decrypted vault payload is corrupted");
+  }
+  if (!payload || typeof payload.profiles !== "object" || payload.profiles === null) {
+    return { version: VAULT_VERSION, profiles: {} };
+  }
+  return payload;
+}
+
+function validateSaveProfileInput(input: SaveVaultProfileInput): ValidatedSaveProfileInput {
+  const name = validateProfileName(input.name);
+  const { url, origin } = normalizeProfileUrl(input.url);
+  if (typeof input.username !== "string" || input.username.length === 0) {
+    throw new Error("Username is required");
+  }
+  if (typeof input.password !== "string" || input.password.length === 0) {
+    throw new Error("Password is required");
+  }
+  const usernameSelector = input.usernameSelector?.trim() || undefined;
+  const passwordSelector = input.passwordSelector?.trim() || undefined;
+  const submitSelector = input.submitSelector?.trim() || undefined;
+  return {
+    name,
+    url,
+    origin,
+    username: input.username,
+    password: input.password,
+    ...(usernameSelector ? { usernameSelector } : {}),
+    ...(passwordSelector ? { passwordSelector } : {}),
+    ...(submitSelector ? { submitSelector } : {}),
+  };
+}
+
+function buildVaultProfile(
+  validated: ValidatedSaveProfileInput,
+  existing: VaultProfile | undefined,
+  now: string,
+): VaultProfile {
+  return {
+    name: validated.name,
+    url: validated.url,
+    origin: validated.origin,
+    username: validated.username,
+    password: validated.password,
+    ...(validated.usernameSelector ? { usernameSelector: validated.usernameSelector } : {}),
+    ...(validated.passwordSelector ? { passwordSelector: validated.passwordSelector } : {}),
+    ...(validated.submitSelector ? { submitSelector: validated.submitSelector } : {}),
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+}
+
+function sortVaultProfileSummaries(vault: VaultPayload): VaultProfileSummary[] {
+  return Object.values(vault.profiles)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(toSummary);
+}
+
+/**
+ * Fail closed on POSIX if a secret-bearing file is readable/writable by group
+ * or others (anything wider than `0600`).
+ */
+export function assertStrictPosixFileMode(filePath: string): void {
+  if (process.platform === "win32") return;
+  if (!existsSync(filePath)) return;
+  const st = statSync(filePath);
+  assertStrictPosixModeBits(filePath, st.mode);
+}
+
+function tryReadOsKeychain(): string | null {
+  const cmd = getOsKeychainReadCommand();
+  if (!cmd) return null;
+  try {
+    const out = execFileSync(cmd.file, cmd.args, {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || null;
   } catch {
     // Keychain unavailable or entry missing — fall back to local key file.
   }
@@ -210,40 +416,17 @@ function tryReadOsKeychain(): string | null {
 }
 
 function tryWriteOsKeychain(secretHex: string): boolean {
+  const cmd = getOsKeychainWriteCommand(secretHex);
+  if (!cmd) return false;
   try {
-    if (process.platform === "darwin") {
-      execFileSync(
-        "security",
-        [
-          "add-generic-password",
-          "-U",
-          "-s",
-          KEYCHAIN_SERVICE,
-          "-a",
-          KEYCHAIN_ACCOUNT,
-          "-w",
-          secretHex,
-        ],
-        { timeout: 2000, stdio: ["ignore", "ignore", "ignore"] },
-      );
-      return true;
-    }
-    if (process.platform === "linux") {
-      execFileSync(
-        "secret-tool",
-        [
-          "store",
-          "--label",
-          "bb-browser auth vault key",
-          "service",
-          KEYCHAIN_SERVICE,
-          "account",
-          KEYCHAIN_ACCOUNT,
-        ],
-        { input: secretHex, timeout: 2000, stdio: ["pipe", "ignore", "ignore"] },
-      );
-      return true;
-    }
+    execFileSync(
+      cmd.file,
+      cmd.args,
+      cmd.input !== undefined
+        ? { input: cmd.input, timeout: 2000, stdio: ["pipe", "ignore", "ignore"] }
+        : { timeout: 2000, stdio: ["ignore", "ignore", "ignore"] },
+    );
+    return true;
   } catch {
     // Keychain not available.
   }
@@ -273,10 +456,10 @@ function atomicWriteStrictFile(filePath: string, data: string): void {
 
 function resolveMasterSecret(options: VaultOptions, createIfMissing: boolean): string | null {
   const env = options.env ?? process.env;
-  const envKey = env.BB_AUTH_VAULT_KEY?.trim() || env.BB_BROWSER_VAULT_KEY?.trim();
+  const envKey = getEnvMasterSecret(env);
   if (envKey) return envKey;
 
-  const allowKeychain = !options.disableKeychain && env.BB_AUTH_NO_KEYCHAIN !== "1";
+  const allowKeychain = isKeychainAllowed(options, env);
   if (allowKeychain) {
     const kc = tryReadOsKeychain();
     if (kc) return kc;
@@ -303,77 +486,20 @@ function resolveMasterSecret(options: VaultOptions, createIfMissing: boolean): s
 }
 
 function deriveAesKey(secret: string, salt: Buffer): Buffer {
-  return scryptSync(secret, salt, 32, { N: 16384, r: 8, p: 1 });
+  return scryptSync(secret, salt, SCRYPT_KEY_LENGTH, SCRYPT_OPTIONS);
 }
 
 export function encryptVaultPayload(payload: VaultPayload, secret: string): string {
   const salt = randomBytes(16);
   const iv = randomBytes(12);
   const key = deriveAesKey(secret, salt);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
-  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
-  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
-
-  const envelope: EncryptedVaultEnvelope = {
-    version: VAULT_VERSION,
-    alg: "aes-256-gcm",
-    kdf: "scrypt",
-    salt: salt.toString("base64"),
-    iv: iv.toString("base64"),
-    tag: tag.toString("base64"),
-    ciphertext: encrypted.toString("base64"),
-  };
-  return JSON.stringify(envelope, null, 2);
+  return sealVaultPayload(payload, key, salt, iv);
 }
 
 export function decryptVaultPayload(raw: string, secret: string): VaultPayload {
-  let envelope: EncryptedVaultEnvelope;
-  try {
-    envelope = JSON.parse(raw) as EncryptedVaultEnvelope;
-  } catch {
-    throw new Error("Vault file is corrupted (invalid JSON envelope)");
-  }
-  if (
-    !envelope ||
-    envelope.version !== VAULT_VERSION ||
-    envelope.alg !== "aes-256-gcm" ||
-    typeof envelope.salt !== "string" ||
-    typeof envelope.iv !== "string" ||
-    typeof envelope.tag !== "string" ||
-    typeof envelope.ciphertext !== "string"
-  ) {
-    throw new Error("Vault file has an unsupported or corrupted envelope format");
-  }
-
-  const salt = Buffer.from(envelope.salt, "base64");
-  const iv = Buffer.from(envelope.iv, "base64");
-  const tag = Buffer.from(envelope.tag, "base64");
-  const ciphertext = Buffer.from(envelope.ciphertext, "base64");
-
-  const key = deriveAesKey(secret, salt);
-  const decipher = createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(tag);
-
-  let plaintext: string;
-  try {
-    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
-  } catch {
-    throw new Error(
-      "Failed to decrypt auth vault: wrong key (check BB_AUTH_VAULT_KEY) or tampered vault file",
-    );
-  }
-
-  let payload: VaultPayload;
-  try {
-    payload = JSON.parse(plaintext) as VaultPayload;
-  } catch {
-    throw new Error("Decrypted vault payload is corrupted");
-  }
-  if (!payload || typeof payload.profiles !== "object" || payload.profiles === null) {
-    return { version: VAULT_VERSION, profiles: {} };
-  }
-  return payload;
+  const parsed = parseVaultEnvelope(raw);
+  const key = deriveAesKey(secret, parsed.salt);
+  return openVaultEnvelope(parsed, key);
 }
 
 function readVault(options: VaultOptions): VaultPayload {
@@ -425,31 +551,11 @@ export function saveVaultProfile(
   input: SaveVaultProfileInput,
   options: VaultOptions = {},
 ): VaultProfileSummary {
-  const name = validateProfileName(input.name);
-  const { url, origin } = normalizeProfileUrl(input.url);
-  if (typeof input.username !== "string" || input.username.length === 0) {
-    throw new Error("Username is required");
-  }
-  if (typeof input.password !== "string" || input.password.length === 0) {
-    throw new Error("Password is required");
-  }
-
+  const validated = validateSaveProfileInput(input);
   const vault = readVault(options);
   const now = new Date().toISOString();
-  const existing = vault.profiles[name];
-  const profile: VaultProfile = {
-    name,
-    url,
-    origin,
-    username: input.username,
-    password: input.password,
-    ...(input.usernameSelector?.trim() ? { usernameSelector: input.usernameSelector.trim() } : {}),
-    ...(input.passwordSelector?.trim() ? { passwordSelector: input.passwordSelector.trim() } : {}),
-    ...(input.submitSelector?.trim() ? { submitSelector: input.submitSelector.trim() } : {}),
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
-  };
-  vault.profiles[name] = profile;
+  const profile = buildVaultProfile(validated, vault.profiles[validated.name], now);
+  vault.profiles[validated.name] = profile;
   writeVault(vault, options);
   return toSummary(profile);
 }
@@ -467,9 +573,7 @@ export function getVaultProfile(
 /** List all stored profiles with passwords stripped. */
 export function listVaultProfiles(options: VaultOptions = {}): VaultProfileSummary[] {
   const vault = readVault(options);
-  return Object.values(vault.profiles)
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(toSummary);
+  return sortVaultProfileSummaries(vault);
 }
 
 /** Delete a profile by name. Returns true if it existed and was removed. */
@@ -523,14 +627,7 @@ async function assertStrictPosixFileModeAsync(filePath: string): Promise<boolean
     throw err;
   }
   if (process.platform !== "win32") {
-    const perms = st.mode & 0o777;
-    if ((perms & 0o077) !== 0) {
-      const octal = perms.toString(8).padStart(4, "0");
-      throw new Error(
-        `Refusing to use "${filePath}" with insecure permissions (${octal}); expected 0600. ` +
-          `Run "chmod 600 ${filePath}" to fix.`,
-      );
-    }
+    assertStrictPosixModeBits(filePath, st.mode);
   }
   return true;
 }
@@ -564,27 +661,11 @@ function execFileAsync(
 }
 
 async function tryReadOsKeychainAsync(env: NodeJS.ProcessEnv): Promise<string | null> {
+  const cmd = getOsKeychainReadCommand();
+  if (!cmd) return null;
   try {
-    if (process.platform === "darwin") {
-      const out = (
-        await execFileAsync(
-          "security",
-          ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
-          { timeout: 2000, env },
-        )
-      ).trim();
-      return out || null;
-    }
-    if (process.platform === "linux") {
-      const out = (
-        await execFileAsync(
-          "secret-tool",
-          ["lookup", "service", KEYCHAIN_SERVICE, "account", KEYCHAIN_ACCOUNT],
-          { timeout: 2000, env },
-        )
-      ).trim();
-      return out || null;
-    }
+    const out = (await execFileAsync(cmd.file, cmd.args, { timeout: 2000, env })).trim();
+    return out || null;
   } catch {
     // Keychain unavailable or entry missing — fall back to local key file.
   }
@@ -595,40 +676,15 @@ async function tryWriteOsKeychainAsync(
   secretHex: string,
   env: NodeJS.ProcessEnv,
 ): Promise<boolean> {
+  const cmd = getOsKeychainWriteCommand(secretHex);
+  if (!cmd) return false;
   try {
-    if (process.platform === "darwin") {
-      await execFileAsync(
-        "security",
-        [
-          "add-generic-password",
-          "-U",
-          "-s",
-          KEYCHAIN_SERVICE,
-          "-a",
-          KEYCHAIN_ACCOUNT,
-          "-w",
-          secretHex,
-        ],
-        { timeout: 2000, env },
-      );
-      return true;
-    }
-    if (process.platform === "linux") {
-      await execFileAsync(
-        "secret-tool",
-        [
-          "store",
-          "--label",
-          "bb-browser auth vault key",
-          "service",
-          KEYCHAIN_SERVICE,
-          "account",
-          KEYCHAIN_ACCOUNT,
-        ],
-        { timeout: 2000, env, input: secretHex },
-      );
-      return true;
-    }
+    await execFileAsync(cmd.file, cmd.args, {
+      timeout: 2000,
+      env,
+      ...(cmd.input !== undefined ? { input: cmd.input } : {}),
+    });
+    return true;
   } catch {
     // Keychain not available.
   }
@@ -663,10 +719,10 @@ async function resolveMasterSecretAsync(
   createIfMissing: boolean,
 ): Promise<string | null> {
   const env = options.env ?? process.env;
-  const envKey = env.BB_AUTH_VAULT_KEY?.trim() || env.BB_BROWSER_VAULT_KEY?.trim();
+  const envKey = getEnvMasterSecret(env);
   if (envKey) return envKey;
 
-  const allowKeychain = !options.disableKeychain && env.BB_AUTH_NO_KEYCHAIN !== "1";
+  const allowKeychain = isKeychainAllowed(options, env);
   if (allowKeychain) {
     const kc = await tryReadOsKeychainAsync(env);
     if (kc) return kc;
@@ -694,7 +750,7 @@ async function resolveMasterSecretAsync(
 
 function deriveAesKeyAsync(secret: string, salt: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    scrypt(secret, salt, 32, { N: 16384, r: 8, p: 1 }, (err, derivedKey) => {
+    scrypt(secret, salt, SCRYPT_KEY_LENGTH, SCRYPT_OPTIONS, (err, derivedKey) => {
       if (err) reject(err);
       else resolve(derivedKey);
     });
@@ -705,70 +761,13 @@ async function encryptVaultPayloadAsync(payload: VaultPayload, secret: string): 
   const salt = randomBytes(16);
   const iv = randomBytes(12);
   const key = await deriveAesKeyAsync(secret, salt);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
-  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
-  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
-
-  const envelope: EncryptedVaultEnvelope = {
-    version: VAULT_VERSION,
-    alg: "aes-256-gcm",
-    kdf: "scrypt",
-    salt: salt.toString("base64"),
-    iv: iv.toString("base64"),
-    tag: tag.toString("base64"),
-    ciphertext: encrypted.toString("base64"),
-  };
-  return JSON.stringify(envelope, null, 2);
+  return sealVaultPayload(payload, key, salt, iv);
 }
 
 async function decryptVaultPayloadAsync(raw: string, secret: string): Promise<VaultPayload> {
-  let envelope: EncryptedVaultEnvelope;
-  try {
-    envelope = JSON.parse(raw) as EncryptedVaultEnvelope;
-  } catch {
-    throw new Error("Vault file is corrupted (invalid JSON envelope)");
-  }
-  if (
-    !envelope ||
-    envelope.version !== VAULT_VERSION ||
-    envelope.alg !== "aes-256-gcm" ||
-    typeof envelope.salt !== "string" ||
-    typeof envelope.iv !== "string" ||
-    typeof envelope.tag !== "string" ||
-    typeof envelope.ciphertext !== "string"
-  ) {
-    throw new Error("Vault file has an unsupported or corrupted envelope format");
-  }
-
-  const salt = Buffer.from(envelope.salt, "base64");
-  const iv = Buffer.from(envelope.iv, "base64");
-  const tag = Buffer.from(envelope.tag, "base64");
-  const ciphertext = Buffer.from(envelope.ciphertext, "base64");
-
-  const key = await deriveAesKeyAsync(secret, salt);
-  const decipher = createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(tag);
-
-  let plaintext: string;
-  try {
-    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
-  } catch {
-    throw new Error(
-      "Failed to decrypt auth vault: wrong key (check BB_AUTH_VAULT_KEY) or tampered vault file",
-    );
-  }
-
-  let payload: VaultPayload;
-  try {
-    payload = JSON.parse(plaintext) as VaultPayload;
-  } catch {
-    throw new Error("Decrypted vault payload is corrupted");
-  }
-  if (!payload || typeof payload.profiles !== "object" || payload.profiles === null) {
-    return { version: VAULT_VERSION, profiles: {} };
-  }
-  return payload;
+  const parsed = parseVaultEnvelope(raw);
+  const key = await deriveAesKeyAsync(secret, parsed.salt);
+  return openVaultEnvelope(parsed, key);
 }
 
 async function readVaultAsync(
@@ -815,15 +814,7 @@ export async function saveVaultProfileAsync(
   input: SaveVaultProfileInput,
   options: VaultOptions = {},
 ): Promise<VaultProfileSummary> {
-  const name = validateProfileName(input.name);
-  const { url, origin } = normalizeProfileUrl(input.url);
-  if (typeof input.username !== "string" || input.username.length === 0) {
-    throw new Error("Username is required");
-  }
-  if (typeof input.password !== "string" || input.password.length === 0) {
-    throw new Error("Password is required");
-  }
-
+  const validated = validateSaveProfileInput(input);
   const vaultPath = resolveVaultPath(options);
   return withVaultWriteLock(vaultPath, async () => {
     const { vault, secret: readSecret } = await readVaultAsync(options);
@@ -833,20 +824,8 @@ export async function saveVaultProfileAsync(
     }
 
     const now = new Date().toISOString();
-    const existing = vault.profiles[name];
-    const profile: VaultProfile = {
-      name,
-      url,
-      origin,
-      username: input.username,
-      password: input.password,
-      ...(input.usernameSelector?.trim() ? { usernameSelector: input.usernameSelector.trim() } : {}),
-      ...(input.passwordSelector?.trim() ? { passwordSelector: input.passwordSelector.trim() } : {}),
-      ...(input.submitSelector?.trim() ? { submitSelector: input.submitSelector.trim() } : {}),
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
-    vault.profiles[name] = profile;
+    const profile = buildVaultProfile(validated, vault.profiles[validated.name], now);
+    vault.profiles[validated.name] = profile;
     await writeVaultAsync(vault, options, secret);
     return toSummary(profile);
   });
@@ -867,9 +846,7 @@ export async function listVaultProfilesAsync(
   options: VaultOptions = {},
 ): Promise<VaultProfileSummary[]> {
   const { vault } = await readVaultAsync(options);
-  return Object.values(vault.profiles)
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(toSummary);
+  return sortVaultProfileSummaries(vault);
 }
 
 /**

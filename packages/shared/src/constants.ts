@@ -6,6 +6,7 @@
 export const DAEMON_PORT = 19824;
 
 declare const __BB_BROWSER_VERSION__: string;
+declare const __BB_BROWSER_MIN_NODE_VERSION__: string;
 
 /**
  * 构建版本（#194）。CLI 与 daemon 都从这份常量取值，release bundle 由根
@@ -13,6 +14,15 @@ declare const __BB_BROWSER_VERSION__: string;
  */
 export const BUILD_VERSION: string =
   typeof __BB_BROWSER_VERSION__ === "string" ? __BB_BROWSER_VERSION__ : "0.0.0-dev";
+
+/**
+ * 最低支持的 Node.js 版本。release bundle 由根 `tsup.config.ts` 从 `package.json`
+ * 的 `engines.node` 注入；未注入的开发/测试环境回落为 `22.13.0`。
+ */
+export const MIN_NODE_VERSION: string =
+  typeof __BB_BROWSER_MIN_NODE_VERSION__ === "string"
+    ? __BB_BROWSER_MIN_NODE_VERSION__
+    : "22.13.0";
 
 /** Daemon 主机地址 */
 export const DAEMON_HOST = "127.0.0.1";

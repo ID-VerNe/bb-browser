@@ -12,8 +12,8 @@ import {
 import { CliUsageError } from "../cli-errors.js";
 import {
   executeDaemonCommand,
-  resolveDaemonSender,
   type DaemonCommandOptions,
+  type ReadinessWaitOptions,
 } from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -22,15 +22,8 @@ import {
   resolveTabId,
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
-import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
-export interface PressOptions extends DaemonCommandOptions {
-  /** Boolean JS expression awaited before the key is sent. */
-  waitFor?: string;
-  /** Wait for network idle before sending the key (shared budget with --wait-for). */
-  waitNetworkIdle?: boolean;
-  timeoutMs?: number;
-}
+export interface PressOptions extends DaemonCommandOptions, ReadinessWaitOptions {}
 
 /**
  * Split a chord into its main key and canonical modifier names. The shared
@@ -95,27 +88,12 @@ export async function pressCommand(
   const key = request.key ?? "";
   const modifiers = request.modifiers ?? [];
 
-  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-
   // Every argument is validated before this point: a request that can never
   // run must not spawn a daemon (and, on first use, a managed Chrome).
-  const send = resolveDaemonSender(options);
-  if (options.waitFor || options.waitNetworkIdle) {
-    await waitForCommandReadiness({
-      tabId: options.tabId,
-      timeoutMs,
-      send,
-      waitFor: options.waitFor,
-      waitNetworkIdle: options.waitNetworkIdle,
-      retryTransientErrors: true,
-      json: options.json,
-    });
-  }
-
   const { handledJson } = await executeDaemonCommand(request, options, {
     fallbackError: "press failed",
     jsonMode: "pretty",
-    send,
+    readiness: { phase: "before" },
   });
 
   if (!handledJson) {

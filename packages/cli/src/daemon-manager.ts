@@ -82,10 +82,6 @@ export function setDefaultProfileOptions(spec: ResolvedProfileSpec | null): void
   defaultProfileSpec = spec;
 }
 
-export function getDefaultProfileOptions(): ResolvedProfileSpec | null {
-  return defaultProfileSpec;
-}
-
 export function setDefaultLaunchOptions(options: DaemonLaunchOptions): void {
   defaultLaunchOptions = {
     ...(options.headless !== undefined ? { headless: options.headless } : {}),
@@ -97,10 +93,6 @@ export function setDefaultLaunchOptions(options: DaemonLaunchOptions): void {
       ? { cdpHeaders: { ...options.cdpHeaders } }
       : {}),
   };
-}
-
-export function getDefaultLaunchOptions(): DaemonLaunchOptions {
-  return { ...defaultLaunchOptions };
 }
 
 /** Test-only deterministic cold-cache reset. */

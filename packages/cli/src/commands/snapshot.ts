@@ -6,8 +6,8 @@
 import type { Request } from "@bb-browser/shared";
 import {
   executeDaemonCommand,
-  resolveDaemonSender,
   type DaemonCommandOptions,
+  type ReadinessWaitOptions,
 } from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
@@ -16,9 +16,8 @@ import {
   resolveTabId,
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
-import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 
-export interface SnapshotOptions extends DaemonCommandOptions {
+export interface SnapshotOptions extends DaemonCommandOptions, ReadinessWaitOptions {
   /** 只输出可交互元素 */
   interactive?: boolean;
   /** 移除空结构节点 */
@@ -29,11 +28,6 @@ export interface SnapshotOptions extends DaemonCommandOptions {
   selector?: string;
   /** 与最近一次兼容快照比较并输出增量 */
   diff?: boolean;
-  /** Boolean JS expression polled before the snapshot is taken. */
-  waitFor?: string;
-  /** Wait until the tab has no in-flight network requests for a short window. */
-  waitNetworkIdle?: boolean;
-  timeoutMs?: number;
 }
 
 /** Pure request builder for `snap [-i] [-c] [-d <n>] [-s <sel>]`. */
@@ -70,28 +64,10 @@ export async function snapshotCommand(
     { defaultTabId: options.tabId },
   );
 
-  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-
-  const send = resolveDaemonSender(options);
-  if (options.waitFor || options.waitNetworkIdle) {
-    await waitForCommandReadiness({
-      tabId: options.tabId,
-      timeoutMs,
-      send,
-      waitFor: options.waitFor,
-      waitNetworkIdle: options.waitNetworkIdle,
-      // snap may follow a click/open navigation; tolerate the old execution
-      // context being destroyed while the new document hydrates.
-      retryTransientErrors: true,
-      json: options.json,
-    });
-  }
-
-  // 发送请求
   const { result, handledJson } = await executeDaemonCommand(request, options, {
     fallbackError: "snap failed",
     jsonMode: "pretty",
-    send,
+    readiness: { phase: "before" },
   });
   if (handledJson) return;
 

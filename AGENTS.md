@@ -82,7 +82,7 @@ HTTP 层状态码：非法 JSON / 非对象 / 非法 `timeoutMs` / 非法 batch 
 1. `commands.ts` — 添加 CommandDef（含 `requiresTab` / `params`）
 2. `protocol.ts` — 添加 `ActionType`（及 `Request` / `ResponseData` 字段）
 3. `command-dispatch.ts` — 添加处理分支；同时在 `security.ts` 中把新命令归入 `REMOTE_ALLOWED_COMMANDS` 或 `REMOTE_SENSITIVE_COMMANDS`（`security.test.ts` 会强制检查）
-4. `packages/cli/src/commands/<name>.ts` + `packages/cli/src/index.ts` — CLI 命令（并同步补 `packages/cli/src/command-help.ts` 的 `COMMAND_HELP`）
+4. `packages/cli/src/commands/<name>.ts` + `packages/cli/src/index.ts` — CLI 命令（并同步补 `packages/cli/src/command-registry.ts` 的 `COMMAND_REGISTRY`）
 
 ## CLI 命令
 
@@ -128,7 +128,7 @@ HTTP 层状态码：非法 JSON / 非对象 / 非法 `timeoutMs` / 非法 batch 
 - 自动更新成功后（`packages/cli/src/auto-update.ts:620-626` 的 `runAutoUpdateWorker`）会调用 `stopDaemon()` 停掉正在运行的 daemon，下一条命令启动新版本。
 - `--no-auto-update`（或 `BB_BROWSER_NO_AUTO_UPDATE=1`）只禁用后台自动更新（`packages/cli/src/index.ts:250-261` 的 `autoUpdateAllowed` → `maybeAutoUpdate`）；`checkForUpdate()`（`packages/cli/src/update-check.ts`）仍会执行。更新检查间隔默认 6h（`packages/cli/src/settings.ts:20` `DEFAULT_UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000`），可由 `BB_BROWSER_UPDATE_INTERVAL` 或 `~/.bb-browser/config.json` 的 `updateInterval` 覆盖（范围 1m ~ 30d）；自动更新失败重试仍固定 24h（`packages/cli/src/auto-update.ts:41` `RETRY_MS`）。
 
-`bb-browser <command> --help` 输出单命令帮助（`packages/cli/src/command-help.ts`），不再打印全局长帮助；新增命令时同步补 `COMMAND_HELP` 条目。
+`bb-browser <command> --help` 输出单命令帮助（`packages/cli/src/command-help.ts`），不再打印全局长帮助；新增命令时同步补 `packages/cli/src/command-registry.ts` 的 `COMMAND_REGISTRY` 条目。
 
 ### Debug 命令参数约定
 

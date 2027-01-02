@@ -24,6 +24,7 @@ import {
   type SiteMeta,
 } from "@bb-browser/shared";
 import type { CdpConnection, CdpTargetInfo } from "./cdp-connection.js";
+import { createAttachedBlankTarget } from "./target-creation.js";
 import {
   assertDomainAllowed,
   assertNavigableUrl,
@@ -991,29 +992,14 @@ export async function executeSiteAdapter(
 
     // No usable matching tab — create one inside the requested session context
     if (!targetId) {
-      const namedSession = sessionName
-        ? await cdp.ensureSessionContext(sessionName)
-        : undefined;
-      const created = await cdp.browserCommand<{ targetId: string }>(
-        "Target.createTarget",
-        {
-          url: "about:blank",
-          background: true,
-          ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
+      const created = await createAttachedBlankTarget(cdp, {
+        sessionName,
+        navigateUrl: startUrl,
+        closeOnError: true,
+        onCreated: (id) => {
+          createdTargetId = id;
         },
-      );
-      createdTargetId = created.targetId;
-      if (namedSession) {
-        cdp.tabManager.assignTargetToSession(created.targetId, namedSession.name);
-        cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
-      }
-      try {
-        await cdp.attachAndEnable(created.targetId);
-        await cdp.pageCommand(created.targetId, "Page.navigate", { url: startUrl });
-      } catch (error) {
-        await closeTargetQuietly(cdp, created.targetId);
-        throw error;
-      }
+      });
       targetId = created.targetId;
       shortId = cdp.tabManager.getTab(created.targetId)?.shortId;
       // The created tab is dedicated to this adapter run. Require it to finish

@@ -4,86 +4,34 @@
  */
 
 import type { Request } from "@bb-browser/shared";
-import { CliUsageError } from "../cli-errors.js";
-import {
-  executeDaemonCommand,
-  resolveDaemonSender,
-  type DaemonCommandOptions,
-} from "../daemon-command.js";
-import { emitJsonResponse } from "../json-output.js";
+import type { DaemonCommandOptions, ReadinessWaitOptions } from "../daemon-command.js";
 import type { ParsedArgs } from "../parse-args.js";
-import { parseRef } from "../ref-utils.js";
-import {
-  createParsedArgs,
-  resolveTabId,
-  type RequestBuildDefaults,
-} from "../request-builder-utils.js";
-import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
+import type { RequestBuildDefaults } from "../request-builder-utils.js";
+import { buildTextInputRequest, runTextInputCommand } from "./text-input-shared.js";
 
-export interface TypeOptions extends DaemonCommandOptions {
+export interface TypeOptions extends DaemonCommandOptions, ReadinessWaitOptions {
   /** Bypass pre-dispatch actionability checks (visibility, disabled, read-only). */
   force?: boolean;
-  /** Poll a boolean JS expression after typing completes (e.g. async search). */
-  waitFor?: string;
-  /** Wait for network idle after typing. */
-  waitNetworkIdle?: boolean;
-  /** Shared timeout budget for the wait flags (default 5000ms). */
-  timeoutMs?: number;
 }
+
+const TYPE_CONFIG = {
+  method: "type",
+  fallbackError: "type failed",
+  outputPrefix: "已输入内容",
+} as const;
 
 /** Pure request builder for `type <ref> <text>`. */
 export function buildTypeRequest(
   parsed: ParsedArgs,
   defaults: RequestBuildDefaults = {},
 ): Request {
-  const ref = parsed.args[0];
-  const text = parsed.args[1];
-  if (!ref) throw new CliUsageError("缺少 ref 参数");
-  if (text === undefined || text === null) throw new CliUsageError("缺少 text 参数");
-  const tabId = resolveTabId(parsed, defaults);
-  return {
-    method: "type",
-    ref: parseRef(ref),
-    text,
-    ...(parsed.flags.force ? { force: true } : {}),
-    ...(tabId !== undefined ? { tabId } : {}),
-  };
+  return buildTextInputRequest("type", parsed, defaults);
 }
 
 export async function typeCommand(
   ref: string,
   text: string,
-  options: TypeOptions = {}
+  options: TypeOptions = {},
 ): Promise<void> {
-  const args = text !== undefined && text !== null ? [ref, text] : ref ? [ref] : [];
-  const request = buildTypeRequest(
-    createParsedArgs("type", args, { force: options.force }),
-    { defaultTabId: options.tabId },
-  );
-
-  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-
-  const send = resolveDaemonSender(options);
-  const { response, result } = await executeDaemonCommand(request, options, {
-    fallbackError: "type failed",
-    send,
-  });
-
-  if (options.waitFor || options.waitNetworkIdle) {
-    await waitForCommandReadiness({
-      tabId: result.tab ?? options.tabId,
-      timeoutMs,
-      send,
-      waitFor: options.waitFor,
-      waitNetworkIdle: options.waitNetworkIdle,
-      retryTransientErrors: true,
-      json: options.json,
-    });
-  }
-
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else {
-    console.log(`已输入内容: "${text}"`);
-  }
+  await runTextInputCommand(TYPE_CONFIG, ref, text, options);
 }
