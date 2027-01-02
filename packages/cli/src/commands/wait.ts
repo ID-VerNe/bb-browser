@@ -108,6 +108,11 @@ export function buildTextPredicate(text: string): string {
   return `Boolean(document.body && typeof document.body.innerText === "string" && document.body.innerText.includes(${JSON.stringify(text)}))`;
 }
 
+/** Build a browser JS predicate expression checking that visible page text no longer contains a substring. */
+export function buildTextGonePredicate(text: string): string {
+  return `!Boolean(document.body && typeof document.body.innerText === "string" && document.body.innerText.includes(${JSON.stringify(text)}))`;
+}
+
 /** Build a browser JS predicate expression checking `window.location.href`. */
 export function buildUrlPredicate(pattern: string): string {
   const regex = urlPatternToRegExp(pattern);

@@ -144,10 +144,18 @@ export interface ParsedArgs {
     force?: boolean;
     /** Mouse button for dblclick/drag/mouse (left|right|middle). */
     button?: string;
-    /** Launch native stdio MCP server when no other command is given. */
+    /** Launch native MCP server when no other command is given. */
     mcp?: boolean;
     /** Comma-separated command groups to expose in MCP mode (e.g. navigate,observe,interact,site). */
     group?: string;
+    /** Streamable HTTP listen port for `mcp --http-port <n>`. */
+    httpPort?: number;
+    /** Streamable HTTP bind host for `mcp --host <host>` (default 127.0.0.1). */
+    host?: string;
+    /** Comma-separated Host-header allowlist for `mcp --allowed-hosts <hosts>`. */
+    allowedHosts?: string;
+    /** MCP screenshot image payload mode: allow (default), omit, or only. */
+    imageResponses?: string;
     /** read: output heading tree outline only. */
     outline?: boolean;
     /** read: return unprocessed Markdown or HTML text. */

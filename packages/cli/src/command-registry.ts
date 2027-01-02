@@ -881,18 +881,24 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
   },
   mcp: {
     usage: [
-      "bb-browser mcp [--group <groups>] [--session <name>] [--port <n>] [--cdp-host <host>]",
-      "bb-browser --mcp [--group <groups>] [--session <name>] [--port <n>] [--cdp-host <host>]",
+      "bb-browser mcp [--group <groups>] [--session <name>] [--port <n>] [--cdp-host <host>] [--image-responses <allow|omit|only>]",
+      "bb-browser mcp --http-port <n> [--host <host>] [--allowed-hosts <hosts>] [--group <groups>] [--image-responses <allow|omit|only>]",
+      "bb-browser --mcp [--http-port <n>] [--group <groups>] [--session <name>] [--port <n>] [--cdp-host <host>]",
     ],
-    summary: "启动原生 stdio MCP server（JSON-RPC 2.0），供 Claude Code、Cursor 等 MCP 客户端直接调用浏览器与 site 工具。",
+    summary: "启动原生 MCP server（默认 stdio JSON-RPC 2.0，传入 --http-port 时启动 Streamable HTTP /mcp 端点），供 Claude Code、Cursor 等 MCP 客户端直接调用浏览器与 site 工具。",
     options: [
-      ["--group <groups>", "仅暴露指定工具组（逗号分隔：navigate,observe,interact,tab,frame,site,debug）"],
+      ["--group <groups>", "仅暴露指定工具组（逗号分隔：navigate,observe,interact,tab,frame,site,debug；wait 工具归属 observe 组）"],
       ["--session <name>", "绑定默认隔离会话名称（也可设 BB_BROWSER_SESSION）"],
       ["--port <n>", "指定 Chrome CDP 端口"],
       ["--cdp-host <host>", "指定 Chrome CDP host（默认 127.0.0.1）"],
+      ["--http-port <n>", "启用 Streamable HTTP 模式并在该端口提供 /mcp 端点"],
+      ["--host <host>", "HTTP 模式监听地址（默认 127.0.0.1；非回环地址需同时配置 --allowed-hosts）"],
+      ["--allowed-hosts <hosts>", "HTTP 模式允许的 Host 请求头白名单（逗号分隔；默认仅允许回环地址，防止 DNS 重绑定）"],
+      ["--image-responses <allow|omit|only>", "控制 screenshot 工具的图片返回方式：allow（默认，图片+元数据）、omit（仅元数据）或 only（仅图片）"],
     ],
     notes: [
-      "stdout 严格保留给 MCP JSON-RPC 帧，内部日志与诊断信息输出到 stderr。",
+      "stdio 模式下 stdout 严格保留给 MCP JSON-RPC 帧，内部日志与诊断信息输出到 stderr。",
+      "HTTP 模式默认绑定 127.0.0.1 并校验 Host 请求头；接受非回环 Host 需显式指定 --host 与 --allowed-hosts。",
       "收到 stdin EOF、SIGINT 或 SIGTERM 时干净退出，不会终止后台共享 daemon。",
     ],
   },
@@ -974,10 +980,11 @@ const JQ_SUPPORTED_NAMES = new Set(["site"]);
 
 /**
  * CLI-only commands: handled entirely in the local CLI and never registered
- * with the daemon / Hub clip / MCP surface. `mcp` is the historical example
- * (#332); `skills` is the offline bundled-skill command (#287); `wait` is the
- * client-side readiness poller (#290) whose conditions reuse existing
- * `eval`/`network` daemon calls but never add a daemon protocol method;
+ * as daemon protocol methods or Hub clip commands. `mcp` is the historical
+ * example (#332); `skills` is the offline bundled-skill command (#287);
+ * `wait` is the client-side readiness poller (#290) whose conditions reuse
+ * existing `eval`/`network` daemon calls (exposed as an MCP tool under the
+ * `observe` group without adding a daemon protocol method or Hub clip);
  * `doctor` is a strictly read-only local environment diagnostic (#291).
  */
 const CLI_ONLY_NAMES = new Set(["mcp", "skills", "wait", "doctor", "profiles"]);
@@ -1172,6 +1179,10 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--header", field: "headers", kind: "string", repeatable: true },
   { name: "--resource-type", field: "resourceType", kind: "string" },
   { name: "--group", field: "group", kind: "string" },
+  { name: "--http-port", field: "httpPort", kind: "int" },
+  { name: "--host", field: "host", kind: "string" },
+  { name: "--allowed-hosts", field: "allowedHosts", kind: "string" },
+  { name: "--image-responses", field: "imageResponses", kind: "string" },
   { name: "--button", field: "button", kind: "string" },
   { name: "--llms", field: "llms", kind: "string" },
   { name: "--target", field: "target", kind: "string" },

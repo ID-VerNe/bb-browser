@@ -114,7 +114,7 @@ Frame / 对话框：
   record stop|status [--tab <id>]  停止录制或查看录制状态
   daemon [start|status|stop|shutdown]  管理 daemon
   daemon --foreground|run [daemon opts] 前台运行 daemon（沙箱/Job Object/进程管理器）
-  mcp [--group <groups>]       启动原生 stdio MCP server（也可直接传 --mcp）
+  mcp [--http-port <n>] [--group <g>] 启动原生 MCP server（默认 stdio；传 --http-port 启用 Streamable HTTP /mcp）
 
 配置：
   config [list]                查看本机配置（更新检查间隔等）
@@ -181,8 +181,12 @@ Frame / 对话框：
   --fn <js>            wait：轮询布尔 JS 表达式直到为真
   --help, -h           显示帮助（bb-browser <command> --help 查看单命令选项）
   --version, -v        显示版本号
-  --mcp                无其他命令时启动 stdio MCP server（等价于 bb-browser mcp）
+  --mcp                无其他命令时启动 MCP server（等价于 bb-browser mcp）
   --group <groups>     MCP 模式限定暴露的工具组（逗号分隔，如 navigate,observe,interact,site）
+  --http-port <n>      MCP Streamable HTTP 监听端口（提供 /mcp 端点）
+  --host <host>        MCP HTTP 监听地址（默认 127.0.0.1）
+  --allowed-hosts <h>  MCP HTTP 允许的 Host 请求头白名单（逗号分隔）
+  --image-responses <m> MCP screenshot 图片返回策略：allow（默认）/omit/only
   --no-auto-update     禁用后台自动更新（也可设 BB_BROWSER_NO_AUTO_UPDATE=1）
 `.trim();
 
@@ -290,7 +294,7 @@ Debugging:
   record stop|status [--tab <id>]  Stop recording or show recording status
   daemon [start|status|stop|shutdown]  Manage the daemon
   daemon --foreground|run [daemon opts] Run the daemon in the foreground (sandbox/Job Object/process manager)
-  mcp [--group <groups>]       Start the native stdio MCP server (or pass --mcp directly)
+  mcp [--http-port <n>] [--group <g>] Start the native MCP server (stdio by default; --http-port enables Streamable HTTP /mcp)
 
 Config:
   config [list]                Show local config (update interval, language, etc.)
@@ -357,8 +361,12 @@ Options:
   --fn <js>            wait: poll a boolean JS expression until true
   --help, -h           Show help (bb-browser <command> --help for per-command options)
   --version, -v        Show version
-  --mcp                Start the stdio MCP server when no other command is given (equivalent to bb-browser mcp)
+  --mcp                Start the MCP server when no other command is given (equivalent to bb-browser mcp)
   --group <groups>     Restrict exposed tool groups in MCP mode (comma-separated, e.g. navigate,observe,interact,site)
+  --http-port <n>      Streamable HTTP listen port for MCP (serves /mcp)
+  --host <host>        MCP HTTP bind address (default 127.0.0.1)
+  --allowed-hosts <h>  Comma-separated Host header allowlist for MCP HTTP mode
+  --image-responses <m> MCP screenshot image payload mode: allow (default), omit, or only
   --no-auto-update     Disable background auto-update (or set BB_BROWSER_NO_AUTO_UPDATE=1)
 `.trim();
 
