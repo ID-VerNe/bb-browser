@@ -6,6 +6,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   assertNthAllowed,
+  countMatches,
+  findMatches,
   hasExplicitLocatorPrefix,
   isSnapshotRefToken,
   locatorCacheKey,
@@ -334,17 +336,27 @@ describe("resolveElement Runtime.releaseObject cleanup", () => {
     ) => {
       calls.push({ sessionId, method, params });
       if (method === "Runtime.evaluate") {
-        if (params.returnByValue === true) {
-          return {
-            result: {
+        return { result: { objectId: "wrapper-obj-1" } };
+      }
+      if (method === "Runtime.getProperties") {
+        return {
+          result: [
+            {
+              name: "meta",
               value: {
-                count: 1,
-                items: [{ index: 0, tag: "button", role: "button", name: "Go" }],
+                type: "string",
+                value: JSON.stringify({
+                  count: 1,
+                  selected: { index: 0, tag: "button", role: "button", name: "Go" },
+                }),
               },
             },
-          };
-        }
-        return { result: { objectId: "remote-obj-42" } };
+            {
+              name: "element",
+              value: { type: "object", objectId: "remote-obj-42" },
+            },
+          ],
+        };
       }
       if (method === "DOM.describeNode") {
         if (options.describeError) throw options.describeError;
@@ -380,17 +392,24 @@ describe("resolveElement Runtime.releaseObject cleanup", () => {
     return { cdp, tab, targetId, calls };
   }
 
-  it("releases remote objectId after DOM.describeNode succeeds", async () => {
+  it("resolves in a single Runtime.evaluate + DOM.describeNode and releases both remote objects", async () => {
     const { cdp, tab, targetId, calls } = createMockCdp();
     const resolved = await resolveElement(cdp, targetId, tab, { ref: "text=Go" });
 
     assert.equal(resolved.backendNodeId, 77);
+    assert.equal(resolved.matchCount, 1);
+    assert.equal(resolved.descriptor?.name, "Go");
+    assert.equal(calls.filter((c) => c.method === "Runtime.evaluate").length, 1);
+    assert.equal(calls.filter((c) => c.method === "DOM.describeNode").length, 1);
     const releaseCalls = calls.filter((c) => c.method === "Runtime.releaseObject");
-    assert.equal(releaseCalls.length, 1);
-    assert.deepEqual(releaseCalls[0].params, { objectId: "remote-obj-42" });
+    assert.equal(releaseCalls.length, 2);
+    assert.deepEqual(
+      releaseCalls.map((c) => c.params.objectId),
+      ["remote-obj-42", "wrapper-obj-1"],
+    );
   });
 
-  it("releases remote objectId even when DOM.describeNode throws and ignores release errors", async () => {
+  it("releases remote objectIds even when DOM.describeNode throws and ignores release errors", async () => {
     const { cdp, tab, targetId, calls } = createMockCdp({
       describeError: new Error("DOM.describeNode boom"),
       releaseError: new Error("context destroyed"),
@@ -401,8 +420,11 @@ describe("resolveElement Runtime.releaseObject cleanup", () => {
       /DOM\.describeNode boom/,
     );
     const releaseCalls = calls.filter((c) => c.method === "Runtime.releaseObject");
-    assert.equal(releaseCalls.length, 1);
-    assert.deepEqual(releaseCalls[0].params, { objectId: "remote-obj-42" });
+    assert.equal(releaseCalls.length, 2);
+    assert.deepEqual(
+      releaseCalls.map((c) => c.params.objectId),
+      ["remote-obj-42", "wrapper-obj-1"],
+    );
   });
 
   it("routes Runtime.releaseObject to the active OOPIF session", async () => {
@@ -414,8 +436,161 @@ describe("resolveElement Runtime.releaseObject cleanup", () => {
     assert.equal(resolved.backendNodeId, 77);
 
     const releaseCalls = calls.filter((c) => c.method === "Runtime.releaseObject");
-    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls.length, 2);
     assert.equal(releaseCalls[0].sessionId, "session-oopif-99");
-    assert.deepEqual(releaseCalls[0].params, { objectId: "remote-obj-42" });
+    assert.equal(releaseCalls[1].sessionId, "session-oopif-99");
+    assert.deepEqual(
+      releaseCalls.map((c) => c.params.objectId),
+      ["remote-obj-42", "wrapper-obj-1"],
+    );
+  });
+});
+
+describe("bounded collection, single-pass describe count, and countMatches fast path", () => {
+  function createSyntheticDomEnv(totalMatches: number) {
+    let rectCalls = 0;
+    let styleCalls = 0;
+    const children = Array.from({ length: totalMatches }, (_, i) => ({
+      nodeType: 1,
+      tagName: "BUTTON",
+      id: `btn-${i}`,
+      textContent: `Item ${i}`,
+      children: [],
+      parentElement: null,
+      getAttribute: (attr: string) => (attr === "data-testid" ? "item" : null),
+      matches: (sel: string) => sel === "button",
+      getBoundingClientRect: () => {
+        rectCalls++;
+        return { x: i, y: 0, width: 50, height: 20 };
+      },
+    }));
+    const mockDocument = { nodeType: 9, children };
+    const mockWindow = {
+      getComputedStyle: () => {
+        styleCalls++;
+        return { display: "block", visibility: "visible", opacity: "1" };
+      },
+    };
+    const evalExpr = <T>(expression: string): T => {
+      const fn = new Function("document", "window", `return (${expression});`) as (
+        d: unknown,
+        w: unknown,
+      ) => T;
+      return fn(mockDocument, mockWindow);
+    };
+    return {
+      evalExpr,
+      getCounts: () => ({ rectCalls, styleCalls }),
+      resetCounts: () => {
+        rectCalls = 0;
+        styleCalls = 0;
+      },
+    };
+  }
+
+  it("findMatches with limit: 5 on 200 matches only describes 5 elements and returns matchCount: 200", async () => {
+    const env = createSyntheticDomEnv(200);
+    const tabManager = new TabStateManager();
+    const tab = tabManager.addTab("target-find");
+    const cdp = {
+      tabManager,
+      resolveFrameSession: () => null,
+      getFrameExecutionContextId: () => undefined,
+      evaluate: async (_tid: string, expression: string) => env.evalExpr(expression),
+    } as unknown as CdpConnection;
+
+    const result = await findMatches(cdp, "target-find", tab, "testid=item", { limit: 5 });
+    assert.equal(result.matchCount, 200);
+    assert.equal(result.items.length, 5);
+    assert.equal(result.truncated, true);
+    const { rectCalls, styleCalls } = env.getCounts();
+    assert.equal(rectCalls, 5, "should only call getBoundingClientRect for limit=5 items");
+    assert.equal(styleCalls, 5, "should only call getComputedStyle once per described item");
+  });
+
+  it("countMatches evaluates __bbMatchAll.length with zero __bbDescribe calls", async () => {
+    const env = createSyntheticDomEnv(200);
+    const tabManager = new TabStateManager();
+    const tab = tabManager.addTab("target-count");
+    const cdp = {
+      tabManager,
+      resolveFrameSession: () => null,
+      getFrameExecutionContextId: () => undefined,
+      evaluate: async (_tid: string, expression: string) => env.evalExpr(expression),
+    } as unknown as CdpConnection;
+
+    const result = await countMatches(cdp, "target-count", tab, "testid=item");
+    assert.equal(result.matchCount, 200);
+    const { rectCalls, styleCalls } = env.getCounts();
+    assert.equal(rectCalls, 0, "countMatches must not invoke __bbDescribe / getBoundingClientRect");
+    assert.equal(styleCalls, 0, "countMatches must not invoke getComputedStyle");
+  });
+
+  it("resolveElement describes at most 3 candidates on ambiguous match and 1 when --nth is specified", async () => {
+    const env = createSyntheticDomEnv(200);
+    const tabManager = new TabStateManager();
+    const tab = tabManager.addTab("target-resolve");
+    const objects = new Map<string, Record<string, unknown>>();
+    let nextObjId = 1;
+    let evalCount = 0;
+
+    const cdp = {
+      tabManager,
+      resolveFrameSession: () => null,
+      getFrameExecutionContextId: () => undefined,
+      sessionCommand: async (_tid: string, method: string, params: Record<string, unknown> = {}) => {
+        if (method === "Runtime.evaluate") {
+          evalCount++;
+          const val = env.evalExpr<Record<string, unknown>>(String(params.expression));
+          const id = `obj-${nextObjId++}`;
+          objects.set(id, val);
+          return { result: { objectId: id } };
+        }
+        if (method === "Runtime.getProperties") {
+          const obj = objects.get(String(params.objectId)) ?? {};
+          const elemId = obj.element ? `el-${nextObjId++}` : undefined;
+          return {
+            result: [
+              { name: "meta", value: { type: "string", value: obj.meta } },
+              {
+                name: "element",
+                value: elemId
+                  ? { type: "object", objectId: elemId }
+                  : { type: "object", subtype: "null" },
+              },
+            ],
+          };
+        }
+        if (method === "DOM.describeNode") {
+          return { node: { backendNodeId: 555 } };
+        }
+        if (method === "Runtime.releaseObject") {
+          return {};
+        }
+        return {};
+      },
+    } as unknown as CdpConnection;
+
+    // Ambiguous default (nth undefined): 1 evaluate, <= 3 describes, warning includes 3 candidates
+    const ambig = await resolveElement(cdp, "target-resolve", tab, { locator: "testid=item" });
+    assert.equal(evalCount, 1);
+    assert.equal(ambig.matchCount, 200);
+    assert.equal(ambig.backendNodeId, 555);
+    assert.ok(ambig.warning?.includes("#1 <button>"));
+    assert.ok(ambig.warning?.includes("#3 <button>"));
+    assert.equal(env.getCounts().rectCalls, 3);
+
+    // Explicit --nth 42: 1 evaluate, 1 describe, no warning
+    env.resetCounts();
+    evalCount = 0;
+    const nthRes = await resolveElement(cdp, "target-resolve", tab, {
+      locator: "testid=item",
+      nth: 42,
+    });
+    assert.equal(evalCount, 1);
+    assert.equal(nthRes.selectedIndex, 42);
+    assert.equal(nthRes.descriptor?.id, "btn-42");
+    assert.equal(nthRes.warning, undefined);
+    assert.equal(env.getCounts().rectCalls, 1);
   });
 });

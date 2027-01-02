@@ -165,6 +165,7 @@ class FakeCdp {
   locatorBackendId = 77;
   /** Every locator collector expression evaluated, in call order. */
   readonly locatorExpressions: string[] = [];
+  private lastResolveArgs: { index?: number; warnCandidates?: boolean } = {};
   private pressCount = 0;
 
   constructor() {
@@ -243,7 +244,11 @@ class FakeCdp {
       }
       return (this.buildDomTreeResult ?? { rootId: "0", map: { "0": { tagName: "body" } } }) as T;
     }
-    if (expression.includes("__bbCollect")) {
+    if (expression.includes("return __bbMatchAll(__args).length;")) {
+      this.locatorExpressions.push(expression);
+      return (this.locatorCollectResult?.count ?? 0) as T;
+    }
+    if (expression.includes("return __bbCollect(__args);")) {
       this.locatorExpressions.push(expression);
       return (this.locatorCollectResult ?? { count: 0, items: [] }) as T;
     }
@@ -312,6 +317,72 @@ class FakeCdp {
       return (this.failFrameOffset
         ? { result: { value: null } }
         : { result: { value: { x: 10, y: 20 } } }) as T;
+    }
+    if (
+      method === "Runtime.evaluate" &&
+      params.returnByValue === false &&
+      String(params.expression ?? "").includes("__bbResolve(__args)")
+    ) {
+      const expr = String(params.expression ?? "");
+      this.locatorExpressions.push(expr);
+      const argsMatch = /const __args = (\{[\s\S]*?\});/.exec(expr);
+      if (argsMatch) {
+        try {
+          this.lastResolveArgs = JSON.parse(argsMatch[1]) as {
+            index?: number;
+            warnCandidates?: boolean;
+          };
+        } catch {
+          this.lastResolveArgs = {};
+        }
+      } else {
+        this.lastResolveArgs = {};
+      }
+      return { result: { objectId: "loc-wrapper-1", subtype: "object" } } as T;
+    }
+    if (
+      method === "Runtime.getProperties" &&
+      params.objectId === "loc-wrapper-1"
+    ) {
+      const collected = this.locatorCollectResult ?? { count: 0, items: [] };
+      const count = collected.count;
+      const idx = typeof this.lastResolveArgs.index === "number" ? this.lastResolveArgs.index : 0;
+      if (count === 0) {
+        return {
+          result: [
+            { name: "meta", value: { type: "string", value: JSON.stringify({ count: 0 }) } },
+            { name: "element", value: { type: "object", subtype: "null" } },
+          ],
+        } as T;
+      }
+      if (idx < 0 || idx >= count) {
+        return {
+          result: [
+            {
+              name: "meta",
+              value: { type: "string", value: JSON.stringify({ count, outOfRange: true }) },
+            },
+            { name: "element", value: { type: "object", subtype: "null" } },
+          ],
+        } as T;
+      }
+      const selected = collected.items[idx] ?? collected.items[0];
+      const candidates =
+        count > 1 && idx === 0 && this.lastResolveArgs.warnCandidates === true
+          ? collected.items.slice(0, 3)
+          : undefined;
+      return {
+        result: [
+          {
+            name: "meta",
+            value: {
+              type: "string",
+              value: JSON.stringify({ count, selected, candidates }),
+            },
+          },
+          { name: "element", value: { type: "object", objectId: this.locatorObjectId } },
+        ],
+      } as T;
     }
     if (
       method === "Runtime.evaluate" &&
@@ -5394,16 +5465,9 @@ describe("dispatchRequest find (#298)", () => {
 
     assert.ok(response.error);
     assert.match(response.error?.message ?? "", /No element matches/);
-    // No node selection (returnByValue:false) should run after a zero-match
-    // collect. The collector expression itself contains the __bbMatchAll
-    // helper source, so distinguish selection by returnByValue.
+    // Single-pass resolution evaluates once and never calls DOM.describeNode on zero matches.
     assert.equal(
-      cdp.commands.some(
-        (c) =>
-          c.method === "Runtime.evaluate" &&
-          c.params.returnByValue === false &&
-          String(c.params.expression).includes("__bbMatchAll"),
-      ),
+      cdp.commands.some((c) => c.method === "DOM.describeNode"),
       false,
     );
   });
@@ -5639,5 +5703,29 @@ describe("dispatchRequest find (#298)", () => {
     assert.ok(tab.refs["loc:css:.fresh-selector"], "newest loc: ref must be kept");
     assert.equal(tab.refs["0"]?.backendDOMNodeId, 999, "numeric snapshot ref 0 must stay intact");
     assert.equal(tab.refs["1"]?.backendDOMNodeId, 1000, "numeric snapshot ref 1 must stay intact");
+  });
+
+  it("routes structured get count through countMatches (__bbMatchAll.length) without __bbCollect", async () => {
+    const cdp = fakeConnection();
+    cdp.locatorCollectResult = { count: 42, items: items(42) };
+
+    const res = await dispatchRequest(cdp, {
+      method: "get",
+      attribute: "count",
+      locator: "testid=row",
+    } satisfies Request);
+
+    assert.equal(res.error, undefined, res.error?.message);
+    assert.equal(res.result?.count, 42);
+    assert.equal(cdp.locatorExpressions.length, 1);
+    assert.ok(
+      cdp.locatorExpressions[0].includes("return __bbMatchAll(__args).length;"),
+      "structured get count should evaluate __bbMatchAll(__args).length",
+    );
+    assert.equal(
+      cdp.locatorExpressions[0].includes("return __bbCollect(__args);"),
+      false,
+      "structured get count must not call __bbCollect",
+    );
   });
 });

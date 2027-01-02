@@ -258,8 +258,8 @@ function __bbAccessibleName(el) {
   return __bbNorm(el.textContent || "");
 }
 
-function __bbIsVisible(el) {
-  if (!el || !el.getBoundingClientRect) return false;
+function __bbIsVisible(el, rect) {
+  if (!el || (!rect && !el.getBoundingClientRect)) return false;
   var cur = el;
   while (cur && cur.nodeType === 1) {
     var st = window.getComputedStyle ? window.getComputedStyle(cur) : null;
@@ -344,7 +344,7 @@ function __bbDescribe(el, index) {
     role: __bbImplicitRole(el) || undefined,
     name: __bbAccessibleName(el) || undefined,
     text: __bbNorm(el.textContent || "").slice(0, 200) || undefined,
-    visible: __bbIsVisible(el),
+    visible: __bbIsVisible(el, rect),
     box: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
     id: el.id || undefined
   };
@@ -397,9 +397,36 @@ function __bbMatchAll(args) {
 
 function __bbCollect(args) {
   var els = __bbMatchAll(args);
+  var limit = typeof args.limit === "number" && args.limit >= 0 ? args.limit : els.length;
+  var sliced = els.slice(0, limit);
   return {
     count: els.length,
-    items: els.map(function (el, i) { return __bbDescribe(el, i); })
+    items: sliced.map(function (el, i) { return __bbDescribe(el, i); })
+  };
+}
+
+function __bbResolve(args) {
+  var els = __bbMatchAll(args);
+  var count = els.length;
+  if (count === 0) {
+    return { meta: JSON.stringify({ count: 0 }), element: null };
+  }
+  var idx = typeof args.index === "number" ? args.index : 0;
+  if (idx < 0 || idx >= count) {
+    return { meta: JSON.stringify({ count: count, outOfRange: true }), element: null };
+  }
+  var selected = __bbDescribe(els[idx], idx);
+  var candidates = undefined;
+  if (count > 1 && idx === 0 && args.warnCandidates === true) {
+    candidates = [selected];
+    var maxWarn = Math.min(3, count);
+    for (var i = 1; i < maxWarn; i++) {
+      candidates.push(__bbDescribe(els[i], i));
+    }
+  }
+  return {
+    meta: JSON.stringify({ count: count, selected: selected, candidates: candidates }),
+    element: els[idx]
   };
 }
 `;
@@ -426,13 +453,17 @@ async function collectInFrame(
   targetId: string,
   frameTarget: ActiveFrameTarget,
   parsed: ParsedLocator,
+  limit?: number,
 ): Promise<CollectorResult> {
-  const args = {
+  const args: Record<string, unknown> = {
     kind: parsed.kind,
     value: parsed.value,
     exact: parsed.exact,
     name: parsed.name ?? "",
   };
+  if (typeof limit === "number" && Number.isFinite(limit) && limit >= 0) {
+    args.limit = Math.floor(limit);
+  }
   const expression = buildExpression("__bbCollect(__args)", args);
   try {
     const result = await evaluateOnFrame<CollectorResult>(
@@ -455,24 +486,95 @@ async function collectInFrame(
   }
 }
 
-/** Select the nth matched element's backend node ID in the active frame. */
-async function selectNodeInFrame(
+async function countInFrame(
   cdp: CdpConnection,
   targetId: string,
   frameTarget: ActiveFrameTarget,
   parsed: ParsedLocator,
-  index: number,
-): Promise<{ backendNodeId?: number }> {
+): Promise<number> {
   const args = {
     kind: parsed.kind,
     value: parsed.value,
     exact: parsed.exact,
     name: parsed.name ?? "",
   };
-  const expression = buildExpression(
-    `(__bbMatchAll(__args)[${index}] || null)`,
-    args,
-  );
+  const expression = buildExpression("__bbMatchAll(__args).length", args);
+  try {
+    const count = await evaluateOnFrame<number>(
+      cdp,
+      targetId,
+      frameTarget,
+      expression,
+      true,
+    );
+    return typeof count === "number" && Number.isFinite(count) ? count : 0;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (parsed.kind === "css" && /Invalid CSS selector/i.test(msg)) {
+      throw new Error(`Invalid CSS selector: ${parsed.value}`);
+    }
+    throw error;
+  }
+}
+
+interface SinglePassResolveMeta {
+  count: number;
+  outOfRange?: boolean;
+  selected?: FindMatch;
+  candidates?: FindMatch[];
+}
+
+interface SinglePassResolveResult {
+  count: number;
+  outOfRange?: boolean;
+  selected?: FindMatch;
+  candidates?: FindMatch[];
+  backendNodeId?: number;
+}
+
+async function releaseRemoteObjectBestEffort(
+  cdp: CdpConnection,
+  targetId: string,
+  sessionId: string | undefined,
+  objectId: string | undefined,
+): Promise<void> {
+  if (!objectId) return;
+  try {
+    await sendOnFrameSession(
+      cdp,
+      targetId,
+      sessionId,
+      "Runtime.releaseObject",
+      { objectId },
+    );
+  } catch {
+    // Frame or execution context may have closed; never break resolution or mask errors.
+  }
+}
+
+/**
+ * Single-pass locator resolution in the active frame: runs `__bbMatchAll` once,
+ * describes only the selected element (plus up to 3 candidates for ambiguity
+ * warnings), resolves `backendNodeId` via `DOM.describeNode`, and releases all
+ * temporary `RemoteObject` handles.
+ */
+async function resolveInFrame(
+  cdp: CdpConnection,
+  targetId: string,
+  frameTarget: ActiveFrameTarget,
+  parsed: ParsedLocator,
+  index: number,
+  warnCandidates: boolean,
+): Promise<SinglePassResolveResult> {
+  const args = {
+    kind: parsed.kind,
+    value: parsed.value,
+    exact: parsed.exact,
+    name: parsed.name ?? "",
+    index,
+    warnCandidates,
+  };
+  const expression = buildExpression("__bbResolve(__args)", args);
   const evalResult = await sendOnFrameSession<{
     result?: { objectId?: string; subtype?: string };
     exceptionDetails?: { text?: string; exception?: { description?: string } };
@@ -493,27 +595,61 @@ async function selectNodeInFrame(
     throw new Error(desc);
   }
 
-  const objectId =
+  const wrapperObjectId =
     evalResult.result?.subtype === "null" ? undefined : evalResult.result?.objectId;
-  if (!objectId) return {};
+  if (!wrapperObjectId) {
+    return { count: 0 };
+  }
 
+  let elementObjectId: string | undefined;
   try {
+    const props = await sendOnFrameSession<{
+      result?: Array<{
+        name: string;
+        value?: { value?: unknown; objectId?: string; subtype?: string };
+      }>;
+    }>(cdp, targetId, frameTarget.sessionId, "Runtime.getProperties", {
+      objectId: wrapperObjectId,
+      ownProperties: true,
+    });
+
+    const propList = Array.isArray(props?.result) ? props.result : [];
+    const metaProp = propList.find((p) => p.name === "meta");
+    const elementProp = propList.find((p) => p.name === "element");
+
+    const rawMeta = metaProp?.value?.value;
+    const parsedMeta: SinglePassResolveMeta =
+      typeof rawMeta === "string"
+        ? (JSON.parse(rawMeta) as SinglePassResolveMeta)
+        : { count: 0 };
+
+    elementObjectId =
+      elementProp?.value?.subtype === "null" ? undefined : elementProp?.value?.objectId;
+
+    if (parsedMeta.count === 0 || parsedMeta.outOfRange || !elementObjectId) {
+      return {
+        count: parsedMeta.count,
+        outOfRange: parsedMeta.outOfRange,
+        selected: parsedMeta.selected,
+        candidates: parsedMeta.candidates,
+      };
+    }
+
     const described = await sendOnFrameSession<{
       node?: { backendNodeId?: number };
-    }>(cdp, targetId, frameTarget.sessionId, "DOM.describeNode", { objectId });
-    return { backendNodeId: described?.node?.backendNodeId };
+    }>(cdp, targetId, frameTarget.sessionId, "DOM.describeNode", {
+      objectId: elementObjectId,
+    });
+
+    return {
+      count: parsedMeta.count,
+      selected: parsedMeta.selected,
+      candidates: parsedMeta.candidates,
+      backendNodeId: described?.node?.backendNodeId,
+    };
   } finally {
-    try {
-      await sendOnFrameSession(
-        cdp,
-        targetId,
-        frameTarget.sessionId,
-        "Runtime.releaseObject",
-        { objectId },
-      );
-    } catch {
-      // Frame or execution context may have closed; never break resolution or mask errors.
-    }
+    await releaseRemoteObjectBestEffort(cdp, targetId, frameTarget.sessionId, elementObjectId);
+    await releaseRemoteObjectBestEffort(cdp, targetId, frameTarget.sessionId, wrapperObjectId);
   }
 }
 
@@ -615,14 +751,14 @@ export async function findMatches(
   if (parsed.kind === "ref") {
     throw new Error("`find` does not accept snapshot refs; use a css/text/role/label/testid locator.");
   }
-  const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
-  const collected = await collectInFrame(cdp, targetId, frameTarget, parsed);
-
   const requestedLimit =
     typeof options.limit === "number" && Number.isFinite(options.limit)
       ? Math.max(1, Math.floor(options.limit))
       : DEFAULT_FIND_LIMIT;
   const limit = Math.min(requestedLimit, MAX_FIND_LIMIT);
+  const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
+  const collected = await collectInFrame(cdp, targetId, frameTarget, parsed, limit);
+
   const truncated = collected.count > limit;
   const items = collected.items.slice(0, limit);
 
@@ -637,6 +773,44 @@ export async function findMatches(
     limit,
     truncated,
     warning,
+    frameTarget,
+    parsed,
+  };
+}
+
+export interface CountMatchesOptions {
+  exact?: boolean;
+  name?: string;
+}
+
+export interface CountMatchesResult {
+  matchCount: number;
+  frameTarget: ActiveFrameTarget;
+  parsed: ParsedLocator;
+}
+
+/**
+ * Count matches for a locator in the active frame without describing any elements.
+ * Used by structured `get count`.
+ */
+export async function countMatches(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  rawLocator: string,
+  options: CountMatchesOptions = {},
+): Promise<CountMatchesResult> {
+  const parsed = parseLocatorInput(rawLocator, {
+    exact: options.exact,
+    name: options.name,
+  });
+  if (parsed.kind === "ref") {
+    throw new Error("`find` does not accept snapshot refs; use a css/text/role/label/testid locator.");
+  }
+  const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
+  const matchCount = await countInFrame(cdp, targetId, frameTarget, parsed);
+  return {
+    matchCount,
     frameTarget,
     parsed,
   };
@@ -719,39 +893,41 @@ export async function resolveElement(
     };
   }
 
-  const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
-  const collected = await collectInFrame(cdp, targetId, frameTarget, parsed);
-
-  if (collected.count === 0) {
-    throw new Error(
-      `No element matches ${parsed.kind}=${parsed.value}${parsed.name ? ` [name="${parsed.name}"]` : ""}.`,
-    );
-  }
-
   const selectedIndex =
     typeof nth === "number" && Number.isFinite(nth) ? Math.floor(nth) : 0;
-  if (selectedIndex < 0 || selectedIndex >= collected.count) {
-    throw new Error(
-      `--nth ${selectedIndex} is out of range: locator matched ${collected.count} element(s) (0-based).`,
-    );
-  }
+  const warnCandidates = selectedIndex === 0 && nth === undefined;
 
-  let warning: string | undefined;
-  if (collected.count > 1 && selectedIndex === 0 && nth === undefined) {
-    warning =
-      `Locator matched ${collected.count} elements; selected the first. ` +
-      `Use --nth to choose another. Candidates: ${describeCandidates(collected.items)}.`;
-  }
-
-  const selected = collected.items[selectedIndex];
-  const node = await selectNodeInFrame(
+  const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
+  const resolved = await resolveInFrame(
     cdp,
     targetId,
     frameTarget,
     parsed,
     selectedIndex,
+    warnCandidates,
   );
-  if (typeof node.backendNodeId !== "number") {
+
+  if (resolved.count === 0) {
+    throw new Error(
+      `No element matches ${parsed.kind}=${parsed.value}${parsed.name ? ` [name="${parsed.name}"]` : ""}.`,
+    );
+  }
+
+  if (resolved.outOfRange || selectedIndex < 0 || selectedIndex >= resolved.count) {
+    throw new Error(
+      `--nth ${selectedIndex} is out of range: locator matched ${resolved.count} element(s) (0-based).`,
+    );
+  }
+
+  let warning: string | undefined;
+  if (resolved.count > 1 && selectedIndex === 0 && nth === undefined) {
+    warning =
+      `Locator matched ${resolved.count} elements; selected the first. ` +
+      `Use --nth to choose another. Candidates: ${describeCandidates(resolved.candidates ?? (resolved.selected ? [resolved.selected] : []))}.`;
+  }
+
+  const selected = resolved.selected;
+  if (typeof resolved.backendNodeId !== "number") {
     throw new Error(
       `Could not resolve a CDP node for ${parsed.kind}=${parsed.value} (index ${selectedIndex}).`,
     );
@@ -761,7 +937,7 @@ export async function resolveElement(
   const frameId = frameTarget.frameId ?? undefined;
 
   const refInfo: RefInfo = {
-    backendDOMNodeId: node.backendNodeId,
+    backendDOMNodeId: resolved.backendNodeId,
     role: selected?.role ?? "",
     name: selected?.name,
     tagName: selected?.tag,
@@ -787,10 +963,10 @@ export async function resolveElement(
     frameTarget,
     frameId,
     descriptor: selected,
-    matchCount: collected.count,
+    matchCount: resolved.count,
     selectedIndex,
     warning,
-    backendNodeId: node.backendNodeId,
+    backendNodeId: resolved.backendNodeId,
     isRef: false,
   };
 }

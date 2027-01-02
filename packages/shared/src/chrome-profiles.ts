@@ -523,6 +523,32 @@ async function copyFileLockSafe(src: string, dest: string): Promise<void> {
   }
 }
 
+const SNAPSHOT_COPY_CONCURRENCY = 24;
+
+type ConcurrencyLimiter = <T>(fn: () => Promise<T>) => Promise<T>;
+
+function createConcurrencyLimiter(maxConcurrent: number): ConcurrencyLimiter {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= maxConcurrent) {
+      await new Promise<void>((resolve) => queue.push(resolve));
+    } else {
+      active++;
+    }
+    try {
+      return await fn();
+    } finally {
+      const resume = queue.shift();
+      if (resume) {
+        resume();
+      } else {
+        active--;
+      }
+    }
+  };
+}
+
 /**
  * Copy a SQLite database file together with its `-wal` and `-shm` sidecars
  * back-to-back so the snapshot sees a consistent WAL state.
@@ -530,14 +556,15 @@ async function copyFileLockSafe(src: string, dest: string): Promise<void> {
 async function copySqliteWithSidecars(srcFile: string, destFile: string): Promise<void> {
   await copyFileLockSafe(srcFile, destFile);
   for (const suffix of ["-wal", "-shm"]) {
-    const sidecarSrc = `${srcFile}${suffix}`;
-    if (existsSync(sidecarSrc)) {
-      await copyFileLockSafe(sidecarSrc, `${destFile}${suffix}`);
-    }
+    await copyFileLockSafe(`${srcFile}${suffix}`, `${destFile}${suffix}`);
   }
 }
 
-async function copyProfileTree(srcDir: string, destDir: string): Promise<void> {
+async function copyProfileTree(
+  srcDir: string,
+  destDir: string,
+  runLimited: ConcurrencyLimiter,
+): Promise<void> {
   await mkdir(destDir, { recursive: true });
   let entries;
   try {
@@ -546,7 +573,21 @@ async function copyProfileTree(srcDir: string, destDir: string): Promise<void> {
     return;
   }
 
+  // Pre-collect -wal/-shm sidecar names for present SQLITE_STATE_FILES entries
+  // before scheduling concurrent copies so sidecars never race with their parent DB.
   const handledSidecars = new Set<string>();
+  for (const entry of entries) {
+    if (
+      SQLITE_STATE_FILES.has(entry.name) &&
+      !entry.isSymbolicLink() &&
+      !entry.isDirectory()
+    ) {
+      handledSidecars.add(`${entry.name}-wal`);
+      handledSidecars.add(`${entry.name}-shm`);
+    }
+  }
+
+  const tasks: Array<Promise<void>> = [];
 
   for (const entry of entries) {
     if (isExcludedName(entry.name)) {
@@ -556,33 +597,51 @@ async function copyProfileTree(srcDir: string, destDir: string): Promise<void> {
       continue;
     }
 
+    // Skip symlinks, sockets, FIFOs, and device nodes so Chrome lock symlinks
+    // or IPC sockets never break the copy.
+    if (
+      entry.isSymbolicLink() ||
+      entry.isSocket() ||
+      entry.isFIFO() ||
+      entry.isBlockDevice() ||
+      entry.isCharacterDevice()
+    ) {
+      continue;
+    }
+
     const srcPath = path.join(srcDir, entry.name);
     const destPath = path.join(destDir, entry.name);
 
-    // Skip symlinks, sockets, FIFOs, and device nodes so Chrome lock symlinks
-    // or IPC sockets never break the copy.
-    let stat;
-    try {
-      stat = await lstat(srcPath);
-    } catch {
-      continue;
-    }
-    if (stat.isSymbolicLink()) {
-      continue;
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (!isDir && !isFile) {
+      // Fall back to lstat only when Dirent reports an unknown type (e.g. FUSE/NFS).
+      let stat;
+      try {
+        stat = await lstat(srcPath);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) {
+        continue;
+      }
+      isDir = stat.isDirectory();
+      isFile = stat.isFile();
     }
 
-    if (stat.isDirectory()) {
-      await copyProfileTree(srcPath, destPath);
-    } else if (stat.isFile()) {
+    if (isDir) {
+      // Never hold a concurrency slot across recursive directory traversal to avoid deadlock.
+      tasks.push(copyProfileTree(srcPath, destPath, runLimited));
+    } else if (isFile) {
       if (SQLITE_STATE_FILES.has(entry.name)) {
-        await copySqliteWithSidecars(srcPath, destPath);
-        handledSidecars.add(`${entry.name}-wal`);
-        handledSidecars.add(`${entry.name}-shm`);
+        tasks.push(runLimited(() => copySqliteWithSidecars(srcPath, destPath)));
       } else {
-        await copyFileLockSafe(srcPath, destPath);
+        tasks.push(runLimited(() => copyFileLockSafe(srcPath, destPath)));
       }
     }
   }
+
+  await Promise.all(tasks);
 }
 
 /**
@@ -623,27 +682,29 @@ export async function createProfileSnapshot(
   const snapshotDir = path.join(snapshotsRoot, `${slug}-${id}`);
   await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
 
-  writeSnapshotOwner(snapshotDir, {
+  const ownerMetadata: SnapshotOwnerMetadata = {
     pid: options.pid ?? process.pid,
     createdAt: Date.now(),
     sourceUserDataDir: profile.userDataDir,
     profileDirectory: profile.directory,
     profileName: profile.name,
-  });
+  };
+  await writeFile(
+    path.join(snapshotDir, SNAPSHOT_OWNER_FILE),
+    JSON.stringify(ownerMetadata),
+    { encoding: "utf8", mode: 0o600 },
+  );
 
-  // Copy top-level `Local State` (contains encryption key metadata / profile cache).
+  const runLimited = createConcurrencyLimiter(SNAPSHOT_COPY_CONCURRENCY);
+
+  // Copy top-level `Local State` (contains encryption key metadata / profile cache)
+  // and the target profile directory itself. Both handle missing sources asynchronously.
   const localStateSrc = path.join(profile.userDataDir, "Local State");
-  if (existsSync(localStateSrc)) {
-    await copyFileLockSafe(localStateSrc, path.join(snapshotDir, "Local State"));
-  }
-
-  // Copy the target profile directory itself.
   const targetProfileDest = path.join(snapshotDir, profile.directory);
-  if (existsSync(profile.profileDir)) {
-    await copyProfileTree(profile.profileDir, targetProfileDest);
-  } else {
-    await mkdir(targetProfileDest, { recursive: true });
-  }
+  await Promise.all([
+    runLimited(() => copyFileLockSafe(localStateSrc, path.join(snapshotDir, "Local State"))),
+    copyProfileTree(profile.profileDir, targetProfileDest, runLimited),
+  ]);
 
   return {
     snapshotDir,
