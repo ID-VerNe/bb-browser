@@ -191,3 +191,10 @@ export function resolveLocale(options: ResolveLocaleOptions = {}): LocaleResolut
 export function getCliLocale(options?: ResolveLocaleOptions): Locale {
   return resolveLocale(options).value;
 }
+
+export function pickLocale<T>(
+  catalog: Record<Locale, T>,
+  locale: Locale = getCliLocale(),
+): T {
+  return catalog[locale];
+}

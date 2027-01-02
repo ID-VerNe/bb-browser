@@ -317,7 +317,7 @@ describe("stopDaemon permission failure (#206)", () => {
     assert.equal(process.exitCode, 1);
     assert.ok(existsSync(daemonJson), "the record must survive the failure");
     const all = [...logs, ...errors].join("\n");
-    assert.match(all, /Daemon stop failed/);
+    assert.match(all, /停止守护进程失败|Daemon stop failed/);
     assert.match(errors.join("\n"), /EPERM/);
     assert.match(errors.join("\n"), /failed to force-stop daemon PID/);
   });
@@ -363,7 +363,7 @@ describe("stopDaemon permission failure (#206)", () => {
     );
 
     assert.notEqual(process.exitCode, 1);
-    assert.match(logs.join("\n"), /Daemon was not running/);
+    assert.match(logs.join("\n"), /守护进程未在运行|Daemon was not running/);
   });
 
   it("emits the historical {stopped:false} JSON and exits 0 with no record", async () => {

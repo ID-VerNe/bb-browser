@@ -51,7 +51,7 @@ describe("profilesCommand", () => {
     });
 
     const rendered = output.join("\n");
-    assert.match(rendered, /BROWSER/);
+    assert.match(rendered, /浏览器/);
     assert.match(rendered, /Google Chrome/);
     assert.match(rendered, /Work/);
     assert.match(rendered, /Profile 1/);
@@ -75,9 +75,13 @@ describe("profilesCommand", () => {
   });
 
   it("renders a helpful empty message when no profiles are found", () => {
-    const rendered = formatProfilesTable([]);
-    assert.match(rendered, /No local Chromium profiles found/);
-    assert.match(rendered, /--profile <path>/);
+    const renderedZh = formatProfilesTable([], "zh-CN");
+    assert.match(renderedZh, /未找到本地 Chromium 配置文件/);
+    assert.match(renderedZh, /--profile <path>/);
+
+    const renderedEn = formatProfilesTable([], "en");
+    assert.match(renderedEn, /No local Chromium profiles found/);
+    assert.match(renderedEn, /--profile <path>/);
   });
 });
 
