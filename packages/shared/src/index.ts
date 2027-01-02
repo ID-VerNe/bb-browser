@@ -51,6 +51,7 @@ export {
   COMMAND_TIMEOUT,
   DAEMON_HOST,
   DAEMON_PORT,
+  DEFAULT_BATCH_MAX_TIMEOUT_MS,
   MAX_TIMEOUT_MS,
   PROTOCOL_VERSION,
   formatEvalTimeoutMessage,
@@ -231,6 +232,13 @@ export {
   listVaultProfilesAsync,
   deleteVaultProfileAsync,
 } from "./auth-vault.js";
+
+export {
+  MAX_REGEX_PATTERN_LENGTH,
+  hasUnsafeRegex,
+  isLiteralRegexPattern,
+  validateSafeRegexPattern,
+} from "./safe-regex.js";
 
 export {
   DEFAULT_READ_MAX_BYTES,

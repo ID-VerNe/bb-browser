@@ -364,4 +364,129 @@ describe("Direct URL fetch (negotiation, .md fallback, llms.txt, caps, allowlist
       },
     );
   });
+
+  it("supports direct-URL CSS selectors (tag, #id, .class, [attr], combinators, lists) and reports errors cleanly", async () => {
+    await withServer(
+      (req, res) => {
+        if (req.url === "/plain") {
+          res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Just plain text content.");
+          return;
+        }
+        if (req.url === "/doc.md") {
+          res.writeHead(200, { "Content-Type": "text/markdown" });
+          res.end("# Markdown Doc");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html>
+          <html>
+            <head><title>Selector Page</title></head>
+            <body>
+              <header><nav>Top Nav</nav></header>
+              <div id="docs" class="container primary">
+                <section data-section="api">
+                  <h2>API Reference</h2>
+                  <p class="intro">Direct selector match.</p>
+                </section>
+              </div>
+              <aside>Sidebar</aside>
+            </body>
+          </html>`);
+      },
+      async (baseUrl) => {
+        // Compound + child/descendant combinator + attribute selector
+        const res = await fetchReadableUrl(`${baseUrl}/page`, {
+          selector: 'div#docs.primary > section[data-section="api"]',
+        });
+        assert.equal(res.source, "html");
+        assert.ok(res.content.includes("## API Reference"));
+        assert.ok(res.content.includes("Direct selector match."));
+        assert.ok(!res.content.includes("Top Nav"));
+        assert.ok(!res.content.includes("Sidebar"));
+
+        // Comma-separated selector list
+        const listRes = await fetchReadableUrl(`${baseUrl}/page`, {
+          selector: ".nonexistent, p.intro",
+        });
+        assert.equal(listRes.content, "Direct selector match.");
+
+        // Missing selector
+        await assert.rejects(
+          () => fetchReadableUrl(`${baseUrl}/page`, { selector: "#does-not-exist" }),
+          /Selector not found: #does-not-exist/,
+        );
+
+        // Unsupported pseudo-class recommends --tab
+        await assert.rejects(
+          () => fetchReadableUrl(`${baseUrl}/page`, { selector: "div:has(p)" }),
+          /Unsupported CSS selector.*--tab/,
+        );
+        await assert.rejects(
+          () => fetchReadableUrl(`${baseUrl}/page`, { selector: "li:nth-child(2)" }),
+          /Unsupported CSS selector.*--tab/,
+        );
+
+        // Non-HTML plain text & Markdown reject --selector
+        await assert.rejects(
+          () => fetchReadableUrl(`${baseUrl}/plain`, { selector: "p" }),
+          /Cannot apply --selector.*non-HTML/,
+        );
+        await assert.rejects(
+          () => fetchReadableUrl(`${baseUrl}/doc.md`, { selector: "h1" }),
+          /Cannot apply --selector.*non-HTML/,
+        );
+
+        // Plain-text without --selector returns source: "text"
+        const plainRes = await fetchReadableUrl(`${baseUrl}/plain`);
+        assert.equal(plainRes.source, "text");
+        assert.equal(plainRes.content, "Just plain text content.");
+      },
+    );
+  });
+
+  it("preserves <header> inside <article>/<main>/<section> while still stripping top-level and banner/chrome headers", () => {
+    const html = `<!doctype html>
+      <html>
+        <body>
+          <header><nav><a href="/">Site Home</a></nav></header>
+          <article>
+            <header class="article-header">
+              <h1>Article Headline</h1>
+              <p>By Jane Doe</p>
+            </header>
+            <header role="banner"><p>Banner Chrome</p></header>
+            <header class="site-header"><p>Site Chrome</p></header>
+            <p>Main article body paragraph with enough text to be selected by readability.</p>
+          </article>
+        </body>
+      </html>`;
+    const result = extractReadableMarkdown(html);
+    assert.ok(result.markdown.includes("# Article Headline"));
+    assert.ok(result.markdown.includes("By Jane Doe"));
+    assert.ok(result.markdown.includes("Main article body paragraph"));
+    assert.ok(!result.markdown.includes("Site Home"));
+    assert.ok(!result.markdown.includes("Banner Chrome"));
+    assert.ok(!result.markdown.includes("Site Chrome"));
+  });
+
+  it("rejects ReDoS-prone and oversized --filter patterns while keeping literals, simple regexes, and benign syntax fallback", () => {
+    const md = "# Auth\n\nLogin flow\n\n# Billing\n\nInvoices";
+
+    // Normal literal and simple regex continue working
+    assert.ok(filterMarkdownSections(md, "billing").includes("# Billing"));
+    assert.ok(filterMarkdownSections(md, "auth|billing").includes("# Auth"));
+
+    // Benign invalid regex syntax falls back to literal matching
+    assert.equal(filterMarkdownSections("# Array [0]\n\nItem", "[0"), "# Array [0]\n\nItem");
+
+    // Catastrophic backtracking patterns are rejected immediately
+    const start = Date.now();
+    assert.throws(() => filterMarkdownSections(md, "(a+)+$"), /unsafe regex/i);
+    assert.throws(() => filterMarkdownSections(md, "(a|aa)+$"), /unsafe regex/i);
+    assert.throws(() => filterMarkdownSections(md, "((a|b))+$"), /unsafe regex/i);
+    assert.throws(() => filterMarkdownSections(md, "(a)\\1+"), /unsafe regex/i);
+    assert.throws(() => filterMarkdownSections(md, "a".repeat(257)), /too long/i);
+    assert.ok(Date.now() - start < 200);
+  });
 });

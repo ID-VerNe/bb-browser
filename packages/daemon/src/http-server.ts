@@ -24,6 +24,7 @@ import type {
 import {
   BUILD_VERSION,
   DAEMON_PORT,
+  DEFAULT_BATCH_MAX_TIMEOUT_MS,
   MAX_TIMEOUT_MS,
   PROTOCOL_VERSION,
   formatEvalTimeoutMessage,
@@ -65,7 +66,7 @@ export const MAX_COMMAND_BODY_BYTES = 1 * 1024 * 1024;
 export const MAX_BATCH_STEPS = 100;
 
 /** Default upper bound (ms) for a batch when `timeoutMs` is omitted. */
-export const DEFAULT_BATCH_MAX_TIMEOUT_MS = 300_000;
+export { DEFAULT_BATCH_MAX_TIMEOUT_MS };
 
 /** Commands forbidden inside a batch payload. */
 const DISALLOWED_BATCH_METHODS = new Set(["batch", "daemon", "shutdown"]);

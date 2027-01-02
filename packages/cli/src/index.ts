@@ -866,6 +866,7 @@ async function main(): Promise<void> {
           exact: parsed.flags.exact,
           nth: parsed.flags.nth,
           limit: parsed.flags.limit,
+          force: parsed.flags.force,
         });
         break;
       }

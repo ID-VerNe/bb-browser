@@ -260,21 +260,35 @@ function __bbAccessibleName(el) {
 
 function __bbIsVisible(el) {
   if (!el || !el.getBoundingClientRect) return false;
-  var rect = el.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) {
-    // A zero-size element may still be visible (e.g. inline); fall back to style.
-    var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
-    if (st && (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse")) return false;
+  var cur = el;
+  while (cur && cur.nodeType === 1) {
+    var st = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+    if (
+      st &&
+      (st.display === "none" ||
+        st.visibility === "hidden" ||
+        st.visibility === "collapse" ||
+        parseFloat(st.opacity) === 0)
+    ) {
+      return false;
+    }
+    if (cur.parentElement) {
+      cur = cur.parentElement;
+    } else if (cur.getRootNode) {
+      var root = cur.getRootNode();
+      cur = root && root !== cur && root.host ? root.host : null;
+    } else {
+      cur = null;
+    }
   }
-  var st2 = window.getComputedStyle ? window.getComputedStyle(el) : null;
-  if (st2 && (st2.display === "none" || st2.visibility === "hidden" || st2.visibility === "collapse")) return false;
   return true;
 }
 
 function __bbTextMatches(el, q, exact) {
-  var txt = __bbNorm(el.textContent || "");
-  if (exact) return txt === q;
-  return txt.indexOf(q) !== -1;
+  var txt = __bbNorm(el.textContent || "").toLowerCase();
+  var needle = String(q || "").toLowerCase();
+  if (exact) return txt === needle;
+  return txt.indexOf(needle) !== -1;
 }
 
 function __bbNameMatches(el, q, exact) {
@@ -284,6 +298,7 @@ function __bbNameMatches(el, q, exact) {
 }
 
 function __bbLabelMatches(control, q, exact) {
+  var needle = String(q || "").toLowerCase();
   var labels = [];
   if (control.labels) {
     for (var i = 0; i < control.labels.length; i++) labels.push(control.labels[i]);
@@ -293,8 +308,8 @@ function __bbLabelMatches(control, q, exact) {
     if (wrap && labels.indexOf(wrap) === -1) labels.push(wrap);
   }
   for (var j = 0; j < labels.length; j++) {
-    var t = __bbNorm(labels[j].textContent || "");
-    if (exact ? t === q : t.indexOf(q) !== -1) return true;
+    var t = __bbNorm(labels[j].textContent || "").toLowerCase();
+    if (exact ? t === needle : t.indexOf(needle) !== -1) return true;
   }
   return false;
 }
@@ -501,7 +516,15 @@ export function locatorCacheKey(parsed: ParsedLocator, nth: number): string {
     parsed.kind === "css"
       ? `css:${parsed.value}`
       : `${parsed.kind}:${parsed.value}`;
-  return nth > 0 ? `loc:${base}#${nth}` : `loc:${base}`;
+  const qualifiers: string[] = [];
+  if (parsed.name !== undefined && parsed.name !== "") {
+    qualifiers.push(`name=${JSON.stringify(parsed.name)}`);
+  }
+  if (parsed.exact) {
+    qualifiers.push("exact=1");
+  }
+  const qualified = qualifiers.length > 0 ? `${base}|${qualifiers.join("|")}` : base;
+  return nth > 0 ? `loc:${qualified}#${nth}` : `loc:${qualified}`;
 }
 
 function describeCandidates(items: FindMatch[], limit = 3): string {

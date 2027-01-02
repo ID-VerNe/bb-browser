@@ -14,11 +14,15 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import {
   COMMAND_TIMEOUT,
+  MAX_REGEX_PATTERN_LENGTH,
   MAX_TIMEOUT_MS,
   MODIFIER_BITS,
   formatEvalTimeoutMessage,
   formatModifierTypoError,
+  hasUnsafeRegex,
+  isLiteralRegexPattern,
   parseKeyCombo,
+  validateSafeRegexPattern,
   type ActionType,
   type ModifierName,
   type MouseButton,
@@ -579,6 +583,8 @@ async function normalizeElementTarget(
     selector: explicitSelector,
     ref: current,
     nth: isPrimary ? request.nth : undefined,
+    exact: isPrimary ? request.findExact : undefined,
+    name: isPrimary ? request.findName : undefined,
   });
 
   if (resolved.isRef) return;
@@ -3247,108 +3253,11 @@ async function guardHistoryNavigation(
   }
 }
 
-const MAX_SOURCE_GREP_PATTERN_LENGTH = 256;
 const MAX_SOURCE_GREP_SCRIPT_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_GREP_LINE_CHUNK = 8192;
 const MAX_SOURCE_GREP_MATCHES_PER_SCRIPT = 100;
 const MAX_SOURCE_GREP_TOTAL_MATCHES = 500;
 const SOURCE_GREP_WORKER_TIMEOUT_MS = 500;
-
-const REGEX_META_PATTERN = /[\\^$.|?*+()[\]{}]/;
-
-function isLiteralSourceGrepPattern(pattern: string): boolean {
-  return !REGEX_META_PATTERN.test(pattern);
-}
-
-/**
- * Linear-time static check rejecting regex constructs prone to catastrophic
- * backtracking (nested quantifiers such as `(a+)+`, `(a*)*`, `(a|aa)+`, and
- * backreferences `\1`..`\9`).
- */
-function hasUnsafeSourceGrepRegex(pattern: string): boolean {
-  interface GroupFrame {
-    hasQuantifier: boolean;
-    hasAlternation: boolean;
-  }
-  const stack: GroupFrame[] = [{ hasQuantifier: false, hasAlternation: false }];
-  let inCharClass = false;
-  let lastClosedGroup: GroupFrame | null = null;
-
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i];
-    if (ch === "\\") {
-      const next = pattern[i + 1];
-      if (next && next >= "1" && next <= "9" && !inCharClass) {
-        return true; // Backreference
-      }
-      i++;
-      lastClosedGroup = null;
-      continue;
-    }
-    if (inCharClass) {
-      if (ch === "]") inCharClass = false;
-      continue;
-    }
-    if (ch === "[") {
-      inCharClass = true;
-      lastClosedGroup = null;
-      continue;
-    }
-    if (ch === "(") {
-      stack.push({ hasQuantifier: false, hasAlternation: false });
-      lastClosedGroup = null;
-      continue;
-    }
-    if (ch === ")") {
-      if (stack.length > 1) {
-        lastClosedGroup = stack.pop()!;
-        const parent = stack[stack.length - 1];
-        if (lastClosedGroup.hasQuantifier) parent.hasQuantifier = true;
-      } else {
-        lastClosedGroup = null;
-      }
-      continue;
-    }
-    if (ch === "|") {
-      stack[stack.length - 1].hasAlternation = true;
-      lastClosedGroup = null;
-      continue;
-    }
-    const isQuantifier = ch === "+" || ch === "*" || ch === "{";
-    if (isQuantifier) {
-      let unboundedOrMulti = ch === "+" || ch === "*";
-      if (ch === "{") {
-        const closeBrace = pattern.indexOf("}", i + 1);
-        if (closeBrace > i + 1) {
-          const body = pattern.slice(i + 1, closeBrace);
-          const match = /^(\d+)(,(\d*))?$/.exec(body);
-          if (match) {
-            const min = Number(match[1]);
-            const hasComma = match[2] !== undefined;
-            const max = match[3] ? Number(match[3]) : undefined;
-            unboundedOrMulti = hasComma || min > 1 || (max !== undefined && max > 1);
-            i = closeBrace;
-          }
-        }
-      }
-      if (unboundedOrMulti) {
-        if (lastClosedGroup && (lastClosedGroup.hasQuantifier || lastClosedGroup.hasAlternation)) {
-          return true;
-        }
-        stack[stack.length - 1].hasQuantifier = true;
-      }
-      lastClosedGroup = null;
-      continue;
-    }
-    if (ch === "?") {
-      // Optional modifier or lazy quantifier — does not clear lastClosedGroup if preceded by quantifier.
-      lastClosedGroup = null;
-      continue;
-    }
-    lastClosedGroup = null;
-  }
-  return false;
-}
 
 function grepScriptContentLiteral(
   content: string,
@@ -4260,6 +4169,13 @@ export async function dispatchRequest(
         `Invalid --llms value ${JSON.stringify(request.llms)}: expected "index" or "full"`,
       );
     }
+    if (request.filter) {
+      try {
+        validateSafeRegexPattern(request.filter, "Filter pattern");
+      } catch (error) {
+        return fail(error);
+      }
+    }
     try {
       const readResult = await fetchReadableUrl(request.url, {
         llms: request.llms,
@@ -4267,6 +4183,7 @@ export async function dispatchRequest(
         raw: request.raw,
         filter: request.filter,
         outline: request.outline,
+        selector: request.selector,
         timeoutMs: request.timeoutMs,
         assertUrlAllowed: async (hopUrl: string) => {
           assertDomainAllowed(hopUrl, effectiveAllowedDomains);
@@ -5973,6 +5890,9 @@ export async function dispatchRequest(
           // `find text=X get attr href` arrives as ["attr","href"]; the
           // literal "attr" keyword must be stripped or getAttribute("attr")
           // silently returns "". Bare `get href`/`get text` use args[0].
+          if (actionArgs[0] === "attr" && !actionArgs[1]) {
+            return fail("Usage: find <locator> get attr <name> (missing attribute name)");
+          }
           const attribute =
             actionArgs[0] === "attr" ? actionArgs[1] : actionArgs[0];
           actionRequest.attribute = attribute || "text";
@@ -6127,6 +6047,13 @@ export async function dispatchRequest(
       }
       if (request.requireMd) {
         return fail("--require-md requires a direct URL argument (e.g. bb-browser read <url> --require-md)");
+      }
+      if (request.filter) {
+        try {
+          validateSafeRegexPattern(request.filter, "Filter pattern");
+        } catch (error) {
+          return fail(error);
+        }
       }
 
       try {
@@ -7875,20 +7802,20 @@ export async function dispatchRequest(
       if (subCmd !== "grep") return fail("Unknown source subcommand. Use: source --action grep --pattern <pattern>");
       const pattern = request.pattern;
       if (!pattern) return fail("Missing search pattern");
-      if (pattern.length > MAX_SOURCE_GREP_PATTERN_LENGTH) {
+      if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
         return fail(
-          `Search pattern too long (${pattern.length} chars; max ${MAX_SOURCE_GREP_PATTERN_LENGTH})`,
+          `Search pattern too long (${pattern.length} chars; max ${MAX_REGEX_PATTERN_LENGTH})`,
         );
       }
 
-      const literalOnly = isLiteralSourceGrepPattern(pattern);
+      const literalOnly = isLiteralRegexPattern(pattern);
       if (!literalOnly) {
         try {
           new RegExp(pattern, "i");
         } catch (err) {
           return fail(`Invalid regex pattern: ${err instanceof Error ? err.message : String(err)}`);
         }
-        if (hasUnsafeSourceGrepRegex(pattern)) {
+        if (hasUnsafeRegex(pattern)) {
           return fail("Unsafe regex pattern: nested quantifiers or backreferences are not allowed");
         }
       }

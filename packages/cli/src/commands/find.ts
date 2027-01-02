@@ -40,6 +40,7 @@ export interface FindOptions extends DaemonCommandOptions {
   exact?: boolean;
   nth?: number;
   limit?: number;
+  force?: boolean;
 }
 
 /** Pure request builder for `find <kind> <query> [action ...]`. */
@@ -82,6 +83,7 @@ export function buildFindRequest(
     ...(typeof limit === "number" ? { findLimit: limit } : {}),
     ...(action ? { findAction: action } : {}),
     ...(actionArgs && actionArgs.length > 0 ? { findActionArgs: actionArgs } : {}),
+    ...(parsed.flags.force ? { force: true } : {}),
     ...(tabId !== undefined ? { tabId } : {}),
   };
 }
@@ -119,6 +121,7 @@ export async function findCommand(
         exact: options.exact,
         nth: options.nth,
         limit: options.limit,
+        force: options.force,
       },
     ),
     { defaultTabId: options.tabId },
@@ -129,6 +132,23 @@ export async function findCommand(
     jsonMode: "pretty",
   });
   if (handledJson) return;
+
+  if (action === "get") {
+    const sub = actionArgs[0];
+    if (sub === "count" || result.count !== undefined) {
+      console.log(String(result.count ?? 0));
+    } else if (sub === "box" || result.box !== undefined) {
+      const box = result.box;
+      if (box) {
+        console.log(`x=${box.x} y=${box.y} width=${box.width} height=${box.height}`);
+      } else {
+        console.log("");
+      }
+    } else {
+      console.log(result.value ?? "");
+    }
+    return;
+  }
 
   if (action) {
     const role = result.role ?? "element";
