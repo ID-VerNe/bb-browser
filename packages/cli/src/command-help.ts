@@ -713,10 +713,19 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
   },
   config: {
     summary:
-      "View/modify local CLI config (~/.bb-browser/config.json). Current options: update-interval (npm registry update-check interval, default 6h, format <positive integer><m|h|d>, range 1m~30d). BB_BROWSER_UPDATE_INTERVAL takes precedence over the config file.",
+      "View/modify layered config (CLI > env > --config/BB_BROWSER_CONFIG > project ./bb-browser.json > user ~/.bb-browser/config.json > defaults). Supports all operational keys (update-interval, lang, timeout, session, json, no-auto-update, cdp-host, cdp-port, cdp-ws-url, allowed-domains, content-boundaries, no-chrome, no-auto-dialog, no-streamer-download) in kebab-case or camelCase.",
     args: {
-      "update-interval": "Update-check interval, e.g. 30m, 6h, 1d",
+      key: "Config key name (e.g. update-interval, lang, timeout, session, allowed-domains)",
+      value: "Config value (required for set)",
     },
+    options: {
+      "--project": "set/unset: write to ./bb-browser.json in the current directory (preserves unknown keys)",
+      "--config <path>": "Explicit config file path (BB_BROWSER_CONFIG can also be set)",
+    },
+    notes: [
+      "Example: bb-browser config set update-interval <duration> (default 6h; can also be overridden with BB_BROWSER_UPDATE_INTERVAL).",
+      "Auto-discovered project ./bb-browser.json only applies allowlisted keys (timeout, session, json, noAutoUpdate, contentBoundaries, allowedDomains); other keys are ignored with a warning.",
+    ],
   },
   mcp: {
     summary:

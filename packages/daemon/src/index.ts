@@ -36,8 +36,10 @@ import {
   redactCdpUrl,
   redactSensitiveText,
   removeProfileSnapshot,
+  resolveConfig,
   tryDevToolsActivePortSync,
   writeSnapshotOwner,
+  type PartialConfigValues,
 } from "@bb-browser/shared";
 import { HttpServer } from "./http-server.js";
 import { CdpConnection } from "./cdp-connection.js";
@@ -114,11 +116,15 @@ export interface DaemonOptions {
 export function parseOptions(
   argv: string[] = process.argv.slice(2),
   env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
 ): DaemonOptions {
   const { values } = parseArgs({
     args: argv,
     allowPositionals: true,
     options: {
+      config: {
+        type: "string",
+      },
       host: {
         type: "string",
         short: "H",
@@ -236,6 +242,7 @@ Usage:
   bb-browser-daemon [options]
 
 Options:
+      --config <path>        Explicit JSON config file path (also honours BB_BROWSER_CONFIG)
   -H, --host <host>          HTTP server host (default: ${DAEMON_HOST})
   -p, --port <port>          HTTP server port (default: ${DAEMON_PORT}, moves to a
                              free port when taken; explicit values never move)
@@ -308,15 +315,45 @@ Hub mode:
   const explicitCdpHost = values["cdp-host"]?.trim() || undefined;
   const explicitCdpPort = values["cdp-port"]?.trim() || undefined;
   const explicitCdpWsUrl = values["cdp-ws-url"]?.trim() || undefined;
-  const envCdpWsUrl = env.BB_BROWSER_CDP_WS_URL?.trim() || undefined;
-  const resolvedCdpWsUrl = explicitCdpWsUrl ?? envCdpWsUrl;
+  const explicitAllowedDomains = values["allowed-domains"]?.trim() || undefined;
+
+  const cliConfigOverrides: PartialConfigValues = {};
+  if (explicitCdpHost) cliConfigOverrides.cdpHost = explicitCdpHost;
+  if (explicitCdpPort) {
+    const parsedPort = parseInt(explicitCdpPort, 10);
+    if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+      cliConfigOverrides.cdpPort = parsedPort;
+    }
+  }
+  if (explicitCdpWsUrl) cliConfigOverrides.cdpWsUrl = explicitCdpWsUrl;
+  if (explicitAllowedDomains) {
+    cliConfigOverrides.allowedDomains = parseAllowedDomains(explicitAllowedDomains);
+  }
+  if (values["content-boundaries"] === true) cliConfigOverrides.contentBoundaries = true;
+  if (values["no-chrome"] === true) cliConfigOverrides.noChrome = true;
+  if (values["no-auto-dialog"] === true) cliConfigOverrides.noAutoDialog = true;
+  if (values["no-streamer-download"] === true) cliConfigOverrides.noStreamerDownload = true;
+
+  const resolvedConfig = resolveConfig({
+    cliFlags: cliConfigOverrides,
+    env,
+    cwd,
+    explicitConfigPath: values.config,
+  });
+  for (const warning of resolvedConfig.warnings) {
+    console.error(`bb-browser-daemon: ${warning}`);
+  }
+
+  const resolvedCdpWsUrl = resolvedConfig.values.cdpWsUrl;
   const explicitCdpProtocol = values["cdp-protocol"]?.trim().toLowerCase() || undefined;
   const rawCdpUrl =
     values["cdp-url"]?.trim() ||
     (!explicitCdpHost && !resolvedCdpWsUrl ? env.BB_BROWSER_CDP_URL?.trim() || "" : "");
 
-  let cdpHost = explicitCdpHost ?? "127.0.0.1";
-  let cdpPort = parseInt(explicitCdpPort ?? String(DEFAULT_CDP_PORT), 10);
+  let cdpHost = explicitCdpHost ?? resolvedConfig.values.cdpHost;
+  let cdpPort = explicitCdpPort
+    ? parseInt(explicitCdpPort, 10)
+    : resolvedConfig.values.cdpPort;
   let cdpWsUrl = resolvedCdpWsUrl;
   let cdpProtocol: CdpProtocol =
     explicitCdpProtocol === "https"
@@ -330,7 +367,7 @@ Hub mode:
     cdpHost = parsed.host;
     cdpPort = parsed.port;
     cdpProtocol = parsed.protocol ?? "http";
-    cdpWsUrl = explicitCdpWsUrl ?? parsed.browserWebSocketUrl ?? envCdpWsUrl;
+    cdpWsUrl = explicitCdpWsUrl ?? parsed.browserWebSocketUrl ?? resolvedCdpWsUrl;
   }
 
   const rawCdpHeaders = values["cdp-headers"]?.trim() || env.BB_BROWSER_CDP_HEADERS?.trim() || "";
@@ -375,18 +412,15 @@ Hub mode:
     // starts a real browser now that discovery works on win32 (#81).
     // The flag has `default: false`, so `??` would never reach the env: it has
     // to be an explicit OR.
-    noChrome: values["no-chrome"] === true || env.BB_BROWSER_NO_CHROME === "1",
-    noStreamerDownload:
-      values["no-streamer-download"] === true || env.BB_NO_STREAMER_DOWNLOAD === "1",
-    noAutoDialog:
-      values["no-auto-dialog"] === true || env.BB_BROWSER_NO_AUTO_DIALOG === "1",
-    allowedDomains: parseAllowedDomains(
-      values["allowed-domains"]?.trim() || env.BB_ALLOWED_DOMAINS?.trim() || "",
-    ),
-    contentBoundaries:
-      values["content-boundaries"] === true ||
-      env.BB_CONTENT_BOUNDARIES === "1" ||
-      env.BB_CONTENT_BOUNDARIES === "true",
+    noChrome: resolvedConfig.values.noChrome,
+    noStreamerDownload: resolvedConfig.values.noStreamerDownload,
+    noAutoDialog: resolvedConfig.values.noAutoDialog,
+    allowedDomains: explicitAllowedDomains
+      ? parseAllowedDomains(explicitAllowedDomains)
+      : env.BB_ALLOWED_DOMAINS?.trim()
+        ? parseAllowedDomains(env.BB_ALLOWED_DOMAINS.trim())
+        : resolvedConfig.values.allowedDomains,
+    contentBoundaries: resolvedConfig.values.contentBoundaries,
     headless,
     proxy,
     ...(parsedProxy?.credentials ? { proxyAuth: parsedProxy.credentials } : {}),

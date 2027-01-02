@@ -1,5 +1,6 @@
 /**
- * #199 — `bb-browser config` command: list/get/set/unset update-interval.
+ * `bb-browser config` command: list/get/set/unset for all 14 operational keys,
+ * layered source attribution, `--project`, `--config`, `--json`, and i18n.
  */
 
 import { afterEach, describe, it } from "node:test";
@@ -7,15 +8,22 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CONFIG_KEY_SPECS } from "@bb-browser/shared";
 import { configCommand } from "../commands/config.js";
 import { CliUsageError } from "../cli-errors.js";
 
 const dirs: string[] = [];
 
-function freshConfigPath(): string {
-  const dir = mkdtempSync(join(tmpdir(), "bb-config-cmd-"));
+function freshTempDir(prefix = "bb-config-cmd-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
-  return join(dir, "config.json");
+  return dir;
+}
+
+function freshConfigPath(): { configPath: string; cwd: string } {
+  const root = freshTempDir();
+  const cwd = freshTempDir("bb-config-cwd-");
+  return { configPath: join(root, "config.json"), cwd };
 }
 
 afterEach(() => {
@@ -24,7 +32,14 @@ afterEach(() => {
 
 function run(
   args: string[],
-  options: { configPath: string; json?: boolean; env?: NodeJS.ProcessEnv },
+  options: {
+    configPath: string;
+    cwd: string;
+    json?: boolean;
+    project?: boolean;
+    explicitConfigPath?: string;
+    env?: NodeJS.ProcessEnv;
+  },
 ) {
   const out: string[] = [];
   const err: string[] = [];
@@ -37,57 +52,115 @@ function run(
 }
 
 describe("config command text output", () => {
-  it("lists the default 6h interval and zh-CN language", () => {
-    const configPath = freshConfigPath();
-    const { out, err } = run([], { configPath, env: {} });
-    assert.equal(out.length, 2);
-    assert.match(out[0], /update-interval = 6h（来源：默认值，默认：6h）/);
-    assert.match(out[1], /lang = zh-CN（来源：默认值，默认：zh-CN）/);
+  it("lists all 14 operational keys with defaults", () => {
+    const { configPath, cwd } = freshConfigPath();
+    const { out, err } = run([], { configPath, cwd, env: {} });
+    assert.equal(out.length, CONFIG_KEY_SPECS.length);
+    assert.equal(out.length, 14);
+    assert.match(out[0], /update-interval = 6h（来源：default，默认：6h）/);
+    assert.match(out[1], /lang = zh-CN（来源：default，默认：zh-CN）/);
     assert.deepEqual(err, []);
   });
 
-  it("sets, gets, and unsets update-interval", () => {
-    const configPath = freshConfigPath();
-    const set = run(["set", "update-interval", "12h"], { configPath, env: {} });
-    assert.match(set.out[0], /update-interval = 12h（来源：config\.json，默认：6h）/);
+  it("sets, gets, and unsets update-interval (kebab-case and camelCase)", () => {
+    const { configPath, cwd } = freshConfigPath();
+    const set = run(["set", "update-interval", "12h"], { configPath, cwd, env: {} });
+    assert.match(set.out[0], /update-interval = 12h（来源：user-config，默认：6h，路径：/);
     assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
       updateInterval: "12h",
     });
 
-    const got = run(["get", "update-interval"], { configPath, env: {} });
+    const got = run(["get", "updateInterval"], { configPath, cwd, env: {} });
     assert.match(got.out[0], /update-interval = 12h/);
 
-    const unset = run(["unset", "update-interval"], { configPath, env: {} });
-    assert.match(unset.out[0], /update-interval = 6h（来源：默认值/);
+    const unset = run(["unset", "update-interval"], { configPath, cwd, env: {} });
+    assert.match(unset.out[0], /update-interval = 6h（来源：default/);
     assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {});
   });
 
   it("shows env overrides as the effective source after set", () => {
-    const configPath = freshConfigPath();
+    const { configPath, cwd } = freshConfigPath();
     const { out } = run(["set", "update-interval", "12h"], {
       configPath,
+      cwd,
       env: { BB_BROWSER_UPDATE_INTERVAL: "30m" },
     });
-    assert.match(out[0], /update-interval = 30m（来源：环境变量 BB_BROWSER_UPDATE_INTERVAL/);
+    assert.match(out[0], /update-interval = 30m（来源：env \(BB_BROWSER_UPDATE_INTERVAL\)/);
   });
 
   it("prints warnings to stderr in text mode", () => {
-    const configPath = freshConfigPath();
+    const { configPath, cwd } = freshConfigPath();
     writeFileSync(configPath, "{broken", "utf8");
-    const { out, err } = run(["list"], { configPath, env: {} });
+    const { out, err } = run(["list"], { configPath, cwd, env: {} });
     assert.match(out[0], /update-interval = 6h/);
     assert.equal(err.length, 1);
-    assert.match(err[0], /^提示：/);
+    assert.match(err[0], /^警告：/);
+  });
+
+  it("supports --project set/unset writing to ./bb-browser.json and preserving unknown keys", () => {
+    const { configPath, cwd } = freshConfigPath();
+    const projectPath = join(cwd, "bb-browser.json");
+    writeFileSync(
+      projectPath,
+      JSON.stringify({ $schema: "./bb-browser.schema.json", customNote: "keep-me" }),
+      "utf8",
+    );
+
+    const setRes = run(["set", "timeout", "15000"], {
+      configPath,
+      cwd,
+      project: true,
+      env: { BB_BROWSER_LANG: "en" },
+    });
+    assert.match(setRes.out[0], /timeout = 15000 \(source: project-config, default: 30000, path:/);
+    assert.deepEqual(JSON.parse(readFileSync(projectPath, "utf8")), {
+      $schema: "./bb-browser.schema.json",
+      customNote: "keep-me",
+      timeout: 15000,
+    });
+
+    const unsetRes = run(["unset", "timeout"], {
+      configPath,
+      cwd,
+      project: true,
+      env: { BB_BROWSER_LANG: "en" },
+    });
+    assert.match(unsetRes.out[0], /timeout = 30000 \(source: default/);
+    assert.deepEqual(JSON.parse(readFileSync(projectPath, "utf8")), {
+      $schema: "./bb-browser.schema.json",
+      customNote: "keep-me",
+    });
+  });
+
+  it("redacts credentials in cdp-ws-url when displaying", () => {
+    const { configPath, cwd } = freshConfigPath();
+    const { out } = run(["set", "cdp-ws-url", "wss://user:supersecret@cdp.example.com/devtools/browser/1?token=abc"], {
+      configPath,
+      cwd,
+      env: { BB_BROWSER_LANG: "en" },
+    });
+    assert.doesNotMatch(out[0], /supersecret/);
+    assert.doesNotMatch(out[0], /token=abc/);
+    assert.match(out[0], /cdp\.example\.com/);
   });
 });
 
 describe("config command --json output", () => {
-  it("returns the stable payload shape", () => {
-    const configPath = freshConfigPath();
-    const { out } = run(["list"], { configPath, json: true, env: {} });
+  it("returns configPaths and all 14 entries for config list --json", () => {
+    const { configPath, cwd } = freshConfigPath();
+    const { out, err } = run(["list"], { configPath, cwd, json: true, env: {} });
     assert.equal(out.length, 1);
-    assert.deepEqual(JSON.parse(out[0]), {
+    assert.deepEqual(err, []);
+    const payload = JSON.parse(out[0]);
+    assert.equal(payload.configPaths.user, configPath);
+    assert.equal(payload.configPaths.project, null);
+    assert.equal(payload.configPaths.explicit, null);
+    assert.equal(payload.entries.length, 14);
+
+    const interval = payload.entries.find((e: { key: string }) => e.key === "update-interval");
+    assert.deepEqual(interval, {
       key: "update-interval",
+      configKey: "updateInterval",
       value: "6h",
       intervalMs: 6 * 60 * 60 * 1000,
       source: "default",
@@ -96,181 +169,217 @@ describe("config command --json output", () => {
     });
   });
 
-  it("reports config/env sources and warnings", () => {
-    const configPath = freshConfigPath();
-    run(["set", "update-interval", "1d"], { configPath, json: true, env: {} });
-    const configJson = JSON.parse(
-      run(["get", "update-interval"], { configPath, json: true, env: {} }).out[0],
+  it("routes warnings to stderr in --json mode so stdout remains strictly valid JSON", () => {
+    const { configPath, cwd } = freshConfigPath();
+    writeFileSync(configPath, "{broken", "utf8");
+    const { out, err } = run(["list"], { configPath, cwd, json: true, env: {} });
+    assert.equal(out.length, 1);
+    const parsed = JSON.parse(out[0]);
+    assert.equal(parsed.entries.length, 14);
+    assert.equal(err.length, 1);
+    assert.match(err[0], /无法解析/);
+  });
+
+  it("reports user-config, project-config, explicit-config, and env sources in get --json", () => {
+    const { configPath, cwd } = freshConfigPath();
+    run(["set", "update-interval", "1d"], { configPath, cwd, json: true, env: {} });
+    const userJson = JSON.parse(
+      run(["get", "update-interval"], { configPath, cwd, json: true, env: {} }).out[0],
     );
-    assert.equal(configJson.source, "config");
-    assert.equal(configJson.value, "1d");
-    assert.equal(configJson.intervalMs, 24 * 60 * 60 * 1000);
+    assert.equal(userJson.source, "user-config");
+    assert.equal(userJson.value, "1d");
+    assert.equal(userJson.intervalMs, 24 * 60 * 60 * 1000);
 
     const envJson = JSON.parse(
       run(["get", "update-interval"], {
         configPath,
+        cwd,
         json: true,
         env: { BB_BROWSER_UPDATE_INTERVAL: "30m" },
       }).out[0],
     );
     assert.equal(envJson.source, "env");
     assert.equal(envJson.value, "30m");
+    assert.equal(envJson.envVar, "BB_BROWSER_UPDATE_INTERVAL");
 
-    writeFileSync(configPath, "{broken", "utf8");
-    const { out, err } = run(["list"], { configPath, json: true, env: {} });
-    const warned = JSON.parse(out[0]);
-    assert.equal(warned.source, "default");
-    assert.match(warned.warning, /无法解析/);
-    assert.deepEqual(err, [], "json mode keeps stderr clean and embeds the warning");
+    const explicitPath = join(freshTempDir("bb-explicit-"), "custom.json");
+    writeFileSync(explicitPath, JSON.stringify({ timeout: 45000 }), "utf8");
+    const explicitJson = JSON.parse(
+      run(["get", "timeout"], {
+        configPath,
+        cwd,
+        explicitConfigPath: explicitPath,
+        json: true,
+        env: {},
+      }).out[0],
+    );
+    assert.equal(explicitJson.source, "explicit-config");
+    assert.equal(explicitJson.value, 45000);
+    assert.equal(explicitJson.configPath, explicitPath);
   });
 
-  it("merges a lang-only warning into list --json without adding a lang key", () => {
-    const configPath = freshConfigPath();
-    const { out, err } = run(["list"], {
-      configPath,
+  it("supports setting and getting all operational key types (boolean, number, array, string)", () => {
+    const { configPath, cwd } = freshConfigPath();
+    run(["set", "timeout", "12000"], { configPath, cwd, json: true, env: {} });
+    run(["set", "session", "work"], { configPath, cwd, json: true, env: {} });
+    run(["set", "json", "true"], { configPath, cwd, json: true, env: {} });
+    run(["set", "no-auto-update", "1"], { configPath, cwd, json: true, env: {} });
+    run(["set", "cdp-host", "127.0.0.1"], { configPath, cwd, json: true, env: {} });
+    run(["set", "cdp-port", "9222"], { configPath, cwd, json: true, env: {} });
+    run(["set", "allowed-domains", "example.com,*.example.org"], { configPath, cwd, json: true, env: {} });
+    run(["set", "content-boundaries", "true"], { configPath, cwd, json: true, env: {} });
+    run(["set", "no-chrome", "true"], { configPath, cwd, json: true, env: {} });
+    run(["set", "no-auto-dialog", "true"], { configPath, cwd, json: true, env: {} });
+    run(["set", "no-streamer-download", "true"], { configPath, cwd, json: true, env: {} });
+
+    const written = JSON.parse(readFileSync(configPath, "utf8"));
+    assert.deepEqual(written, {
+      timeout: 12000,
+      session: "work",
       json: true,
-      env: { BB_BROWSER_LANG: "fr" },
+      noAutoUpdate: true,
+      cdpHost: "127.0.0.1",
+      cdpPort: 9222,
+      allowedDomains: ["example.com", "*.example.org"],
+      contentBoundaries: true,
+      noChrome: true,
+      noAutoDialog: true,
+      noStreamerDownload: true,
     });
-    assert.equal(out.length, 1);
-    const payload = JSON.parse(out[0]);
-    assert.equal(payload.key, "update-interval");
-    assert.equal("lang" in payload, false, "list --json stays a single interval object");
-    assert.match(payload.warning, /BB_BROWSER_LANG/);
-    assert.deepEqual(err, [], "json mode keeps stderr clean");
   });
 });
 
 describe("config command validation", () => {
-  it("rejects unknown keys and subcommands with CliUsageError", () => {
-    const configPath = freshConfigPath();
-    assert.throws(() => run(["get", "theme"], { configPath, env: {} }), CliUsageError);
-    assert.throws(() => run(["set", "theme", "dark"], { configPath, env: {} }), CliUsageError);
-    assert.throws(() => run(["unset", "theme"], { configPath, env: {} }), CliUsageError);
-    assert.throws(() => run(["bogus"], { configPath, env: {} }), CliUsageError);
-    assert.throws(() => run(["get"], { configPath, env: {} }), CliUsageError);
+  it("rejects unknown keys (including removed openclaw and secret hubToken) with CliUsageError", () => {
+    const { configPath, cwd } = freshConfigPath();
+    assert.throws(() => run(["get", "theme"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["set", "theme", "dark"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["unset", "theme"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["set", "openclaw", "true"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["get", "openclaw"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["set", "hubToken", "secret"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["bogus"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["get"], { configPath, cwd, env: {} }), CliUsageError);
   });
 
-  it("rejects invalid durations and missing values without writing", () => {
-    const configPath = freshConfigPath();
+  it("rejects combining --project with --config", () => {
+    const { configPath, cwd } = freshConfigPath();
     assert.throws(
-      () => run(["set", "update-interval", "2w"], { configPath, env: {} }),
+      () =>
+        run(["set", "timeout", "5000"], {
+          configPath,
+          cwd,
+          project: true,
+          explicitConfigPath: join(cwd, "other.json"),
+          env: {},
+        }),
       CliUsageError,
     );
-    assert.throws(
-      () => run(["set", "update-interval", "0h"], { configPath, env: {} }),
-      CliUsageError,
-    );
-    assert.throws(
-      () => run(["set", "update-interval"], { configPath, env: {} }),
-      CliUsageError,
-    );
+  });
+
+  it("rejects invalid durations, ports, timeouts, and missing values without writing", () => {
+    const { configPath, cwd } = freshConfigPath();
+    assert.throws(() => run(["set", "update-interval", "2w"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["set", "update-interval", "0h"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["set", "update-interval"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["set", "cdp-port", "70000"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["set", "timeout", "-1"], { configPath, cwd, env: {} }), CliUsageError);
     assert.throws(() => readFileSync(configPath, "utf8"), /ENOENT/);
   });
 });
 
 describe("config command lang (#299)", () => {
   it("sets, gets, lists, and unsets lang with the JSON payload shape", () => {
-    const configPath = freshConfigPath();
+    const { configPath, cwd } = freshConfigPath();
 
-    // Setting en switches the response locale for that same invocation.
-    const set = run(["set", "lang", "en"], { configPath, env: {} });
-    assert.match(set.out[0], /^lang = en \(source: config\.json, default: zh-CN\)/);
+    const set = run(["set", "lang", "en"], { configPath, cwd, env: {} });
+    assert.match(set.out[0], /^lang = en \(source: user-config, default: zh-CN, path:/);
     assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), { lang: "en" });
 
-    const got = run(["get", "lang"], { configPath, env: {} });
+    const got = run(["get", "lang"], { configPath, cwd, env: {} });
     assert.match(got.out[0], /lang = en/);
 
-    const list = run(["list"], { configPath, env: {} });
-    assert.equal(list.out.length, 2);
-    assert.match(list.out[1], /lang = en \(source: config\.json/);
+    const list = run(["list"], { configPath, cwd, env: {} });
+    assert.equal(list.out.length, 14);
+    assert.match(list.out[1], /lang = en \(source: user-config/);
 
-    // Unset removes the file value; with no env the default zh-CN applies.
-    const unset = run(["unset", "lang"], { configPath, env: {} });
-    assert.match(unset.out[0], /lang = zh-CN（来源：默认值/);
+    const unset = run(["unset", "lang"], { configPath, cwd, env: {} });
+    assert.match(unset.out[0], /lang = zh-CN（来源：default/);
     assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {});
   });
 
   it("normalizes POSIX/BCP-47 values on set", () => {
-    const configPath = freshConfigPath();
-    run(["set", "lang", "zh_CN.UTF-8"], { configPath, env: {} });
+    const { configPath, cwd } = freshConfigPath();
+    run(["set", "lang", "zh_CN.UTF-8"], { configPath, cwd, env: {} });
     assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
       lang: "zh-CN",
     });
-    run(["set", "lang", "en_US"], { configPath, env: {} });
+    run(["set", "lang", "en_US"], { configPath, cwd, env: {} });
     assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
       lang: "en",
     });
   });
 
-  it("emits the lang JSON object and keeps the interval list contract", () => {
-    const configPath = freshConfigPath();
-    run(["set", "lang", "en"], { configPath, json: true, env: {} });
+  it("emits the lang JSON object with user-config source", () => {
+    const { configPath, cwd } = freshConfigPath();
+    run(["set", "lang", "en"], { configPath, cwd, json: true, env: {} });
     const got = JSON.parse(
-      run(["get", "lang"], { configPath, json: true, env: {} }).out[0],
+      run(["get", "lang"], { configPath, cwd, json: true, env: {} }).out[0],
     );
     assert.deepEqual(got, {
       key: "lang",
+      configKey: "lang",
       value: "en",
-      source: "config",
+      source: "user-config",
       default: "zh-CN",
       configPath,
     });
-
-    // `config list --json` remains the historical single interval object.
-    const list = JSON.parse(
-      run(["list"], { configPath, json: true, env: {} }).out[0],
-    );
-    assert.equal(list.key, "update-interval");
-    assert.equal(list.value, "6h");
   });
 
   it("treats BB_BROWSER_LANG as an env source and falls back to LC_ALL/LANG", () => {
-    const configPath = freshConfigPath();
+    const { configPath, cwd } = freshConfigPath();
 
     const envOverride = run(["get", "lang"], {
       configPath,
+      cwd,
       env: { BB_BROWSER_LANG: "en" },
     });
-    assert.match(envOverride.out[0], /lang = en \(source: env BB_BROWSER_LANG/);
+    assert.match(envOverride.out[0], /lang = en \(source: env \(BB_BROWSER_LANG\)/);
 
     const lcAll = run(["get", "lang"], {
       configPath,
+      cwd,
       env: { LC_ALL: "zh_CN.UTF-8" },
     });
-    assert.match(lcAll.out[0], /lang = zh-CN（来源：环境变量 LC_ALL/);
+    assert.match(lcAll.out[0], /lang = zh-CN（来源：env \(LC_ALL\)/);
 
     const langEnv = run(["get", "lang"], {
       configPath,
+      cwd,
       env: { LANG: "en_US.UTF-8" },
     });
-    assert.match(langEnv.out[0], /lang = en \(source: env LANG/);
+    assert.match(langEnv.out[0], /lang = en \(source: env \(LANG\)/);
 
-    // Neutral POSIX values are ignored and fall through to the default.
     const neutral = run(["get", "lang"], {
       configPath,
+      cwd,
       env: { LC_ALL: "C.UTF-8", LANG: "C" },
     });
-    assert.match(neutral.out[0], /lang = zh-CN（来源：默认值/);
+    assert.match(neutral.out[0], /lang = zh-CN（来源：default/);
   });
 
   it("rejects invalid lang values without writing", () => {
-    const configPath = freshConfigPath();
-    assert.throws(
-      () => run(["set", "lang", "fr"], { configPath, env: {} }),
-      CliUsageError,
-    );
-    assert.throws(
-      () => run(["set", "lang"], { configPath, env: {} }),
-      CliUsageError,
-    );
+    const { configPath, cwd } = freshConfigPath();
+    assert.throws(() => run(["set", "lang", "fr"], { configPath, cwd, env: {} }), CliUsageError);
+    assert.throws(() => run(["set", "lang"], { configPath, cwd, env: {} }), CliUsageError);
     assert.throws(() => readFileSync(configPath, "utf8"), /ENOENT/);
   });
 
   it("renders English text under en without CJK in the list lines", () => {
-    const configPath = freshConfigPath();
-    run(["set", "lang", "en"], { configPath, env: {} });
-    const { out } = run(["list"], { configPath, env: { BB_BROWSER_LANG: "en" } });
-    assert.ok(out.every((line) => !/[一-鿿]/.test(line)), out.join("\n"));
-    assert.match(out[1], /^lang = en \(source: env BB_BROWSER_LANG/);
+    const { configPath, cwd } = freshConfigPath();
+    run(["set", "lang", "en"], { configPath, cwd, env: {} });
+    const { out } = run(["list"], { configPath, cwd, env: { BB_BROWSER_LANG: "en" } });
+    assert.ok(out.every((line) => !/[\u4e00-\u9fff]/.test(line)), out.join("\n"));
+    assert.match(out[1], /^lang = en \(source: env \(BB_BROWSER_LANG\)/);
   });
 });

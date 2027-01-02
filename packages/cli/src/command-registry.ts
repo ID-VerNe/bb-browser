@@ -865,19 +865,27 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
   },
   config: {
     usage: [
-      "bb-browser config [list]",
-      "bb-browser config get update-interval",
-      "bb-browser config set update-interval <duration>",
-      "bb-browser config unset update-interval",
+      "bb-browser config [list] [--config <path>] [--json]",
+      "bb-browser config get <key> [--config <path>] [--json]",
+      "bb-browser config set <key> <value> [--project] [--config <path>] [--json]",
+      "bb-browser config unset <key> [--project] [--config <path>] [--json]",
     ],
     summary:
-      "查看/修改本机 CLI 配置（~/.bb-browser/config.json）。当前配置项：update-interval" +
-      "（npm registry 更新检查间隔，默认 6h，格式 <正整数><m|h|d>，范围 1m ~ 30d）。" +
-      "环境变量 BB_BROWSER_UPDATE_INTERVAL 优先级高于配置文件。",
+      "查看/修改分层配置（CLI > 环境变量 > --config/BB_BROWSER_CONFIG > 项目 ./bb-browser.json > 用户 ~/.bb-browser/config.json > 默认值）。" +
+      "支持所有运行配置项（如 update-interval、lang、timeout、session、json、no-auto-update、cdp-host、cdp-port、cdp-ws-url、allowed-domains、content-boundaries、no-chrome、no-auto-dialog、no-streamer-download），接受 kebab-case 或 camelCase。",
     args: [
-      ["update-interval", "更新检查间隔，例如 30m、6h、1d"],
+      ["key", "配置项名称（如 update-interval、lang、timeout、session、allowed-domains 等）"],
+      ["value", "配置值（仅 set 需要）"],
     ],
-    options: COMMON_OPTIONS,
+    options: [
+      ["--project", "set/unset：写入当前目录的 ./bb-browser.json（保留未知键）"],
+      ["--config <path>", "显式指定配置文件路径（也可设 BB_BROWSER_CONFIG）"],
+      ...COMMON_OPTIONS,
+    ],
+    notes: [
+      "示例：bb-browser config set update-interval <duration>（默认 6h，也可通过环境变量 BB_BROWSER_UPDATE_INTERVAL 覆盖）。",
+      "自动发现的项目 ./bb-browser.json 仅允许安全白名单项（timeout、session、json、noAutoUpdate、contentBoundaries、allowedDomains），其余项会被忽略并警告。",
+    ],
   },
   mcp: {
     usage: [
@@ -1125,6 +1133,7 @@ export function parseNonNegativeNumber(raw: string): number {
  */
 export const FLAG_SPECS: readonly FlagSpec[] = [
   // Value flags (historical `VALUE_FLAGS` order).
+  { name: "--config", field: "config", kind: "string" },
   { name: "--jq", field: "jq", kind: "string", alsoJson: true },
   { name: "--port", field: "port", kind: "int" },
   { name: "--cdp-host", field: "cdpHost", kind: "string" },
@@ -1242,6 +1251,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--all", field: "all", kind: "boolean" },
   { name: "--exact", field: "exact", kind: "boolean" },
   { name: "--headless", field: "headless", kind: "boolean" },
+  { name: "--project", field: "project", kind: "boolean" },
 ];
 
 export interface ValueFlagSpec {

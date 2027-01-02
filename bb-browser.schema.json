@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/ID-VerNe/bb-browser/main/bb-browser.schema.json",
+  "title": "bb-browser Configuration",
+  "description": "Configuration schema for bb-browser user (~/.bb-browser/config.json), project (./bb-browser.json), and explicit (--config) config files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON Schema URI or relative path for IDE autocomplete and validation."
+    },
+    "updateInterval": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*[mhd]$",
+      "default": "6h",
+      "description": "Registry update-check interval (<positive integer><m|h|d>, range 1m to 30d). Ignored in auto-discovered project configs."
+    },
+    "lang": {
+      "type": "string",
+      "enum": ["en", "zh-CN"],
+      "default": "zh-CN",
+      "description": "CLI output language (en or zh-CN). Ignored in auto-discovered project configs."
+    },
+    "timeout": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647,
+      "default": 30000,
+      "description": "Default command timeout in milliseconds (0 to 2147483647). Allowed in project configs."
+    },
+    "session": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]+$",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Default isolated named browser-context session. Allowed in project configs."
+    },
+    "json": {
+      "type": "boolean",
+      "default": false,
+      "description": "Emit machine-readable JSON output by default. Allowed in project configs."
+    },
+    "noAutoUpdate": {
+      "type": "boolean",
+      "default": false,
+      "description": "Disable background self-update. Allowed in project configs."
+    },
+    "cdpHost": {
+      "type": "string",
+      "minLength": 1,
+      "default": "127.0.0.1",
+      "description": "Chrome CDP host address. Ignored in auto-discovered project configs."
+    },
+    "cdpPort": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "default": 9222,
+      "description": "Chrome CDP port number (1 to 65535). Ignored in auto-discovered project configs."
+    },
+    "cdpWsUrl": {
+      "type": "string",
+      "pattern": "^wss?://.+",
+      "description": "Browser-level CDP WebSocket URL (ws:// or wss://). Ignored in auto-discovered project configs."
+    },
+    "allowedDomains": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "description": "Domain allowlist enforced by the daemon (e.g. [\"example.com\", \"*.example.com\"]). Allowed in project configs only to narrow, never widen or clear, user/env/CLI allowlists."
+    },
+    "contentBoundaries": {
+      "type": "boolean",
+      "default": false,
+      "description": "Wrap untrusted page output in per-process CSPRNG nonce boundaries. Allowed in project configs."
+    },
+    "noChrome": {
+      "type": "boolean",
+      "default": false,
+      "description": "Skip automatic Chrome management (use external Chrome). Ignored in auto-discovered project configs."
+    },
+    "noAutoDialog": {
+      "type": "boolean",
+      "default": false,
+      "description": "Disable automatic acceptance of unarmed alert/beforeunload dialogs. Ignored in auto-discovered project configs."
+    },
+    "noStreamerDownload": {
+      "type": "boolean",
+      "default": false,
+      "description": "Disable automatic download of the bb-viewer streamer binary. Ignored in auto-discovered project configs."
+    }
+  }
+}

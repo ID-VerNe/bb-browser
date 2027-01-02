@@ -35,8 +35,17 @@ export interface ParsedArgs {
    * Last occurrence wins for non-repeatable flags.
    */
   rawValues?: Record<string, string>;
+  /**
+   * Field names explicitly provided on the CLI (including `--flag=false`),
+   * used to distinguish explicit CLI overrides from default boolean values.
+   */
+  explicitFlags?: Set<string>;
   flags: {
     json: boolean;
+    /** Explicit config file path (`--config <path>` / `--config=<path>`). */
+    config?: string;
+    /** Write to project `./bb-browser.json` (`bb-browser config set/unset --project`). */
+    project?: boolean;
     help: boolean;
     version: boolean;
     interactive: boolean;
@@ -237,6 +246,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     command: null,
     args: [],
     rawValues: {},
+    explicitFlags: new Set<string>(),
     flags: {
       json: false,
       help: false,
@@ -279,8 +289,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
         const spec = BOOLEAN_FLAGS[name];
         if (inline === undefined) {
           flags[spec.field] = true;
+          result.explicitFlags!.add(spec.field);
         } else if (inline === "true" || inline === "false") {
           flags[spec.field] = inline === "true";
+          result.explicitFlags!.add(spec.field);
         } else if (result.command === "site") {
           // site 把 adapter 自定义参数（含 --flag=value 形式）原样透传；不要在
           // 这里替 adapter 校验同名布尔选项。
@@ -307,6 +319,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
           // Preserve the original token for strict per-command validation;
           // the converted value lives in `flags` (e.g. number for `--limit`).
           result.rawValues![spec.field] = raw;
+          result.explicitFlags!.add(spec.field);
           const parsedVal = spec.parse ? spec.parse(raw) : raw;
           if (spec.repeatable) {
             const existing = flags[spec.field];
@@ -318,7 +331,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
           } else {
             flags[spec.field] = parsedVal;
           }
-          if (spec.alsoJson) flags.json = true;
+          if (spec.alsoJson) {
+            flags.json = true;
+            result.explicitFlags!.add("json");
+          }
         }
         // Missing value (flag at end of argv): leave the field unset, matching
         // the previous parser instead of throwing.
