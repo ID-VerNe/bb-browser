@@ -682,5 +682,110 @@ describe("screenshot command", () => {
       assert.equal(ensured, 0);
       assert.deepEqual(requests, []);
     });
+
+    it("forwards --if-changed and --threshold and rejects invalid threshold or non-PNG before ensure", async () => {
+      const request = buildScreenshotRequest(
+        parsed(["--if-changed", "--threshold", "0.02", "--tab", "ab12"]),
+        { defaultTabId: "ab12" },
+      );
+      assert.equal(request.ifChanged, true);
+      assert.equal(request.threshold, 0.02);
+
+      let ensured = 0;
+      const send = async (): Promise<Response> => screenshotResponse();
+      for (const badThreshold of ["-0.1", "1.5", "not-a-number", ""]) {
+        await assert.rejects(
+          screenshotCommand(undefined, {
+            tabId: "ab12",
+            ifChanged: true,
+            threshold: badThreshold,
+            ensure: async () => { ensured += 1; },
+            send,
+          }),
+          CliUsageError,
+        );
+      }
+      await assert.rejects(
+        screenshotCommand(undefined, {
+          tabId: "ab12",
+          ifChanged: true,
+          format: "jpeg",
+          ensure: async () => { ensured += 1; },
+          send,
+        }),
+        CliUsageError,
+      );
+      assert.equal(ensured, 0);
+    });
+
+    it("skips writing file and omits screenshotPath when daemon returns changed: false", async () => {
+      const tmp = mkdtempSync(path.join(tmpdir(), "bb-shot-ifchanged-"));
+      const outPath = path.join(tmp, "should-not-exist.png");
+      const logs: string[] = [];
+      const origLog = console.log;
+      console.log = (...args: unknown[]) => logs.push(args.join(" "));
+      try {
+        await screenshotCommand(outPath, {
+          tabId: "ab12",
+          ifChanged: true,
+          threshold: "0.01",
+          json: true,
+          send: async () => ({
+            result: {
+              changed: false,
+              revision: "s1",
+              pixelChangeRatio: 0,
+              diffPixels: 0,
+              totalPixels: 100,
+              tab: "ab12",
+            },
+          }),
+        });
+        assert.equal(existsSync(outPath), false, "unchanged screenshot must not write to disk");
+        const output = JSON.parse(logs.join("\n"));
+        assert.equal(output.result.changed, false);
+        assert.equal(output.result.revision, "s1");
+        assert.equal(output.result.pixelChangeRatio, 0);
+        assert.equal(output.result.screenshotPath, undefined);
+        assert.equal(output.result.dataUrl, undefined);
+      } finally {
+        console.log = origLog;
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    });
+
+    it("saves file and reports changed: true, revision, and pixelChangeRatio when changed", async () => {
+      const tmp = mkdtempSync(path.join(tmpdir(), "bb-shot-ifchanged-"));
+      const outPath = path.join(tmp, "changed.png");
+      const logs: string[] = [];
+      const origLog = console.log;
+      console.log = (...args: unknown[]) => logs.push(args.join(" "));
+      try {
+        await screenshotCommand(outPath, {
+          tabId: "ab12",
+          ifChanged: true,
+          json: true,
+          send: async () => ({
+            result: {
+              ...screenshotResponse().result,
+              changed: true,
+              revision: "s2",
+              pixelChangeRatio: 0.25,
+              diffPixels: 25,
+              totalPixels: 100,
+            },
+          }),
+        });
+        assert.equal(existsSync(outPath), true, "changed screenshot must write to disk");
+        const output = JSON.parse(logs.join("\n"));
+        assert.equal(output.result.changed, true);
+        assert.equal(output.result.revision, "s2");
+        assert.equal(output.result.pixelChangeRatio, 0.25);
+        assert.equal(output.result.screenshotPath, outPath);
+      } finally {
+        console.log = origLog;
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    });
   });
 });

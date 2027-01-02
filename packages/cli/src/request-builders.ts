@@ -27,6 +27,7 @@ import { buildCloseRequest } from "./commands/close.js";
 import { buildConsoleRequest } from "./commands/console.js";
 import { buildCookiesRequest } from "./commands/cookies.js";
 import { buildDialogRequest } from "./commands/dialog.js";
+import { buildDiffRequest } from "./commands/diff.js";
 import { buildDownloadRequest } from "./commands/download.js";
 import { buildErrorsRequest } from "./commands/errors.js";
 import { buildEvalRequest } from "./commands/eval.js";
@@ -72,6 +73,7 @@ export const COMMAND_REQUEST_BUILDERS: Readonly<Record<string, CommandRequestBui
   close: buildCloseRequest,
   snap: buildSnapshotRequest,
   screenshot: buildScreenshotRequest,
+  diff: buildDiffRequest,
   pdf: buildPdfRequest,
   get: buildGetRequest,
   read: buildReadRequest,

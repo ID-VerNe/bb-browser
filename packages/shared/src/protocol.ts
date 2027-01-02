@@ -21,6 +21,7 @@ export type ActionType =
   | "select"
   | "get"
   | "screenshot"
+  | "diff"
   | "pdf"
   | "close"
   | "press"
@@ -220,6 +221,20 @@ export interface Request {
   format?: "png" | "jpeg" | "webp";
   /** 有损压缩质量 0-100，仅对 jpeg/webp 生效（screenshot 命令使用） */
   quality?: number;
+  /** 与该 tab 上次截图基线做像素比对，无变化时跳过落盘并省略 dataUrl（screenshot --if-changed） */
+  ifChanged?: boolean;
+  /** 像素变化比例阈值 0-1（screenshot --if-changed / diff 使用，默认 0） */
+  threshold?: number;
+  /** 本地基线 PNG 文件路径（diff screenshot 使用，仅本地 CLI 允许） */
+  baseline?: string;
+  /** Base64 编码的基线 PNG 载荷（diff screenshot 使用，远程 Hub 与本地均支持，上限 16 MB） */
+  baselineBase64?: string;
+  /** diff url 的第一个目标 URL */
+  url1?: string;
+  /** diff url 的第二个目标 URL */
+  url2?: string;
+  /** diff url 是否进行视觉截图比对（--screenshot） */
+  screenshot?: boolean;
   /** PDF 横向排版（pdf 命令使用，默认 false） */
   landscape?: boolean;
   /** 输出页眉页脚（pdf 命令使用，默认 false） */
@@ -772,6 +787,22 @@ export interface ResponseData {
   annotated?: boolean;
   /** 实际输出格式：截图为 png/jpeg/webp（默认 png），pdf 命令为 pdf */
   format?: "png" | "jpeg" | "webp" | "pdf";
+  /** 截图是否超出阈值发生变化（screenshot --if-changed / diff 返回） */
+  changed?: boolean;
+  /** 按 tab 单调递增的截图基线版本号（s1, s2, ...；screenshot --if-changed 返回） */
+  revision?: string;
+  /** 差异像素占比（0-1；screenshot --if-changed / diff 返回） */
+  pixelChangeRatio?: number;
+  /** 存在像素差异的像素总数（diff / screenshot --if-changed 返回） */
+  diffPixels?: number;
+  /** 比较画布的总像素数（diff / screenshot --if-changed 返回） */
+  totalPixels?: number;
+  /** 本地保存的差异图 PNG 路径（diff 命令的 CLI JSON 输出） */
+  diffPath?: string;
+  /** 比较画布宽度（像素；diff 返回） */
+  width?: number;
+  /** 比较画布高度（像素；diff 返回） */
+  height?: number;
   /** eval 执行结果 */
   result?: unknown;
   /** 标签页列表（tab_list 命令返回） */

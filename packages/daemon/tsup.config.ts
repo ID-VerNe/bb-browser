@@ -16,7 +16,7 @@ export default defineConfig({
     __BB_BROWSER_VERSION__: JSON.stringify(packageJson.version),
   },
   banner: {
-    js: "#!/usr/bin/env node",
+    js: "#!/usr/bin/env node\nimport { createRequire as __bbCreateRequire } from 'node:module';\nconst require = __bbCreateRequire(import.meta.url);",
   },
   // Keep the workspace build byte-comparable with the shipped one (#56). The
   // root `tsup.config.ts` bundles everything except `ws`; this package used to

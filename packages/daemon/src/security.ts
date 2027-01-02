@@ -77,6 +77,7 @@ export const REMOTE_ALLOWED_COMMANDS = [
   // observation that does not evaluate attacker-supplied code
   "snap",
   "screenshot",
+  "diff",
   "get",
   "read",
   // structured locator query (#298): only fixed CSS/text/role/label/testid

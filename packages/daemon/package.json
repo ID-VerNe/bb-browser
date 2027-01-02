@@ -24,10 +24,13 @@
     "@connectrpc/connect": "^2.1.1",
     "@connectrpc/connect-node": "^2.1.1",
     "@pinixai/hub-client": "^0.2.0",
-    "fflate": "^0.8.4"
+    "fflate": "^0.8.4",
+    "pixelmatch": "^8.0.0",
+    "pngjs": "^7.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/pngjs": "^6.0.5",
     "tsup": "^8.0.0",
     "tsx": "^4.20.6",
     "typescript": "^5.7.0",

@@ -146,6 +146,27 @@ export interface CachedSnapshot {
   optionsKey: string;
 }
 
+export interface ScreenshotOptionsSignature {
+  fullPage: boolean;
+  ref?: string;
+  annotate: boolean;
+  format: "png" | "jpeg" | "webp";
+  quality?: number;
+}
+
+/** Single latest cached screenshot baseline stored per open tab (bounded to 16 MiB). */
+export interface CachedScreenshot {
+  png: Buffer;
+  revision: string;
+  /** URL of the document represented by the cached screenshot. */
+  url: string;
+  options: ScreenshotOptionsSignature;
+  optionsKey: string;
+}
+
+/** Maximum per-tab cached screenshot PNG buffer size (16 MiB). */
+export const MAX_TAB_SCREENSHOT_CACHE_BYTES = 16 * 1024 * 1024;
+
 /** Mapping from a frameId to its owning CDP session and metadata. */
 export interface FrameSessionMapping {
   frameId: string;
@@ -188,6 +209,12 @@ export class TabState {
 
   /** Per-tab monotonic counter for snapshot revisions (r1, r2, ...). */
   private snapshotRevisionCounter = 0;
+
+  /** Most recent cached screenshot baseline for `screenshot --if-changed`. */
+  lastScreenshot: CachedScreenshot | null = null;
+
+  /** Per-tab monotonic counter for screenshot revisions (s1, s2, ...). */
+  private screenshotRevisionCounter = 0;
 
   /**
    * Last known pointer position in top-frame viewport coordinates. Raw
@@ -621,6 +648,7 @@ export class TabState {
     this.navigationEpoch += 1;
     this.challengeCache = null;
     this.clearSnapshotCache();
+    this.clearScreenshotCache();
   }
 
   /** Drop the cached snapshot baseline (on tab close or URL navigation). */
@@ -631,6 +659,31 @@ export class TabState {
   /** Replace the tab's single cached snapshot baseline. */
   setSnapshotCache(entry: CachedSnapshot): void {
     this.lastSnapshot = entry;
+  }
+
+  /** Drop the cached screenshot baseline (on tab close or URL navigation). */
+  clearScreenshotCache(): void {
+    this.lastScreenshot = null;
+  }
+
+  /**
+   * Replace the tab's single cached screenshot baseline if its PNG size is
+   * within MAX_TAB_SCREENSHOT_CACHE_BYTES (16 MiB). Oversized captures clear
+   * the cache and return false so daemon memory stays bounded.
+   */
+  setScreenshotCache(entry: CachedScreenshot): boolean {
+    if (entry.png.byteLength > MAX_TAB_SCREENSHOT_CACHE_BYTES) {
+      this.lastScreenshot = null;
+      return false;
+    }
+    this.lastScreenshot = entry;
+    return true;
+  }
+
+  /** Return the next tab-local screenshot revision (`s1`, `s2`, ...). */
+  nextScreenshotRevision(): string {
+    this.screenshotRevisionCounter += 1;
+    return `s${this.screenshotRevisionCounter}`;
   }
 
   /** Stable scope identifier for the document currently selected by `frame`. */

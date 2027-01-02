@@ -7,7 +7,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { access, copyFile, mkdir, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -95,6 +95,13 @@ import {
   MAX_CACHED_SNAPSHOT_CHARS,
   normalizeSnapshotOptions,
 } from "./snapshot-diff.js";
+import {
+  diffPngBuffers,
+  isPngBuffer,
+  MAX_DIFF_BASELINE_BYTES,
+  normalizeScreenshotOptions,
+  validateDiffThreshold,
+} from "./screenshot-diff.js";
 import {
   assertDomainAllowed,
   assertHubCommandAllowed,
@@ -4132,6 +4139,248 @@ async function resolveElementClip(
 }
 
 /**
+ * Resolve a CSS selector's bounding rect in top-page coordinates for clipped
+ * screenshots (`diff screenshot --selector <sel>`), enforcing MAX_SCREENSHOT_DIMENSION.
+ */
+async function resolveSelectorClip(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  rawSelector: string,
+): Promise<{ x: number; y: number; width: number; height: number }> {
+  const selector = rawSelector.trim();
+  if (!selector) throw new Error("Missing CSS selector for a clipped screenshot.");
+
+  const frameTarget = await resolveActiveFrameTarget(cdp, targetId, tab);
+  const evalScript = `(() => {
+    let el;
+    try {
+      el = document.querySelector(${JSON.stringify(selector)});
+    } catch (e) {
+      return { error: "Invalid CSS selector: " + (e && e.message ? e.message : String(e)) };
+    }
+    if (!el) return { error: "Selector matched no elements: " + ${JSON.stringify(selector)} };
+    const r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  })()`;
+
+  const rect = frameTarget
+    ? await evaluateOnFrame<{
+        left?: number;
+        top?: number;
+        width?: number;
+        height?: number;
+        error?: string;
+      }>(cdp, targetId, frameTarget, evalScript, true)
+    : await cdp.evaluate<{
+        left?: number;
+        top?: number;
+        width?: number;
+        height?: number;
+        error?: string;
+      }>(targetId, evalScript, true);
+
+  if (rect?.error) {
+    throw new Error(rect.error);
+  }
+  if (
+    !rect ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    (rect.width ?? 0) <= 0 ||
+    (rect.height ?? 0) <= 0
+  ) {
+    throw new Error(
+      `Element matching selector "${selector}" has no visible bounding box (it may be hidden or display:none).`,
+    );
+  }
+
+  const topScroll = await cdp
+    .evaluate<{ x: number; y: number }>(
+      targetId,
+      "({ x: window.scrollX || window.pageXOffset || 0, y: window.scrollY || window.pageYOffset || 0 })",
+      true,
+    )
+    .catch(() => ({ x: 0, y: 0 }));
+
+  let offset = { x: 0, y: 0 };
+  if (tab.activeFrameId) {
+    try {
+      offset = await computeFrameViewportOffset(cdp, targetId, tab, tab.activeFrameId);
+    } catch {
+      offset = { x: 0, y: 0 };
+    }
+  }
+
+  const x = (rect.left ?? 0) + offset.x + (topScroll?.x ?? 0);
+  const y = (rect.top ?? 0) + offset.y + (topScroll?.y ?? 0);
+  const width = rect.width!;
+  const height = rect.height!;
+
+  if (width > MAX_SCREENSHOT_DIMENSION || height > MAX_SCREENSHOT_DIMENSION) {
+    throw screenshotTooLargeError({
+      width: Math.ceil(width),
+      height: Math.ceil(height),
+    });
+  }
+  return { x, y, width, height };
+}
+
+/**
+ * Capture a PNG screenshot buffer from a tab (viewport, fullPage, ref, or selector).
+ * Enforces MAX_SCREENSHOT_DIMENSION and supports hidden-tab capture.
+ */
+async function capturePngScreenshot(
+  cdp: CdpConnection,
+  targetId: string,
+  tab: TabState,
+  opts: { fullPage?: boolean; ref?: string; selector?: string },
+): Promise<{ base64: string; buffer: Buffer }> {
+  const visibilityState = await cdp
+    .evaluate<string>(targetId, CLEANUP_HIGHLIGHTS_SCRIPT, true)
+    .catch(() => undefined);
+
+  const captureParams: Record<string, unknown> = { format: "png", fromSurface: true };
+  let clipSize: ScreenshotClipSize | undefined;
+
+  if (opts.fullPage) {
+    const metrics = await cdp.sessionCommand<{
+      cssContentSize?: { width: number; height: number };
+      contentSize?: { width: number; height: number };
+      cssLayoutViewport?: { clientWidth: number; clientHeight: number };
+      layoutViewport?: { clientWidth: number; clientHeight: number };
+    }>(targetId, "Page.getLayoutMetrics", {});
+    const content = metrics.cssContentSize ?? metrics.contentSize;
+    const viewport = metrics.cssLayoutViewport ?? metrics.layoutViewport;
+    if (content || viewport) {
+      const width = Math.max(1, Math.ceil(Math.max(content?.width ?? 0, viewport?.clientWidth ?? 0)));
+      const height = Math.max(1, Math.ceil(Math.max(content?.height ?? 0, viewport?.clientHeight ?? 0)));
+      if (width > MAX_SCREENSHOT_DIMENSION || height > MAX_SCREENSHOT_DIMENSION) {
+        throw new Error(screenshotTooLargeError({ width, height }));
+      }
+      captureParams.captureBeyondViewport = true;
+      captureParams.clip = { x: 0, y: 0, width, height, scale: 1 };
+      clipSize = { width, height };
+    }
+  } else if (opts.ref) {
+    const clip = await resolveElementClip(cdp, targetId, tab, opts.ref);
+    captureParams.captureBeyondViewport = true;
+    captureParams.clip = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
+    clipSize = { width: clip.width, height: clip.height };
+  } else if (opts.selector) {
+    const clip = await resolveSelectorClip(cdp, targetId, tab, opts.selector);
+    captureParams.captureBeyondViewport = true;
+    captureParams.clip = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
+    clipSize = { width: clip.width, height: clip.height };
+  }
+
+  let result: { data: string };
+  try {
+    result =
+      visibilityState === "hidden"
+        ? await captureHiddenTabScreenshot(cdp, targetId, captureParams)
+        : await cdp.sessionCommand<{ data: string }>(
+            targetId,
+            "Page.captureScreenshot",
+            captureParams,
+          );
+  } catch (error) {
+    const mapped = mapScreenshotCaptureError(error, clipSize);
+    if (typeof mapped === "string") throw new Error(mapped);
+    throw mapped;
+  }
+
+  return {
+    base64: result.data,
+    buffer: Buffer.from(result.data, "base64"),
+  };
+}
+
+/**
+ * Load and validate a baseline PNG for `diff screenshot`.
+ * Remote Hub callers are forbidden from passing raw filesystem paths (`baseline`)
+ * and must pass a bounded `baselineBase64` payload instead.
+ */
+async function loadDiffBaselinePng(
+  request: Request,
+  source: InvokeSource,
+): Promise<Buffer> {
+  if (source === "hub" && request.baseline !== undefined) {
+    throw new Error(
+      "Reading a local --baseline file path is not allowed for remote Hub callers. Provide baselineBase64 instead.",
+    );
+  }
+
+  if (request.baselineBase64 !== undefined) {
+    const raw = String(request.baselineBase64).replace(/^data:image\/png;base64,/i, "").trim();
+    if (!raw) {
+      throw new Error("baselineBase64 is empty.");
+    }
+    const maxBase64Chars = Math.ceil((MAX_DIFF_BASELINE_BYTES * 4) / 3) + 16;
+    if (raw.length > maxBase64Chars) {
+      throw new Error(
+        `Baseline PNG payload exceeds maximum size of ${MAX_DIFF_BASELINE_BYTES} bytes (16 MiB).`,
+      );
+    }
+    const buf = Buffer.from(raw, "base64");
+    if (buf.byteLength > MAX_DIFF_BASELINE_BYTES) {
+      throw new Error(
+        `Baseline PNG payload exceeds maximum size of ${MAX_DIFF_BASELINE_BYTES} bytes (16 MiB).`,
+      );
+    }
+    if (!isPngBuffer(buf)) {
+      throw new Error("Baseline payload is not a valid PNG image.");
+    }
+    return buf;
+  }
+
+  if (request.baseline) {
+    let info;
+    try {
+      info = await stat(request.baseline);
+    } catch {
+      throw new Error(`Baseline file not found: ${request.baseline}`);
+    }
+    if (!info.isFile()) {
+      throw new Error(`Baseline path is not a regular file: ${request.baseline}`);
+    }
+    if (info.size > MAX_DIFF_BASELINE_BYTES) {
+      throw new Error(
+        `Baseline PNG file exceeds maximum size of ${MAX_DIFF_BASELINE_BYTES} bytes (16 MiB).`,
+      );
+    }
+    const buf = await readFile(request.baseline);
+    if (!isPngBuffer(buf)) {
+      throw new Error(`Baseline file is not a valid PNG image: ${request.baseline}`);
+    }
+    return buf;
+  }
+
+  throw new Error(
+    "Missing baseline PNG: specify --baseline <file> (or baselineBase64 for remote callers).",
+  );
+}
+
+/**
+ * Best-effort wait for a newly navigated document to reach `complete` readyState
+ * before taking a screenshot in `diff url`.
+ */
+async function waitForPageReadyForDiff(
+  cdp: CdpConnection,
+  targetId: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = await cdp
+      .evaluate<string>(targetId, "document.readyState", true)
+      .catch(() => undefined);
+    if (state === "complete") return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+/**
  * Dispatch a command request. This is the core function that handles all
  * browser automation commands via CDP.
  */
@@ -4549,6 +4798,144 @@ export async function dispatchRequest(
     }
   }
 
+  // diff url does not require a pre-existing tab: it opens a temporary
+  // background tab, captures both URLs with matching viewport settings, and
+  // closes the temporary tab reliably in `finally`.
+  if (request.method === "diff" && (request.action ?? "").toLowerCase() === "url") {
+    let threshold: number;
+    try {
+      threshold = validateDiffThreshold(request.threshold);
+    } catch (error) {
+      return fail(error);
+    }
+    const rawUrl1 = request.url1?.trim();
+    const rawUrl2 = request.url2?.trim();
+    if (!rawUrl1 || !rawUrl2) {
+      return fail("diff url requires both url1 and url2.");
+    }
+    if (request.screenshot !== true) {
+      return fail("diff url requires --screenshot (screenshot: true).");
+    }
+
+    let url1: string;
+    let url2: string;
+    try {
+      url1 = await guardNavigationUrl(
+        rawUrl1,
+        source,
+        options.resolveAddresses,
+        effectiveAllowedDomains,
+      );
+      await guardRemotePageUrl(
+        url1,
+        source,
+        options.resolveAddresses,
+        effectiveAllowedDomains,
+      );
+      url2 = await guardNavigationUrl(
+        rawUrl2,
+        source,
+        options.resolveAddresses,
+        effectiveAllowedDomains,
+      );
+      await guardRemotePageUrl(
+        url2,
+        source,
+        options.resolveAddresses,
+        effectiveAllowedDomains,
+      );
+    } catch (error) {
+      return fail(error);
+    }
+
+    let tempTargetId: string | undefined;
+    try {
+      const created = await createAttachedBlankTarget(cdp, {
+        sessionName,
+        updateCurrentTargetWhenUnscoped: false,
+        closeOnError: true,
+      });
+      tempTargetId = created.targetId;
+      const tempTab = cdp.tabManager.getTab(tempTargetId);
+      if (!tempTab) {
+        return fail("Internal error: temporary tab state not found");
+      }
+
+      await cdp.pageCommand(tempTargetId, "Page.navigate", { url: url1 });
+      await waitForPageReadyForDiff(cdp, tempTargetId);
+      if (source === "hub") {
+        const finalUrl1 = await cdp
+          .evaluate<string>(tempTargetId, "window.location.href", true)
+          .catch(() => tempTab.lastUrl || url1);
+        await guardRemotePageUrl(
+          finalUrl1,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      }
+      const capture1 = await capturePngScreenshot(cdp, tempTargetId, tempTab, {
+        fullPage: request.fullPage,
+      });
+
+      await cdp.pageCommand(tempTargetId, "Page.navigate", { url: url2 });
+      await waitForPageReadyForDiff(cdp, tempTargetId);
+      if (source === "hub") {
+        const finalUrl2 = await cdp
+          .evaluate<string>(tempTargetId, "window.location.href", true)
+          .catch(() => tempTab.lastUrl || url2);
+        await guardRemotePageUrl(
+          finalUrl2,
+          source,
+          options.resolveAddresses,
+          effectiveAllowedDomains,
+        );
+      }
+      const capture2 = await capturePngScreenshot(cdp, tempTargetId, tempTab, {
+        fullPage: request.fullPage,
+      });
+
+      const diff = diffPngBuffers(capture1.buffer, capture2.buffer, {
+        threshold,
+        generateDiffImage: true,
+      });
+
+      const dataDir = path.join(
+        process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"),
+        "data",
+        "browser",
+        "screenshots",
+      );
+      await mkdir(dataDir, { recursive: true });
+      const filename = `diff-${Date.now()}.png`;
+      await writeFile(path.join(dataDir, filename), diff.diffPng!);
+
+      const data: Record<string, unknown> = {
+        changed: diff.changed,
+        diffPixels: diff.diffPixels,
+        totalPixels: diff.totalPixels,
+        pixelChangeRatio: diff.pixelChangeRatio,
+        width: diff.width,
+        height: diff.height,
+        path: `pinix://browser/screenshots/${filename}`,
+        format: "png",
+      };
+      if (request.includeBase64) {
+        data.dataUrl = `data:image/png;base64,${diff.diffPng!.toString("base64")}`;
+      }
+      return ok(data);
+    } catch (error) {
+      return fail(error);
+    } finally {
+      if (tempTargetId) {
+        const tempTab = cdp.tabManager.getTab(tempTargetId);
+        tempTab?.clearScreenshotCache();
+        tempTab?.clearSnapshotCache();
+        await cdp.browserCommand("Target.closeTarget", { targetId: tempTargetId }).catch(() => {});
+      }
+    }
+  }
+
   const target = await cdp.ensurePageTarget(
     tabRef !== undefined && !useCurrentTab ? String(tabRef) : undefined,
     sessionName,
@@ -4692,6 +5079,7 @@ export async function dispatchRequest(
       await cdp.browserCommand("Target.closeTarget", { targetId: target.id });
       tab.refs = {};
       tab.clearSnapshotCache();
+      tab.clearScreenshotCache();
       return ok({ tab: shortId, seq });
     }
 
@@ -4741,12 +5129,21 @@ export async function dispatchRequest(
     case "screenshot": {
       let imageFormat: "png" | "jpeg" | "webp";
       let imageQuality: number | undefined;
+      let diffThreshold = 0;
       try {
         imageFormat = normalizeScreenshotFormat(request.format);
         imageQuality = validateScreenshotQuality(imageFormat, request.quality);
         if (request.fullPage && request.ref) {
           throw new Error(
             "--full and --ref are mutually exclusive: use --ref to clip a single element, or --full for the whole page.",
+          );
+        }
+        if (request.threshold !== undefined || request.ifChanged) {
+          diffThreshold = validateDiffThreshold(request.threshold);
+        }
+        if (request.ifChanged && imageFormat !== "png") {
+          throw new Error(
+            `--if-changed requires PNG format (received "${imageFormat}").`,
           );
         }
       } catch (error) {
@@ -4836,17 +5233,94 @@ export async function dispatchRequest(
             .catch(() => undefined);
         }
       }
+
+      const imageBuffer = Buffer.from(result.data, "base64");
+      let ifChangedMeta:
+        | {
+            changed: boolean;
+            revision: string;
+            pixelChangeRatio: number;
+            diffPixels?: number;
+            totalPixels?: number;
+          }
+        | undefined;
+
+      if (request.ifChanged) {
+        const { options: screenshotOptions, optionsKey } = normalizeScreenshotOptions({
+          fullPage: request.fullPage,
+          ref: request.ref,
+          annotate: request.annotate,
+          format: imageFormat,
+          quality: imageQuality,
+        });
+        const pageUrl = tab.lastUrl || target.url;
+        const cached = tab.lastScreenshot;
+        const isCompatibleBaseline =
+          cached !== null &&
+          cached.optionsKey === optionsKey &&
+          cached.url === pageUrl;
+
+        if (isCompatibleBaseline) {
+          const diff = diffPngBuffers(cached.png, imageBuffer, {
+            threshold: diffThreshold,
+            generateDiffImage: false,
+          });
+          if (!diff.changed) {
+            return ok({
+              changed: false,
+              revision: cached.revision,
+              pixelChangeRatio: diff.pixelChangeRatio,
+              diffPixels: diff.diffPixels,
+              totalPixels: diff.totalPixels,
+              fullPage: Boolean(request.fullPage),
+              format: imageFormat,
+              tab: shortId,
+            });
+          }
+          const revision = tab.nextScreenshotRevision();
+          tab.setScreenshotCache({
+            png: imageBuffer,
+            revision,
+            url: pageUrl,
+            options: screenshotOptions,
+            optionsKey,
+          });
+          ifChangedMeta = {
+            changed: true,
+            revision,
+            pixelChangeRatio: diff.pixelChangeRatio,
+            diffPixels: diff.diffPixels,
+            totalPixels: diff.totalPixels,
+          };
+        } else {
+          const revision = tab.nextScreenshotRevision();
+          tab.setScreenshotCache({
+            png: imageBuffer,
+            revision,
+            url: pageUrl,
+            options: screenshotOptions,
+            optionsKey,
+          });
+          ifChangedMeta = {
+            changed: true,
+            revision,
+            pixelChangeRatio: 1,
+          };
+        }
+      }
+
       const dataDir = path.join(process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"), "data", "browser", "screenshots");
       await mkdir(dataDir, { recursive: true });
       const fileExt = imageFormat === "jpeg" ? "jpg" : imageFormat;
       const filename = `${Date.now()}.${fileExt}`;
-      await writeFile(path.join(dataDir, filename), Buffer.from(result.data, "base64"));
+      await writeFile(path.join(dataDir, filename), imageBuffer);
       const mimeType = imageFormat === "jpeg" ? "image/jpeg" : `image/${imageFormat}`;
       const data: Record<string, unknown> = {
         path: `pinix://browser/screenshots/${filename}`,
         fullPage: Boolean(request.fullPage),
         format: imageFormat,
         tab: shortId,
+        ...(ifChangedMeta ?? {}),
       };
       if (request.annotate) {
         data.annotated = true;
@@ -4856,6 +5330,70 @@ export async function dispatchRequest(
         data.dataUrl = `data:${mimeType};base64,${result.data}`;
       }
       return ok(data);
+    }
+
+    case "diff": {
+      const action = (request.action ?? "").toLowerCase();
+      if (action !== "screenshot") {
+        return fail(
+          `Unknown diff subcommand "${request.action ?? ""}". Supported subcommands: screenshot, url.`,
+        );
+      }
+
+      let threshold: number;
+      try {
+        threshold = validateDiffThreshold(request.threshold);
+        const modeCount =
+          (request.fullPage ? 1 : 0) + (request.ref ? 1 : 0) + (request.selector ? 1 : 0);
+        if (modeCount > 1) {
+          throw new Error(
+            "--full, --ref, and --selector are mutually exclusive: choose at most one capture scope.",
+          );
+        }
+      } catch (error) {
+        return fail(error);
+      }
+
+      try {
+        const baselineBuf = await loadDiffBaselinePng(request, source);
+        const current = await capturePngScreenshot(cdp, target.id, tab, {
+          fullPage: request.fullPage,
+          ref: request.ref,
+          selector: request.selector,
+        });
+        const diff = diffPngBuffers(baselineBuf, current.buffer, {
+          threshold,
+          generateDiffImage: true,
+        });
+
+        const dataDir = path.join(
+          process.env.PINIX_HOME || path.join(os.homedir(), ".pinix"),
+          "data",
+          "browser",
+          "screenshots",
+        );
+        await mkdir(dataDir, { recursive: true });
+        const filename = `diff-${Date.now()}.png`;
+        await writeFile(path.join(dataDir, filename), diff.diffPng!);
+
+        const data: Record<string, unknown> = {
+          changed: diff.changed,
+          diffPixels: diff.diffPixels,
+          totalPixels: diff.totalPixels,
+          pixelChangeRatio: diff.pixelChangeRatio,
+          width: diff.width,
+          height: diff.height,
+          path: `pinix://browser/screenshots/${filename}`,
+          format: "png",
+          tab: shortId,
+        };
+        if (request.includeBase64) {
+          data.dataUrl = `data:image/png;base64,${diff.diffPng!.toString("base64")}`;
+        }
+        return ok(data);
+      } catch (error) {
+        return fail(error);
+      }
     }
 
     case "pdf": {

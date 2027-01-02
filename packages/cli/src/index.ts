@@ -28,6 +28,7 @@ import { getCommand, type GetAttribute } from "./commands/get.js";
 import { readCommand } from "./commands/read.js";
 import { findCommand } from "./commands/find.js";
 import { screenshotCommand } from "./commands/screenshot.js";
+import { diffCommand } from "./commands/diff.js";
 import { pdfCommand } from "./commands/pdf.js";
 import { pressCommand } from "./commands/press.js";
 import { waitCommand } from "./commands/wait.js";
@@ -889,9 +890,26 @@ async function main(): Promise<void> {
           format: parsed.flags.format,
           quality: parsed.flags.quality,
           annotate: parsed.flags.annotate,
+          ifChanged: parsed.flags.ifChanged,
+          threshold: parsed.flags.threshold,
           waitFor: parsed.flags.waitFor,
           waitNetworkIdle: parsed.flags.waitNetworkIdle,
           timeoutMs,
+        });
+        break;
+      }
+
+      case "diff": {
+        await diffCommand(parsed.args, {
+          json: parsed.flags.json,
+          tabId: globalTabId,
+          baseline: parsed.flags.baseline,
+          output: parsed.flags.output,
+          threshold: parsed.flags.threshold,
+          full: parsed.flags.full,
+          ref: parsed.flags.ref,
+          selector: parsed.flags.selector,
+          screenshot: parsed.flags.screenshot,
         });
         break;
       }
