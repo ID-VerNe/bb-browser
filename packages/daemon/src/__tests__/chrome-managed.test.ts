@@ -255,7 +255,7 @@ describe("extractZip", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("extracts nested deflate entries and empty files", () => {
+  it("extracts nested deflate entries and empty files", async () => {
     writeFileSync(
       zipPath,
       zipSync({
@@ -265,7 +265,7 @@ describe("extractZip", () => {
       }),
     );
 
-    extractZip(zipPath, outDir);
+    await extractZip(zipPath, outDir);
 
     assert.equal(
       readFileSync(path.join(outDir, "chrome-win64", "chrome.exe"), "utf8"),
@@ -278,54 +278,74 @@ describe("extractZip", () => {
     assert.equal(readFileSync(path.join(outDir, "chrome-win64", "empty.txt")).length, 0);
   });
 
-  it("extracts stored (uncompressed) entries that span several reads", () => {
+  it("extracts stored (uncompressed) entries that span several reads", async () => {
     // Pass-through decoding hands back a *view* of the very chunk we pushed, so
     // the caller must not hand it the buffer it reuses for the next read. The
-    // entry has to cross the 1 MB read buffer for that aliasing to bite.
+    // entry has to cross the read buffer for that aliasing to bite.
     const payload = Buffer.alloc(1.5 * 1024 * 1024);
     for (let i = 0; i < payload.length; i++) payload[i] = i % 251;
     writeFileSync(zipPath, zipSync({ "a/stored.bin": new Uint8Array(payload) }, { level: 0 }));
 
-    extractZip(zipPath, outDir);
+    await extractZip(zipPath, outDir);
 
     assert.ok(readFileSync(path.join(outDir, "a", "stored.bin")).equals(payload));
   });
 
-  it("streams entries larger than one read chunk without corrupting them", () => {
+  it("streams entries larger than one read chunk without corrupting them", async () => {
     const big = Buffer.alloc(3 * 1024 * 1024, 7);
     writeFileSync(zipPath, zipSync({ "chrome-win64/chrome.dll": new Uint8Array(big) }));
 
-    extractZip(zipPath, outDir);
+    await extractZip(zipPath, outDir);
 
     assert.ok(readFileSync(path.join(outDir, "chrome-win64", "chrome.dll")).equals(big));
   });
 
-  it("refuses a zip-slip entry and writes nothing outside the destination", () => {
+  it("yields to the event loop so timers fire during multi-chunk extraction", async () => {
+    const payload = Buffer.alloc(4 * 1024 * 1024);
+    for (let i = 0; i < payload.length; i++) payload[i] = (i * 13) & 0xff;
+    writeFileSync(zipPath, zipSync({ "chrome-win64/payload.bin": new Uint8Array(payload) }, { level: 0 }));
+
+    let ticksDuringExtract = 0;
+    const interval = setInterval(() => {
+      ticksDuringExtract += 1;
+    }, 1);
+
+    try {
+      await extractZip(zipPath, outDir);
+    } finally {
+      clearInterval(interval);
+    }
+
+    assert.ok(ticksDuringExtract >= 1, `expected timer ticks during async extraction, got ${ticksDuringExtract}`);
+    assert.ok(readFileSync(path.join(outDir, "chrome-win64", "payload.bin")).equals(payload));
+  });
+
+  it("refuses a zip-slip entry and writes nothing outside the destination", async () => {
     writeFileSync(zipPath, zipSync({ "../escape.txt": strToU8("pwned") }));
 
-    assert.throws(() => extractZip(zipPath, outDir), /outside/);
+    await assert.rejects(() => extractZip(zipPath, outDir), /outside/);
     assert.equal(existsSync(path.join(dir, "escape.txt")), false);
   });
 
-  it("refuses an absolute entry name too", () => {
+  it("refuses an absolute entry name too", async () => {
     // fflate hands out the raw name, so `/abs.txt` ("/"-rooted) must not be
     // resolved as if it were inside the destination.
     writeFileSync(zipPath, zipSync({ "/abs.txt": strToU8("pwned") }));
 
-    assert.throws(() => extractZip(zipPath, outDir), /outside/);
+    await assert.rejects(() => extractZip(zipPath, outDir), /outside/);
     assert.equal(existsSync("/abs.txt"), false);
   });
 
-  it("rejects bytes that are not a zip at all", () => {
+  it("rejects bytes that are not a zip at all", async () => {
     // `Unzip` scans for local file headers and never reads the central
     // directory, so garbage yields zero entries and no error of its own. That
     // must still surface as a failed extraction, not an empty tree.
     writeFileSync(zipPath, "this is not a zip file");
 
-    assert.throws(() => extractZip(zipPath, outDir), /no zip entries found/);
+    await assert.rejects(() => extractZip(zipPath, outDir), /no zip entries found/);
   });
 
-  it("flattens symlinks and exec bits — the reason this is win64-only", () => {
+  it("flattens symlinks and exec bits — the reason this is win64-only", async () => {
     // Tripwire for the #88 review finding: fflate's streaming `Unzip` reads
     // local file headers only, so the central directory's external attributes
     // never reach it. A macOS bundle extracted this way still *looks* installed
@@ -348,7 +368,7 @@ describe("extractZip", () => {
       ]),
     );
 
-    extractZip(zipPath, outDir);
+    await extractZip(zipPath, outDir);
 
     const link = path.join(
       outDir,
@@ -380,37 +400,37 @@ describe("extractChromeZip", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("sends win64 through the in-process inflate", () => {
+  it("sends win64 through the in-process inflate", async () => {
     const calls: string[] = [];
 
-    extractChromeZip("chrome.zip", "out", "win64", {
-      fflate: () => calls.push("fflate"),
-      hostUnzip: () => calls.push("host-unzip"),
+    await extractChromeZip("chrome.zip", "out", "win64", {
+      fflate: () => { calls.push("fflate"); },
+      hostUnzip: () => { calls.push("host-unzip"); },
     });
 
     assert.deepEqual(calls, ["fflate"]);
   });
 
-  it("sends every POSIX platform through the host unzip", () => {
+  it("sends every POSIX platform through the host unzip", async () => {
     // The #88 review blocking: fflate drops symlinks and exec bits, which
     // silently breaks a macOS install. Routing is what prevents that, so it is
     // asserted per platform rather than once.
     for (const platform of ["mac-arm64", "mac-x64", "linux64", "linux-arm64"] as const) {
       const calls: string[] = [];
 
-      extractChromeZip("chrome.zip", "out", platform, {
-        fflate: () => calls.push("fflate"),
-        hostUnzip: () => calls.push("host-unzip"),
+      await extractChromeZip("chrome.zip", "out", platform, {
+        fflate: () => { calls.push("fflate"); },
+        hostUnzip: () => { calls.push("host-unzip"); },
       });
 
       assert.deepEqual(calls, ["host-unzip"], platform);
     }
   });
 
-  it("inflates for real when no extractor is injected", () => {
+  it("inflates for real when no extractor is injected", async () => {
     writeFileSync(zipPath, zipSync({ "chrome-win64/chrome.exe": strToU8("MZ") }));
 
-    extractChromeZip(zipPath, outDir, "win64");
+    await extractChromeZip(zipPath, outDir, "win64");
 
     assert.equal(
       readFileSync(path.join(outDir, "chrome-win64", "chrome.exe"), "utf8"),
@@ -421,7 +441,7 @@ describe("extractChromeZip", () => {
   it(
     "restores symlinks and exec bits via the host unzip",
     { skip: unzipContrastSkipReason() },
-    () => {
+    async () => {
       // The other half of the contrast above: prove the POSIX path actually
       // preserves what fflate flattens.
       writeFileSync(
@@ -432,7 +452,7 @@ describe("extractChromeZip", () => {
         ]),
       );
 
-      extractChromeZip(zipPath, outDir, "linux64");
+      await extractChromeZip(zipPath, outDir, "linux64");
 
       const link = path.join(outDir, "bundle", "Versions", "Current");
       assert.equal(lstatSync(link).isSymbolicLink(), true, "symlink restored");

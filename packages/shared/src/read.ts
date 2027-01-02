@@ -113,6 +113,10 @@ const RAW_TEXT_TAGS = new Set([
   "script", "style", "noscript", "template", "iframe", "svg", "math",
 ]);
 
+const RAW_TEXT_CLOSE_PATTERNS: Record<string, RegExp> = Object.fromEntries(
+  Array.from(RAW_TEXT_TAGS, (tag) => [tag, new RegExp(`</${tag}\\s*>`, "gi")]),
+);
+
 const AUTO_CLOSE_SIBLINGS: Record<string, Set<string>> = {
   p: new Set([
     "address", "article", "aside", "blockquote", "details", "div", "dl",
@@ -266,11 +270,11 @@ function parseHtml(html: string): HtmlElement {
     i = gt + 1;
 
     if (RAW_TEXT_TAGS.has(tag) && !selfClosing) {
-      const closePattern = new RegExp(`</${tag}\\s*>`, "i");
-      const rest = html.slice(i);
-      const match = closePattern.exec(rest);
+      const closePattern = RAW_TEXT_CLOSE_PATTERNS[tag];
+      closePattern.lastIndex = i;
+      const match = closePattern.exec(html);
       if (match) {
-        i += match.index + match[0].length;
+        i = match.index + match[0].length;
       } else {
         i = len;
       }
@@ -695,39 +699,58 @@ function findBestContentNode(root: HtmlElement): HtmlElement {
     return roleMain;
   }
 
-  // Score div/section candidates by non-link text density & paragraph count
+  // Score div/section candidates in a single bottom-up pass (O(N) total time),
+  // preserving exact chrome-subtree text inclusion, link counting, and pre-order tie-breaking.
   let bestNode: HtmlElement | undefined;
   let bestScore = 0;
+  let bestOrder = Number.POSITIVE_INFINITY;
+  let nextOrder = 0;
 
-  const walk = (el: HtmlElement): void => {
-    if (ALWAYS_STRIP_TAGS.has(el.tag) || isHiddenElement(el) || isChromeElement(el)) {
-      return;
+  const visit = (node: HtmlNode, allowCandidates: boolean): { total: number; link: number } => {
+    if (node.kind === "text") {
+      const len = node.value.replace(/\s+/g, " ").trim().length;
+      return { total: len, link: 0 };
     }
-    if (el.tag === "div" || el.tag === "section") {
-      let pCount = 0;
-      let headingCount = 0;
-      for (const child of el.children) {
-        if (child.kind === "element") {
-          if (child.tag === "p" || child.tag === "pre" || child.tag === "table") pCount++;
-          if (/^h[1-6]$/.test(child.tag)) headingCount++;
-        }
+    if (ALWAYS_STRIP_TAGS.has(node.tag) || isHiddenElement(node)) {
+      return { total: 0, link: 0 };
+    }
+
+    const order = nextOrder++;
+    const canScore = allowCandidates && !isChromeElement(node);
+    const isCandidateTag = canScore && (node.tag === "div" || node.tag === "section");
+
+    let total = 0;
+    let link = 0;
+    let pCount = 0;
+    let headingCount = 0;
+
+    for (const child of node.children) {
+      if (isCandidateTag && child.kind === "element") {
+        if (child.tag === "p" || child.tag === "pre" || child.tag === "table") pCount++;
+        if (/^h[1-6]$/.test(child.tag)) headingCount++;
       }
-      if (pCount > 0 || headingCount > 0) {
-        const { total, link } = collectTextLength(el);
-        const linkDensity = total > 0 ? link / total : 1;
-        const score = (total - link * 0.5) * (1 - linkDensity * 0.5) + pCount * 30 + headingCount * 20;
-        if (score > bestScore && total >= 80) {
-          bestScore = score;
-          bestNode = el;
-        }
+      const sub = visit(child, canScore);
+      total += sub.total;
+      link += sub.link;
+    }
+
+    if (isCandidateTag && (pCount > 0 || headingCount > 0)) {
+      const linkDensity = total > 0 ? link / total : 1;
+      const score = (total - link * 0.5) * (1 - linkDensity * 0.5) + pCount * 30 + headingCount * 20;
+      if (
+        total >= 80 &&
+        (score > bestScore || (bestNode !== undefined && score === bestScore && order < bestOrder))
+      ) {
+        bestScore = score;
+        bestOrder = order;
+        bestNode = node;
       }
     }
-    for (const child of el.children) {
-      if (child.kind === "element") walk(child);
-    }
+
+    return node.tag === "a" ? { total, link: total } : { total, link };
   };
 
-  walk(body);
+  visit(body, true);
   return bestNode ?? body;
 }
 
@@ -1472,6 +1495,16 @@ async function readResponseWithByteCap(
   return new TextDecoder("utf-8", { fatal: false }).decode(combined);
 }
 
+interface SafeFetchHeaderMeta {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  url: string;
+  contentType: string;
+}
+
+const LLMS_PROBE_CONCURRENCY = 4;
+
 async function safeFetchText(
   initialUrl: string,
   accept: string,
@@ -1481,19 +1514,53 @@ async function safeFetchText(
     timeoutMs: number;
     assertUrlAllowed?: (url: string) => void | Promise<void>;
     fetchImpl: typeof fetch;
+    signal?: AbortSignal;
+    shouldReadBody?: (meta: SafeFetchHeaderMeta) => boolean;
   },
 ): Promise<SafeFetchResponse> {
   const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new Error(`Read request timed out after ${options.timeoutMs}ms`));
-  }, options.timeoutMs);
+  const onExternalAbort = (): void => {
+    controller.abort(options.signal?.reason ?? new Error("Read request aborted"));
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      onExternalAbort();
+    } else {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (!controller.signal.aborted) {
+    if (options.timeoutMs <= 0) {
+      controller.abort(new Error(`Read request timed out after ${options.timeoutMs}ms`));
+    } else {
+      timer = setTimeout(() => {
+        controller.abort(new Error(`Read request timed out after ${options.timeoutMs}ms`));
+      }, options.timeoutMs);
+    }
+  }
 
   try {
     let currentUrl = initialUrl;
     for (let hop = 0; hop <= options.maxRedirects; hop++) {
+      if (controller.signal.aborted) {
+        const reason = controller.signal.reason;
+        throw reason instanceof Error
+          ? reason
+          : new Error(`Read request timed out after ${options.timeoutMs}ms`);
+      }
+
       // Validate scheme & domain allowlist BEFORE sending request or reading body
       const normalizedHop = normalizeDirectReadUrl(currentUrl);
       await options.assertUrlAllowed?.(normalizedHop);
+
+      if (controller.signal.aborted) {
+        const reason = controller.signal.reason;
+        throw reason instanceof Error
+          ? reason
+          : new Error(`Read request timed out after ${options.timeoutMs}ms`);
+      }
 
       const response = await options.fetchImpl(normalizedHop, {
         method: "GET",
@@ -1518,13 +1585,25 @@ async function safeFetchText(
         continue;
       }
 
-      const body = await readResponseWithByteCap(response, options.maxBytes);
-      return {
+      const contentType = response.headers.get("content-type") ?? "";
+      const meta: SafeFetchHeaderMeta = {
         ok: response.ok,
         status: response.status,
         statusText: response.statusText,
         url: normalizedHop,
-        contentType: response.headers.get("content-type") ?? "",
+        contentType,
+      };
+      if (options.shouldReadBody && !options.shouldReadBody(meta)) {
+        await response.body?.cancel().catch(() => undefined);
+        return {
+          ...meta,
+          body: "",
+        };
+      }
+
+      const body = await readResponseWithByteCap(response, options.maxBytes);
+      return {
+        ...meta,
         body,
       };
     }
@@ -1539,7 +1618,8 @@ async function safeFetchText(
     }
     throw error;
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -1584,7 +1664,7 @@ export async function fetchReadableUrl(
   // Validate initial URL immediately before any probing
   await options.assertUrlAllowed?.(url);
 
-  // 1. --llms index | full discovery
+  // 1. --llms index | full discovery (bounded parallel probes with strict nearest-ancestor precedence)
   if (options.llms) {
     if (hasSelector) {
       throw new Error(
@@ -1593,27 +1673,113 @@ export async function fetchReadableUrl(
     }
     const candidates = buildLlmsCandidateUrls(url, options.llms);
     const filename = options.llms === "full" ? "llms-full.txt" : "llms.txt";
-    for (const candidate of candidates) {
-      const res = await safeFetchText(
-        candidate,
-        "text/markdown, text/plain;q=0.9, */*;q=0.1",
-        fetchOpts,
-      );
-      if (res.ok && !isHtmlContentType(res.contentType) && !looksLikeHtmlDocument(res.body)) {
-        const processed = postProcessReadContent(res.body, {
+    const controllers = candidates.map(() => new AbortController());
+    const errors: Array<unknown> = new Array(candidates.length);
+    const abortLowerPriorityReason = new Error("Aborted lower-priority llms probe");
+    const timeoutError = new Error(`Read request timed out after ${timeoutMs}ms`);
+    const deadline = Date.now() + timeoutMs;
+
+    let bestWinIndex = Number.POSITIVE_INFINITY;
+    let bestWinRes: SafeFetchResponse | undefined;
+    let lowestErrorIndex = Number.POSITIVE_INFINITY;
+    let timedOut = false;
+
+    const abortLowerPriority = (cutoff: number): void => {
+      for (let j = cutoff + 1; j < controllers.length; j++) {
+        if (!controllers[j].signal.aborted) {
+          controllers[j].abort(abortLowerPriorityReason);
+        }
+      }
+    };
+
+    const discoveryTimer = setTimeout(() => {
+      timedOut = true;
+      for (const ctrl of controllers) {
+        if (!ctrl.signal.aborted) {
+          ctrl.abort(timeoutError);
+        }
+      }
+    }, timeoutMs);
+
+    try {
+      let nextIndex = 0;
+      const workerCount = Math.min(LLMS_PROBE_CONCURRENCY, candidates.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const idx = nextIndex++;
+          if (idx >= candidates.length || idx >= bestWinIndex || idx >= lowestErrorIndex || timedOut) {
+            return;
+          }
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) {
+            timedOut = true;
+            if (idx < lowestErrorIndex) {
+              lowestErrorIndex = idx;
+              errors[idx] = timeoutError;
+              abortLowerPriority(idx);
+            }
+            return;
+          }
+          const ctrl = controllers[idx];
+          if (ctrl.signal.aborted) {
+            return;
+          }
+          try {
+            const res = await safeFetchText(
+              candidates[idx],
+              "text/markdown, text/plain;q=0.9, */*;q=0.1",
+              {
+                ...fetchOpts,
+                timeoutMs: remainingMs,
+                signal: ctrl.signal,
+                shouldReadBody: ({ ok, contentType }) => ok && !isHtmlContentType(contentType),
+              },
+            );
+            if (res.ok && !isHtmlContentType(res.contentType) && !looksLikeHtmlDocument(res.body)) {
+              if (idx < bestWinIndex) {
+                bestWinIndex = idx;
+                bestWinRes = res;
+                abortLowerPriority(idx);
+              }
+            }
+          } catch (error) {
+            if (ctrl.signal.aborted && ctrl.signal.reason === abortLowerPriorityReason) {
+              continue;
+            }
+            errors[idx] = error;
+            if (idx < lowestErrorIndex) {
+              lowestErrorIndex = idx;
+              abortLowerPriority(idx);
+            }
+          }
+        }
+      });
+
+      await Promise.all(workers);
+    } finally {
+      clearTimeout(discoveryTimer);
+    }
+
+    for (let i = 0; i < candidates.length; i++) {
+      if (i === bestWinIndex && bestWinRes) {
+        const processed = postProcessReadContent(bestWinRes.body, {
           filter: options.filter,
           outline: options.outline,
           raw: options.raw,
         });
         return {
           content: processed.content,
-          url: res.url,
+          url: bestWinRes.url,
           source: options.llms === "full" ? "llms-full" : "llms-index",
           ...(processed.outline ? { outline: processed.outline } : {}),
-          ...(res.contentType ? { contentType: res.contentType } : {}),
+          ...(bestWinRes.contentType ? { contentType: bestWinRes.contentType } : {}),
         };
       }
+      if (errors[i] !== undefined) {
+        throw errors[i];
+      }
     }
+
     throw new Error(`Could not discover ${filename} for ${url}`);
   }
 
@@ -1623,7 +1789,10 @@ export async function fetchReadableUrl(
     hasSelector
       ? "text/html, application/xhtml+xml;q=0.9, */*;q=0.1"
       : "text/markdown, text/plain;q=0.8, text/html;q=0.5, */*;q=0.1",
-    fetchOpts,
+    {
+      ...fetchOpts,
+      shouldReadBody: ({ ok }) => ok,
+    },
   );
 
   const primaryIsMd =
@@ -1653,14 +1822,22 @@ export async function fetchReadableUrl(
     };
   }
 
-  // 3. Try .md suffix fallback when primary did not return Markdown (skip when --selector requests HTML)
-  const mdFallbackUrl = hasSelector ? null : buildMarkdownFallbackUrl(primary.url);
+  // 3. Try .md suffix fallback when primary did not return Markdown
+  // (skip when --selector requests HTML, or when --raw is set without --require-md)
+  const mdFallbackUrl =
+    hasSelector || (options.raw && !options.requireMd)
+      ? null
+      : buildMarkdownFallbackUrl(primary.url);
   if (mdFallbackUrl) {
     try {
       const mdRes = await safeFetchText(
         mdFallbackUrl,
         "text/markdown, text/plain;q=0.9, */*;q=0.1",
-        fetchOpts,
+        {
+          ...fetchOpts,
+          shouldReadBody: ({ ok, contentType }) =>
+            ok && (isMarkdownContentType(contentType) || isPlainTextContentType(contentType)),
+        },
       );
       if (
         mdRes.ok &&

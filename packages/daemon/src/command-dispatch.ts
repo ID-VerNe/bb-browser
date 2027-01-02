@@ -59,10 +59,10 @@ import {
   type ActiveFrameTarget,
 } from "./frame-routing.js";
 import {
+  countMatches,
   findMatches,
   hasExplicitLocatorPrefix,
   locatorCacheKey,
-  MAX_FIND_LIMIT,
   parseLocatorInput,
   rememberLocatorWarning,
   resolveElement,
@@ -6026,11 +6026,9 @@ export async function dispatchRequest(
           (hasExplicitLocatorPrefix(request.ref) ? request.ref : undefined);
         if (structuredRaw) {
           try {
-            const found = await findMatches(cdp, target.id, tab, structuredRaw, {
-              limit: MAX_FIND_LIMIT,
-            });
+            const counted = await countMatches(cdp, target.id, tab, structuredRaw);
             return ok(await withChallengeWarning(cdp, target.id, {
-              count: found.matchCount,
+              count: counted.matchCount,
               tab: shortId,
             }));
           } catch (error) {

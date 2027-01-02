@@ -19,13 +19,13 @@
  *         chrome | chrome.exe | Google Chrome for Testing   # the binary
  */
 
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { spawn, execFile, type ChildProcess } from "node:child_process";
 import {
-  existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, chmodSync, renameSync, readdirSync, statSync,
-  openSync, readSync, closeSync, writeSync,
+  existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, readdirSync, statSync,
+  createWriteStream,
 } from "node:fs";
+import { mkdir, open, rename as renameAsync, rm, type FileHandle } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
-import { createWriteStream } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { Unzip, UnzipInflate, UnzipPassThrough } from "fflate";
@@ -256,10 +256,8 @@ export async function downloadAndExtractChrome(
   const targetDir = chromeDir(platform);
 
   // Clean up previous
-  if (existsSync(targetDir)) {
-    rmSync(targetDir, { recursive: true, force: true });
-  }
-  mkdirSync(BROWSER_DIR, { recursive: true });
+  await rm(targetDir, { recursive: true, force: true });
+  await mkdir(BROWSER_DIR, { recursive: true });
 
   // Try download sources in order; verify SHA-256 before extraction.
   const urls = getDownloadUrls(platform);
@@ -285,7 +283,7 @@ export async function downloadAndExtractChrome(
       } catch (err) {
         lastError = err;
         try {
-          rmSync(zipPath, { force: true });
+          await rm(zipPath, { force: true });
         } catch {
           // Best-effort cleanup before trying the next source.
         }
@@ -301,14 +299,12 @@ export async function downloadAndExtractChrome(
     }
 
     // Extract
-    if (existsSync(extractDir)) {
-      rmSync(extractDir, { recursive: true, force: true });
-    }
-    mkdirSync(extractDir, { recursive: true });
+    await rm(extractDir, { recursive: true, force: true });
+    await mkdir(extractDir, { recursive: true });
 
     console.error(`${LOG_PREFIX} Extracting...`);
     try {
-      extractChromeZip(zipPath, extractDir, platform);
+      await extractChromeZip(zipPath, extractDir, platform);
     } catch (error) {
       // Extractors already name the zip (and, on Windows, the failing entry).
       throw error instanceof Error
@@ -329,7 +325,7 @@ export async function downloadAndExtractChrome(
       ? findAppBundleRoot(extractDir) ?? path.dirname(binary)
       : path.dirname(binary);
 
-    if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
+    await rm(targetDir, { recursive: true, force: true });
     await moveIntoPlace(binaryParent, targetDir);
 
     const finalPath = chromePath(platform);
@@ -356,9 +352,9 @@ export async function downloadAndExtractChrome(
     // replace the error that got us here.
     for (const leftover of [zipPath, extractDir]) {
       try {
-        rmSync(leftover, { recursive: true, force: true });
+        await rm(leftover, { recursive: true, force: true });
       } catch {
-        // Best effort — the next install clears what is left (`existsSync` guard above).
+        // Best effort — the next install clears what is left.
       }
     }
   }
@@ -382,18 +378,18 @@ export async function moveIntoPlace(
   from: string,
   to: string,
   deps: {
-    rename?: (from: string, to: string) => void;
-    clear?: (to: string) => void;
+    rename?: (from: string, to: string) => void | Promise<void>;
+    clear?: (to: string) => void | Promise<void>;
     retryDelayMs?: number;
   } = {},
 ): Promise<void> {
-  const rename = deps.rename ?? renameSync;
-  const clear = deps.clear ?? ((target: string) => {
-    if (existsSync(target)) rmSync(target, { recursive: true, force: true });
+  const rename = deps.rename ?? renameAsync;
+  const clear = deps.clear ?? (async (target: string) => {
+    await rm(target, { recursive: true, force: true });
   });
 
   try {
-    rename(from, to);
+    await rename(from, to);
     return;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -404,7 +400,7 @@ export async function moveIntoPlace(
     // Clearing a half-written target is a separate failure mode: if *this*
     // throws, the retry never ran, so it must not be reported as "retry failed".
     try {
-      clear(to);
+      await clear(to);
     } catch (clearError) {
       throw new Error(
         `Could not clear ${to} before moving the extracted Chrome into it ` +
@@ -415,7 +411,7 @@ export async function moveIntoPlace(
     }
 
     try {
-      rename(from, to);
+      await rename(from, to);
     } catch (retryError) {
       // Both attempts matter: the first says *why we retried*, the second says
       // *why it still failed*. Dropping either sends people debug the wrong thing.
@@ -507,42 +503,53 @@ export function resolveZipEntry(destDir: string, entryName: string): string {
  * inside an entry can also decode "successfully" into quietly wrong bytes, and
  * so can a payload corrupted in place. Nothing here would notice either.
  */
-export function extractZip(zipPath: string, destDir: string): void {
-  mkdirSync(destDir, { recursive: true });
+const EXTRACT_READ_CHUNK_BYTES = 256 * 1024; // 256 KiB
+
+type ExtractOp =
+  | { kind: "mkdir"; dir: string; entry: string }
+  | { kind: "open"; target: string; entry: string }
+  | { kind: "write"; data: Uint8Array; entry: string }
+  | { kind: "close"; entry: string };
+
+async function writeAllToHandle(handle: FileHandle, data: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < data.length) {
+    const { bytesWritten } = await handle.write(data, offset, data.length - offset);
+    offset += bytesWritten;
+  }
+}
+
+export async function extractZip(zipPath: string, destDir: string): Promise<void> {
+  await mkdir(destDir, { recursive: true });
 
   let currentEntry = "";
   let sawEntry = false;
+  let pendingOps: ExtractOp[] = [];
+
   const unzipper = new Unzip((file) => {
     currentEntry = file.name;
     sawEntry = true;
     if (file.name.endsWith("/")) {
-      mkdirSync(resolveZipEntry(destDir, file.name), { recursive: true });
+      const dir = resolveZipEntry(destDir, file.name);
+      pendingOps.push({ kind: "mkdir", dir, entry: file.name });
       return; // directory entry: nothing to write
     }
 
     const target = resolveZipEntry(destDir, file.name);
-    mkdirSync(path.dirname(target), { recursive: true });
+    pendingOps.push({ kind: "open", target, entry: file.name });
 
-    const fd = openSync(target, "w");
-    let closed = false;
-    const closeFd = () => {
-      if (closed) return;
-      closed = true;
-      closeSync(fd);
-    };
+    const entryName = file.name;
     file.ondata = (err, chunk, final) => {
       if (err) {
-        closeFd();
+        currentEntry = entryName;
         throw err;
       }
-      try {
-        if (chunk?.length) writeSync(fd, chunk);
-      } catch (writeError) {
-        // A failed write (ENOSPC, EBADF) must not leak the descriptor.
-        closeFd();
-        throw writeError;
+      if (chunk?.length) {
+        pendingOps.push({ kind: "write", data: chunk, entry: entryName });
       }
-      if (final) closeFd();
+      if (final) {
+        pendingOps.push({ kind: "close", entry: entryName });
+      }
     };
     file.start();
   });
@@ -551,20 +558,56 @@ export function extractZip(zipPath: string, destDir: string): void {
   // decoder, otherwise `start()` throws "no decompression stream".
   unzipper.register(UnzipPassThrough);
 
-  const source = openSync(zipPath, "r");
+  const source = await open(zipPath, "r");
+  let activeHandle: FileHandle | null = null;
+
+  const closeActiveHandle = async (): Promise<void> => {
+    const handle = activeHandle;
+    activeHandle = null;
+    if (handle) {
+      await handle.close();
+    }
+  };
+
+  const drainPendingOps = async (): Promise<void> => {
+    const ops = pendingOps;
+    pendingOps = [];
+    for (const op of ops) {
+      currentEntry = op.entry;
+      if (op.kind === "mkdir") {
+        await mkdir(op.dir, { recursive: true });
+      } else if (op.kind === "open") {
+        await closeActiveHandle();
+        await mkdir(path.dirname(op.target), { recursive: true });
+        activeHandle = await open(op.target, "w");
+      } else if (op.kind === "write") {
+        if (!activeHandle) {
+          throw new Error(`Unexpected write without open file handle for ${op.entry}`);
+        }
+        await writeAllToHandle(activeHandle, op.data);
+      } else if (op.kind === "close") {
+        await closeActiveHandle();
+      }
+    }
+  };
+
   try {
-    const buffer = Buffer.alloc(1 << 20);
+    const buffer = Buffer.alloc(EXTRACT_READ_CHUNK_BYTES);
     for (;;) {
-      const read = readSync(source, buffer, 0, buffer.length, null);
-      if (read === 0) {
+      const { bytesRead } = await source.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) {
         unzipper.push(new Uint8Array(0), true);
+        await drainPendingOps();
         break;
       }
       // Copy before pushing: a stored entry is handed back as the very chunk we
       // pushed, and `buffer` is reused by the next read.
-      const chunk = Uint8Array.from(buffer.subarray(0, read));
-      // A short read is not EOF for a regular file; only `read === 0` is.
+      const chunk = Uint8Array.from(buffer.subarray(0, bytesRead));
+      // A short read is not EOF for a regular file; only `bytesRead === 0` is.
       unzipper.push(chunk, false);
+      await drainPendingOps();
+      // Yield to the event loop between chunks so HTTP /status probes and timers fire.
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
   } catch (error) {
     throw new Error(
@@ -573,7 +616,16 @@ export function extractZip(zipPath: string, destDir: string): void {
       `${error instanceof Error ? error.message : String(error)}`,
     );
   } finally {
-    closeSync(source);
+    try {
+      await closeActiveHandle();
+    } catch {
+      // Best-effort descriptor cleanup on error.
+    }
+    try {
+      await source.close();
+    } catch {
+      // Best-effort descriptor cleanup on error.
+    }
   }
 
   // `Unzip` scans for local file headers instead of reading the central
@@ -594,33 +646,43 @@ export function extractZip(zipPath: string, destDir: string): void {
  * exec bits that matter). macOS/Linux → host `unzip`, which restores symlinks
  * and permissions; see `extractZip` for why that is not optional there.
  */
-export function extractChromeZip(
+export async function extractChromeZip(
   zipPath: string,
   destDir: string,
   platform: Platform,
   extractors: {
-    fflate?: (zipPath: string, destDir: string) => void;
-    hostUnzip?: (zipPath: string, destDir: string) => void;
+    fflate?: (zipPath: string, destDir: string) => void | Promise<void>;
+    hostUnzip?: (zipPath: string, destDir: string) => void | Promise<void>;
   } = {},
-): void {
+): Promise<void> {
   if (platform !== "win64") {
-    (extractors.hostUnzip ?? hostUnzipExtract)(zipPath, destDir);
+    await (extractors.hostUnzip ?? hostUnzipExtract)(zipPath, destDir);
     return;
   }
-  (extractors.fflate ?? extractZip)(zipPath, destDir);
+  await (extractors.fflate ?? extractZip)(zipPath, destDir);
 }
 
 /**
  * POSIX path: let the system `unzip` do it, because it is the only thing that
  * restores symlinks and modes (see `extractZip`).
  *
- * Arguments go straight to `execFileSync` rather than through a shell: the
+ * Arguments go straight to `execFile` rather than through a shell: the
  * paths come from `BB_BROWSER_HOME`, so a `"` or `$(...)` in the home path
  * would otherwise be shell syntax.
  */
-function hostUnzipExtract(zipPath: string, destDir: string): void {
+async function hostUnzipExtract(zipPath: string, destDir: string): Promise<void> {
   try {
-    execFileSync("unzip", ["-q", "-o", zipPath, "-d", destDir], { stdio: "pipe" });
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        "unzip",
+        ["-q", "-o", zipPath, "-d", destDir],
+        { maxBuffer: 10 * 1024 * 1024 },
+        (error) => {
+          if (error) reject(error);
+          else resolve();
+        },
+      );
+    });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     const hint = code === "ENOENT"

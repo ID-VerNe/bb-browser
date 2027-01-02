@@ -366,4 +366,75 @@ describe("lock-safe profile snapshot & orphan pruning", () => {
     assert.equal(existsSync(liveDir), true);
     assert.equal(existsSync(excludedDir), true);
   });
+
+  it("handles nested subdirectories, sidecars ordered before parent DB, missing sidecars, symlinks, and missing profileDir under concurrency", async () => {
+    // Deeply nested subdirectories with > 32 files to exercise bounded concurrency
+    const nestedRoot = path.join(sourceProfileDir, "Extensions", "ext-1", "1.0.0", "assets");
+    mkdirSync(nestedRoot, { recursive: true });
+    for (let i = 0; i < 40; i++) {
+      writeFileSync(path.join(nestedRoot, `file-${String(i).padStart(2, "0")}.txt`), `payload-${i}`, "utf8");
+    }
+
+    // Subdirectory where a SQLite sidecar appears before its parent DB alphabetically/in directory order
+    const networkDir = path.join(sourceProfileDir, "Network");
+    mkdirSync(networkDir, { recursive: true });
+    writeFileSync(path.join(networkDir, "Cookies-wal"), "net-cookies-wal", "utf8");
+    writeFileSync(path.join(networkDir, "Cookies-shm"), "net-cookies-shm", "utf8");
+    writeFileSync(path.join(networkDir, "Cookies"), "net-cookies-db", "utf8");
+    // SQLite DB with no sidecars at all (tests missing sidecar ENOENT handling)
+    writeFileSync(path.join(networkDir, "History"), "net-history-db", "utf8");
+
+    // Valid (non-dangling) symlink to a real file and to a directory must still be skipped
+    try {
+      symlinkSync(path.join(sourceProfileDir, "Preferences"), path.join(nestedRoot, "link-to-file"));
+      symlinkSync(networkDir, path.join(nestedRoot, "link-to-dir"));
+    } catch {}
+
+    const profile: DiscoveredChromeProfile = {
+      browser: "Google Chrome",
+      browserId: "chrome",
+      name: "Work",
+      directory: "Profile 1",
+      userDataDir: sourceRoot,
+      profileDir: sourceProfileDir,
+      executablePath: "/usr/bin/google-chrome",
+    };
+
+    const snap = await createProfileSnapshot(profile, { bbBrowserHome: bbHome, pid: process.pid });
+    const destProfile = path.join(snap.snapshotDir, "Profile 1");
+
+    // Verify all 40 concurrent nested files copied intact
+    for (let i = 0; i < 40; i++) {
+      assert.equal(
+        readFileSync(path.join(destProfile, "Extensions", "ext-1", "1.0.0", "assets", `file-${String(i).padStart(2, "0")}.txt`), "utf8"),
+        `payload-${i}`,
+      );
+    }
+
+    // Verify SQLite DB + sidecars and DB without sidecars
+    assert.equal(readFileSync(path.join(destProfile, "Network", "Cookies"), "utf8"), "net-cookies-db");
+    assert.equal(readFileSync(path.join(destProfile, "Network", "Cookies-wal"), "utf8"), "net-cookies-wal");
+    assert.equal(readFileSync(path.join(destProfile, "Network", "Cookies-shm"), "utf8"), "net-cookies-shm");
+    assert.equal(readFileSync(path.join(destProfile, "Network", "History"), "utf8"), "net-history-db");
+    assert.equal(existsSync(path.join(destProfile, "Network", "History-wal")), false);
+    assert.equal(existsSync(path.join(destProfile, "Network", "History-shm")), false);
+
+    // Verify symlinks skipped under concurrency
+    assert.equal(existsSync(path.join(destProfile, "Extensions", "ext-1", "1.0.0", "assets", "link-to-file")), false);
+    assert.equal(existsSync(path.join(destProfile, "Extensions", "ext-1", "1.0.0", "assets", "link-to-dir")), false);
+
+    // Verify owner metadata file was written asynchronously
+    const owner = JSON.parse(readFileSync(path.join(snap.snapshotDir, SNAPSHOT_OWNER_FILE), "utf8"));
+    assert.equal(owner.pid, process.pid);
+    assert.equal(owner.profileDirectory, "Profile 1");
+
+    // Missing profileDir still creates an empty destination directory
+    const missingProfile: DiscoveredChromeProfile = {
+      ...profile,
+      directory: "Profile Missing",
+      profileDir: path.join(sourceRoot, "Profile Missing"),
+    };
+    const missingSnap = await createProfileSnapshot(missingProfile, { bbBrowserHome: bbHome, pid: process.pid });
+    assert.equal(existsSync(path.join(missingSnap.snapshotDir, "Profile Missing")), true);
+  });
 });

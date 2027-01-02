@@ -489,4 +489,242 @@ describe("Direct URL fetch (negotiation, .md fallback, llms.txt, caps, allowlist
     assert.throws(() => filterMarkdownSections(md, "a".repeat(257)), /too long/i);
     assert.ok(Date.now() - start < 200);
   });
+
+  it("preserves pre-order tie-breaking, chrome child text totals, and div-inside-anchor link accounting in bottom-up scoring", () => {
+    // 1. Equal-score tie-breaking: earlier pre-order sibling wins.
+    const filler = "A".repeat(90);
+    const tieHtml = `<!doctype html><html><body>
+      <div class="first-box"><p>FIRST_ ${filler}</p></div>
+      <div class="second-box"><p>SECOND ${filler}</p></div>
+    </body></html>`;
+    const tieResult = extractReadableMarkdown(tieHtml);
+    assert.ok(tieResult.markdown.includes("FIRST_"), "first equal-score candidate should win");
+    assert.ok(!tieResult.markdown.includes("SECOND"), "second equal-score candidate should not win");
+
+    // 2. Chrome child inside candidate div: chrome text counts toward ancestor total
+    //    (allowing total >= 80) while chrome itself is not scored as a candidate and is pruned from output.
+    const chromeChildHtml = `<!doctype html><html><body>
+      <div class="content-holder">
+        <p>Short lead text here.</p>
+        <nav><p>${"Navigation chrome text ".repeat(5)}</p></nav>
+      </div>
+      <div class="other-box"><p>${"Other shorter text ".repeat(2)}</p></div>
+    </body></html>`;
+    const chromeResult = extractReadableMarkdown(chromeChildHtml);
+    assert.ok(chromeResult.markdown.includes("Short lead text here."));
+    assert.ok(!chromeResult.markdown.includes("Navigation chrome text"));
+    assert.ok(!chromeResult.markdown.includes("Other shorter text"));
+
+    // 3. Div nested inside <a>: inner div's own score does not double-penalize outer <a>,
+    //    while outer ancestor treats all text inside <a> as link text.
+    const divInLinkHtml = `<!doctype html><html><body>
+      <div class="outer-link-wrapper">
+        <p>Intro</p>
+        <a href="/dest">
+          <div class="card-body">
+            <p>${"Card inside anchor text content ".repeat(4)}</p>
+          </div>
+        </a>
+      </div>
+      <div class="plain-content">
+        <p>${"Plain non-link paragraph text content ".repeat(3)}</p>
+      </div>
+    </body></html>`;
+    const divInLinkResult = extractReadableMarkdown(divInLinkHtml);
+    assert.ok(divInLinkResult.markdown.includes("Card inside anchor text content"));
+  });
+
+  it("extracts a deeply nested div tree (depth 400) in linear time with precompiled raw-text tags", () => {
+    const depth = 400;
+    const openDivs = "<div>".repeat(depth);
+    const closeDivs = "</div>".repeat(depth);
+    const rawSvgNoise = "<svg><path d='M0 0' /></svg>".repeat(50);
+    const html = `<!doctype html><html><body>${rawSvgNoise}${openDivs}<h1>Deep Title</h1><p>${"Deep content paragraph. ".repeat(6)}</p>${closeDivs}</body></html>`;
+
+    const start = performance.now();
+    const res = extractReadableMarkdown(html);
+    const elapsedMs = performance.now() - start;
+
+    assert.ok(res.markdown.includes("# Deep Title"));
+    assert.ok(res.markdown.includes("Deep content paragraph."));
+    assert.ok(
+      elapsedMs < 500,
+      `deep nested extraction should remain linear and fast (took ${elapsedMs.toFixed(1)}ms)`,
+    );
+  });
+
+  it("cancels rejected probe response streams before reading any body chunks", async () => {
+    let chunksPulled = 0;
+    let streamsCancelled = 0;
+
+    const makeTrackedStream = (text: string) =>
+      new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            chunksPulled++;
+            controller.enqueue(new TextEncoder().encode(text));
+            controller.close();
+          },
+          cancel() {
+            streamsCancelled++;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const target = typeof input === "string" ? input : input.toString();
+      if (target.endsWith(".md")) {
+        // SPA soft-404 returning 200 text/html on .md probe
+        return new Response(makeTrackedStream("<html><body>Not found</body></html>"), {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      return new Response("<html><body><article><h1>Primary</h1><p>" + "Body text ".repeat(10) + "</p></article></body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    };
+
+    const res = await fetchReadableUrl("https://example.com/docs/page", { fetchImpl });
+    assert.equal(res.source, "html");
+    assert.ok(res.content.includes("# Primary"));
+    assert.equal(chunksPulled, 0, "rejected .md HTML probe must not pull body chunks");
+    assert.equal(streamsCancelled, 1, "rejected .md HTML probe stream must be cancelled");
+
+    // Non-2xx primary response also cancels stream without reading chunks
+    chunksPulled = 0;
+    streamsCancelled = 0;
+    const errorFetch: typeof fetch = async () =>
+      new Response(makeTrackedStream("Big 500 error body"), {
+        status: 500,
+        statusText: "Internal Server Error",
+        headers: { "content-type": "text/html" },
+      });
+
+    await assert.rejects(
+      () => fetchReadableUrl("https://example.com/broken", { raw: true, fetchImpl: errorFetch }),
+      /HTTP 500/,
+    );
+    assert.equal(chunksPulled, 0, "non-2xx primary response must not pull body chunks");
+    assert.equal(streamsCancelled, 1, "non-2xx primary stream must be cancelled");
+  });
+
+  it("skips .md fallback in --raw mode unless --require-md is set", async () => {
+    const requestedUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const target = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(target);
+      if (target.endsWith(".md")) {
+        return new Response("# Fallback Markdown", {
+          status: 200,
+          headers: { "content-type": "text/markdown" },
+        });
+      }
+      return new Response("<html><body><h1>Raw HTML</h1></body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    };
+
+    // --raw alone issues exactly 1 request and returns raw HTML
+    const rawRes = await fetchReadableUrl("https://example.com/guide", { raw: true, fetchImpl });
+    assert.equal(rawRes.source, "raw");
+    assert.equal(rawRes.content, "<html><body><h1>Raw HTML</h1></body></html>");
+    assert.deepEqual(requestedUrls, ["https://example.com/guide"]);
+
+    // --raw + --require-md still probes .md fallback
+    requestedUrls.length = 0;
+    const rawMdRes = await fetchReadableUrl("https://example.com/guide", {
+      raw: true,
+      requireMd: true,
+      fetchImpl,
+    });
+    assert.equal(rawMdRes.source, "raw");
+    assert.equal(rawMdRes.content, "# Fallback Markdown");
+    assert.deepEqual(requestedUrls, ["https://example.com/guide", "https://example.com/guide.md"]);
+  });
+
+  it("probes --llms candidates in bounded parallel (cap 4), preserves nearest-ancestor precedence, and aborts lower-priority probes", async () => {
+    let active = 0;
+    let maxConcurrency = 0;
+    const abortedUrls: string[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input.toString();
+      const signal = init?.signal;
+      active++;
+      if (active > maxConcurrency) maxConcurrency = active;
+
+      try {
+        return await new Promise<Response>((resolve, reject) => {
+          const onAbort = () => {
+            abortedUrls.push(target);
+            reject(signal?.reason ?? new Error("Aborted"));
+          };
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener("abort", onAbort, { once: true });
+
+          // Candidate order for /a/b/c/d/e:
+          // 0: /a/b/c/d/e/llms.txt -> 404 (40ms)
+          // 1: /a/b/c/d/llms.txt   -> 200 nearer ancestor (60ms)
+          // 2: /a/b/c/llms.txt     -> 200 farther ancestor (10ms, faster!)
+          // 3: /a/b/llms.txt       -> slow (200ms, should be aborted when #2 or #1 resolves)
+          // 4: /a/llms.txt         -> never started or aborted
+          // 5: /llms.txt           -> never started or aborted
+          let delay = 200;
+          let status = 404;
+          let body = "Not found";
+          let ct = "text/plain";
+          if (target.endsWith("/a/b/c/d/e/llms.txt")) {
+            delay = 40;
+          } else if (target.endsWith("/a/b/c/d/llms.txt")) {
+            delay = 60;
+            status = 200;
+            body = "# Nearer Ancestor Index";
+            ct = "text/markdown";
+          } else if (target.endsWith("/a/b/c/llms.txt")) {
+            delay = 10;
+            status = 200;
+            body = "# Farther Ancestor Index";
+            ct = "text/markdown";
+          }
+
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve(new Response(body, { status, headers: { "content-type": ct } }));
+          }, delay);
+
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+            },
+            { once: true },
+          );
+        });
+      } finally {
+        active--;
+      }
+    };
+
+    const res = await fetchReadableUrl("https://example.com/a/b/c/d/e", {
+      llms: "index",
+      fetchImpl,
+    });
+
+    assert.equal(res.source, "llms-index");
+    assert.equal(res.url, "https://example.com/a/b/c/d/llms.txt");
+    assert.equal(res.content, "# Nearer Ancestor Index");
+    assert.ok(maxConcurrency > 1, `expected parallel probing, got maxConcurrency=${maxConcurrency}`);
+    assert.ok(maxConcurrency <= 4, `expected concurrency <= 4, got maxConcurrency=${maxConcurrency}`);
+    assert.ok(
+      abortedUrls.includes("https://example.com/a/b/llms.txt"),
+      "lower-priority in-flight probe should be aborted once a higher-priority hit resolves",
+    );
+  });
 });
