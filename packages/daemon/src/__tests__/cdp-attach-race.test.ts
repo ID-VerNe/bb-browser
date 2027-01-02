@@ -16,7 +16,9 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { CdpConnection } from "../cdp-connection.js";
+import { dispatchRequest } from "../command-dispatch.js";
 import { TabStateManager } from "../tab-state.js";
+import type { Request } from "@bb-browser/shared";
 
 const { WebSocketServer } = createRequire(import.meta.url)("ws") as any;
 
@@ -35,6 +37,7 @@ interface FakeCdp {
   attachCount: number;
   held: HeldCommand[];
   holdMethods: Set<string>;
+  targetInfos?: Array<Record<string, unknown>>;
   release(method: string): void;
   /** Emit Target.detachedFromTarget and treat that session as unknown. */
   detach(sessionId: string): void;
@@ -131,8 +134,9 @@ async function startFakeCdp(port: number): Promise<FakeCdp> {
       };
       switch (message.method) {
         case "Target.getTargets":
-          // No pre-existing targets: connect() must not attach before the test.
-          reply({ targetInfos: [] });
+          reply({
+            targetInfos: state.targetInfos ?? [],
+          });
           break;
         case "Target.attachToTarget": {
           state.attachCount += 1;
@@ -372,6 +376,146 @@ describe("CdpConnection attach deduplication", () => {
         42,
         "replacement session execution contexts must not be deleted by a stale detach",
       );
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("does not deadlock when route, unroute, and Target.attachedToTarget race with a session detach", async () => {
+    const port = PORT + 3;
+    const fake = await startFakeCdp(port);
+    const cdp = makeConnection(port);
+    try {
+      await cdp.connect();
+      fake.targetInfos = [
+        { targetId: TARGET_ID, type: "page", title: "Race Tab", url: "https://example.com/" },
+      ];
+      const session1 = await bounded(cdp.attachAndEnable(TARGET_ID), "initial attach");
+      const tab = cdp.tabManager.getTab(TARGET_ID)!;
+
+      // Detach session-1 while keeping tab state alive in tabManager.
+      fake.detach(session1);
+      await until(() => !cdp.hasSession(TARGET_ID), "session-1 to detach");
+
+      // Dispatching `network route` must attach BEFORE acquiring withRouteLock
+      // so attachAndEnableNow -> reapplyNetworkRoutes never AB-BA deadlocks.
+      const routeRes = await bounded(
+        dispatchRequest(cdp, {
+          method: "network",
+          action: "route",
+          url: "*/api/data",
+          routeOptions: { abort: true },
+          tabId: tab.shortId,
+        } as Request),
+        "network route after detach",
+      );
+      assert.equal(routeRes.error, undefined);
+      assert.equal(routeRes.result?.routeCount, 1);
+      assert.equal(tab.fetchEnabled, true);
+
+      // Subsequent Runtime.evaluate must succeed without hanging.
+      const evalAfterRoute = await bounded(
+        cdp.sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "1+1" }),
+        "Runtime.evaluate after route",
+      );
+      assert.deepEqual(evalAfterRoute, {});
+
+      // Detach again, emit unsolicited Target.attachedToTarget re-attach, and run unroute.
+      const session2 = (cdp as any).sessions.get(TARGET_ID) as string;
+      fake.detach(session2);
+      await until(() => !cdp.hasSession(TARGET_ID), "session-2 to detach");
+
+      const reattachedSession = `session-${TARGET_ID}-reattached`;
+      fake.emit({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: reattachedSession,
+          targetInfo: {
+            targetId: TARGET_ID,
+            type: "page",
+            title: "Race Tab",
+            url: "https://example.com/next",
+          },
+          waitingForDebugger: false,
+        },
+      });
+      await until(
+        () => (cdp as any).sessions.get(TARGET_ID) === reattachedSession,
+        "reattached session to register",
+      );
+
+      const unrouteRes = await bounded(
+        dispatchRequest(cdp, {
+          method: "network",
+          action: "unroute",
+          tabId: tab.shortId,
+        } as Request),
+        "network unroute after Target.attachedToTarget",
+      );
+      assert.equal(unrouteRes.error, undefined);
+      assert.equal(unrouteRes.result?.routeCount, 0);
+      assert.equal(tab.fetchEnabled, false);
+
+      // Subsequent Runtime.evaluate still succeeds promptly.
+      const evalAfterUnroute = await bounded(
+        cdp.sessionCommand(TARGET_ID, "Runtime.evaluate", { expression: "2+2" }),
+        "Runtime.evaluate after unroute",
+      );
+      assert.deepEqual(evalAfterUnroute, {});
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("rolls back networkRoutes cleanly when the session detaches mid-Fetch.enable", async () => {
+    const port = PORT + 4;
+    const fake = await startFakeCdp(port);
+    const cdp = makeConnection(port);
+    try {
+      await cdp.connect();
+      fake.targetInfos = [
+        { targetId: TARGET_ID, type: "page", title: "Rollback Tab", url: "https://example.com/" },
+      ];
+      const session1 = await bounded(cdp.attachAndEnable(TARGET_ID), "initial attach");
+      const tab = cdp.tabManager.getTab(TARGET_ID)!;
+
+      fake.holdMethods.add("Fetch.enable");
+      const routePromise = dispatchRequest(cdp, {
+        method: "network",
+        action: "route",
+        url: "*/api/fail",
+        routeOptions: { abort: true },
+        tabId: tab.shortId,
+      } as Request);
+
+      await until(
+        () => fake.held.some((entry) => entry.message.method === "Fetch.enable"),
+        "Fetch.enable to be in flight",
+      );
+
+      // Detach mid-command: sendSessionCommand rejects promptly, lock unlocks, routes roll back.
+      fake.detach(session1);
+      const res = await bounded(routePromise, "route to reject cleanly on detach");
+      assert.match(res.error?.message ?? "", /Failed to install route/);
+      assert.equal(tab.networkRoutes.length, 0);
+      assert.equal(tab.fetchEnabled, false);
+
+      // Tab remains usable afterward (lock was released cleanly).
+      fake.holdMethods.delete("Fetch.enable");
+      const retryRes = await bounded(
+        dispatchRequest(cdp, {
+          method: "network",
+          action: "route",
+          url: "*/api/ok",
+          routeOptions: { abort: true },
+          tabId: tab.shortId,
+        } as Request),
+        "retry route after rollback",
+      );
+      assert.equal(retryRes.error, undefined);
+      assert.equal(retryRes.result?.routeCount, 1);
     } finally {
       cdp.disconnect();
       await fake.close();

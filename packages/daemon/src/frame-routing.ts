@@ -478,10 +478,12 @@ type DomCommandRunner = <T = unknown>(
   params?: Record<string, unknown>,
 ) => Promise<T>;
 
+const URL_SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\//;
+
 function isLikelyNonCssTarget(target: string): boolean {
   const lower = target.toLowerCase();
   return (
-    lower.includes("://") ||
+    URL_SCHEME_PREFIX_RE.test(lower) ||
     lower.startsWith("about:") ||
     lower.startsWith("data:") ||
     lower.startsWith("blob:") ||

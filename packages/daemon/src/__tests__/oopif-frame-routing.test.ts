@@ -1001,8 +1001,16 @@ describe("OOPIF session tracking and frame-scoped command routing", () => {
           return { nodeId: 51 };
         }
         if (
+          sessionId === PAGE_SESSION_ID &&
+          params?.selector === 'iframe[src^="https://"]'
+        ) {
+          return { nodeId: 52 };
+        }
+        if (
           sessionId === OOPIF_SESSION_ID &&
-          (params?.selector === "#nested-iframe" || params?.selector === "iframe")
+          (params?.selector === "#nested-iframe" ||
+            params?.selector === "iframe" ||
+            params?.selector === '[src*="http://"]')
         ) {
           return { nodeId: 60 };
         }
@@ -1015,6 +1023,16 @@ describe("OOPIF session tracking and frame-scoped command routing", () => {
         }
         if (sessionId === PAGE_SESSION_ID && params?.nodeId === 51) {
           return { node: { nodeId: 51, nodeName: "IFRAME" } };
+        }
+        if (sessionId === PAGE_SESSION_ID && params?.nodeId === 52) {
+          return {
+            node: {
+              nodeId: 52,
+              nodeName: "IFRAME",
+              frameId: OOPIF_2_TARGET,
+              attributes: ["src", "https://embed-2.example/panel", "name", "panelFrame"],
+            },
+          };
         }
         if (sessionId === OOPIF_SESSION_ID && params?.nodeId === 60) {
           return {
@@ -1216,6 +1234,23 @@ describe("OOPIF session tracking and frame-scoped command routing", () => {
       const missingIdMsg =
         typeof missingId.error === "string" ? missingId.error : missingId.error.message;
       assert.equal(missingIdMsg, "Cannot get iframe frameId: #missing-frame-id");
+
+      // 10. CSS attribute selectors containing URL schemes must run DOM CSS probes (not skipCssProbes).
+      await dispatchRequest(cdp, { method: "frame_main" });
+      const byTopAttrUrl = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: 'iframe[src^="https://"]',
+      });
+      assert.equal(byTopAttrUrl.error, undefined);
+      assert.equal(byTopAttrUrl.result?.frameInfo?.frameId, OOPIF_2_TARGET);
+
+      await dispatchRequest(cdp, { method: "frame_main" });
+      const byNestedAttrUrl = await dispatchRequest(cdp, {
+        method: "frame",
+        selector: '[src*="http://"]',
+      });
+      assert.equal(byNestedAttrUrl.error, undefined);
+      assert.equal(byNestedAttrUrl.result?.frameInfo?.frameId, NESTED_OOPIF_TARGET_ID);
     } finally {
       cdp.disconnect();
       await fake.close();
@@ -1377,6 +1412,279 @@ describe("OOPIF session tracking and frame-scoped command routing", () => {
         tab.frameSessions.size,
         0,
         "attachAndEnableNow re-attach must clear stale frameSessions",
+      );
+    } finally {
+      cdp.disconnect();
+      await fake.close();
+    }
+  });
+
+  it("fans out network routes and offline emulation to existing and newly attached OOPIF sessions and captures child events, dialogs, and response bodies", async () => {
+    const fake = await startFakeCdp();
+    const tabManager = new TabStateManager();
+    const cdp = new CdpConnection("127.0.0.1", fake.port, tabManager, undefined, {
+      autoReconnect: false,
+      autoDialog: false,
+      attachEnableTimeoutMs: 200,
+      commandTimeoutMs: 2000,
+    });
+
+    const LATE_OOPIF_TARGET = "oopif-target-late";
+    const LATE_OOPIF_SESSION = "session-oopif-late";
+
+    fake.setHandler((sessionId, method, params) => {
+      if (method === "Network.getResponseBody") {
+        if (sessionId === PAGE_SESSION_ID && params?.requestId === "shared-req-1") {
+          return { body: '{"source":"main"}', base64Encoded: false };
+        }
+        if (sessionId === OOPIF_SESSION_ID && params?.requestId === "shared-req-1") {
+          return { body: '{"source":"oopif"}', base64Encoded: false };
+        }
+      }
+      return undefined;
+    });
+
+    try {
+      await cdp.connect();
+      await cdp.attachAndEnable(PAGE_TARGET_ID);
+      const tab = tabManager.getTab(PAGE_TARGET_ID)!;
+
+      // Attach first OOPIF child session.
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: OOPIF_SESSION_ID,
+          targetInfo: {
+            targetId: OOPIF_TARGET_ID,
+            type: "iframe",
+            title: "Payment Frame",
+            url: "https://pay.example/checkout",
+          },
+          waitingForDebugger: false,
+        },
+      });
+      await until(
+        () =>
+          fake.sessionCalls.some(
+            (c) => c.sessionId === OOPIF_SESSION_ID && c.method === "Network.enable",
+          ),
+        "OOPIF child Network.enable",
+      );
+
+      // 1. Install a network route -> fans out Fetch.enable to both main and existing OOPIF.
+      const routeRes = await dispatchRequest(cdp, {
+        method: "network",
+        action: "route",
+        url: "*/api/pay*",
+        routeOptions: { body: '{"mocked":true}' },
+        tabId: tab.shortId,
+      });
+      assert.equal(routeRes.error, undefined);
+      assert.ok(
+        fake.sessionCalls.some(
+          (c) => c.sessionId === PAGE_SESSION_ID && c.method === "Fetch.enable",
+        ),
+        "main session should receive Fetch.enable",
+      );
+      assert.ok(
+        fake.sessionCalls.some(
+          (c) => c.sessionId === OOPIF_SESSION_ID && c.method === "Fetch.enable",
+        ),
+        "existing OOPIF session should receive Fetch.enable",
+      );
+
+      // 2. Toggle offline mode -> fans out Network.emulateNetworkConditions to both main and OOPIF.
+      const offRes = await dispatchRequest(cdp, {
+        method: "network",
+        action: "offline",
+        offline: true,
+        tabId: tab.shortId,
+      });
+      assert.equal(offRes.error, undefined);
+      assert.equal(tab.offline, true);
+      assert.ok(
+        fake.sessionCalls.some(
+          (c) =>
+            c.sessionId === OOPIF_SESSION_ID &&
+            c.method === "Network.emulateNetworkConditions" &&
+            c.params?.offline === true,
+        ),
+        "existing OOPIF session should receive offline emulation",
+      );
+
+      // 3. Newly attached OOPIF inherits active networkRoutes and offline state.
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: LATE_OOPIF_SESSION,
+          targetInfo: {
+            targetId: LATE_OOPIF_TARGET,
+            type: "iframe",
+            title: "Late Frame",
+            url: "https://late.example/frame",
+          },
+          waitingForDebugger: false,
+        },
+      });
+      await until(
+        () =>
+          fake.sessionCalls.some(
+            (c) => c.sessionId === LATE_OOPIF_SESSION && c.method === "Fetch.enable",
+          ) &&
+          fake.sessionCalls.some(
+            (c) =>
+              c.sessionId === LATE_OOPIF_SESSION &&
+              c.method === "Network.emulateNetworkConditions" &&
+              c.params?.offline === true,
+          ),
+        "newly attached OOPIF to inherit active routes and offline state",
+      );
+
+      // 4. Unroute fans out Fetch.disable to main and all OOPIF sessions.
+      const unrouteRes = await dispatchRequest(cdp, {
+        method: "network",
+        action: "unroute",
+        tabId: tab.shortId,
+      });
+      assert.equal(unrouteRes.error, undefined);
+      assert.ok(
+        fake.sessionCalls.some(
+          (c) => c.sessionId === OOPIF_SESSION_ID && c.method === "Fetch.disable",
+        ),
+        "OOPIF session should receive Fetch.disable on unroute",
+      );
+      assert.ok(
+        fake.sessionCalls.some(
+          (c) => c.sessionId === LATE_OOPIF_SESSION && c.method === "Fetch.disable",
+        ),
+        "late OOPIF session should receive Fetch.disable on unroute",
+      );
+
+      // 5. Parent and child emit identical requestId ("shared-req-1") without colliding,
+      // and --with-body fetches each body from its owning session.
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Network.requestWillBeSent",
+        params: {
+          requestId: "shared-req-1",
+          request: { url: "https://top.example/api/main", method: "GET" },
+          type: "Fetch",
+          timestamp: 1,
+        },
+      });
+      fake.emit({
+        sessionId: OOPIF_SESSION_ID,
+        method: "Network.requestWillBeSent",
+        params: {
+          requestId: "shared-req-1",
+          request: { url: "https://pay.example/api/child", method: "POST" },
+          type: "Fetch",
+          timestamp: 2,
+        },
+      });
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Network.responseReceived",
+        params: {
+          requestId: "shared-req-1",
+          response: { status: 200, statusText: "OK", mimeType: "application/json" },
+        },
+      });
+      fake.emit({
+        sessionId: OOPIF_SESSION_ID,
+        method: "Network.responseReceived",
+        params: {
+          requestId: "shared-req-1",
+          response: { status: 201, statusText: "Created", mimeType: "application/json" },
+        },
+      });
+      fake.emit({
+        sessionId: PAGE_SESSION_ID,
+        method: "Network.loadingFinished",
+        params: { requestId: "shared-req-1" },
+      });
+      fake.emit({
+        sessionId: OOPIF_SESSION_ID,
+        method: "Network.loadingFinished",
+        params: { requestId: "shared-req-1" },
+      });
+
+      // 6. Child console log, JS error, and dialog events are captured on parent tab.
+      fake.emit({
+        sessionId: OOPIF_SESSION_ID,
+        method: "Runtime.consoleAPICalled",
+        params: {
+          type: "warning",
+          args: [{ value: "oopif warning message" }],
+          timestamp: 3,
+        },
+      });
+      fake.emit({
+        sessionId: OOPIF_SESSION_ID,
+        method: "Runtime.exceptionThrown",
+        params: {
+          exceptionDetails: {
+            text: "Uncaught Error: oopif boom",
+            url: "https://pay.example/app.js",
+            lineNumber: 12,
+            columnNumber: 4,
+          },
+        },
+      });
+      fake.emit({
+        sessionId: OOPIF_SESSION_ID,
+        method: "Page.javascriptDialogOpening",
+        params: { type: "confirm", message: "confirm from oopif?" },
+      });
+
+      await until(
+        () =>
+          tab.networkRequests.size === 2 &&
+          tab.consoleMessages.size === 1 &&
+          tab.jsErrors.size === 1 &&
+          tab.pendingDialog !== null,
+        "child network, console, error, and dialog events to be recorded",
+      );
+
+      const reqsRes = await dispatchRequest(cdp, {
+        method: "network",
+        action: "requests",
+        withBody: true,
+        tabId: tab.shortId,
+      });
+      assert.equal(reqsRes.error, undefined);
+      const mainReq = reqsRes.result?.networkRequests?.find((r) => r.url.includes("/api/main"));
+      const childReq = reqsRes.result?.networkRequests?.find((r) => r.url.includes("/api/child"));
+      assert.equal(mainReq?.status, 200);
+      assert.equal(mainReq?.responseBody, '{"source":"main"}');
+      assert.equal(childReq?.status, 201);
+      assert.equal(childReq?.responseBody, '{"source":"oopif"}');
+
+      const consoleRes = await dispatchRequest(cdp, { method: "console", tabId: tab.shortId });
+      assert.equal(consoleRes.result?.consoleMessages?.[0]?.type, "warn");
+      assert.equal(consoleRes.result?.consoleMessages?.[0]?.text, "oopif warning message");
+
+      const errRes = await dispatchRequest(cdp, { method: "errors", tabId: tab.shortId });
+      assert.equal(errRes.result?.jsErrors?.[0]?.message, "Uncaught Error: oopif boom");
+
+      // 7. Answering the dialog sends Page.handleJavaScriptDialog to the owning OOPIF session.
+      const dialogRes = await dispatchRequest(cdp, {
+        method: "dialog",
+        dialogResponse: "accept",
+        tabId: tab.shortId,
+      });
+      assert.equal(dialogRes.error, undefined);
+      assert.equal(dialogRes.result?.dialogInfo?.handled, true);
+      assert.ok(
+        fake.sessionCalls.some(
+          (c) =>
+            c.sessionId === OOPIF_SESSION_ID &&
+            c.method === "Page.handleJavaScriptDialog" &&
+            c.params?.accept === true,
+        ),
+        "Page.handleJavaScriptDialog must target the owning OOPIF session",
       );
     } finally {
       cdp.disconnect();

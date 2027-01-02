@@ -9,8 +9,14 @@ import {
   hasExplicitLocatorPrefix,
   isSnapshotRefToken,
   locatorCacheKey,
+  MAX_LOCATOR_REFS,
   parseLocatorInput,
+  resolveElement,
+  setLocatorRef,
 } from "../locator-resolver.js";
+import { TabStateManager } from "../tab-state.js";
+import type { CdpConnection } from "../cdp-connection.js";
+import type { RefInfo } from "@bb-browser/shared";
 
 describe("parseLocatorInput", () => {
   it("treats bare non-numeric tokens as CSS (legacy selector behaviour)", () => {
@@ -254,5 +260,162 @@ describe("locator matcher script semantics", async () => {
     // Visible shadow host -> visible
     styles.set(shadowHost, { display: "block", visibility: "visible", opacity: "1" });
     assert.equal(isVis(shadowChild), true);
+  });
+});
+
+describe("setLocatorRef bounded cache", () => {
+  const makeRef = (id: number): RefInfo => ({
+    backendDOMNodeId: id,
+    role: "button",
+    rootChain: [],
+  });
+
+  it("evicts oldest loc: entries above cap while preserving numeric snapshot refs", () => {
+    const refs: Record<string, RefInfo> = {
+      "0": makeRef(1000),
+      "1": makeRef(1001),
+    };
+
+    for (let i = 0; i < 5; i += 1) {
+      setLocatorRef(refs, `loc:css:.item-${i}`, makeRef(i), 3);
+    }
+
+    assert.equal(refs["0"]?.backendDOMNodeId, 1000);
+    assert.equal(refs["1"]?.backendDOMNodeId, 1001);
+    assert.equal(refs["loc:css:.item-0"], undefined);
+    assert.equal(refs["loc:css:.item-1"], undefined);
+    assert.equal(refs["loc:css:.item-2"]?.backendDOMNodeId, 2);
+    assert.equal(refs["loc:css:.item-3"]?.backendDOMNodeId, 3);
+    assert.equal(refs["loc:css:.item-4"]?.backendDOMNodeId, 4);
+  });
+
+  it("refreshes recency order when updating an existing loc: key", () => {
+    const refs: Record<string, RefInfo> = {};
+    setLocatorRef(refs, "loc:css:.a", makeRef(1), 3);
+    setLocatorRef(refs, "loc:css:.b", makeRef(2), 3);
+    setLocatorRef(refs, "loc:css:.c", makeRef(3), 3);
+    // Refresh `.a` so `.b` becomes the oldest.
+    setLocatorRef(refs, "loc:css:.a", makeRef(10), 3);
+    setLocatorRef(refs, "loc:css:.d", makeRef(4), 3);
+
+    assert.equal(refs["loc:css:.b"], undefined, "oldest unrefreshed key should be evicted");
+    assert.equal(refs["loc:css:.a"]?.backendDOMNodeId, 10);
+    assert.equal(refs["loc:css:.c"]?.backendDOMNodeId, 3);
+    assert.equal(refs["loc:css:.d"]?.backendDOMNodeId, 4);
+    assert.equal(MAX_LOCATOR_REFS, 200);
+  });
+});
+
+describe("resolveElement Runtime.releaseObject cleanup", () => {
+  function createMockCdp(options: {
+    describeError?: Error;
+    releaseError?: Error;
+    oopifSessionId?: string;
+  } = {}) {
+    const tabManager = new TabStateManager();
+    const targetId = "target-loc";
+    const tab = tabManager.addTab(targetId);
+    const calls: Array<{ sessionId?: string; method: string; params: Record<string, unknown> }> = [];
+
+    if (options.oopifSessionId) {
+      tab.activeFrameId = "frame-oopif";
+      tab.setFrameSession({
+        frameId: "frame-oopif",
+        sessionId: options.oopifSessionId,
+        targetId: "oopif-target",
+        isOopif: true,
+      });
+    }
+
+    const handleCommand = async (
+      method: string,
+      params: Record<string, unknown>,
+      sessionId?: string,
+    ) => {
+      calls.push({ sessionId, method, params });
+      if (method === "Runtime.evaluate") {
+        if (params.returnByValue === true) {
+          return {
+            result: {
+              value: {
+                count: 1,
+                items: [{ index: 0, tag: "button", role: "button", name: "Go" }],
+              },
+            },
+          };
+        }
+        return { result: { objectId: "remote-obj-42" } };
+      }
+      if (method === "DOM.describeNode") {
+        if (options.describeError) throw options.describeError;
+        return { node: { backendNodeId: 77 } };
+      }
+      if (method === "Runtime.releaseObject") {
+        if (options.releaseError) throw options.releaseError;
+        return {};
+      }
+      return {};
+    };
+
+    const collected = {
+      count: 1,
+      items: [{ index: 0, tag: "button", role: "button", name: "Go" }],
+    };
+
+    const cdp = {
+      tabManager,
+      resolveFrameSession: (_tid: string, frameId?: string | null) =>
+        options.oopifSessionId && frameId === "frame-oopif"
+          ? { sessionId: options.oopifSessionId, targetId: "oopif-target", isOopif: true }
+          : null,
+      getFrameExecutionContextId: () => 5,
+      evaluate: async () => collected,
+      evaluateInSession: async () => collected,
+      sessionCommand: async (_tid: string, method: string, params: Record<string, unknown> = {}) =>
+        handleCommand(method, params, undefined),
+      sendToSession: async (sid: string, method: string, params: Record<string, unknown> = {}) =>
+        handleCommand(method, params, sid),
+    } as unknown as CdpConnection;
+
+    return { cdp, tab, targetId, calls };
+  }
+
+  it("releases remote objectId after DOM.describeNode succeeds", async () => {
+    const { cdp, tab, targetId, calls } = createMockCdp();
+    const resolved = await resolveElement(cdp, targetId, tab, { ref: "text=Go" });
+
+    assert.equal(resolved.backendNodeId, 77);
+    const releaseCalls = calls.filter((c) => c.method === "Runtime.releaseObject");
+    assert.equal(releaseCalls.length, 1);
+    assert.deepEqual(releaseCalls[0].params, { objectId: "remote-obj-42" });
+  });
+
+  it("releases remote objectId even when DOM.describeNode throws and ignores release errors", async () => {
+    const { cdp, tab, targetId, calls } = createMockCdp({
+      describeError: new Error("DOM.describeNode boom"),
+      releaseError: new Error("context destroyed"),
+    });
+
+    await assert.rejects(
+      () => resolveElement(cdp, targetId, tab, { ref: "text=Go" }),
+      /DOM\.describeNode boom/,
+    );
+    const releaseCalls = calls.filter((c) => c.method === "Runtime.releaseObject");
+    assert.equal(releaseCalls.length, 1);
+    assert.deepEqual(releaseCalls[0].params, { objectId: "remote-obj-42" });
+  });
+
+  it("routes Runtime.releaseObject to the active OOPIF session", async () => {
+    const { cdp, tab, targetId, calls } = createMockCdp({
+      oopifSessionId: "session-oopif-99",
+    });
+
+    const resolved = await resolveElement(cdp, targetId, tab, { ref: "text=Go" });
+    assert.equal(resolved.backendNodeId, 77);
+
+    const releaseCalls = calls.filter((c) => c.method === "Runtime.releaseObject");
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].sessionId, "session-oopif-99");
+    assert.deepEqual(releaseCalls[0].params, { objectId: "remote-obj-42" });
   });
 });
