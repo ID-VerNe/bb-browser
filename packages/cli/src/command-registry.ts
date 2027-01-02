@@ -608,19 +608,27 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
   },
   doctor: {
     usage: [
-      "bb-browser doctor [--json] [--cdp-host <host>] [--port <n>]",
+      "bb-browser doctor [--json] [--cdp-url <url>] [--cdp-headers <json>] [--cdp-host <host>] [--port <n>]",
     ],
     summary:
       "只读诊断本机 Node、配置目录权限、浏览器/CDP、daemon 与 site adapter；不启动 daemon/Chrome、不写文件。存在 fail 检查项时退出码为 1。",
     options: [
+      [
+        "--cdp-url <url>",
+        "显式指定待诊断的 CDP URL（支持 http/https/ws/wss）；优先级高于 --cdp-host 与 BB_BROWSER_CDP_URL",
+      ],
+      [
+        "--cdp-headers <json>",
+        "附加到远端 CDP 探测请求的自定义请求头（JSON 对象或逗号分隔 Key: Value）",
+      ],
       ["--cdp-host <host>", "显式指定待诊断的 Chrome CDP host；不指定时只做本地只读探测"],
       ["--port <n>", "显式指定待诊断的 CDP 端口（也可由 --cdp-host 配套使用）"],
     ],
     notes: [
       "检查项分为 ok / warn / fail / info；只有 fail 会让退出码为 1，warn 与 info 不影响退出码。",
-      "显式传入 --cdp-host 或 --port 表示指定要诊断的目标，该目标不可达记为 fail；未指定时本地没有存活 CDP 仅为 info（首次浏览器命令仍会按需发现/启动）。",
-      "doctor 不拉起 daemon 或 Chrome、不创建/修改文件、不执行 git 网络操作；daemon 凭证 token 不会出现在输出中。",
-      "远端 CDP 不可达时会给出 --remote-debugging-address=0.0.0.0 与 WSL2 netsh portproxy 修复指引。",
+      "显式传入 --cdp-url、--cdp-host 或 --port 表示指定要诊断的目标，该目标不可达或格式非法记为 fail；未指定时本地没有存活 CDP 仅为 info（首次浏览器命令仍会按需发现/启动）。",
+      "doctor 不拉起 daemon 或 Chrome、不创建/修改文件、不执行 git 网络操作；daemon 凭证 token、URL 凭据与 --cdp-headers 密钥不会出现在输出中。",
+      "远端 CDP 不可达时会按协议给出 curl/HTTPS/WebSocket 或 WSL2 netsh portproxy 修复指引。",
     ],
   },
   frame: {

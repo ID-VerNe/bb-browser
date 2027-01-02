@@ -1104,6 +1104,11 @@ async function main(): Promise<void> {
           json: parsed.flags.json,
           cdpHost: parsed.flags.cdpHost,
           cdpPort: parsed.flags.port,
+          cdpUrl: parsed.flags.cdpUrl,
+          cdpHeaders: parsed.flags.cdpHeaders,
+          executablePath: parsed.flags.executablePath,
+          proxy: parsed.flags.proxy,
+          profile: parsed.flags.profile,
         });
         break;
       }

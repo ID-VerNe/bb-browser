@@ -25,10 +25,6 @@ export function setCliJsonOutputMode(enabled: boolean): void {
   cliJsonOutputMode = enabled;
 }
 
-export function isCliJsonOutputMode(): boolean {
-  return cliJsonOutputMode;
-}
-
 export function printResultWarning(
   response: Response,
   options: { json?: boolean; locale?: Locale } = {},

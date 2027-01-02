@@ -43,6 +43,7 @@ import {
 } from "@bb-browser/shared";
 import { CdpConnection } from "./cdp-connection.js";
 import { buildFrameViewportOffsetScript, buildRootChainResolveScript } from "./root-chain.js";
+import { createAttachedBlankTarget } from "./target-creation.js";
 import type { TabState } from "./tab-state.js";
 import {
   collectFrameTree,
@@ -3121,21 +3122,10 @@ async function resolveTabByDomain(
     options?.resolveAddresses,
     effectiveAllowedDomains,
   );
-  const namedSession = sessionName ? await cdp.ensureSessionContext(sessionName) : undefined;
-  const created = await cdp.browserCommand<{ targetId: string }>(
-    "Target.createTarget",
-    {
-      url: "about:blank",
-      background: true,
-      ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
-    },
-  );
-  if (namedSession) {
-    cdp.tabManager.assignTargetToSession(created.targetId, namedSession.name);
-    cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
-  }
-  await cdp.attachAndEnable(created.targetId);
-  await cdp.pageCommand(created.targetId, "Page.navigate", { url });
+  const created = await createAttachedBlankTarget(cdp, {
+    sessionName,
+    navigateUrl: url,
+  });
 
   // Wait for the page to reach a loadable state (DOMContentLoaded or timeout)
   const LOAD_TIMEOUT = 10_000;
@@ -4315,25 +4305,11 @@ export async function dispatchRequest(
     } catch (error) {
       return fail(error);
     }
-    const namedSession = targetSessionName
-      ? await cdp.ensureSessionContext(targetSessionName)
-      : undefined;
-    const created = await cdp.browserCommand<{ targetId: string }>(
-      "Target.createTarget",
-      {
-        url: "about:blank",
-        background: true,
-        ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
-      },
-    );
-    if (namedSession) {
-      cdp.tabManager.assignTargetToSession(created.targetId, namedSession.name);
-      cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
-    }
-    await cdp.attachAndEnable(created.targetId);
-    if (url && !/^about:blank([?#].*)?$/i.test(url)) {
-      await cdp.pageCommand(created.targetId, "Page.navigate", { url });
-    }
+    const created = await createAttachedBlankTarget(cdp, {
+      sessionName: targetSessionName,
+      navigateUrl: url,
+      skipBlankNavigate: true,
+    });
     const newTab = cdp.tabManager.getTab(created.targetId);
     return ok({
       tabId: created.targetId,
@@ -4387,9 +4363,6 @@ export async function dispatchRequest(
     } catch (error) {
       return fail(error);
     }
-    const namedSession = sessionName
-      ? await cdp.ensureSessionContext(sessionName)
-      : undefined;
     // Create the tab blank first, attach and enable Network (and the other
     // domains) via attachAndEnable(), and only then navigate. Passing the
     // URL to Target.createTarget starts the load before Network.enable is
@@ -4398,23 +4371,17 @@ export async function dispatchRequest(
     // `pendingRequests` (#150).
     // When no URL is provided, stay on `about:blank` and skip Page.navigate so
     // callers can stage network routes or state before the first navigation.
-    const created = await cdp.browserCommand<{ targetId: string }>(
-      "Target.createTarget",
-      {
-        url: "about:blank",
-        background: true,
-        ...(namedSession ? { browserContextId: namedSession.browserContextId } : {}),
+    let newTab: ReturnType<CdpConnection["tabManager"]["getTab"]>;
+    let seq: number | undefined;
+    const created = await createAttachedBlankTarget(cdp, {
+      sessionName,
+      updateCurrentTargetWhenUnscoped: true,
+      navigateUrl: hasUrl ? url : undefined,
+      onAttached: (targetId) => {
+        newTab = cdp.tabManager.getTab(targetId);
+        seq = newTab?.recordAction({ action: 'open', url });
       },
-    );
-    if (namedSession) {
-      cdp.tabManager.assignTargetToSession(created.targetId, namedSession.name);
-      cdp.tabManager.setSessionCurrentTarget(namedSession.name, created.targetId);
-    } else {
-      cdp.currentTargetId = created.targetId;
-    }
-    await cdp.attachAndEnable(created.targetId);
-    const newTab = cdp.tabManager.getTab(created.targetId);
-    const seq = newTab?.recordAction({ action: 'open', url });
+    });
     if (!hasUrl) {
       return ok({
         url,
@@ -4423,7 +4390,6 @@ export async function dispatchRequest(
         seq,
       });
     }
-    await cdp.pageCommand(created.targetId, "Page.navigate", { url });
     newTab?.invalidateChallengeCache();
     return ok(await withChallengeWarning(cdp, created.targetId, {
       url,

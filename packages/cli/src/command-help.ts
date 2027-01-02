@@ -519,6 +519,10 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
     summary:
       "Read-only diagnostics for local Node, config directory permissions, browser/CDP, daemon, and site adapters; does not start the daemon/Chrome or write files. Exit code 1 when any fail check exists.",
     options: {
+      "--cdp-url <url>":
+        "Explicitly specify the CDP URL to diagnose (http/https/ws/wss); takes precedence over --cdp-host and BB_BROWSER_CDP_URL",
+      "--cdp-headers <json>":
+        "Custom headers sent with remote CDP probes (JSON object or comma-separated 'Key: Value' pairs)",
       "--cdp-host <host>":
         "Explicitly specify the Chrome CDP host to diagnose; when omitted, only local read-only probing is done",
       "--port <n>":
@@ -526,9 +530,9 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
     },
     notes: [
       "Checks are classified ok / warn / fail / info; only fail makes the exit code 1, warn and info do not affect it.",
-      "Explicitly passing --cdp-host or --port means the target is being diagnosed; an unreachable target is recorded as fail. When unspecified and no live CDP exists locally it is only info (the first browser command still discovers/starts it on demand).",
-      "doctor does not start the daemon or Chrome, does not create/modify files, and does not run git network operations; the daemon credential token never appears in output.",
-      "When remote CDP is unreachable it gives a --remote-debugging-address=0.0.0.0 and WSL2 netsh portproxy fix guide.",
+      "Explicitly passing --cdp-url, --cdp-host, or --port means the target is being diagnosed; an unreachable or malformed target is recorded as fail. When unspecified and no live CDP exists locally it is only info (the first browser command still discovers/starts it on demand).",
+      "doctor does not start the daemon or Chrome, does not create/modify files, and does not run git network operations; daemon tokens, URL credentials, and --cdp-headers secrets never appear in output.",
+      "When remote CDP is unreachable it gives protocol-matched curl/HTTPS/WebSocket or WSL2 netsh portproxy fix hints.",
     ],
   },
   frame: {
@@ -803,14 +807,6 @@ function translateField(
   const index = Number(key);
   return overlay?.notes?.[index] ?? zh;
 }
-
-/**
- * Compatibility view of the help data. New code should use
- * `COMMAND_REGISTRY` (which also carries tab/jq/passthrough metadata).
- */
-export const COMMAND_HELP: Record<string, CommandHelpEntry> = Object.fromEntries(
-  Object.entries(COMMAND_REGISTRY).map(([name, entry]) => [name, entry]),
-);
 
 function renderSection(
   title: string,

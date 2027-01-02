@@ -16,26 +16,19 @@ import {
 } from "../cli-errors.js";
 import {
   executeDaemonCommand,
-  resolveDaemonSender,
   type DaemonCommandOptions,
+  type ReadinessWaitOptions,
 } from "../daemon-command.js";
-import { emitJsonResponse } from "../json-output.js";
 import type { ParsedArgs } from "../parse-args.js";
 import {
   createParsedArgs,
   rejectBatchOnlyFlags,
   type RequestBuildDefaults,
 } from "../request-builder-utils.js";
-import { resolveWaitTimeout, waitForCommandReadiness } from "../wait-for.js";
 import { getSiteHintForDomain } from "./site.js";
 
-export interface OpenOptions extends Omit<DaemonCommandOptions, "tabId"> {
+export interface OpenOptions extends Omit<DaemonCommandOptions, "tabId">, ReadinessWaitOptions {
   tab?: string;  // "current" | tabId | undefined（新建 tab）
-  /** Boolean JS expression polled after navigation starts. */
-  waitFor?: string;
-  /** Wait until the tab has no in-flight network requests for a short window. */
-  waitNetworkIdle?: boolean;
-  timeoutMs?: number;
 }
 
 export function resolveOpenTabOption(tab: string): string {
@@ -97,73 +90,55 @@ export async function openCommand(
   );
   const normalizedUrl = request.url;
 
-  const timeoutMs = resolveWaitTimeout(options.timeoutMs);
-
-  // 发送请求
-  const send = resolveDaemonSender(options);
-  const { response, result } = await executeDaemonCommand(request, options, {
+  const { result, handledJson } = await executeDaemonCommand(request, options, {
     fallbackError: "open failed",
-    send,
+    jsonMode: "pretty",
+    readiness: {
+      phase: "after",
+      resolveTabId: (res) => res.tab ?? res.tabId ?? options.tab,
+      onWaitError: (waitError, res, waitTabId) => {
+        // The open request already created and navigated the tab. Attach its id
+        // to the wait failure so the top-level error renderer can emit it;
+        // otherwise the new tab survives as an orphan the caller cannot close or
+        // keep polling (#208). The wait judgment and message stay unchanged.
+        const shortTab = res.tab != null ? String(res.tab) : undefined;
+        const resolvedTab = waitTabId != null ? String(waitTabId) : undefined;
+        const fullTargetId = res.tabId != null ? String(res.tabId) : undefined;
+        const tab = shortTab ?? resolvedTab;
+
+        if (!tab && !fullTargetId) throw waitError;
+
+        const context: CliErrorContext = { tab };
+        if (fullTargetId && fullTargetId !== tab) {
+          context.tabId = fullTargetId;
+        }
+        throw new CliCommandError(
+          waitError instanceof Error ? waitError.message : String(waitError),
+          context,
+          { cause: waitError },
+        );
+      },
+    },
   });
 
-  const waitTabId = result.tab ?? result.tabId ?? options.tab;
-  if (options.waitFor || options.waitNetworkIdle) {
-    try {
-      await waitForCommandReadiness({
-        tabId: waitTabId,
-        timeoutMs,
-        send,
-        waitFor: options.waitFor,
-        waitNetworkIdle: options.waitNetworkIdle,
-        retryTransientErrors: true,
-        json: options.json,
-      });
-    } catch (waitError) {
-      // The open request already created and navigated the tab. Attach its id
-      // to the wait failure so the top-level error renderer can emit it;
-      // otherwise the new tab survives as an orphan the caller cannot close or
-      // keep polling (#208). The wait judgment and message stay unchanged.
-      const shortTab = result.tab != null ? String(result.tab) : undefined;
-      const resolvedTab = waitTabId != null ? String(waitTabId) : undefined;
-      const fullTargetId =
-        result.tabId != null ? String(result.tabId) : undefined;
-      const tab = shortTab ?? resolvedTab;
+  if (handledJson) return;
 
-      if (!tab && !fullTargetId) throw waitError;
-
-      const context: CliErrorContext = { tab };
-      if (fullTargetId && fullTargetId !== tab) {
-        context.tabId = fullTargetId;
-      }
-      throw new CliCommandError(
-        waitError instanceof Error ? waitError.message : String(waitError),
-        context,
-        { cause: waitError },
-      );
-    }
+  const tab = result.tab ?? result.tabId;
+  if (tab) {
+    console.log(`tab: ${tab}`);
   }
-
-  // 输出结果
-  if (options.json) {
-    emitJsonResponse(response, { pretty: true });
-  } else {
-    const tab = result.tab ?? result.tabId;
-    if (tab) {
-      console.log(`tab: ${tab}`);
-    }
-    console.log(`url: ${result.url ?? normalizedUrl ?? "about:blank"}`);
-    if (result.title) {
-      console.log(`title: ${result.title}`);
-    }
-    if (result.tab && result.tabId && result.tab !== result.tabId) {
-      console.log(`targetId: ${result.tabId}`);
-    }
-    // 提示：如果该域名有 site adapter，引导使用
-    if (normalizedUrl) {
-      const siteHint = await getSiteHintForDomain(normalizedUrl);
-      if (siteHint) {
-        console.log(`\nhint: ${siteHint}`);
-      }
+  console.log(`url: ${result.url ?? normalizedUrl ?? "about:blank"}`);
+  if (result.title) {
+    console.log(`title: ${result.title}`);
+  }
+  if (result.tab && result.tabId && result.tab !== result.tabId) {
+    console.log(`targetId: ${result.tabId}`);
+  }
+  // 提示：如果该域名有 site adapter，引导使用
+  if (normalizedUrl) {
+    const siteHint = await getSiteHintForDomain(normalizedUrl);
+    if (siteHint) {
+      console.log(`\nhint: ${siteHint}`);
     }
   }
 }

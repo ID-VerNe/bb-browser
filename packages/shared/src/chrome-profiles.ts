@@ -18,7 +18,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { copyFile, lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -676,27 +676,6 @@ export function removeProfileSnapshot(snapshotDir: string, bbBrowserHome?: strin
   }
   try {
     rmSync(snapshotDir, { recursive: true, force: true });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Async variant of {@link removeProfileSnapshot}.
- */
-export async function removeProfileSnapshotAsync(
-  snapshotDir: string,
-  bbBrowserHome?: string,
-): Promise<boolean> {
-  if (!isSnapshotDirectory(snapshotDir, bbBrowserHome)) {
-    return false;
-  }
-  if (!existsSync(snapshotDir)) {
-    return false;
-  }
-  try {
-    await rm(snapshotDir, { recursive: true, force: true });
     return true;
   } catch {
     return false;
