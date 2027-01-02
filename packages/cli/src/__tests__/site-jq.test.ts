@@ -320,7 +320,7 @@ async function(args) {
       (err: unknown) => {
         const e = err as Error & { context?: { hint?: string; action?: string } };
         assert.match(e.message, /429 Too Many Requests/);
-        assert.match(e.context?.hint ?? "", /rate-limited/i);
+        assert.match(e.context?.hint ?? "", /限流|429|rate-limited/i);
         assert.ok(e.context?.action);
         return true;
       },

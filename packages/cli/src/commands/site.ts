@@ -30,7 +30,7 @@ import {
   type Response,
   type SiteMeta,
 } from "@bb-browser/shared";
-import { getCliLocale, type Locale } from "../i18n.js";
+import { getCliLocale, pickLocale, type Locale } from "../i18n.js";
 import { sendCommand } from "../client.js";
 import {
   CliCommandError,
@@ -80,53 +80,317 @@ function hasControlCharacters(value: string): boolean {
   return false;
 }
 
+interface SiteMessages {
+  invalidRepoControlChars: string;
+  invalidRepoEmpty: string;
+  invalidRepoLeadingDash: (url: string) => string;
+  invalidRepoUnsafeHelper: (url: string) => string;
+  adapterReportHint: (name: string) => string;
+  detachedHeadError: string;
+  siteHintForDomain: (count: number, example: string) => string;
+  noAdaptersFound: string;
+  installCommunityAdapters: string;
+  privateAdaptersDir: (dir: string) => string;
+  noPlatformAdapter: (platform: string) => string;
+  listAllAdapters: string;
+  gitFailedWithDetail: (command: string, code: string | number, detail: string) => string;
+  gitFailed: (command: string, code: string | number) => string;
+  unrecognizedCommunityRepo: (targetUrl: string) => string;
+  originNotLegacy: (legacySlug: string, currentUrl: string) => string;
+  updatingCommunityRepo: string;
+  sourceSwitched: (previous: string, target: string) => string;
+  noOriginPlaceholder: string;
+  switchRepoSourceFailed: (message: string) => string;
+  updateComplete: string;
+  recommendTip: string;
+  updateFailed: (message: string) => string;
+  cloningCommunityRepo: (repo: string) => string;
+  cloneComplete: string;
+  cloneFailed: (message: string) => string;
+  installedCommunityCount: (count: number) => string;
+  starPrompt: string;
+  adapterNotFoundEmpty: (name: string) => string;
+  adapterNotFoundEmptyHint: string;
+  adapterNotFound: (name: string) => string;
+  adapterNotFoundRunHint: string;
+  infoArgsHeading: string;
+  infoArgsNone: string;
+  infoArgRequired: string;
+  infoArgOptional: string;
+  infoExampleHeading: string;
+  infoDomainLabel: (domain: string) => string;
+  infoDomainUndeclared: string;
+  infoStartPathLabel: (startPath: string) => string;
+  infoReadOnlyLabel: (readOnly: boolean) => string;
+  infoSourceLabel: (source: string) => string;
+  infoFileLabel: (filePath: string) => string;
+  historyWarnPrefix: (message: string) => string;
+  recommendIntro: (days: number) => string;
+  recommendAvailableHeading: string;
+  recommendAvailableNote: string;
+  recommendNoneMatched: string;
+  recommendVisitsCommands: (domain: string, visits: number, count: number) => string;
+  recommendTry: (example: string) => string;
+  recommendMissingHeading: string;
+  recommendNone: string;
+  recommendVisitsOnly: (domain: string, visits: number) => string;
+  recommendAgentTip: string;
+  recommendLocalNote: string;
+  runFailedFallback: (name: string) => string;
+  invalidArgWithDescHint: (desc: string, name: string) => string;
+  invalidArgHint: (name: string) => string;
+  missingArgHint: string;
+  noOutput: string;
+  searchQueryRequired: string;
+  searchQueryUsage: string;
+  infoNameRequired: string;
+  infoNameUsage: string;
+  runNameRequired: string;
+  runNameUsage: string;
+  unknownSubcommand: (subCommand: string) => string;
+  unknownSubcommandUsage: string;
+}
+
+const SITE_MESSAGES: Record<Locale, SiteMessages> = {
+  en: {
+    invalidRepoControlChars:
+      "Invalid community repository URL (BB_SITES_REPO): must not contain control characters or NUL bytes",
+    invalidRepoEmpty:
+      "Invalid community repository URL (BB_SITES_REPO): URL cannot be empty",
+    invalidRepoLeadingDash: (url) =>
+      `Invalid community repository URL (BB_SITES_REPO): must not start with "-" (${url})`,
+    invalidRepoUnsafeHelper: (url) =>
+      `Invalid community repository URL (BB_SITES_REPO): unsafe git remote helper is not allowed (${url})`,
+    adapterReportHint: (name) =>
+      `If this is an adapter bug, report via: gh issue create --repo ${ISSUE_REPO_SLUG} --title "[${name}] <description>" OR: bb-browser site github/issue-create ${ISSUE_REPO_SLUG} --title "[${name}] <description>"`,
+    detachedHeadError:
+      "Detached HEAD: cannot determine which branch to update; run git checkout main first",
+    siteHintForDomain: (count, example) =>
+      `This site has ${count} site adapter${count === 1 ? "" : "s"} to fetch data directly without manual browser automation. Try: ${example}`,
+    noAdaptersFound: "No site adapters found.",
+    installCommunityAdapters: "  Install community adapters: bb-browser site update",
+    privateAdaptersDir: (dir) => `  Private adapter directory: ${dir}`,
+    noPlatformAdapter: (platform) => `No adapters found for platform "${platform}".`,
+    listAllAdapters: "  List all: bb-browser site list",
+    gitFailedWithDetail: (command, code, detail) => `${command} failed (${code}): ${detail}`,
+    gitFailed: (command, code) => `${command} failed (${code})`,
+    unrecognizedCommunityRepo: (targetUrl) =>
+      `Unrecognized community repository URL (${targetUrl}); leaving origin unchanged`,
+    originNotLegacy: (legacySlug, currentUrl) =>
+      `origin does not point to legacy upstream ${legacySlug} (currently ${currentUrl}); leaving unchanged`,
+    updatingCommunityRepo: "Updating community site adapter repository...",
+    sourceSwitched: (previous, target) => `  Remote updated: ${previous} → ${target}`,
+    noOriginPlaceholder: "(no origin)",
+    switchRepoSourceFailed: (message) => `Failed to switch community repository remote: ${message}`,
+    updateComplete: "Update complete.",
+    recommendTip: "💡 Run bb-browser site recommend to see adapters matching your browsing history",
+    updateFailed: (message) => `Update failed: ${message}`,
+    cloningCommunityRepo: (repo) => `Cloning community adapter repository: ${repo}`,
+    cloneComplete: "Clone complete.",
+    cloneFailed: (message) => `Clone failed: ${message}`,
+    installedCommunityCount: (count) =>
+      `Installed ${count} community adapter${count === 1 ? "" : "s"}.`,
+    starPrompt: "⭐ Like bb-browser? → bb-browser star",
+    adapterNotFoundEmpty: (name) =>
+      `Site adapter "${name}" not found (no site adapters installed)`,
+    adapterNotFoundEmptyHint:
+      "No site adapters are installed yet. Run 'bb-browser site update' to download the community adapter library.",
+    adapterNotFound: (name) => `Site adapter "${name}" not found`,
+    adapterNotFoundRunHint:
+      "Run 'bb-browser site list' to see installed adapters or 'bb-browser site update' to fetch community adapters.",
+    infoArgsHeading: "Arguments:",
+    infoArgsNone: "  (none)",
+    infoArgRequired: "required",
+    infoArgOptional: "optional",
+    infoExampleHeading: "Example:",
+    infoDomainLabel: (domain) => `Domain: ${domain}`,
+    infoDomainUndeclared: "(undeclared)",
+    infoStartPathLabel: (startPath) => `Start path: ${startPath}`,
+    infoReadOnlyLabel: (readOnly) => `Read-only: ${readOnly ? "yes" : "no"}`,
+    infoSourceLabel: (source) => `Source: ${source}`,
+    infoFileLabel: (filePath) => `File: ${filePath}`,
+    historyWarnPrefix: (message) => `Hint: ${message}`,
+    recommendIntro: (days) => `Based on your personal browser history from the last ${days} days:`,
+    recommendAvailableHeading: "🎯 Frequently visited sites with matching adapters:",
+    recommendAvailableNote:
+      "   (Note: recommendations come from your personal browser history; if using a managed window instead of attaching to personal Chrome, sign in once in the managed window or enable Chrome remote debugging to reuse your personal session)",
+    recommendNoneMatched: "  (no matching adapters)",
+    recommendVisitsCommands: (domain, visits, count) =>
+      `  ${domain.padEnd(20)} ${visits} visits    ${count} command${count === 1 ? "" : "s"}`,
+    recommendTry: (example) => `    Try: ${example}`,
+    recommendMissingHeading: "📋 Frequently visited sites without adapters yet:",
+    recommendNone: "  (none)",
+    recommendVisitsOnly: (domain, visits) => `  ${domain.padEnd(20)} ${visits} visits`,
+    recommendAgentTip:
+      '💡 Tell your AI Agent "build a bb-browser site adapter for notion.so" and it can create one automatically.',
+    recommendLocalNote: "All analysis runs locally. Use --days 7 to inspect only the last week.",
+    runFailedFallback: (name) => `Failed to run site "${name}"`,
+    invalidArgWithDescHint: (desc, name) =>
+      `Expected ${desc}. Check the argument format with 'bb-browser site info ${name}' and retry.`,
+    invalidArgHint: (name) =>
+      `Check the argument format with 'bb-browser site info ${name}' and retry.`,
+    missingArgHint: "Check the adapter usage and provide all required arguments, then retry.",
+    noOutput: "(no output)",
+    searchQueryRequired:
+      "site search: <query> is required (a blank/whitespace-only query is treated as missing).",
+    searchQueryUsage: "  Usage: bb-browser site search <query> [more words...]",
+    infoNameRequired: "site info: <name> is required.",
+    infoNameUsage: "  Usage: bb-browser site info <name>",
+    runNameRequired: "site run: <name> is required.",
+    runNameUsage: "  Usage: bb-browser site run <name> [args...]\n  Try: bb-browser site list",
+    unknownSubcommand: (subCommand) => `site: unknown subcommand "${subCommand}".`,
+    unknownSubcommandUsage:
+      "  Available: list, info, recommend, search, run, update\n  Try: bb-browser site --help",
+  },
+  "zh-CN": {
+    invalidRepoControlChars:
+      "无效的社区库地址（BB_SITES_REPO）：不能包含控制字符或 NUL 字节",
+    invalidRepoEmpty: "无效的社区库地址（BB_SITES_REPO）：地址不能为空",
+    invalidRepoLeadingDash: (url) =>
+      `无效的社区库地址（BB_SITES_REPO）：不能以 "-" 开头（${url}）`,
+    invalidRepoUnsafeHelper: (url) =>
+      `无效的社区库地址（BB_SITES_REPO）：禁止使用不安全的 git remote helper（${url}）`,
+    adapterReportHint: (name) =>
+      `如果是 adapter 问题，请通过以下方式反馈：gh issue create --repo ${ISSUE_REPO_SLUG} --title "[${name}] <description>" 或：bb-browser site github/issue-create ${ISSUE_REPO_SLUG} --title "[${name}] <description>"`,
+    detachedHeadError: "Detached HEAD: 无法确定要更新的分支，请先 git checkout main",
+    siteHintForDomain: (count, example) =>
+      `该网站有 ${count} 个 site adapter 可直接获取数据，无需手动操作浏览器。试试: ${example}`,
+    noAdaptersFound: "未找到任何 site adapter。",
+    installCommunityAdapters: "  安装社区 adapter: bb-browser site update",
+    privateAdaptersDir: (dir) => `  私有 adapter 目录: ${dir}`,
+    noPlatformAdapter: (platform) => `未找到平台 "${platform}" 的 adapter。`,
+    listAllAdapters: "  查看所有: bb-browser site list",
+    gitFailedWithDetail: (command, code, detail) => `${command} 失败 (${code}): ${detail}`,
+    gitFailed: (command, code) => `${command} 失败 (${code})`,
+    unrecognizedCommunityRepo: (targetUrl) =>
+      `社区库地址无法识别（${targetUrl}），保持不动`,
+    originNotLegacy: (legacySlug, currentUrl) =>
+      `origin 不是旧上游 ${legacySlug}（当前 ${currentUrl}），保持不动`,
+    updatingCommunityRepo: "更新社区 site adapter 库...",
+    sourceSwitched: (previous, target) => `  源已切换: ${previous} → ${target}`,
+    noOriginPlaceholder: "(无 origin)",
+    switchRepoSourceFailed: (message) => `切换社区库源失败: ${message}`,
+    updateComplete: "更新完成。",
+    recommendTip: "💡 运行 bb-browser site recommend 看看哪些和你的浏览习惯匹配",
+    updateFailed: (message) => `更新失败: ${message}`,
+    cloningCommunityRepo: (repo) => `克隆社区 adapter 库: ${repo}`,
+    cloneComplete: "克隆完成。",
+    cloneFailed: (message) => `克隆失败: ${message}`,
+    installedCommunityCount: (count) => `已安装 ${count} 个社区 adapter。`,
+    starPrompt: "⭐ 喜欢 bb-browser？→ bb-browser star",
+    adapterNotFoundEmpty: (name) => `未找到 site adapter "${name}"（尚未安装任何 site adapter）`,
+    adapterNotFoundEmptyHint:
+      "当前尚未安装任何 site adapter。请运行 'bb-browser site update' 下载社区 adapter 库。",
+    adapterNotFound: (name) => `未找到 site adapter "${name}"`,
+    adapterNotFoundRunHint:
+      "运行 'bb-browser site list' 查看已安装的 adapter，或运行 'bb-browser site update' 拉取社区 adapter。",
+    infoArgsHeading: "参数：",
+    infoArgsNone: "  （无）",
+    infoArgRequired: "必填",
+    infoArgOptional: "可选",
+    infoExampleHeading: "示例：",
+    infoDomainLabel: (domain) => `域名：${domain}`,
+    infoDomainUndeclared: "（未声明）",
+    infoStartPathLabel: (startPath) => `起始路径：${startPath}`,
+    infoReadOnlyLabel: (readOnly) => `只读：${readOnly ? "是" : "否"}`,
+    infoSourceLabel: (source) => `来源：${source}`,
+    infoFileLabel: (filePath) => `文件：${filePath}`,
+    historyWarnPrefix: (message) => `提示：${message}`,
+    recommendIntro: (days) => `基于你个人浏览器最近 ${days} 天的浏览记录：`,
+    recommendAvailableHeading: "🎯 你常访问这些网站，已有对应 adapter：",
+    recommendAvailableNote:
+      "   （注：推荐来自个人浏览器历史；若当前使用独立托管窗口而非附加个人 Chrome，需要登录的网站需先在托管窗口登录一次，或开启 Chrome 远程调试以复用个人登录态）",
+    recommendNoneMatched: "  （暂无匹配的 adapter）",
+    recommendVisitsCommands: (domain, visits, count) =>
+      `  ${domain.padEnd(20)} ${visits} 次访问    ${count} 个命令`,
+    recommendTry: (example) => `    试试: ${example}`,
+    recommendMissingHeading: "📋 你常用但还没有 adapter：",
+    recommendNone: "  （暂无）",
+    recommendVisitsOnly: (domain, visits) => `  ${domain.padEnd(20)} ${visits} 次访问`,
+    recommendAgentTip:
+      '💡 跟你的 AI Agent 说 "把 notion.so CLI 化"，它就能自动完成。',
+    recommendLocalNote: "所有分析纯本地完成。用 --days 7 只看最近一周。",
+    runFailedFallback: (name) => `运行 site "${name}" 失败`,
+    invalidArgWithDescHint: (desc, name) =>
+      `参数格式应为：${desc}。请运行 'bb-browser site info ${name}' 查看参数说明后重试。`,
+    invalidArgHint: (name) =>
+      `请运行 'bb-browser site info ${name}' 查看参数格式后重试。`,
+    missingArgHint: "请查看 adapter 用法并提供所有必填参数后重试。",
+    noOutput: "（无输出）",
+    searchQueryRequired: "site search：缺少 <query> 参数（纯空白查询视为缺失）。",
+    searchQueryUsage: "  用法：bb-browser site search <query> [more words...]",
+    infoNameRequired: "site info：缺少 <name> 参数。",
+    infoNameUsage: "  用法：bb-browser site info <name>",
+    runNameRequired: "site run：缺少 <name> 参数。",
+    runNameUsage: "  用法：bb-browser site run <name> [args...]\n  试试：bb-browser site list",
+    unknownSubcommand: (subCommand) => `site：未知子命令 "${subCommand}"。`,
+    unknownSubcommandUsage:
+      "  可用子命令：list, info, recommend, search, run, update\n  试试：bb-browser site --help",
+  },
+};
+
+function isDetachedHeadError(message: string): boolean {
+  return (
+    message.includes(SITE_MESSAGES["zh-CN"].detachedHeadError) ||
+    message.includes(SITE_MESSAGES.en.detachedHeadError)
+  );
+}
+
 /**
  * 校验社区库地址（`BB_SITES_REPO` 或显式传入的 targetUrl）。
  *
  * 允许 HTTPS / SSH（`git@host:owner/repo.git`、`ssh://...`）/ 本地路径 / `file://`，
  * 拒绝控制字符与 NUL 字节、前导 `-`（git 选项注入）以及不安全的 git remote helper（`ext::`、`fd::`）。
  */
-export function validateCommunityRepoUrl(rawUrl: string): string {
+export function validateCommunityRepoUrl(
+  rawUrl: string,
+  locale: Locale = getCliLocale(),
+): string {
+  const m = pickLocale(SITE_MESSAGES, locale);
   if (hasControlCharacters(rawUrl)) {
-    throw new Error("无效的社区库地址（BB_SITES_REPO）：不能包含控制字符或 NUL 字节");
+    throw new Error(m.invalidRepoControlChars);
   }
   const url = rawUrl.trim();
   if (!url) {
-    throw new Error("无效的社区库地址（BB_SITES_REPO）：地址不能为空");
+    throw new Error(m.invalidRepoEmpty);
   }
   if (url.startsWith("-")) {
-    throw new Error(`无效的社区库地址（BB_SITES_REPO）：不能以 "-" 开头（${url}）`);
+    throw new Error(m.invalidRepoLeadingDash(url));
   }
   if (UNSAFE_GIT_HELPER_PATTERN.test(url)) {
-    throw new Error(`无效的社区库地址（BB_SITES_REPO）：禁止使用不安全的 git remote helper（${url}）`);
+    throw new Error(m.invalidRepoUnsafeHelper(url));
   }
   return url;
 }
 
 /** 社区库地址：默认维护 fork，`BB_SITES_REPO` 可覆盖到企业镜像 / 自建源 */
-export function getCommunityRepo(env: NodeJS.ProcessEnv = process.env): string {
+export function getCommunityRepo(
+  env: NodeJS.ProcessEnv = process.env,
+  locale: Locale = getCliLocale(),
+): string {
   const raw = env.BB_SITES_REPO;
   if (raw === undefined) return COMMUNITY_REPO;
   if (hasControlCharacters(raw)) {
-    return validateCommunityRepoUrl(raw);
+    return validateCommunityRepoUrl(raw, locale);
   }
   const trimmed = raw.trim();
   if (!trimmed) return COMMUNITY_REPO;
-  return validateCommunityRepoUrl(trimmed);
+  return validateCommunityRepoUrl(trimmed, locale);
 }
 
 /** adapter 报错时给出的 issue 提交方式（指向开启 Issues 的 bb-browser 仓库） */
-export function getAdapterReportHint(name: string): string {
-  return `If this is an adapter bug, report via: gh issue create --repo ${ISSUE_REPO_SLUG} --title "[${name}] <description>" OR: bb-browser site github/issue-create ${ISSUE_REPO_SLUG} --title "[${name}] <description>"`;
+export function getAdapterReportHint(
+  name: string,
+  locale: Locale = getCliLocale(),
+): string {
+  return pickLocale(SITE_MESSAGES, locale).adapterReportHint(name);
 }
-
-/** detached HEAD 时无法确定要更新的分支 */
-const DETACHED_HEAD_ERROR = "Detached HEAD: 无法确定要更新的分支，请先 git checkout main";
 
 export interface SiteOptions extends DaemonSendSeam {
   days?: number;
   jq?: string;
   rawEnvelope?: boolean;
+  locale?: Locale;
   /** 原始 argv（不含 node 与脚本路径）。全局 parseArgs 会丢弃未识别的 --flag，adapter 参数必须从这里取 */
   rawArgs?: string[];
   /** Test seams — production uses local catalog loaders and daemon client. */
@@ -239,6 +503,7 @@ export interface SiteHintOptions {
   queryDaemon?: (request: Request) => Promise<Response | null>;
   /** Override local async catalog loader fallback (tests). */
   loadLocalSites?: () => Promise<SiteMeta[]>;
+  locale?: Locale;
 }
 
 /**
@@ -249,6 +514,7 @@ export async function getSiteHintForDomain(
   url: string,
   options: SiteHintOptions = {},
 ): Promise<string | null> {
+  const m = pickLocale(SITE_MESSAGES, options.locale);
   let hostname: string;
   try {
     hostname = new URL(url).hostname;
@@ -275,7 +541,7 @@ export async function getSiteHintForDomain(
       if (typeof infoExample === "string" && infoExample.length > 0) {
         example = infoExample;
       }
-      return `该网站有 ${matched.length} 个 site adapter 可直接获取数据，无需手动操作浏览器。试试: ${example}`;
+      return m.siteHintForDomain(matched.length, example);
     }
   } catch {
     // Fall back to shared async catalog loader below.
@@ -289,7 +555,7 @@ export async function getSiteHintForDomain(
     if (matched.length === 0) return null;
     const names = matched.map((s) => s.name);
     const example = matched[0].example || `bb-browser site ${names[0]}`;
-    return `该网站有 ${names.length} 个 site adapter 可直接获取数据，无需手动操作浏览器。试试: ${example}`;
+    return m.siteHintForDomain(names.length, example);
   } catch {
     return null;
   }
@@ -322,6 +588,7 @@ function hasHelpFlag(tokens: string[]): boolean {
 }
 
 async function siteList(options: SiteOptions, platformFilter?: string): Promise<void> {
+  const m = pickLocale(SITE_MESSAGES, options.locale);
   const allSites = await (options.loadSites ?? getAllSites)();
   const normalizedPlatform = platformFilter?.trim().toLowerCase();
   const filteredSites = normalizedPlatform
@@ -336,15 +603,15 @@ async function siteList(options: SiteOptions, platformFilter?: string): Promise<
 
   emitSiteOutput(sites, options, () => {
     if (allSites.length === 0) {
-      console.log("未找到任何 site adapter。");
-      console.log("  安装社区 adapter: bb-browser site update");
-      console.log(`  私有 adapter 目录: ${LOCAL_SITES_DIR}`);
+      console.log(m.noAdaptersFound);
+      console.log(m.installCommunityAdapters);
+      console.log(m.privateAdaptersDir(LOCAL_SITES_DIR));
       return;
     }
 
     if (sites.length === 0) {
-      console.log(`未找到平台 "${platformFilter}" 的 adapter。`);
-      console.log("  查看所有: bb-browser site list");
+      console.log(m.noPlatformAdapter(platformFilter ?? ""));
+      console.log(m.listAllAdapters);
       return;
     }
 
@@ -387,7 +654,7 @@ const SITE_SEARCH_MESSAGES: Record<
 };
 
 async function siteSearch(query: string, options: SiteOptions): Promise<void> {
-  const locale = getCliLocale();
+  const locale = options.locale ?? getCliLocale();
   const messages = SITE_SEARCH_MESSAGES[locale];
   const allSites = await (options.loadSites ?? getAllSites)();
   // Tokenized AND matching over name/description/domain and argument
@@ -447,16 +714,24 @@ export function getSiteUpdatePullCommands(branch: string): { fetch: string[]; me
 }
 
 /** 解析 `git rev-parse --abbrev-ref HEAD` 的输出；detached（`HEAD`）或空时报错 */
-export function parseSiteUpdateBranch(stdout: string): string {
+export function parseSiteUpdateBranch(
+  stdout: string,
+  locale: Locale = getCliLocale(),
+): string {
   const branch = stdout.trim();
   if (!branch || branch === "HEAD") {
-    throw new Error(DETACHED_HEAD_ERROR);
+    throw new Error(pickLocale(SITE_MESSAGES, locale).detachedHeadError);
   }
   return branch;
 }
 
 /** 同步跑一条 git 命令；失败时抛出带真实 argv 的错误 */
-function runGitSync(args: string[], cwd: string): string {
+function runGitSync(
+  args: string[],
+  cwd: string,
+  locale: Locale = getCliLocale(),
+): string {
+  const m = pickLocale(SITE_MESSAGES, locale);
   const result = spawnSync("git", args, { cwd, encoding: "utf-8", stdio: "pipe" });
   const command = formatGitCommand(args);
   if (result.error) {
@@ -465,7 +740,9 @@ function runGitSync(args: string[], cwd: string): string {
   if (result.status !== 0) {
     const detail = (result.stderr || result.stdout || "").trim();
     const code = result.status ?? result.signal ?? "unknown";
-    throw new Error(detail ? `${command} 失败 (${code}): ${detail}` : `${command} 失败 (${code})`);
+    throw new Error(
+      detail ? m.gitFailedWithDetail(command, code, detail) : m.gitFailed(command, code),
+    );
   }
   return result.stdout ?? "";
 }
@@ -587,7 +864,9 @@ export function planRemoteMigration(
   currentRemoteUrl: string,
   targetUrl: string = getCommunityRepo(),
   legacyUrl: string = LEGACY_COMMUNITY_REPO,
+  locale: Locale = getCliLocale(),
 ): RemoteMigrationDecision {
+  const m = pickLocale(SITE_MESSAGES, locale);
   const target = normalizeGitRemoteUrl(targetUrl);
   const current = normalizeGitRemoteUrl(currentRemoteUrl);
 
@@ -595,7 +874,7 @@ export function planRemoteMigration(
     return {
       status: "other",
       args: null,
-      hint: `社区库地址无法识别（${targetUrl}），保持不动`,
+      hint: m.unrecognizedCommunityRepo(targetUrl),
     };
   }
   if (current === target) return { status: "already-target", args: null };
@@ -608,7 +887,7 @@ export function planRemoteMigration(
     return {
       status: "other",
       args: null,
-      hint: `origin 不是旧上游 ${LEGACY_COMMUNITY_REPO_SLUG}（当前 ${currentRemoteUrl.trim()}），保持不动`,
+      hint: m.originNotLegacy(LEGACY_COMMUNITY_REPO_SLUG, currentRemoteUrl.trim()),
     };
   }
   return { status: "legacy", args: ["remote", "set-url", "origin", targetUrl] };
@@ -641,6 +920,7 @@ export interface MigrateRemoteOptions extends GitRunDeps {
   targetUrl?: string;
   /** 旧上游地址，默认 `epiral/bb-sites`（测试用临时仓库可覆盖） */
   legacyUrl?: string;
+  locale?: Locale;
 }
 
 /**
@@ -655,7 +935,8 @@ export function migrateCommunitySitesRemote(
   dir: string,
   options: MigrateRemoteOptions = {},
 ): RemoteMigrationResult {
-  const run = options.run ?? runGitSync;
+  const locale = options.locale ?? getCliLocale();
+  const run = options.run ?? ((args: string[], cwd: string) => runGitSync(args, cwd, locale));
 
   let previous: string | null = null;
   try {
@@ -666,13 +947,14 @@ export function migrateCommunitySitesRemote(
   }
 
   const targetUrl = options.targetUrl !== undefined
-    ? validateCommunityRepoUrl(options.targetUrl)
-    : getCommunityRepo();
+    ? validateCommunityRepoUrl(options.targetUrl, locale)
+    : getCommunityRepo(process.env, locale);
 
   const decision = planRemoteMigration(
     previous ?? "",
     targetUrl,
     options.legacyUrl ?? LEGACY_COMMUNITY_REPO,
+    locale,
   );
   if (!decision.args) {
     return {
@@ -720,13 +1002,16 @@ export interface CommunitySitesUpdateResult {
  */
 export function runCommunitySitesUpdate(
   dir: string = COMMUNITY_SITES_DIR,
+  locale: Locale = getCliLocale(),
 ): CommunitySitesUpdateResult {
   const branch = parseSiteUpdateBranch(
-    runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], dir)
+    runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], dir, locale),
+    locale,
   );
   const commands = getSiteUpdatePullCommands(branch);
-  runGitWithLockRetry(commands.fetch, dir);
-  runGitWithLockRetry(commands.merge, dir);
+  const run = (args: string[], cwd: string) => runGitSync(args, cwd, locale);
+  runGitWithLockRetry(commands.fetch, dir, { run });
+  runGitWithLockRetry(commands.merge, dir, { run });
   touchSilentUpdateStamp(dir, Date.now());
   return { branch, commands };
 }
@@ -846,10 +1131,12 @@ export function startSilentUpdate(
 }
 
 async function siteUpdate(options: SiteOptions = {}): Promise<void> {
+  const locale = options.locale ?? getCliLocale();
+  const m = pickLocale(SITE_MESSAGES, locale);
   const updateMode = existsSync(join(COMMUNITY_SITES_DIR, ".git")) ? "pull" : "clone";
   let communityRepo: string;
   try {
-    communityRepo = getCommunityRepo();
+    communityRepo = getCommunityRepo(process.env, locale);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     throw new CliCommandError(message, { updateMode }, { cause: e });
@@ -859,14 +1146,19 @@ async function siteUpdate(options: SiteOptions = {}): Promise<void> {
 
   if (updateMode === "pull") {
     if (!options.json) {
-      console.log("更新社区 site adapter 库...");
+      console.log(m.updatingCommunityRepo);
     }
     // 只有 origin 还是旧上游 epiral/bb-sites 时才迁移；用户自有 fork / 镜像保持不动（#136）
     try {
-      sourceMigration = migrateCommunitySitesRemote(COMMUNITY_SITES_DIR, { targetUrl: communityRepo });
+      sourceMigration = migrateCommunitySitesRemote(COMMUNITY_SITES_DIR, {
+        targetUrl: communityRepo,
+        locale,
+      });
       if (!options.json) {
         if (sourceMigration.migrated) {
-          console.log(`  源已切换: ${sourceMigration.previous || "(无 origin)"} → ${communityRepo}`);
+          console.log(
+            m.sourceSwitched(sourceMigration.previous || m.noOriginPlaceholder, communityRepo),
+          );
         } else if (sourceMigration.hint) {
           console.log(`  ${sourceMigration.hint}`);
         }
@@ -878,43 +1170,43 @@ async function siteUpdate(options: SiteOptions = {}): Promise<void> {
         ? e.args
         : ["remote", "set-url", "origin", communityRepo];
       const action = `cd ${COMMUNITY_SITES_DISPLAY} && ${formatGitCommand(migrationArgs)}`;
-      throw new CliCommandError(`切换社区库源失败: ${message}`, { action, updateMode }, { cause: e });
+      throw new CliCommandError(m.switchRepoSourceFailed(message), { action, updateMode }, { cause: e });
     }
     // 默认给 main 的两条命令：detached HEAD 时 action 仍是可执行的修复步骤
     let commands = getSiteUpdatePullCommands("main");
     try {
-      commands = runCommunitySitesUpdate().commands;
+      commands = runCommunitySitesUpdate(COMMUNITY_SITES_DIR, locale).commands;
       if (!options.json) {
-        console.log("更新完成。");
+        console.log(m.updateComplete);
         console.log("");
-        console.log("💡 运行 bb-browser site recommend 看看哪些和你的浏览习惯匹配");
+        console.log(m.recommendTip);
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       const steps = `${formatGitCommand(commands.fetch)} && ${formatGitCommand(commands.merge)}`;
       // detached HEAD 时先切回分支，否则 ff 只会推进游离头
-      const action = message.includes(DETACHED_HEAD_ERROR)
+      const action = isDetachedHeadError(message)
         ? `cd ${COMMUNITY_SITES_DISPLAY} && git checkout main && ${steps}`
         : `cd ${COMMUNITY_SITES_DISPLAY} && ${steps}`;
-      throw new CliCommandError(`更新失败: ${message}`, { action, updateMode }, { cause: e });
+      throw new CliCommandError(m.updateFailed(message), { action, updateMode }, { cause: e });
     }
   } else {
     if (!options.json) {
-      console.log(`克隆社区 adapter 库: ${communityRepo}`);
+      console.log(m.cloningCommunityRepo(communityRepo));
     }
     const cloneArgs = getSiteUpdateCloneArgs(communityRepo, COMMUNITY_SITES_DIR);
     try {
-      runGitSync(cloneArgs, BB_DIR);
+      runGitSync(cloneArgs, BB_DIR, locale);
       touchSilentUpdateStamp(COMMUNITY_SITES_DIR, Date.now());
       if (!options.json) {
-        console.log("克隆完成。");
+        console.log(m.cloneComplete);
         console.log("");
-        console.log("💡 运行 bb-browser site recommend 看看哪些和你的浏览习惯匹配");
+        console.log(m.recommendTip);
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-const manualAction = formatGitCommand(["clone", "--", communityRepo, COMMUNITY_SITES_DISPLAY]);
-      throw new CliCommandError(`克隆失败: ${message}`, { action: manualAction, updateMode }, { cause: e });
+      const manualAction = formatGitCommand(["clone", "--", communityRepo, COMMUNITY_SITES_DISPLAY]);
+      throw new CliCommandError(m.cloneFailed(message), { action: manualAction, updateMode }, { cause: e });
     }
   }
 
@@ -929,22 +1221,24 @@ const manualAction = formatGitCommand(["clone", "--", communityRepo, COMMUNITY_S
   };
 
   emitSiteOutput(updatePayload, options, () => {
-    console.log(`已安装 ${sites.length} 个社区 adapter。`);
-    console.log(`⭐ Like bb-browser? → bb-browser star`);
+    console.log(m.installedCommunityCount(sites.length));
+    console.log(m.starPrompt);
   });
 }
 
 async function siteInfo(name: string, options: SiteOptions): Promise<void> {
+  const locale = options.locale ?? getCliLocale();
+  const m = pickLocale(SITE_MESSAGES, locale);
   const site = await (options.lookupSite ?? findSite)(name);
 
   if (!site) {
     if (await isCatalogEmpty(options)) {
-      throw new CliCommandError(`Site adapter "${name}" not found (no site adapters installed)`, {
-        hint: "No site adapters are installed yet. Run 'bb-browser site update' to download the community adapter library.",
+      throw new CliCommandError(m.adapterNotFoundEmpty(name), {
+        hint: m.adapterNotFoundEmptyHint,
         action: "bb-browser site update",
       });
     }
-    throw new CliCommandError(`Site adapter "${name}" not found`, {
+    throw new CliCommandError(m.adapterNotFound(name), {
       action: "bb-browser site list",
     });
   }
@@ -964,14 +1258,14 @@ async function siteInfo(name: string, options: SiteOptions): Promise<void> {
   emitSiteOutput(payload, options, () => {
     console.log(`${site.name} — ${site.description}`);
     console.log();
-    console.log("参数：");
+    console.log(m.infoArgsHeading);
 
     const argEntries = Object.entries(site.args || {});
     if (argEntries.length === 0) {
-      console.log("  （无）");
+      console.log(m.infoArgsNone);
     } else {
       for (const [argName, argDef] of argEntries) {
-        const requiredText = argDef.required ? "必填" : "可选";
+        const requiredText = argDef.required ? m.infoArgRequired : m.infoArgOptional;
         const description = argDef.description || "";
         const patternText = argDef.pattern ? ` [pattern: ${argDef.pattern}]` : "";
         console.log(`  ${argName} (${requiredText})    ${description}${patternText}`.trimEnd());
@@ -979,33 +1273,35 @@ async function siteInfo(name: string, options: SiteOptions): Promise<void> {
     }
 
     console.log();
-    console.log("示例：");
+    console.log(m.infoExampleHeading);
     console.log(`  ${site.example || `bb-browser site ${name}`}`);
     console.log();
-    console.log(`域名：${site.domain || "（未声明）"}`);
+    console.log(m.infoDomainLabel(site.domain || m.infoDomainUndeclared));
     if (site.startPath) {
-      console.log(`起始路径：${site.startPath}`);
+      console.log(m.infoStartPathLabel(site.startPath));
     }
-    console.log(`只读：${site.readOnly ? "是" : "否"}`);
-    console.log(`来源：${site.source}`);
-    console.log(`文件：${site.filePath}`);
+    console.log(m.infoReadOnlyLabel(Boolean(site.readOnly)));
+    console.log(m.infoSourceLabel(site.source));
+    console.log(m.infoFileLabel(site.filePath));
   });
 }
 
 async function siteRecommend(options: SiteOptions): Promise<void> {
+  const locale = options.locale ?? getCliLocale();
+  const m = pickLocale(SITE_MESSAGES, locale);
   const days = options.days ?? 30;
   const sites = await (options.loadSites ?? getAllSites)();
   if (sites.length === 0 && !options.json && !options.jq) {
-    console.log("未找到任何 site adapter。");
-    console.log("  安装社区 adapter: bb-browser site update");
-    console.log(`  私有 adapter 目录: ${LOCAL_SITES_DIR}`);
+    console.log(m.noAdaptersFound);
+    console.log(m.installCommunityAdapters);
+    console.log(m.privateAdaptersDir(LOCAL_SITES_DIR));
     return;
   }
 
   const historyDomains: HistoryDomain[] = getHistoryDomains(days, {
     onError: (info) => {
       // 未找到 History 文件时 runHistoryQuery 静默返回空数组，不会进入这里。
-      console.warn(`提示：${info.message}`);
+      console.warn(m.historyWarnPrefix(info.message));
     },
   });
   const sitesByDomain = new Map<string, SiteMeta[]>();
@@ -1047,36 +1343,36 @@ async function siteRecommend(options: SiteOptions): Promise<void> {
   };
 
   emitSiteOutput(jsonData, options, () => {
-    console.log(`基于你个人浏览器最近 ${days} 天的浏览记录：`);
+    console.log(m.recommendIntro(days));
     console.log();
 
-    console.log("🎯 你常访问这些网站，已有对应 adapter：");
-    console.log("   （注：推荐来自个人浏览器历史；若当前使用独立托管窗口而非附加个人 Chrome，需要登录的网站需先在托管窗口登录一次，或开启 Chrome 远程调试以复用个人登录态）");
+    console.log(m.recommendAvailableHeading);
+    console.log(m.recommendAvailableNote);
     console.log();
     if (available.length === 0) {
-      console.log("  （暂无匹配的 adapter）");
+      console.log(m.recommendNoneMatched);
     } else {
       for (const item of available) {
-        console.log(`  ${item.domain.padEnd(20)} ${item.visits} 次访问    ${item.adapterCount} 个命令`);
-        console.log(`    试试: ${item.adapters[0]?.example || `bb-browser site ${item.adapters[0]?.name || ""}`}`);
+        console.log(m.recommendVisitsCommands(item.domain, item.visits, item.adapterCount));
+        console.log(m.recommendTry(item.adapters[0]?.example || `bb-browser site ${item.adapters[0]?.name || ""}`));
         console.log();
       }
     }
 
-    console.log("📋 你常用但还没有 adapter：");
+    console.log(m.recommendMissingHeading);
     console.log();
     if (notAvailable.length === 0) {
-      console.log("  （暂无）");
+      console.log(m.recommendNone);
     } else {
       for (const item of notAvailable) {
-        console.log(`  ${item.domain.padEnd(20)} ${item.visits} 次访问`);
+        console.log(m.recommendVisitsOnly(item.domain, item.visits));
       }
     }
 
     console.log();
-    console.log('💡 跟你的 AI Agent 说 "把 notion.so CLI 化"，它就能自动完成。');
+    console.log(m.recommendAgentTip);
     console.log();
-    console.log(`所有分析纯本地完成。用 --days 7 只看最近一周。`);
+    console.log(m.recommendLocalNote);
   });
 }
 
@@ -1085,18 +1381,20 @@ async function siteRun(
   args: string[],
   options: SiteOptions
 ): Promise<void> {
+  const locale = options.locale ?? getCliLocale();
+  const m = pickLocale(SITE_MESSAGES, locale);
   const lookup = options.lookupSite ?? findSite;
   const site = await lookup(name);
 
   if (!site) {
     if (await isCatalogEmpty(options)) {
-      throw new CliCommandError(`Site adapter "${name}" not found (no site adapters installed)`, {
-        hint: "No site adapters are installed yet. Run 'bb-browser site update' to download the community adapter library.",
+      throw new CliCommandError(m.adapterNotFoundEmpty(name), {
+        hint: m.adapterNotFoundEmptyHint,
         action: "bb-browser site update",
       });
     }
-    throw new CliCommandError(`Site adapter "${name}" not found`, {
-      hint: "Run 'bb-browser site list' to see installed adapters or 'bb-browser site update' to fetch community adapters.",
+    throw new CliCommandError(m.adapterNotFound(name), {
+      hint: m.adapterNotFoundRunHint,
       action: "bb-browser site list",
     });
   }
@@ -1114,7 +1412,7 @@ async function siteRun(
   } as Request);
 
   if (resp.error) {
-    const errMessage = resp.error.message || `Failed to run site "${name}"`;
+    const errMessage = resp.error.message || m.runFailedFallback(name);
     const domain = site.domain;
     const isMissingArg = /Missing required argument/i.test(errMessage);
     const isInvalidArg = /Invalid argument/i.test(errMessage);
@@ -1126,32 +1424,33 @@ async function siteRun(
     if (isInvalidArg) {
       const argNameMatch = errMessage.match(/Invalid argument "([^"]+)"/i);
       const argDesc = argNameMatch?.[1] ? site.args?.[argNameMatch[1]]?.description : undefined;
-      hint = argDesc
-        ? `Expected ${argDesc}. Check the argument format with 'bb-browser site info ${name}' and retry.`
-        : `Check the argument format with 'bb-browser site info ${name}' and retry.`;
+      hint = argDesc ? m.invalidArgWithDescHint(argDesc, name) : m.invalidArgHint(name);
     } else if (isMissingArg) {
-      hint = "Check the adapter usage and provide all required arguments, then retry.";
+      hint = m.missingArgHint;
     } else {
       const browserMode = await resolveActiveBrowserMode(options);
       const resolved = resolveSiteErrorHint(
         { error: errMessage, hint: resp.error.hint, action: resp.error.action },
         domain,
-        { browserMode },
+        { browserMode, locale },
       );
       hint = resolved.hint;
       action = resolved.action;
       reportable = resolved.reportable;
     }
 
-    throw cliErrorFromResponseError(resp.error, `Failed to run site "${name}"`, {
+    throw cliErrorFromResponseError(resp.error, m.runFailedFallback(name), {
       hint: resp.error.hint ?? hint,
       action: resp.error.action ?? action,
       ...(!isUserInputError && reportable
-        ? { reportHint: resp.error.reportHint ?? getAdapterReportHint(name) }
+        ? { reportHint: resp.error.reportHint ?? getAdapterReportHint(name, locale) }
         : {}),
     });
   }
-  const runResult = unwrapCommandResponse(resp, "site_run failed", { json: options.json });
+  const runResult = unwrapCommandResponse(resp, "site_run failed", {
+    json: options.json,
+    locale,
+  });
 
   const result = runResult.result;
   if (result === undefined || result === null) {
@@ -1159,7 +1458,7 @@ async function siteRun(
       null,
       options,
       () => {
-        console.log("(no output)");
+        console.log(m.noOutput);
       },
       { envelope: true },
     );
@@ -1191,11 +1490,14 @@ async function siteRun(
     const errObj = parsed as { error: string; hint?: string; action?: string };
     const domain = site.domain;
     const browserMode = await resolveActiveBrowserMode(options);
-    const { hint, action, reportable } = resolveSiteErrorHint(errObj, domain, { browserMode });
+    const { hint, action, reportable } = resolveSiteErrorHint(errObj, domain, {
+      browserMode,
+      locale,
+    });
     throw new CliCommandError(errObj.error, {
       hint,
       action,
-      ...(reportable ? { reportHint: getAdapterReportHint(name) } : {}),
+      ...(reportable ? { reportHint: getAdapterReportHint(name, locale) } : {}),
     });
   }
 
@@ -1285,10 +1587,12 @@ export async function siteCommand(
   args: string[],
   options: SiteOptions = {}
 ): Promise<void> {
+  const locale = options.locale ?? getCliLocale();
+  const m = pickLocale(SITE_MESSAGES, locale);
   const subCommand = args[0];
 
   if (!subCommand || subCommand === "--help" || subCommand === "-h") {
-    console.log(siteHelpText(getCliLocale()));
+    console.log(siteHelpText(locale));
     return;
   }
 
@@ -1303,20 +1607,14 @@ export async function siteCommand(
       // interactive `site search` command requires at least one keyword.
       const query = args.slice(1).join(" ").trim();
       if (!query) {
-        throw new CliUsageError(
-          "site search: <query> is required (a blank/whitespace-only query is treated as missing).",
-          "  Usage: bb-browser site search <query> [more words...]",
-        );
+        throw new CliUsageError(m.searchQueryRequired, m.searchQueryUsage);
       }
       await siteSearch(query, options);
       break;
     }
     case "info":
       if (!args[1]) {
-        throw new CliUsageError(
-          "site info: <name> is required.",
-          "  Usage: bb-browser site info <name>",
-        );
+        throw new CliUsageError(m.infoNameRequired, m.infoNameUsage);
       }
       await siteInfo(args[1], options);
       break;
@@ -1326,10 +1624,7 @@ export async function siteCommand(
     case "update":  await siteUpdate(options); break;
     case "run": {
       if (!args[1]) {
-        throw new CliUsageError(
-          "site run: <name> is required.",
-          "  Usage: bb-browser site run <name> [args...]\n  Try: bb-browser site list",
-        );
+        throw new CliUsageError(m.runNameRequired, m.runNameUsage);
       }
       const runArgs = sliceAfter(options.rawArgs, args[1]) ?? args.slice(2);
       if (hasHelpFlag(runArgs)) {
@@ -1348,10 +1643,7 @@ export async function siteCommand(
         }
         await siteRun(subCommand, runArgs, options);
       } else {
-        throw new CliUsageError(
-          `site: unknown subcommand "${subCommand}".`,
-          "  Available: list, info, recommend, search, run, update\n  Try: bb-browser site --help",
-        );
+        throw new CliUsageError(m.unknownSubcommand(subCommand), m.unknownSubcommandUsage);
       }
       break;
   }

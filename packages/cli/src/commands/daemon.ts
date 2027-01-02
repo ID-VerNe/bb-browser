@@ -1,19 +1,45 @@
 import {
   DAEMON_LOG,
   readDaemonJson,
-  type DaemonStartupPhase,
 } from "@bb-browser/shared";
 import {
   ensureDaemon,
   getDaemonStatus,
-  STARTUP_PHASE_LABELS,
+  getStartupPhaseLabel,
   stopDaemonDetailed,
   type StopDaemonOptions,
 } from "../daemon-manager.js";
 import { readRecentDaemonErrors, redactLogLine } from "../daemon-log.js";
-import { getCliLocale, type Locale } from "../i18n.js";
+import { getCliLocale, pickLocale, type Locale } from "../i18n.js";
 
 interface DaemonStatusMessages {
+  notRunning: string;
+  daemonRunning: (running: boolean) => string;
+  address: (address: string | null) => string;
+  startupPhase: (label: string) => string;
+  startupError: (error: string) => string;
+  startupLogFile: (logFile: string) => string;
+  cdpConnected: (connected: boolean) => string;
+  cdpEndpoint: (host: string, port: number) => string;
+  browserMode: (ownership: string, modeDesc: string) => string;
+  browserModeExternal: string;
+  browserModeManaged: string;
+  browserModeDisabled: string;
+  profileDir: (dir: string) => string;
+  cdpReconnecting: (attempt: number) => string;
+  cdpLastError: (error: string) => string;
+  uptime: (formatted: string) => string;
+  globalSeq: (seq: unknown) => string;
+  tabsHeader: (count: number) => string;
+  noTabs: string;
+  daemonStarted: string;
+  tabsCount: (count: number) => string;
+  allowedDomains: (domains: string) => string;
+  unrestricted: string;
+  contentBoundaries: (enabled: boolean) => string;
+  daemonStopped: string;
+  daemonStopFailed: string;
+  daemonWasNotRunning: string;
   recentLogErrors: (logFile: string) => string;
   logFileLine: (logFile: string) => string;
   startHint: string;
@@ -34,6 +60,33 @@ interface DaemonStatusMessages {
 
 const DAEMON_STATUS_MESSAGES: Record<Locale, DaemonStatusMessages> = {
   en: {
+    notRunning: "Daemon not running",
+    daemonRunning: (running) => `Daemon running: ${running ? "yes" : "no"}`,
+    address: (address) => `Address:        ${address ?? "unknown"}`,
+    startupPhase: (label) => `Startup phase:  ${label}`,
+    startupError: (error) => `Startup error:  ${error}`,
+    startupLogFile: (logFile) => `Log file:       ${logFile}`,
+    cdpConnected: (connected) => `CDP connected:  ${connected ? "yes" : "no"}`,
+    cdpEndpoint: (host, port) => `CDP endpoint:   ${host}:${port}`,
+    browserMode: (ownership, modeDesc) => `Browser mode:   ${ownership} (${modeDesc})`,
+    browserModeExternal: "personal/external",
+    browserModeManaged: "managed profile",
+    browserModeDisabled: "disabled",
+    profileDir: (dir) => `Profile dir:    ${dir}`,
+    cdpReconnecting: (attempt) => `CDP reconnecting: attempt ${attempt}`,
+    cdpLastError: (error) => `CDP last error:   ${error}`,
+    uptime: (formatted) => `Uptime:         ${formatted}`,
+    globalSeq: (seq) => `Global seq:     ${seq ?? "N/A"}`,
+    tabsHeader: (count) => `\nTabs (${count}):`,
+    noTabs: "\nNo tabs",
+    daemonStarted: "Daemon started",
+    tabsCount: (count) => `Tabs:           ${count}`,
+    allowedDomains: (domains) => `Allowed domains:    ${domains}`,
+    unrestricted: "(unrestricted)",
+    contentBoundaries: (enabled) => `Content boundaries: ${enabled ? "enabled" : "disabled"}`,
+    daemonStopped: "Daemon stopped",
+    daemonStopFailed: "Daemon stop failed; the daemon record was preserved.",
+    daemonWasNotRunning: "Daemon was not running",
     recentLogErrors: (logFile) => `\nRecent log errors (${logFile}):`,
     logFileLine: (logFile) => `\nLog file: ${logFile}`,
     startHint:
@@ -61,6 +114,33 @@ const DAEMON_STATUS_MESSAGES: Record<Locale, DaemonStatusMessages> = {
     unknownError: "unknown error",
   },
   "zh-CN": {
+    notRunning: "守护进程未运行",
+    daemonRunning: (running) => `守护进程运行中：${running ? "是" : "否"}`,
+    address: (address) => `地址：          ${address ?? "未知"}`,
+    startupPhase: (label) => `启动阶段：      ${label}`,
+    startupError: (error) => `启动错误：      ${error}`,
+    startupLogFile: (logFile) => `日志文件：      ${logFile}`,
+    cdpConnected: (connected) => `CDP 已连接：    ${connected ? "是" : "否"}`,
+    cdpEndpoint: (host, port) => `CDP 端点：      ${host}:${port}`,
+    browserMode: (ownership, modeDesc) => `浏览器模式：    ${ownership}（${modeDesc}）`,
+    browserModeExternal: "个人/外部浏览器",
+    browserModeManaged: "托管配置",
+    browserModeDisabled: "已禁用",
+    profileDir: (dir) => `配置目录：      ${dir}`,
+    cdpReconnecting: (attempt) => `CDP 重连中：    第 ${attempt} 次尝试`,
+    cdpLastError: (error) => `CDP 最近错误：  ${error}`,
+    uptime: (formatted) => `运行时长：      ${formatted}`,
+    globalSeq: (seq) => `全局序号：      ${seq ?? "N/A"}`,
+    tabsHeader: (count) => `\n标签页（${count}）：`,
+    noTabs: "\n无标签页",
+    daemonStarted: "守护进程已启动",
+    tabsCount: (count) => `标签页数量：    ${count}`,
+    allowedDomains: (domains) => `允许的域名：    ${domains}`,
+    unrestricted: "（无限制）",
+    contentBoundaries: (enabled) => `内容边界：      ${enabled ? "已启用" : "未启用"}`,
+    daemonStopped: "守护进程已停止",
+    daemonStopFailed: "停止守护进程失败；已保留 daemon 记录。",
+    daemonWasNotRunning: "守护进程未在运行",
     recentLogErrors: (logFile) => `\n最近日志错误（${logFile}）：`,
     logFileLine: (logFile) => `\n日志文件: ${logFile}`,
     startHint:
@@ -90,6 +170,7 @@ const DAEMON_STATUS_MESSAGES: Record<Locale, DaemonStatusMessages> = {
 
 export interface DaemonOptions {
   json?: boolean;
+  locale?: Locale;
   /** Additional daemon CLI flags forwarded from `bb-browser daemon start`. */
   daemonArgs?: string[];
   /** Test seams — production reads live daemon status and daemon.json. */
@@ -166,7 +247,8 @@ export async function statusCommand(
   const logFile = options.logFile ?? DAEMON_LOG;
   const recentErrors =
     options.readRecentErrors?.(logFile) ?? readRecentDaemonErrors(logFile);
-  const m = DAEMON_STATUS_MESSAGES[getCliLocale()];
+  const locale = options.locale ?? getCliLocale();
+  const m = pickLocale(DAEMON_STATUS_MESSAGES, locale);
 
   if (!status) {
     if (options.json) {
@@ -185,7 +267,7 @@ export async function statusCommand(
         }),
       );
     } else {
-      console.log("Daemon not running");
+      console.log(m.notRunning);
       if (recentErrors.length > 0) {
         console.log(m.recentLogErrors(logFile));
         for (const line of recentErrors) console.log(`  ${line}`);
@@ -240,8 +322,8 @@ export async function statusCommand(
   }
 
   // Human-readable output
-  console.log(`Daemon running: ${status.running ? "yes" : "no"}`);
-  console.log(`Address:        ${address ?? "unknown"}`);
+  console.log(m.daemonRunning(Boolean(status.running)));
+  console.log(m.address(address));
 
   // Two-phase boot progress / terminal failure (#295). A ready daemon with a
   // later CDP disconnect is handled by the reconnect block below, so only
@@ -249,23 +331,22 @@ export async function statusCommand(
   const startupPhase =
     typeof status.startupPhase === "string" ? status.startupPhase : null;
   if (startupPhase && startupPhase !== "ready") {
-    const label =
-      STARTUP_PHASE_LABELS[startupPhase as DaemonStartupPhase] ?? startupPhase;
-    console.log(`Startup phase:  ${label}`);
+    const label = getStartupPhaseLabel(startupPhase, locale);
+    console.log(m.startupPhase(label));
     if (typeof safeLastError === "string" && safeLastError) {
-      console.log(`Startup error:  ${safeLastError}`);
+      console.log(m.startupError(safeLastError));
     }
     if (typeof status.logFile === "string" && status.logFile) {
-      console.log(`Log file:       ${status.logFile}`);
+      console.log(m.startupLogFile(status.logFile));
     }
   }
 
-  console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
+  console.log(m.cdpConnected(Boolean(status.cdpConnected)));
   if (status.cdpConnected) {
     const cdpHost = typeof status.cdpHost === "string" ? status.cdpHost : undefined;
     const cdpPort = typeof status.cdpPort === "number" ? status.cdpPort : undefined;
     if (cdpHost && cdpPort !== undefined) {
-      console.log(`CDP endpoint:   ${cdpHost}:${cdpPort}`);
+      console.log(m.cdpEndpoint(cdpHost, cdpPort));
     }
     const chrome = status.chrome as
       | {
@@ -278,25 +359,25 @@ export async function statusCommand(
     if (chrome?.ownership) {
       const modeDesc =
         chrome.ownership === "external"
-          ? "personal/external"
+          ? m.browserModeExternal
           : chrome.ownership === "detached" || chrome.ownership === "child"
-            ? "managed profile"
-            : "disabled";
-      console.log(`Browser mode:   ${chrome.ownership} (${modeDesc})`);
+            ? m.browserModeManaged
+            : m.browserModeDisabled;
+      console.log(m.browserMode(chrome.ownership, modeDesc));
     }
     if (chrome?.userDataDir) {
-      console.log(`Profile dir:    ${chrome.userDataDir}`);
+      console.log(m.profileDir(chrome.userDataDir));
     }
   }
   if (!status.cdpConnected && status.cdpReconnecting) {
-    console.log(`CDP reconnecting: attempt ${status.cdpReconnectAttempts ?? 0}`);
+    console.log(m.cdpReconnecting(Number(status.cdpReconnectAttempts ?? 0)));
     if (typeof safeLastCdpError === "string" && safeLastCdpError) {
-      console.log(`CDP last error:   ${safeLastCdpError}`);
+      console.log(m.cdpLastError(safeLastCdpError));
     }
   }
-  console.log(`Uptime:         ${formatUptime(status.uptime as number)}`);
-  console.log(`Global seq:     ${status.currentSeq ?? "N/A"}`);
-  printContainmentPolicy(status);
+  console.log(m.uptime(formatUptime(status.uptime as number)));
+  console.log(m.globalSeq(status.currentSeq));
+  printContainmentPolicy(status, locale);
 
   const tabs = status.tabs as Array<{
     shortId: string;
@@ -308,7 +389,7 @@ export async function statusCommand(
   }> | undefined;
 
   if (tabs && tabs.length > 0) {
-    console.log(`\nTabs (${tabs.length}):`);
+    console.log(m.tabsHeader(tabs.length));
     for (const tab of tabs) {
       const active = tab.targetId === status.currentTargetId ? " *" : "";
       console.log(
@@ -316,7 +397,7 @@ export async function statusCommand(
       );
     }
   } else {
-    console.log("\nNo tabs");
+    console.log(m.noTabs);
   }
 
   if (status.cdpConnected === false) {
@@ -384,6 +465,8 @@ export async function statusCommand(
 export async function startCommand(
   options: DaemonOptions = {}
 ): Promise<void> {
+  const locale = options.locale ?? getCliLocale();
+  const m = pickLocale(DAEMON_STATUS_MESSAGES, locale);
   await (options.ensureDaemonFn ?? ensureDaemon)(
     options.daemonArgs && options.daemonArgs.length > 0
       ? { daemonArgs: options.daemonArgs }
@@ -393,30 +476,35 @@ export async function startCommand(
   if (options.json) {
     console.log(JSON.stringify(status, null, 2));
   } else {
-    console.log("Daemon started");
+    console.log(m.daemonStarted);
     if (status) {
-      console.log(`CDP connected:  ${status.cdpConnected ? "yes" : "no"}`);
+      console.log(m.cdpConnected(Boolean(status.cdpConnected)));
       const tabs = status.tabs as Array<{ shortId: string }> | undefined;
-      console.log(`Tabs:           ${tabs?.length ?? 0}`);
-      printContainmentPolicy(status);
+      console.log(m.tabsCount(tabs?.length ?? 0));
+      printContainmentPolicy(status, locale);
     }
   }
 }
 
-function printContainmentPolicy(status: Record<string, unknown>): void {
+function printContainmentPolicy(
+  status: Record<string, unknown>,
+  locale: Locale = getCliLocale(),
+): void {
+  const m = pickLocale(DAEMON_STATUS_MESSAGES, locale);
   const allowedDomains = Array.isArray(status.allowedDomains)
     ? status.allowedDomains.filter((d): d is string => typeof d === "string")
     : [];
-  const domainsLabel = allowedDomains.length > 0 ? allowedDomains.join(", ") : "(unrestricted)";
-  const boundariesLabel = status.contentBoundaries === true ? "enabled" : "disabled";
-  console.log(`Allowed domains:    ${domainsLabel}`);
-  console.log(`Content boundaries: ${boundariesLabel}`);
+  const domainsLabel = allowedDomains.length > 0 ? allowedDomains.join(", ") : m.unrestricted;
+  console.log(m.allowedDomains(domainsLabel));
+  console.log(m.contentBoundaries(status.contentBoundaries === true));
 }
 
 export async function shutdownCommand(
   options: DaemonOptions = {},
   stopOptions?: StopDaemonOptions,
 ): Promise<void> {
+  const locale = options.locale ?? getCliLocale();
+  const m = pickLocale(DAEMON_STATUS_MESSAGES, locale);
   const result = await stopDaemonDetailed(stopOptions);
 
   if (options.json) {
@@ -438,11 +526,11 @@ export async function shutdownCommand(
       console.log(JSON.stringify({ stopped: result.stopped }));
     }
   } else if (result.stopped) {
-    console.log("Daemon stopped");
+    console.log(m.daemonStopped);
   } else if (result.reason === "force-kill-failed") {
-    console.error("Daemon stop failed; the daemon record was preserved.");
+    console.error(m.daemonStopFailed);
   } else {
-    console.log("Daemon was not running");
+    console.log(m.daemonWasNotRunning);
   }
 
   // A denied force-kill (or a surviving process) is a real failure: scripts

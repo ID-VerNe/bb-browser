@@ -48,6 +48,7 @@ import {
   readDaemonLogTail,
   redactLogLine,
 } from "./daemon-log.js";
+import { getCliLocale, pickLocale, type Locale } from "./i18n.js";
 
 // ---------------------------------------------------------------------------
 // Cached state
@@ -557,13 +558,106 @@ export function isReusableDaemonStatus(status: ReusableDaemonStatus): boolean {
   );
 }
 
-/** Chinese progress labels for the two-phase boot (#295). */
-export const STARTUP_PHASE_LABELS: Record<DaemonStartupPhase, string> = {
-  downloading: "下载 Chrome for Testing",
-  launching: "启动 Chrome",
-  connecting: "连接 Chrome CDP",
-  ready: "就绪",
-  failed: "启动失败",
+/** Localized progress labels for the two-phase boot (#295). */
+export const STARTUP_PHASE_LABELS_BY_LOCALE: Record<
+  Locale,
+  Record<DaemonStartupPhase, string>
+> = {
+  en: {
+    downloading: "Downloading Chrome for Testing",
+    launching: "Launching Chrome",
+    connecting: "Connecting to Chrome CDP",
+    ready: "Ready",
+    failed: "Startup failed",
+  },
+  "zh-CN": {
+    downloading: "下载 Chrome for Testing",
+    launching: "启动 Chrome",
+    connecting: "连接 Chrome CDP",
+    ready: "就绪",
+    failed: "启动失败",
+  },
+};
+
+/** Backward-compatible Chinese progress labels for the two-phase boot (#295). */
+export const STARTUP_PHASE_LABELS: Record<DaemonStartupPhase, string> =
+  STARTUP_PHASE_LABELS_BY_LOCALE["zh-CN"];
+
+export function getStartupPhaseLabel(
+  phase: DaemonStartupPhase | string,
+  locale: Locale = getCliLocale(),
+): string {
+  const labels = pickLocale(STARTUP_PHASE_LABELS_BY_LOCALE, locale);
+  return labels[phase as DaemonStartupPhase] ?? phase;
+}
+
+interface DaemonManagerMessages {
+  startupFailedHeader: (reason: string) => string;
+  startupErrorLine: (error: string) => string;
+  startupPhaseLine: (phaseLabel: string) => string;
+  recentLogsHeader: (logFile: string) => string;
+  emptyLogLine: (logFile: string) => string;
+  troubleshootLine: string;
+  childExitedReason: (exitCode: number | null, signalCode: NodeJS.Signals | null) => string;
+  reportedFailedReason: string;
+  startingProgressLine: (phaseLabel: string) => string;
+  heartbeatProgressLine: (phaseLabel: string, seconds: number) => string;
+  phaseBudgetExceededReason: (phaseLabel: string, seconds: number) => string;
+  hardTimeoutReason: (seconds: number) => string;
+  absentVersionLabel: string;
+  versionMismatchWarning: (observed: string, expected: string) => string;
+  protocolMismatchWarning: (observed: string, expected: number) => string;
+}
+
+const DAEMON_MANAGER_MESSAGES: Record<Locale, DaemonManagerMessages> = {
+  en: {
+    startupFailedHeader: (reason) => `bb-browser: Daemon startup failed: ${reason}`,
+    startupErrorLine: (error) => `Error: ${error}`,
+    startupPhaseLine: (phaseLabel) => `Phase: ${phaseLabel}`,
+    recentLogsHeader: (logFile) => `Recent logs (${logFile}):`,
+    emptyLogLine: (logFile) => `Log file: ${logFile} (empty or unreadable)`,
+    troubleshootLine: "Troubleshoot: bb-browser daemon status",
+    childExitedReason: (exitCode, signalCode) =>
+      `daemon process exited (exit=${exitCode ?? "null"}, signal=${signalCode ?? "null"})`,
+    reportedFailedReason: "daemon reported startup failure (startupPhase=failed)",
+    startingProgressLine: (phaseLabel) =>
+      `bb-browser: Starting daemon — ${phaseLabel}...`,
+    heartbeatProgressLine: (phaseLabel, seconds) =>
+      `bb-browser: ${phaseLabel} (${seconds}s)...`,
+    phaseBudgetExceededReason: (phaseLabel, seconds) =>
+      `startup phase "${phaseLabel}" did not finish within ${seconds}s`,
+    hardTimeoutReason: (seconds) =>
+      `daemon did not finish starting within ${seconds}s`,
+    absentVersionLabel: "older build (not reported)",
+    versionMismatchWarning: (observed, expected) =>
+      `bb-browser: daemon version mismatch (daemon: ${observed}, CLI: ${expected}); restarting daemon to load the current build.`,
+    protocolMismatchWarning: (observed, expected) =>
+      `bb-browser: daemon protocol version mismatch (daemon: ${observed}, CLI: ${expected}). Continuing with the current daemon; run bb-browser daemon stop so the next command starts a fresh daemon.`,
+  },
+  "zh-CN": {
+    startupFailedHeader: (reason) => `bb-browser: 守护进程启动失败：${reason}`,
+    startupErrorLine: (error) => `错误：${error}`,
+    startupPhaseLine: (phaseLabel) => `阶段：${phaseLabel}`,
+    recentLogsHeader: (logFile) => `最近日志（${logFile}）：`,
+    emptyLogLine: (logFile) => `日志文件：${logFile}（暂无内容或不可读）`,
+    troubleshootLine: "排查命令：bb-browser daemon status",
+    childExitedReason: (exitCode, signalCode) =>
+      `守护进程已退出（exit=${exitCode ?? "null"}, signal=${signalCode ?? "null"}）`,
+    reportedFailedReason: "守护进程报告启动失败（startupPhase=failed）",
+    startingProgressLine: (phaseLabel) =>
+      `bb-browser: 正在启动守护进程 — ${phaseLabel}…`,
+    heartbeatProgressLine: (phaseLabel, seconds) =>
+      `bb-browser: ${phaseLabel}中（${seconds}s）…`,
+    phaseBudgetExceededReason: (phaseLabel, seconds) =>
+      `启动阶段「${phaseLabel}」超过 ${seconds}s 仍未完成`,
+    hardTimeoutReason: (seconds) => `守护进程在 ${seconds}s 内未完成启动`,
+    absentVersionLabel: "旧版本（未上报）",
+    versionMismatchWarning: (observed, expected) =>
+      `bb-browser: daemon 版本不一致（daemon: ${observed}, CLI: ${expected}），正在重启 daemon 以加载当前版本代码。`,
+    protocolMismatchWarning: (observed, expected) =>
+      `bb-browser: daemon 协议版本不匹配（daemon: ${observed}, CLI: ${expected}）。当前命令仍用这个 daemon；` +
+      "建议先运行 bb-browser daemon stop，下次命令会自动启动新 daemon。",
+  },
 };
 
 const STARTUP_POLL_INTERVAL_MS = 200;
@@ -616,38 +710,42 @@ export interface WaitForDaemonReadyOptions {
   phaseBudgets?: Partial<Record<DaemonStartupPhase, number>>;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  locale?: Locale;
 }
 
-function buildStartupFailure(input: {
+export function buildStartupFailure(input: {
   reason: string;
   phase?: DaemonStartupPhase | null;
   logFile?: string | null;
   lastError?: string | null;
   exitCode?: number | null;
+  locale?: Locale;
 }): DaemonStartupError {
+  const locale = input.locale ?? getCliLocale();
+  const m = pickLocale(DAEMON_MANAGER_MESSAGES, locale);
   const logFile = input.logFile ?? DAEMON_LOG;
   const tail = readDaemonLogTail(logFile, { maxLines: 20, maxChars: 3000 });
   const lines: string[] = [];
-  lines.push(`bb-browser: 守护进程启动失败：${input.reason}`);
+  lines.push(m.startupFailedHeader(input.reason));
   if (input.lastError) {
     // Structured daemon error may embed tokens/URL credentials; redact it
     // the same way as the log tail (#295 review).
-    lines.push(`错误：${redactLogLine(input.lastError)}`);
+    lines.push(m.startupErrorLine(redactLogLine(input.lastError)));
   }
   if (input.phase) {
-    lines.push(`阶段：${STARTUP_PHASE_LABELS[input.phase] ?? input.phase}`);
+    lines.push(m.startupPhaseLine(getStartupPhaseLabel(input.phase, locale)));
   }
   lines.push("");
   if (tail.length > 0) {
-    lines.push(`最近日志（${logFile}）：`);
+    lines.push(m.recentLogsHeader(logFile));
     for (const line of tail) {
       lines.push(`  ${line}`);
     }
   } else {
-    lines.push(`日志文件：${logFile}（暂无内容或不可读）`);
+    lines.push(m.emptyLogLine(logFile));
   }
   lines.push("");
-  lines.push("排查命令：bb-browser daemon status");
+  lines.push(m.troubleshootLine);
   return new DaemonStartupError(lines.join("\n"), {
     phase: input.phase ?? null,
     logFile,
@@ -667,6 +765,8 @@ function buildStartupFailure(input: {
 export async function waitForDaemonReady(
   options: WaitForDaemonReadyOptions,
 ): Promise<DaemonInfo> {
+  const locale = options.locale ?? getCliLocale();
+  const m = pickLocale(DAEMON_MANAGER_MESSAGES, locale);
   const now = options.now ?? Date.now;
   const sleep =
     options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -696,11 +796,12 @@ export async function waitForDaemonReady(
       (typeof child.exitCode === "number" || typeof child.signalCode === "string");
     if (childExited && child) {
       throw buildStartupFailure({
-        reason: `守护进程已退出（exit=${child.exitCode ?? "null"}, signal=${child.signalCode ?? "null"}）`,
+        reason: m.childExitedReason(child.exitCode, child.signalCode),
         phase,
         logFile,
         lastError: lastStatus?.lastError ?? null,
         exitCode: child.exitCode,
+        locale,
       });
     }
 
@@ -731,10 +832,11 @@ export async function waitForDaemonReady(
 
     if (status?.startupPhase === "failed") {
       throw buildStartupFailure({
-        reason: "守护进程报告启动失败（startupPhase=failed）",
+        reason: m.reportedFailedReason,
         phase: "failed",
         logFile: status.logFile ?? logFile,
         lastError: status.lastError ?? null,
+        locale,
       });
     }
 
@@ -744,7 +846,7 @@ export async function waitForDaemonReady(
       lastHeartbeatAt = now();
       if (!suppressProtocolWarnings) {
         console.error(
-          `bb-browser: 正在启动守护进程 — ${STARTUP_PHASE_LABELS[currentPhase] ?? currentPhase}…`,
+          m.startingProgressLine(getStartupPhaseLabel(currentPhase, locale)),
         );
       }
     } else if (phase && now() - lastHeartbeatAt >= STARTUP_HEARTBEAT_MS) {
@@ -752,7 +854,7 @@ export async function waitForDaemonReady(
       if (!suppressProtocolWarnings) {
         const secs = Math.round((now() - phaseEnteredAt) / 1000);
         console.error(
-          `bb-browser: ${STARTUP_PHASE_LABELS[phase] ?? phase}中（${secs}s）…`,
+          m.heartbeatProgressLine(getStartupPhaseLabel(phase, locale), secs),
         );
       }
     }
@@ -769,20 +871,25 @@ export async function waitForDaemonReady(
       const budget = budgets[phase] ?? 0;
       if (budget > 0 && now() - phaseEnteredAt > budget) {
         throw buildStartupFailure({
-          reason: `启动阶段「${STARTUP_PHASE_LABELS[phase] ?? phase}」超过 ${Math.round(budget / 1000)}s 仍未完成`,
+          reason: m.phaseBudgetExceededReason(
+            getStartupPhaseLabel(phase, locale),
+            Math.round(budget / 1000),
+          ),
           phase,
           logFile,
           lastError: status?.lastError ?? null,
+          locale,
         });
       }
     }
 
     if (now() >= hardDeadline) {
       throw buildStartupFailure({
-        reason: `守护进程在 ${Math.round(hardTimeout / 1000)}s 内未完成启动`,
+        reason: m.hardTimeoutReason(Math.round(hardTimeout / 1000)),
         phase,
         logFile,
         lastError: status?.lastError ?? null,
+        locale,
       });
     }
 
@@ -814,6 +921,7 @@ export function warnIfDaemonVersionMismatch(
   status: ReusableDaemonStatus,
   warn: (message: string) => void = (message) => console.error(message),
   expected: string = BUILD_VERSION,
+  locale: Locale = getCliLocale(),
 ): boolean {
   if (!status.running || suppressProtocolWarnings) return false;
   if (status.version === expected) return false;
@@ -822,10 +930,12 @@ export function warnIfDaemonVersionMismatch(
   if (warnedDaemonVersions.has(observed)) return false;
   warnedDaemonVersions.add(observed);
 
+  const m = pickLocale(DAEMON_MANAGER_MESSAGES, locale);
   warn(
-    `bb-browser: daemon 版本不一致（daemon: ${
-      status.version === undefined ? "旧版本（未上报）" : observed
-    }, CLI: ${expected}），正在重启 daemon 以加载当前版本代码。`,
+    m.versionMismatchWarning(
+      status.version === undefined ? m.absentVersionLabel : observed,
+      expected,
+    ),
   );
   return true;
 }
@@ -850,6 +960,7 @@ export function setProtocolWarningSuppressed(value: boolean): void {
 export function warnIfProtocolMismatch(
   status: ReusableDaemonStatus,
   warn: (message: string) => void = (message) => console.error(message),
+  locale: Locale = getCliLocale(),
 ): boolean {
   if (!status.running || suppressProtocolWarnings) return false;
 
@@ -861,11 +972,12 @@ export function warnIfProtocolMismatch(
   }
   warnedProtocolVersions.add(observed);
 
+  const m = pickLocale(DAEMON_MANAGER_MESSAGES, locale);
   warn(
-    `bb-browser: daemon 协议版本不匹配（daemon: ${
-      observed === "absent" ? "旧版本（未上报）" : observed
-    }, CLI: ${PROTOCOL_VERSION}）。当前命令仍用这个 daemon；` +
-    "建议先运行 bb-browser daemon stop，下次命令会自动启动新 daemon。",
+    m.protocolMismatchWarning(
+      observed === "absent" ? m.absentVersionLabel : observed,
+      PROTOCOL_VERSION,
+    ),
   );
   return true;
 }

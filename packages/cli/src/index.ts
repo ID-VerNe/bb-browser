@@ -99,8 +99,8 @@ import {
 import { parseArgs, type ParsedArgs } from "./parse-args.js";
 import { getHelpText } from "./help-text.js";
 import { getGuideText } from "./guide-text.js";
-import { starGhHint } from "./usage-copy.js";
-import { getCliLocale, resolveLocale } from "./i18n.js";
+import { INDEX_MESSAGES, starGhHint } from "./usage-copy.js";
+import { getCliLocale, pickLocale, resolveLocale } from "./i18n.js";
 
 const VERSION = BUILD_VERSION;
 
@@ -127,8 +127,7 @@ async function main(): Promise<void> {
     if (argvWantsJson(process.argv)) {
       console.log(renderCliErrorJson(message));
     } else {
-      const prefix = getCliLocale() === "en" ? "Error: " : "错误：";
-      console.error(`${prefix}${message}`);
+      console.error(`${pickLocale(INDEX_MESSAGES).errorPrefix}${message}`);
     }
     process.exitCode = 1;
     return;
@@ -165,7 +164,7 @@ async function main(): Promise<void> {
   if (!parsed.flags.json && !isMcpMode && parsed.command !== "config") {
     const localeResolution = resolveLocale();
     if (localeResolution.warning) {
-      const prefix = localeResolution.value === "en" ? "Hint: " : "提示：";
+      const prefix = pickLocale(INDEX_MESSAGES, localeResolution.value).hintPrefix;
       console.error(`${prefix}${localeResolution.warning}`);
     }
   }
@@ -340,53 +339,39 @@ async function main(): Promise<void> {
       executablePath: effectiveExecutablePath,
     });
 
+    const msg = pickLocale(INDEX_MESSAGES);
     if ((effectiveProfile || managedLaunchActive) && isBrowserCommand) {
-      const label = effectiveProfile
-        ? "--profile"
-        : "managed launch flags (--headless/--proxy/--proxy-bypass/--executable-path)";
-      const reason = effectiveProfile
-        ? "cannot launch a local profile directory"
-        : "cannot apply to an external browser endpoint";
+      const isProfile = Boolean(effectiveProfile);
       if (effectiveCdpUrl) {
-        throw new CliUsageError(
-          `${label} cannot be combined with --cdp-url because an explicit CDP endpoint ${reason}.`,
-        );
+        throw new CliUsageError(msg.profileConflictCdpUrl(isProfile));
       }
       if (parsed.flags.cdpHost && !isLocalHost(parsed.flags.cdpHost)) {
         throw new CliUsageError(
-          `${label} cannot be combined with non-loopback --cdp-host (${parsed.flags.cdpHost}) because remote browsers ${effectiveProfile ? "cannot mount local profile directories" : "cannot apply local Chrome launch flags"}.`,
+          msg.profileConflictNonLoopbackCdpHost(isProfile, parsed.flags.cdpHost),
         );
       }
       const hasWsUrlFlag = process.argv.some(
         (arg) => arg === "--cdp-ws-url" || arg.startsWith("--cdp-ws-url="),
       );
       if (hasWsUrlFlag) {
-        throw new CliUsageError(
-          `${label} cannot be combined with --cdp-ws-url because an explicit WebSocket endpoint ${reason}.`,
-        );
+        throw new CliUsageError(msg.profileConflictCdpWsUrl(isProfile));
       }
       if (process.argv.includes("--no-chrome")) {
-        throw new CliUsageError(
-          `${label} cannot be combined with --no-chrome because an external browser ${reason}.`,
-        );
+        throw new CliUsageError(msg.profileConflictNoChrome(isProfile));
       }
       const envCdpUrl = process.env.BB_BROWSER_CDP_URL?.trim();
       if (envCdpUrl) {
         if (!effectiveProfile) {
-          throw new CliUsageError(
-            `${label} cannot be combined with BB_BROWSER_CDP_URL because an explicit CDP endpoint ${reason}.`,
-          );
+          throw new CliUsageError(msg.profileConflictEnvCdpUrl());
         }
         try {
           const parsedUrl = new URL(envCdpUrl);
           if (parsedUrl.protocol === "ws:" || parsedUrl.protocol === "wss:") {
-            throw new CliUsageError(
-              "--profile cannot be combined with a WebSocket BB_BROWSER_CDP_URL because an explicit WebSocket endpoint cannot launch a local profile directory.",
-            );
+            throw new CliUsageError(msg.profileConflictEnvWsCdpUrl);
           }
           if (parsedUrl.hostname && !isLocalHost(parsedUrl.hostname)) {
             throw new CliUsageError(
-              `--profile cannot be combined with non-loopback BB_BROWSER_CDP_URL (${parsedUrl.hostname}) because remote browsers cannot mount local profile directories.`,
+              msg.profileConflictEnvNonLoopbackCdpUrl(parsedUrl.hostname),
             );
           }
         } catch (urlError) {
@@ -410,17 +395,12 @@ async function main(): Promise<void> {
     // `--jq` 目前只作用于 site adapter 结果；其它命令带 `--jq` 明确报错，
     // 不再静默忽略（#160 §3）。
     if (parsed.flags.jq && !isJqSupportedCommand(parsed.command)) {
-      throw new CliUsageError(
-        `--jq 仅支持 site 命令（当前命令: ${parsed.command}）`,
-        "用法：bb-browser site <adapter> [args] --jq <expr>",
-      );
+      throw new CliUsageError(msg.jqOnlySite(parsed.command), msg.jqUsage);
     }
 
     // Enforce --tab for commands that require it (registry `tab: "required"`).
     if (isTabRequired(parsed.command) && !globalTabId) {
-      throw new CliUsageError(
-        "Missing --tab. Run 'bb-browser tab list' to see open tabs.",
-      );
+      throw new CliUsageError(msg.missingTab);
     }
 
     switch (parsed.command) {
@@ -428,10 +408,7 @@ async function main(): Promise<void> {
         const url = parsed.args[0];
         const tab = parsed.flags.tab;
         if (!url && tab !== undefined) {
-          throw new CliUsageError(
-            "错误：缺少 URL 参数",
-            "用法：bb-browser open [url] [--tab current|<tabId>]",
-          );
+          throw new CliUsageError(msg.missingUrl, msg.openUsage);
         }
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
@@ -463,7 +440,7 @@ async function main(): Promise<void> {
       case "goto": {
         const gotoUrl = parsed.args[0];
         if (!gotoUrl) {
-          throw new CliUsageError("用法：bb-browser goto <url> --tab <tabId>");
+          throw new CliUsageError(msg.gotoUsage);
         }
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
@@ -500,10 +477,7 @@ async function main(): Promise<void> {
       case "click": {
         const ref = parsed.args[0];
         if (!ref) {
-          throw new CliUsageError(
-            "错误：缺少 ref 参数",
-            "用法：bb-browser click <ref> --tab <tabId>",
-          );
+          throw new CliUsageError(msg.missingRef, msg.clickUsage);
         }
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
@@ -522,7 +496,7 @@ async function main(): Promise<void> {
       case "hover": {
         const ref = parsed.args[0];
         if (!ref) {
-          throw new CliUsageError("错误：缺少 ref 参数");
+          throw new CliUsageError(msg.missingRef);
         }
         await hoverCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -531,10 +505,7 @@ async function main(): Promise<void> {
       case "dblclick": {
         const ref = parsed.args[0];
         if (!ref) {
-          throw new CliUsageError(
-            "错误：缺少 ref 参数",
-            "用法：bb-browser dblclick <ref> --tab <tabId>",
-          );
+          throw new CliUsageError(msg.missingRef, msg.dblclickUsage);
         }
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
@@ -555,10 +526,7 @@ async function main(): Promise<void> {
         const source = parsed.args[0];
         const target = parsed.args[1];
         if (!source || !target) {
-          throw new CliUsageError(
-            "错误：缺少源/目标 ref 参数",
-            "用法：bb-browser drag <sourceRef> <targetRef> --tab <tabId>",
-          );
+          throw new CliUsageError(msg.missingDragRefs, msg.dragUsage);
         }
         await dragCommand(source, target, {
           json: parsed.flags.json,
@@ -570,10 +538,7 @@ async function main(): Promise<void> {
 
       case "mouse": {
         if (parsed.args.length === 0) {
-          throw new CliUsageError(
-            "错误：缺少 mouse 子动作",
-            "用法：bb-browser mouse <move|down|up|wheel> ... --tab <tabId>",
-          );
+          throw new CliUsageError(msg.missingMouseAction, msg.mouseUsage);
         }
         await mouseCommand(parsed.args, {
           json: parsed.flags.json,
@@ -586,7 +551,7 @@ async function main(): Promise<void> {
       case "check": {
         const ref = parsed.args[0];
         if (!ref) {
-          throw new CliUsageError("错误：缺少 ref 参数");
+          throw new CliUsageError(msg.missingRef);
         }
         await checkCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -595,7 +560,7 @@ async function main(): Promise<void> {
       case "uncheck": {
         const ref = parsed.args[0];
         if (!ref) {
-          throw new CliUsageError("错误：缺少 ref 参数");
+          throw new CliUsageError(msg.missingRef);
         }
         await uncheckCommand(ref, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -605,7 +570,7 @@ async function main(): Promise<void> {
         const ref = parsed.args[0];
         const text = parsed.args[1];
         if (!ref || text === undefined) {
-          throw new CliUsageError("用法：bb-browser fill <ref> <text> --tab <tabId>");
+          throw new CliUsageError(msg.fillUsage);
         }
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
@@ -625,7 +590,7 @@ async function main(): Promise<void> {
         const ref = parsed.args[0];
         const text = parsed.args[1];
         if (!ref || text === undefined) {
-          throw new CliUsageError("用法：bb-browser type <ref> <text> --tab <tabId>");
+          throw new CliUsageError(msg.typeUsage);
         }
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
@@ -645,7 +610,7 @@ async function main(): Promise<void> {
         const ref = parsed.args[0];
         const value = parsed.args[1];
         if (!ref || value === undefined) {
-          throw new CliUsageError("用法：bb-browser select <ref> <value> --tab <tabId>");
+          throw new CliUsageError(msg.selectUsage);
         }
         await selectCommand(ref, value, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -663,16 +628,10 @@ async function main(): Promise<void> {
           }
         }
         if (!target && !parsed.flags.selector) {
-          throw new CliUsageError(
-            "错误：缺少 ref 或 selector 参数",
-            "用法：bb-browser upload <ref|selector> <file-paths...> [--nth <index>] --tab <tabId>",
-          );
+          throw new CliUsageError(msg.missingUploadTarget, msg.uploadUsage);
         }
         if (filePaths.length === 0) {
-          throw new CliUsageError(
-            "错误：缺少待上传的文件路径",
-            "用法：bb-browser upload <ref|selector> <file-paths...> [--nth <index>] --tab <tabId>",
-          );
+          throw new CliUsageError(msg.missingUploadFiles, msg.uploadUsage);
         }
         await uploadCommand(target, filePaths, {
           json: parsed.flags.json,
@@ -699,10 +658,7 @@ async function main(): Promise<void> {
         }
         if (source === "wait") {
           if (!outputPath) {
-            throw new CliUsageError(
-              "错误：缺少输出路径",
-              "用法：bb-browser download wait <path> [--timeout <ms>] [--since <seq>] --tab <tabId>",
-            );
+            throw new CliUsageError(msg.missingOutputPath, msg.downloadWaitUsage);
           }
           await downloadCommand("wait", outputPath, {
             json: parsed.flags.json,
@@ -713,10 +669,7 @@ async function main(): Promise<void> {
           break;
         }
         if (!source || !outputPath) {
-          throw new CliUsageError(
-            "错误：缺少图片 URL/ref 或输出路径",
-            "用法：bb-browser download <url|ref> <path> [--timeout <ms>] --tab <tabId>",
-          );
+          throw new CliUsageError(msg.missingDownloadArgs, msg.downloadUsage);
         }
         await downloadCommand(source, outputPath, {
           json: parsed.flags.json,
@@ -734,9 +687,7 @@ async function main(): Promise<void> {
         const resolved = await resolveEvalScript(parsed);
         const script = resolved?.script;
         if (!script) {
-          throw new CliUsageError(
-            "用法：bb-browser eval <script> | --file <path> | --stdin | - [--tab <tabId> | --domain <host>] [--args <json>] [--timeout <ms>] [--scoped]",
-          );
+          throw new CliUsageError(msg.evalUsage);
         }
         // Strict parse + range check before evalCommand() can ensure the daemon
         // or touch the browser (#183), same rule as press/screenshot (#42).
@@ -750,9 +701,7 @@ async function main(): Promise<void> {
           !globalTabId &&
           !parsed.flags.domain
         ) {
-          throw new CliUsageError(
-            "Missing --tab or --domain. Run 'bb-browser tab list' to see open tabs.",
-          );
+          throw new CliUsageError(msg.missingTabOrDomain);
         }
         await evalCommand(script, {
           json: parsed.flags.json,
@@ -768,10 +717,7 @@ async function main(): Promise<void> {
       case "read": {
         const url = parsed.args[0];
         if (!url && !globalTabId) {
-          throw new CliUsageError(
-            "Missing --tab or <url>. Run 'bb-browser tab list' to see open tabs, or pass a URL directly.",
-            "用法：bb-browser read [url] [--tab <tabId>] [--outline] [--filter <pattern>] [--selector <sel>] [--raw] [--llms index|full] [--require-md]",
-          );
+          throw new CliUsageError(msg.missingTabOrUrl, msg.readUsage);
         }
         const timeoutMs = parsed.flags.timeoutRaw === undefined
           ? undefined
@@ -795,17 +741,13 @@ async function main(): Promise<void> {
       case "get": {
         const subCommand = parsed.args[0];
         if (!subCommand) {
-          throw new CliUsageError(
-            "用法：bb-browser get <text|url|title|value|html|attr|count|box> [args...] --tab <tabId>",
-          );
+          throw new CliUsageError(msg.getUsage);
         }
         if (subCommand === "attr") {
           const attrName = parsed.args[1];
           const ref = parsed.args[2];
           if (!attrName || !ref) {
-            throw new CliUsageError(
-              "用法：bb-browser get attr <name> <ref> --tab <tabId>",
-            );
+            throw new CliUsageError(msg.getAttrUsage);
           }
           await getCommand(attrName, ref, { json: parsed.flags.json, tabId: globalTabId });
           break;
@@ -813,9 +755,7 @@ async function main(): Promise<void> {
         if (subCommand === "count") {
           const selector = parsed.args[1] ?? parsed.flags.selector;
           if (!selector) {
-            throw new CliUsageError(
-              "用法：bb-browser get count <selector> --tab <tabId>",
-            );
+            throw new CliUsageError(msg.getCountUsage);
           }
           await getCommand("count", selector, {
             json: parsed.flags.json,
@@ -827,9 +767,7 @@ async function main(): Promise<void> {
         if (subCommand === "box") {
           const target = parsed.args[1];
           if (!target && !parsed.flags.selector) {
-            throw new CliUsageError(
-              "用法：bb-browser get box <ref|selector> --tab <tabId>",
-            );
+            throw new CliUsageError(msg.getBoxUsage);
           }
           await getCommand("box", target, {
             json: parsed.flags.json,
@@ -839,10 +777,7 @@ async function main(): Promise<void> {
           break;
         }
         if (!["text", "url", "title", "value", "html"].includes(subCommand)) {
-          throw new CliUsageError(
-            `错误：未知属性 "${subCommand}"`,
-            "支持的属性：text, url, title, value, html, attr, count, box",
-          );
+          throw new CliUsageError(msg.unknownGetAttr(subCommand), msg.supportedGetAttrs);
         }
         const ref = parsed.args[1];
         await getCommand(subCommand as GetAttribute, ref, { json: parsed.flags.json, tabId: globalTabId });
@@ -853,9 +788,7 @@ async function main(): Promise<void> {
         const kind = parsed.args[0];
         const query = parsed.args[1];
         if (!kind || !query) {
-          throw new CliUsageError(
-            "用法：bb-browser find <role|text|label|testid|css> <query> [action] [action-args...] --tab <tabId>",
-          );
+          throw new CliUsageError(msg.findUsage);
         }
         const action = parsed.args[2];
         const actionArgs = action ? parsed.args.slice(3) : [];
@@ -874,9 +807,7 @@ async function main(): Promise<void> {
       case "clipboard": {
         const action = parsed.args[0];
         if (!action) {
-          throw new CliUsageError(
-            "用法：bb-browser clipboard <read|write> [text] --tab <tabId>",
-          );
+          throw new CliUsageError(msg.clipboardUsage);
         }
         const text = parsed.args.length > 1 ? parsed.args.slice(1).join(" ") : undefined;
         await clipboardCommand(action, text, { json: parsed.flags.json, tabId: globalTabId });
@@ -989,7 +920,7 @@ async function main(): Promise<void> {
       case "press": {
         const key = parsed.args[0];
         if (!key) {
-          throw new CliUsageError("用法：bb-browser press <key> --tab <tabId>");
+          throw new CliUsageError(msg.pressUsage);
         }
         // `press` / `screenshot` accept --timeout. Strict parse + range check
         // (#42 / #31) must run before the command can call ensureDaemon() and
@@ -1028,10 +959,7 @@ async function main(): Promise<void> {
         const direction = parsed.args[0];
         const pixelsOrTarget = parsed.args[1];
         if (!direction) {
-          throw new CliUsageError(
-            "用法：bb-browser scroll <up|down|left|right> [pixels] [--selector <sel>] --tab <tabId>",
-            "      bb-browser scroll into-view <ref|selector> --tab <tabId>",
-          );
+          throw new CliUsageError(msg.scrollUsage, msg.scrollIntoViewUsage);
         }
         await scrollCommand(direction, pixelsOrTarget, {
           json: parsed.flags.json,
@@ -1124,10 +1052,7 @@ async function main(): Promise<void> {
       case "frame": {
         const selectorOrSub = parsed.args[0];
         if (!selectorOrSub) {
-          throw new CliUsageError(
-            "用法：bb-browser frame list --tab <tabId>",
-            "      bb-browser frame <target> --tab <tabId>\n      bb-browser frame main --tab <tabId>",
-          );
+          throw new CliUsageError(msg.frameListUsage, msg.frameOtherUsage);
         }
         if (selectorOrSub === "list") {
           await frameListCommand({ json: parsed.flags.json, tabId: globalTabId });
@@ -1142,9 +1067,7 @@ async function main(): Promise<void> {
       case "dialog": {
         const subCommand = parsed.args[0];
         if (!subCommand) {
-          throw new CliUsageError(
-            "用法：bb-browser dialog <accept|dismiss|status|disarm> [text] --tab <tabId>",
-          );
+          throw new CliUsageError(msg.dialogUsage);
         }
         const promptText = parsed.args[1];
         await dialogCommand(subCommand, promptText, { json: parsed.flags.json, tabId: globalTabId });
@@ -1227,7 +1150,7 @@ async function main(): Promise<void> {
         const srcSubCmd = parsed.args[0];
         const srcPattern = parsed.args[1];
         if (!srcSubCmd || !srcPattern) {
-          throw new CliUsageError("用法：bb-browser source grep <pattern> --tab <tabId>");
+          throw new CliUsageError(msg.sourceGrepUsage);
         }
         await sourceCmd(srcSubCmd, srcPattern, { json: parsed.flags.json, tabId: globalTabId });
         break;
@@ -1236,9 +1159,7 @@ async function main(): Promise<void> {
       case "trace": {
         const subCmd = parsed.args[0] as 'start' | 'stop' | 'status' | 'events' | 'body' | 'export' | undefined;
         if (!subCmd || !['start', 'stop', 'status', 'events', 'body', 'export'].includes(subCmd)) {
-          throw new CliUsageError(
-            "用法：bb-browser trace <start|stop|export|status|events|body> [path|requestId] [--tab <tabId>]",
-          );
+          throw new CliUsageError(msg.traceUsage);
         }
         const f = parsed.flags as Record<string, unknown>;
         await traceCommand(subCmd, {
@@ -1260,9 +1181,7 @@ async function main(): Promise<void> {
       case "record": {
         const subCmd = parsed.args[0] as "start" | "stop" | "status" | undefined;
         if (!subCmd || !["start", "stop", "status"].includes(subCmd)) {
-          throw new CliUsageError(
-            "用法：bb-browser record <start|stop|status> [path] [--cursor] [--tab <tabId>]",
-          );
+          throw new CliUsageError(msg.recordUsage);
         }
         await recordCommand(subCmd, subCmd === "start" ? parsed.args[1] : undefined, {
           json: parsed.flags.json,
@@ -1325,12 +1244,12 @@ async function main(): Promise<void> {
         for (const repo of repos) {
           try {
             execSync(`gh api user/starred/${repo} -X PUT`, { stdio: "pipe" });
-            console.log(`Starred ${repo}`);
+            console.log(msg.starSuccess(repo));
           } catch {
-            console.log(`Already starred or failed: ${repo}`);
+            console.log(msg.starAlreadyOrFailed(repo));
           }
         }
-        console.log("\nThanks for your support!");
+        console.log(msg.starThanks);
         break;
       }
 
@@ -1340,22 +1259,16 @@ async function main(): Promise<void> {
       }
 
       default: {
-        const en = getCliLocale() === "en";
         throw new CliUsageError(
-          en
-            ? `Unknown command "${parsed.command}"`
-            : `错误：未知命令 "${parsed.command}"`,
-          en
-            ? "Run bb-browser --help to see available commands"
-            : "运行 bb-browser --help 查看可用命令",
+          msg.unknownCommand(parsed.command),
+          msg.unknownCommandHint,
         );
       }
     }
   } catch (error) {
     if (isMcpMode) {
       const message = error instanceof Error ? error.message : String(error);
-      const prefix = getCliLocale() === "en" ? "Error: " : "错误：";
-      console.error(`${prefix}${message}`);
+      console.error(`${pickLocale(INDEX_MESSAGES).errorPrefix}${message}`);
       process.exitCode = 1;
       return;
     }

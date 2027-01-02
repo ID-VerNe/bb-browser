@@ -157,9 +157,9 @@ describe("statusCommand browser mode and CDP output", () => {
       },
       tabs: 2,
     });
-    assert.match(out, /CDP endpoint:\s+127\.0\.0\.1:9222/);
-    assert.match(out, /Browser mode:\s+external \(personal\/external\)/);
-    assert.match(out, /Profile dir:\s+\/Users\/me\/Library\/Application Support\/Google\/Chrome/);
+    assert.match(out, /CDP 端点：\s+127\.0\.0\.1:9222/);
+    assert.match(out, /浏览器模式：\s+external（个人\/外部浏览器）/);
+    assert.match(out, /配置目录：\s+\/Users\/me\/Library\/Application Support\/Google\/Chrome/);
   });
 
   it("prints detached and child managed browser modes", async () => {
@@ -176,9 +176,9 @@ describe("statusCommand browser mode and CDP output", () => {
         },
         tabs: 1,
       });
-      assert.match(out, /CDP endpoint:\s+127\.0\.0\.1:19825/);
-      assert.match(out, new RegExp(`Browser mode:\\s+${ownership} \\(managed profile\\)`));
-      assert.match(out, /Profile dir:\s+\/home\/u\/\.bb-browser\/browser\/user-data/);
+      assert.match(out, /CDP 端点：\s+127\.0\.0\.1:19825/);
+      assert.match(out, new RegExp(`浏览器模式：\\s+${ownership}（托管配置）`));
+      assert.match(out, /配置目录：\s+\/home\/u\/\.bb-browser\/browser\/user-data/);
     }
   });
 
@@ -248,8 +248,8 @@ describe("statusCommand browser mode and CDP output", () => {
       contentBoundaries: true,
       tabs: [],
     });
-    assert.match(out, /Allowed domains:\s+example\.com, \*\.example\.com/);
-    assert.match(out, /Content boundaries:\s+enabled/);
+    assert.match(out, /允许的域名：\s+example\.com, \*\.example\.com/);
+    assert.match(out, /内容边界：\s+已启用/);
 
     const logs: string[] = [];
     const originalLog = console.log;
@@ -274,9 +274,9 @@ describe("statusCommand browser mode and CDP output", () => {
     }
     assert.deepEqual(forwardedArgs, ["--allowed-domains", "example.com", "--content-boundaries"]);
     const startOut = logs.join("\n");
-    assert.match(startOut, /Daemon started/);
-    assert.match(startOut, /Allowed domains:\s+example\.com/);
-    assert.match(startOut, /Content boundaries:\s+enabled/);
+    assert.match(startOut, /守护进程已启动/);
+    assert.match(startOut, /允许的域名：\s+example\.com/);
+    assert.match(startOut, /内容边界：\s+已启用/);
   });
 });
 
@@ -325,8 +325,8 @@ describe("statusCommand two-phase startup diagnostics (#295)", () => {
       startupPhase: "downloading",
       logFile: "/tmp/daemon.log",
     });
-    assert.match(text, /Startup phase:\s+下载 Chrome for Testing/);
-    assert.match(text, /Log file:\s+\/tmp\/daemon\.log/);
+    assert.match(text, /启动阶段：\s+下载 Chrome for Testing/);
+    assert.match(text, /日志文件：\s+\/tmp\/daemon\.log/);
   });
 
   it("shows the terminal error for a failed boot", async () => {
@@ -337,8 +337,8 @@ describe("statusCommand two-phase startup diagnostics (#295)", () => {
       lastError: "Chrome launch failed: ENOENT",
       logFile: "/tmp/daemon.log",
     });
-    assert.match(text, /Startup phase:\s+启动失败/);
-    assert.match(text, /Startup error:\s+Chrome launch failed: ENOENT/);
+    assert.match(text, /启动阶段：\s+启动失败/);
+    assert.match(text, /启动错误：\s+Chrome launch failed: ENOENT/);
   });
 
   it("does not print a startup phase once ready", async () => {
@@ -347,7 +347,7 @@ describe("statusCommand two-phase startup diagnostics (#295)", () => {
       cdpConnected: true,
       startupPhase: "ready",
     });
-    assert.doesNotMatch(text, /Startup phase:/);
+    assert.doesNotMatch(text, /启动阶段：|Startup phase:/);
   });
 
   it("includes startup fields in --json output for a running daemon", async () => {
@@ -372,7 +372,7 @@ describe("statusCommand two-phase startup diagnostics (#295)", () => {
       errors: ["ERROR: cannot connect to CDP"],
       logFile: "/tmp/daemon.log",
     });
-    assert.match(text, /Daemon not running/);
+    assert.match(text, /守护进程未运行/);
     assert.match(text, /cannot connect to CDP/);
     assert.match(text, /日志文件:\s+\/tmp\/daemon\.log/);
   });

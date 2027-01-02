@@ -303,7 +303,7 @@ describe("site CLI discovery, fast-fail, platform filter & error reportability",
         }),
         (err: unknown) =>
           err instanceof CliCommandError
-          && /no site adapters installed/.test(err.message)
+          && /尚未安装任何 site adapter|no site adapters installed/.test(err.message)
           && /bb-browser site update/.test(err.context?.hint ?? ""),
       );
       assert.equal(sendCalls, 0, "missing adapter must fast-fail locally without calling daemon send");
