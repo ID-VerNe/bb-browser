@@ -1,6 +1,6 @@
 /**
  * End-to-end CLI layered config tests:
- *  - invoking built `dist/cli.js` with `--config`, `BB_BROWSER_CONFIG`, and `./bb-browser.json`
+ *  - invoking built `packages/cli/dist/index.js` with `--config`, `BB_BROWSER_CONFIG`, and `./bb-browser.json`
  *  - verifying `--json` stdout remains strictly valid JSON when warnings go to stderr
  *  - verifying explicit `--config` fails fast with non-zero exit code
  *  - verifying daemon spawn spec forwarding (`cdpWsUrl` via env only, never argv)
@@ -22,8 +22,7 @@ import {
 } from "../daemon-manager.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(here, "../../../..");
-const cliEntry = join(repoRoot, "dist/cli.js");
+const cliEntry = resolve(here, "../../dist/index.js");
 
 const dirs: string[] = [];
 
