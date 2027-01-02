@@ -60,7 +60,8 @@ export type ActionType =
   | "read"
   | "storage"
   | "state"
-  | "find";
+  | "find"
+  | "init_script";
 
 /** 请求类型 */
 export interface Request {
@@ -134,8 +135,10 @@ export interface Request {
   dialogResponse?: "accept" | "dismiss" | "status" | "disarm";
   /** prompt 对话框的输入文本（dialog accept 时可选） */
   promptText?: string;
-  /** Sub-command action (used by network, console, errors, trace, source) */
+  /** Sub-command action (used by network, console, errors, trace, source, init_script) */
   action?: string;
+  /** Init script ID to remove (used by init_script remove) */
+  scriptId?: string;
   /** Search pattern (used by source grep) */
   pattern?: string;
   /** network route 选项 */
@@ -717,6 +720,18 @@ export interface ReadOutlineItem {
   text: string;
 }
 
+/** Registered pre-navigation init script metadata */
+export interface InitScriptInfo {
+  /** Stable daemon-assigned script ID (e.g. "init-1") */
+  id: string;
+  /** Resolved local file path */
+  path: string;
+  /** Display label (defaults to resolved local file path) */
+  label: string;
+  /** Whether registered at daemon startup or added at runtime */
+  origin: "startup" | "runtime";
+}
+
 /** 响应数据 */
 export interface ResponseData {
   /** 页面标题 */
@@ -954,6 +969,12 @@ export interface ResponseData {
   outline?: ReadOutlineItem[];
   /** HTTP Content-Type of directly fetched resource (read command) */
   contentType?: string;
+  /** Newly registered init script metadata (init_script add) */
+  initScript?: InitScriptInfo;
+  /** Ordered list of active init scripts (init_script list) */
+  initScripts?: InitScriptInfo[];
+  /** Removed init script IDs (init_script remove / clear) */
+  removedInitScriptIds?: string[];
 }
 
 /** 错误信息 */

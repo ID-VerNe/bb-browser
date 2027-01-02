@@ -29,8 +29,11 @@ import {
   formatHostForUrl,
   hasManagedLaunchFlags,
   isLocalHost,
+  loadInitScriptSync,
+  normalizeInitScriptPath,
   parseCdpHeaders,
   parseCdpUrl,
+  parseInitScriptsEnv,
   parseProxyConfig,
   pruneOrphanedProfileSnapshots,
   redactCdpUrl,
@@ -89,6 +92,8 @@ export interface DaemonOptions {
   noAutoDialog: boolean;
   allowedDomains: string[];
   contentBoundaries: boolean;
+  /** Resolved local file paths for startup pre-navigation init scripts. */
+  initScripts: string[];
   /** Run managed Chrome in headless mode (`--headless=new`). */
   headless: boolean;
   /** Proxy server URL passed to Chrome (`--proxy-server`). */
@@ -184,6 +189,10 @@ export function parseOptions(
         type: "boolean",
         default: false,
       },
+      "init-script": {
+        type: "string",
+        multiple: true,
+      },
       headless: {
         type: "boolean",
         default: false,
@@ -272,6 +281,8 @@ Options:
                              (also honours BB_ALLOWED_DOMAINS)
       --content-boundaries   Wrap untrusted page output (snap/get/eval/site_run) in per-process
                              CSPRNG nonce markers (also honours BB_CONTENT_BOUNDARIES=1)
+      --init-script <path>   Local JS file evaluated before page scripts on every document load
+                             (repeatable; falls back to BB_BROWSER_INIT_SCRIPTS when omitted)
   -h, --help                 Show this help message
 
 Endpoints:
@@ -352,6 +363,13 @@ Hub mode:
   const proxyBypass =
     values["proxy-bypass"]?.trim() || env.BB_CHROME_PROXY_BYPASS?.trim() || undefined;
 
+  const rawFlagInitScripts = values["init-script"] ?? [];
+  const rawInitScripts =
+    rawFlagInitScripts.length > 0
+      ? rawFlagInitScripts
+      : parseInitScriptsEnv(env.BB_BROWSER_INIT_SCRIPTS);
+  const initScripts = rawInitScripts.map((entry) => normalizeInitScriptPath(entry));
+
   return {
     host: values.host ?? DAEMON_HOST,
     port: parseInt(values.port ?? String(DAEMON_PORT), 10),
@@ -387,6 +405,7 @@ Hub mode:
       values["content-boundaries"] === true ||
       env.BB_CONTENT_BOUNDARIES === "1" ||
       env.BB_CONTENT_BOUNDARIES === "true",
+    initScripts,
     headless,
     proxy,
     ...(parsedProxy?.credentials ? { proxyAuth: parsedProxy.credentials } : {}),
@@ -532,6 +551,18 @@ async function discoverCdpPort(
 
 async function main(): Promise<void> {
   const options = parseOptions();
+
+  // Validate and load startup init scripts fail-fast before claiming daemon.json
+  // or launching Chrome so missing/unreadable/directory paths exit immediately.
+  const loadedInitScripts = options.initScripts.map((scriptPath) => {
+    try {
+      return loadInitScriptSync(scriptPath);
+    } catch (error) {
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
+      console.error(`[Daemon] ${message}`);
+      process.exit(1);
+    }
+  });
 
   // Clean up any stale daemon before starting
   await cleanupStaleDaemon();
@@ -715,6 +746,12 @@ async function main(): Promise<void> {
     protocol: cdpEndpoint.protocol ?? options.cdpProtocol,
     headers: options.cdpHeaders,
     proxyAuth: options.proxyAuth,
+    initScripts: loadedInitScripts.map((script) => ({
+      path: script.path,
+      label: script.path,
+      source: script.source,
+      origin: "startup" as const,
+    })),
     chromeStatus: () => chromeSupervisor.status,
     onConnectionSuccess: () => {
       startup.markReady();
@@ -767,6 +804,7 @@ async function main(): Promise<void> {
     onShutdown: shutdown,
     allowedDomains: options.allowedDomains,
     contentBoundaryNonce,
+    initScripts: loadedInitScripts.map((script) => script.path),
   });
 
   process.on("SIGINT", shutdown);

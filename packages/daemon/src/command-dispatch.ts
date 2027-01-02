@@ -40,6 +40,7 @@ import {
   fetchReadableUrl,
   getVaultProfileAsync,
   listVaultProfilesAsync,
+  loadInitScriptAsync,
   normalizeNavigationUrl,
   postProcessReadContent,
   saveVaultProfileAsync,
@@ -4210,6 +4211,63 @@ export async function dispatchRequest(
       );
     }
     return ok({ closedSessions });
+  }
+
+  // Pre-navigation init scripts (`add`, `list`, `remove`, `clear`): daemon-wide
+  // registry that applies to all currently attached tabs and future attaches,
+  // so it does not require an open target tab.
+  if (request.method === "init_script") {
+    const subCommand = request.action ?? "list";
+    try {
+      if (subCommand === "add") {
+        if (typeof request.path !== "string" || request.path.trim().length === 0) {
+          return fail("Missing script file path. Usage: bb-browser init-script add <path>");
+        }
+        const loaded = await loadInitScriptAsync(request.path);
+        const initScript = await cdp.addInitScript({
+          path: loaded.path,
+          label: loaded.path,
+          source: loaded.source,
+          origin: "runtime",
+        });
+        return ok({ action: "add", initScript });
+      }
+      if (subCommand === "list") {
+        return ok({ action: "list", initScripts: cdp.listInitScripts() });
+      }
+      if (subCommand === "remove") {
+        const scriptId = request.scriptId?.trim();
+        if (!scriptId) {
+          return fail(
+            "Missing init script ID. Run 'bb-browser init-script list' to see active init scripts.",
+          );
+        }
+        const removed = await cdp.removeInitScript(scriptId);
+        if (!removed) {
+          return fail(
+            `Init script not found: ${scriptId}. Run 'bb-browser init-script list' to see active init scripts.`,
+          );
+        }
+        return ok({
+          action: "remove",
+          success: true,
+          removedInitScriptIds: [scriptId],
+        });
+      }
+      if (subCommand === "clear") {
+        const removedInitScriptIds = await cdp.clearInitScripts();
+        return ok({
+          action: "clear",
+          success: true,
+          removedInitScriptIds,
+        });
+      }
+      return fail(
+        `Unknown init-script action: ${JSON.stringify(subCommand)}. Use add, list, remove, or clear.`,
+      );
+    } catch (error) {
+      return fail(error);
+    }
   }
 
   // Non-tab auth vault commands (`list`, `save`, `delete`). `auth login` needs

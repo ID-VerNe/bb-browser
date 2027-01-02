@@ -332,6 +332,7 @@ describe("shared CLI/batch request builder parity contract", () => {
     storage: ["storage", "list"],
     state: ["state", "save", "batch.json"],
     source: ["source", "grep", "token"],
+    init_script: ["init-script", "list"],
     auth: ["auth", "login", "demo", "--tab", "abcd"],
   };
 

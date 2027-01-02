@@ -705,10 +705,25 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
         "Comma-separated allowlist of domains (e.g. example.com,*.example.com; BB_ALLOWED_DOMAINS can also be set)",
       "--content-boundaries":
         "Wrap page content returned by snap/get/eval with a per-process random nonce boundary (BB_CONTENT_BOUNDARIES=1 can also be set)",
+      "--init-script <path>":
+        "Local JS file evaluated before page scripts on every document load (repeatable; falls back to BB_BROWSER_INIT_SCRIPTS when omitted)",
     },
     notes: [
       "Calling `daemon start` without extra arguments reuses a healthy running daemon.",
-      "If the running daemon's policy for --allowed-domains or --content-boundaries differs from the request, `daemon start` fails and exits; run `bb-browser daemon stop` first and restart to switch the security policy.",
+      "If the running daemon's policy for --allowed-domains, --content-boundaries, or --init-script differs from the request, `daemon start` fails and exits; run `bb-browser daemon stop` first and restart to switch configuration.",
+    ],
+  },
+  "init-script": {
+    summary:
+      "Manage pre-navigation init scripts evaluated before page scripts on every document load without restarting the daemon.",
+    args: {
+      action: "Subcommand: add | list (default) | remove | clear",
+      path: "Local JavaScript file path (for add)",
+      id: "Stable init script ID (for remove; see list)",
+    },
+    notes: [
+      "`add` validates the local file and immediately installs it on all attached tabs and future navigations/tabs.",
+      "`remove` and `clear` remove matching scripts from all attached tabs without affecting internal trace capture scripts.",
     ],
   },
   config: {

@@ -337,6 +337,22 @@ describe("assertHubCommandAllowed", () => {
     assert.doesNotThrow(() => assertHubCommandAllowed("screenshot", {}));
   });
 
+  it("classifies init_script as remote-sensitive", () => {
+    assert.ok(
+      (REMOTE_SENSITIVE_COMMANDS as readonly string[]).includes("init_script"),
+      "init_script must be in REMOTE_SENSITIVE_COMMANDS",
+    );
+    assert.throws(
+      () => assertHubCommandAllowed("init_script", {}),
+      /not available to remote callers/,
+      "init_script must be refused for Hub callers by default",
+    );
+    assert.doesNotThrow(
+      () => assertHubCommandAllowed("init_script", { BB_ALLOW_SENSITIVE_REMOTE: "1" }),
+      "BB_ALLOW_SENSITIVE_REMOTE=1 must opt in",
+    );
+  });
+
   it("denies unknown commands by default", () => {
     assert.throws(() => assertHubCommandAllowed("someFutureCommand", {}), /not classified as remote-safe/);
     assert.throws(() => assertHubCommandAllowed("", {}), /not classified as remote-safe/);
