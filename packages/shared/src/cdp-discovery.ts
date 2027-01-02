@@ -99,6 +99,120 @@ export function redactSensitiveText(text: string): string {
 }
 
 /**
+ * Subset of launch flags that require a daemon-managed local Chrome instance
+ * rather than attaching to an already-running personal or external browser.
+ */
+export interface ManagedLaunchFlagsLike {
+  headless?: boolean;
+  proxy?: string;
+  proxyBypass?: string;
+  executablePath?: string;
+}
+
+/**
+ * Returns true when any managed Chrome launch flag (`--headless`, `--proxy`,
+ * `--proxy-bypass`, or `--executable-path`) is requested. Explicit `headless: false`
+ * alone does not force managed-launch isolation.
+ */
+export function hasManagedLaunchFlags(options?: ManagedLaunchFlagsLike | null): boolean {
+  if (!options) return false;
+  return Boolean(
+    options.headless === true ||
+      options.proxy?.trim() ||
+      options.proxyBypass?.trim() ||
+      options.executablePath?.trim(),
+  );
+}
+
+export interface ParsedProxyConfig {
+  /** Credential-free proxy server string safe for Chrome `--proxy-server` argv. */
+  server: string;
+  /** Optional proxy credentials to answer CDP `Fetch.authRequired` challenges. */
+  credentials?: {
+    username: string;
+    password: string;
+  };
+}
+
+/**
+ * Parse a Chrome proxy URL, stripping embedded credentials for `--proxy-server`
+ * and extracting HTTP/HTTPS credentials for CDP `Fetch.authRequired` handling.
+ * Fails fast on authenticated SOCKS proxies because Chromium does not support
+ * SOCKS credentials via CDP `Fetch.authRequired`.
+ */
+export function parseProxyConfig(rawProxy: string): ParsedProxyConfig {
+  const trimmed = rawProxy.trim();
+  if (!trimmed) {
+    throw new Error("Proxy URL is empty.");
+  }
+
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  if (hasScheme) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`Malformed proxy URL: ${JSON.stringify(redactCdpUrl(trimmed))}.`);
+    }
+    const scheme = parsed.protocol.toLowerCase();
+    const hasAuth = Boolean(parsed.username || parsed.password);
+    if (hasAuth && scheme.startsWith("socks")) {
+      throw new Error(
+        `Authenticated SOCKS proxies (${redactCdpUrl(trimmed)}) are not supported because Chromium cannot authenticate SOCKS proxies over CDP Fetch.authRequired. ` +
+          "Use an authenticated HTTP/HTTPS proxy or a local unauthenticated SOCKS forwarder instead.",
+      );
+    }
+    const portPart = parsed.port ? `:${parsed.port}` : "";
+    const server = `${parsed.protocol}//${parsed.hostname}${portPart}`;
+    if (hasAuth) {
+      let username = parsed.username;
+      let password = parsed.password;
+      try {
+        username = decodeURIComponent(username);
+      } catch {}
+      try {
+        password = decodeURIComponent(password);
+      } catch {}
+      return {
+        server,
+        credentials: { username, password },
+      };
+    }
+    return { server };
+  }
+
+  // Scheme-less proxy value (e.g. `proxy.corp:8080` or `user:pass@proxy.corp:8080`).
+  if (trimmed.includes("@") && !trimmed.includes(";") && !trimmed.includes("=")) {
+    let parsed: URL;
+    try {
+      parsed = new URL(`http://${trimmed}`);
+    } catch {
+      throw new Error(`Malformed proxy URL: ${JSON.stringify(redactCdpUrl(trimmed))}.`);
+    }
+    const portPart = parsed.port ? `:${parsed.port}` : "";
+    const server = `${parsed.hostname}${portPart}`;
+    const hasAuth = Boolean(parsed.username || parsed.password);
+    if (hasAuth) {
+      let username = parsed.username;
+      let password = parsed.password;
+      try {
+        username = decodeURIComponent(username);
+      } catch {}
+      try {
+        password = decodeURIComponent(password);
+      } catch {}
+      return {
+        server,
+        credentials: { username, password },
+      };
+    }
+    return { server };
+  }
+
+  return { server: trimmed };
+}
+
+/**
  * Parse and validate an explicit CDP URL (`http://`, `https://`, `ws://`, `wss://`).
  * Resolves default ports (`443` for `https:`/`wss:`, `80` for `http:`/`ws:`)
  * when `url.port` is empty and preserves the HTTP discovery protocol.

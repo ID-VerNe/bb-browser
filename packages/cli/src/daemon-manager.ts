@@ -22,8 +22,10 @@ import {
   DaemonTimeoutError,
   computeCdpAuthHash,
   createProfileSnapshot,
+  hasManagedLaunchFlags,
   isDaemonStartupInProgress,
   redactCdpUrl,
+  redactSensitiveText,
   type DaemonInfo,
   type DaemonStartupPhase,
   type ResolvedProfileSpec,
@@ -86,7 +88,7 @@ export function getDefaultProfileOptions(): ResolvedProfileSpec | null {
 
 export function setDefaultLaunchOptions(options: DaemonLaunchOptions): void {
   defaultLaunchOptions = {
-    ...(options.headless ? { headless: true } : {}),
+    ...(options.headless !== undefined ? { headless: options.headless } : {}),
     ...(options.proxy ? { proxy: options.proxy } : {}),
     ...(options.proxyBypass ? { proxyBypass: options.proxyBypass } : {}),
     ...(options.executablePath ? { executablePath: options.executablePath } : {}),
@@ -114,7 +116,9 @@ function isProfileMatch(
   info: Pick<DaemonInfo, "profileKey"> | null,
   requestedProfileKey?: string,
 ): boolean {
-  return (info?.profileKey ?? undefined) === (requestedProfileKey ?? undefined);
+  // Omitted `--profile` inherits the running daemon's active profile.
+  if (requestedProfileKey === undefined) return true;
+  return (info?.profileKey ?? undefined) === requestedProfileKey;
 }
 
 function isLaunchOptionsMatch(
@@ -122,12 +126,78 @@ function isLaunchOptionsMatch(
   launch: DaemonLaunchOptions,
 ): boolean {
   if (!info) return false;
-  if (Boolean(info.headless) !== Boolean(launch.headless)) return false;
-  const expectedProxy = launch.proxy ? redactCdpUrl(launch.proxy) : undefined;
-  if ((info.proxy ?? undefined) !== expectedProxy) return false;
-  if ((info.proxyBypass ?? undefined) !== (launch.proxyBypass ?? undefined)) return false;
-  if ((info.executablePath ?? undefined) !== (launch.executablePath ?? undefined)) return false;
+  if (launch.headless !== undefined && Boolean(info.headless) !== launch.headless) {
+    return false;
+  }
+  if (launch.proxy !== undefined) {
+    const expectedProxy = redactCdpUrl(launch.proxy);
+    if ((info.proxy ?? undefined) !== expectedProxy) return false;
+  }
+  if (launch.proxyBypass !== undefined && (info.proxyBypass ?? undefined) !== launch.proxyBypass) {
+    return false;
+  }
+  if (
+    launch.executablePath !== undefined &&
+    (info.executablePath ?? undefined) !== launch.executablePath
+  ) {
+    return false;
+  }
   return true;
+}
+
+/**
+ * Fail closed when explicit profile or managed launch flags conflict with an
+ * already-running daemon instead of silently killing it and destroying open
+ * tabs or profile snapshots. Omitted flags inherit the running daemon's config.
+ */
+export function assertDaemonLaunchConfigMatch(
+  info: Pick<DaemonInfo, "profileKey" | "headless" | "proxy" | "proxyBypass" | "executablePath"> | null,
+  requestedProfileKey?: string,
+  launch?: DaemonLaunchOptions,
+): void {
+  if (!info) return;
+  const mismatches: string[] = [];
+
+  if (requestedProfileKey !== undefined && (info.profileKey ?? undefined) !== requestedProfileKey) {
+    mismatches.push(
+      `profile (running: ${info.profileKey ?? "default"}, requested: ${requestedProfileKey})`,
+    );
+  }
+  if (launch?.headless !== undefined && Boolean(info.headless) !== launch.headless) {
+    mismatches.push(
+      `headless (running: ${Boolean(info.headless)}, requested: ${launch.headless})`,
+    );
+  }
+  if (launch?.proxy !== undefined) {
+    const requestedProxy = redactCdpUrl(launch.proxy);
+    const activeProxy = info.proxy ? redactCdpUrl(info.proxy) : undefined;
+    if (activeProxy !== requestedProxy) {
+      mismatches.push(
+        `proxy (running: ${activeProxy ?? "(none)"}, requested: ${requestedProxy})`,
+      );
+    }
+  }
+  if (launch?.proxyBypass !== undefined && (info.proxyBypass ?? undefined) !== launch.proxyBypass) {
+    mismatches.push(
+      `proxyBypass (running: ${info.proxyBypass ?? "(none)"}, requested: ${launch.proxyBypass})`,
+    );
+  }
+  if (
+    launch?.executablePath !== undefined &&
+    (info.executablePath ?? undefined) !== launch.executablePath
+  ) {
+    mismatches.push(
+      `executablePath (running: ${info.executablePath ?? "(default)"}, requested: ${launch.executablePath})`,
+    );
+  }
+
+  if (mismatches.length > 0) {
+    throw new Error(
+      `bb-browser: running daemon has a different launch configuration: ${mismatches.join("; ")}.\n` +
+        "Stop the running daemon first to switch configuration:\n" +
+        "  bb-browser daemon stop",
+    );
+  }
 }
 
 function hasExplicitLaunchOverride(launch: DaemonLaunchOptions): boolean {
@@ -450,7 +520,7 @@ export function hasCdpEndpointMoved(
   launchOptions?: DaemonLaunchOptions,
 ): boolean {
   if (!info) return false;
-  if ((info.profileKey ?? undefined) !== (requestedProfileKey ?? undefined)) {
+  if (!isProfileMatch(info, requestedProfileKey)) {
     return true;
   }
   if (launchOptions && !isLaunchOptionsMatch(info, launchOptions)) {
@@ -467,7 +537,11 @@ export function hasCdpEndpointMoved(
   if ((info.cdpWsUrl ?? undefined) !== expectedRedactedWsUrl) {
     return true;
   }
-  if (launchOptions !== undefined) {
+  if (
+    launchOptions !== undefined &&
+    (cdp.browserWebSocketUrl !== undefined ||
+      (launchOptions.cdpHeaders && Object.keys(launchOptions.cdpHeaders).length > 0))
+  ) {
     const expectedAuthHash = computeCdpAuthHash(cdp.browserWebSocketUrl, launchOptions.cdpHeaders);
     if ((info.cdpAuthHash ?? undefined) !== expectedAuthHash) {
       return true;
@@ -881,6 +955,50 @@ export function extractRequestedContainmentPolicy(
   };
 }
 
+const OPAQUE_SECRET_FLAGS = new Set(["--hub-token", "--token", "--cdp-headers"]);
+const URL_SECRET_FLAGS = new Set(["--proxy", "--cdp-url", "--cdp-ws-url"]);
+
+/**
+ * Redact secret flag values before echoing daemon CLI arguments in error messages.
+ */
+export function redactDaemonArgsForDisplay(daemonArgs: readonly string[]): string[] {
+  const redacted: string[] = [];
+  for (let i = 0; i < daemonArgs.length; i += 1) {
+    const arg = daemonArgs[i];
+    if (OPAQUE_SECRET_FLAGS.has(arg)) {
+      redacted.push(arg);
+      if (i + 1 < daemonArgs.length) {
+        redacted.push("<redacted>");
+        i += 1;
+      }
+      continue;
+    }
+    if (URL_SECRET_FLAGS.has(arg)) {
+      redacted.push(arg);
+      if (i + 1 < daemonArgs.length) {
+        redacted.push(redactCdpUrl(daemonArgs[i + 1]));
+        i += 1;
+      }
+      continue;
+    }
+    const eqIndex = arg.indexOf("=");
+    if (eqIndex > 0) {
+      const flag = arg.slice(0, eqIndex);
+      const val = arg.slice(eqIndex + 1);
+      if (OPAQUE_SECRET_FLAGS.has(flag)) {
+        redacted.push(`${flag}=<redacted>`);
+        continue;
+      }
+      if (URL_SECRET_FLAGS.has(flag)) {
+        redacted.push(`${flag}=${redactCdpUrl(val)}`);
+        continue;
+      }
+    }
+    redacted.push(redactSensitiveText(arg));
+  }
+  return redacted;
+}
+
 /**
  * Fail closed when `daemon start` requests containment flags that conflict
  * with an already-running daemon's active policy.
@@ -930,11 +1048,12 @@ export function assertDaemonPolicyMatch(
   }
 
   if (mismatches.length > 0) {
+    const safeArgs = redactDaemonArgsForDisplay(daemonArgs).join(" ");
     throw new Error(
       `bb-browser: running daemon has a different security policy: ${mismatches.join("; ")}.\n` +
         "Stop the running daemon first and restart with the desired flags:\n" +
         "  bb-browser daemon stop\n" +
-        `  bb-browser daemon start ${daemonArgs.join(" ")}`,
+        `  bb-browser daemon start ${safeArgs}`,
     );
   }
 }
@@ -949,8 +1068,103 @@ function hasProxyCredentials(proxyUrl: string): boolean {
 }
 
 /**
+ * Strip secret-bearing daemon flags (`--hub-token`, `--cdp-headers`, `--cdp-url`,
+ * `--cdp-ws-url`, and credentialed `--proxy`) from argv into child environment
+ * variables so tokens and passwords never appear in process listings (`ps`).
+ * Supports both `--flag value` and `--flag=value` spellings.
+ */
+export function extractDaemonSecretArgs(
+  daemonArgs: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): { args: string[]; env: NodeJS.ProcessEnv } {
+  const args: string[] = [];
+  const childEnv: NodeJS.ProcessEnv = { ...env };
+
+  const stripFlagToEnv = (
+    arg: string,
+    index: number,
+    flag: string,
+    envKey: string,
+    onlyIf?: (val: string) => boolean,
+  ): { matched: boolean; nextIndex: number } => {
+    if (arg === flag) {
+      const nextVal = daemonArgs[index + 1];
+      if (nextVal !== undefined) {
+        const trimmed = nextVal.trim();
+        if (!onlyIf || onlyIf(trimmed)) {
+          if (trimmed) childEnv[envKey] = trimmed;
+          return { matched: true, nextIndex: index + 1 };
+        }
+        args.push(arg, nextVal);
+        return { matched: true, nextIndex: index + 1 };
+      }
+      return { matched: true, nextIndex: index };
+    }
+    const prefix = `${flag}=`;
+    if (arg.startsWith(prefix)) {
+      const trimmed = arg.slice(prefix.length).trim();
+      if (!onlyIf || onlyIf(trimmed)) {
+        if (trimmed) childEnv[envKey] = trimmed;
+        return { matched: true, nextIndex: index };
+      }
+      args.push(arg);
+      return { matched: true, nextIndex: index };
+    }
+    return { matched: false, nextIndex: index };
+  };
+
+  for (let i = 0; i < daemonArgs.length; i += 1) {
+    const arg = daemonArgs[i];
+    const secretMappings: ReadonlyArray<[string, string, ((val: string) => boolean)?]> = [
+      ["--hub-token", "BB_BROWSER_HUB_TOKEN"],
+      ["--cdp-headers", "BB_BROWSER_CDP_HEADERS"],
+      ["--cdp-url", "BB_BROWSER_CDP_URL"],
+      ["--cdp-ws-url", "BB_BROWSER_CDP_WS_URL"],
+      ["--proxy", "BB_CHROME_PROXY", hasProxyCredentials],
+    ];
+    let handled = false;
+    for (const [flag, envKey, onlyIf] of secretMappings) {
+      const res = stripFlagToEnv(arg, i, flag, envKey, onlyIf);
+      if (res.matched) {
+        i = res.nextIndex;
+        handled = true;
+        break;
+      }
+    }
+    if (!handled) {
+      args.push(arg);
+    }
+  }
+
+  return { args, env: childEnv };
+}
+
+/**
+ * Build the arguments and environment for foreground daemon startup
+ * (`bb-browser daemon --foreground` / `bb-browser daemon run`), moving all
+ * secret flags out of argv into the child environment.
+ */
+export function buildForegroundDaemonSpawnSpec(
+  daemonPath: string,
+  daemonArgs: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  cdpHeaders?: Record<string, string>,
+): DaemonSpawnSpec {
+  const baseEnv: NodeJS.ProcessEnv = { ...env };
+  if (cdpHeaders && Object.keys(cdpHeaders).length > 0) {
+    baseEnv.BB_BROWSER_CDP_HEADERS = JSON.stringify(cdpHeaders);
+  }
+  const extracted = extractDaemonSecretArgs(daemonArgs, baseEnv);
+  return {
+    args: [daemonPath, ...extracted.args],
+    env: extracted.env,
+  };
+}
+
+/**
  * Build the arguments and environment for spawning the detached daemon.
- * Secrets (Hub tokens, `--cdp-headers`, proxy credentials) are passed via child
+ * Secrets (Hub tokens, `--cdp-headers`, `--cdp-url`, `--cdp-ws-url`,
+ * `cdpInfo.browserWebSocketUrl`, and proxy credentials) are passed via child
  * environment variables rather than argv so they are never exposed in process
  * listings (`ps`).
  */
@@ -966,11 +1180,11 @@ export function buildDaemonSpawnSpec(
   if (cdpInfo.protocol === "https") {
     args.push("--cdp-protocol", "https");
   }
-  if (cdpInfo.browserWebSocketUrl) {
-    args.push("--cdp-ws-url", cdpInfo.browserWebSocketUrl);
-  }
 
   const childEnv: NodeJS.ProcessEnv = { ...env };
+  if (cdpInfo.browserWebSocketUrl) {
+    childEnv.BB_BROWSER_CDP_WS_URL = cdpInfo.browserWebSocketUrl;
+  }
 
   if (launchOptions?.headless) {
     args.push("--headless");
@@ -1019,46 +1233,10 @@ export function buildDaemonSpawnSpec(
     }
   }
 
-  for (let i = 0; i < daemonArgs.length; i += 1) {
-    const arg = daemonArgs[i];
-    if (arg === "--hub-token") {
-      const tokenValue = daemonArgs[i + 1];
-      if (tokenValue !== undefined) {
-        if (tokenValue.trim()) {
-          childEnv.BB_BROWSER_HUB_TOKEN = tokenValue.trim();
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (arg.startsWith("--hub-token=")) {
-      const tokenValue = arg.slice("--hub-token=".length).trim();
-      if (tokenValue) {
-        childEnv.BB_BROWSER_HUB_TOKEN = tokenValue;
-      }
-      continue;
-    }
-    if (arg === "--cdp-headers") {
-      const headersValue = daemonArgs[i + 1];
-      if (headersValue !== undefined) {
-        if (headersValue.trim()) {
-          childEnv.BB_BROWSER_CDP_HEADERS = headersValue.trim();
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (arg.startsWith("--cdp-headers=")) {
-      const headersValue = arg.slice("--cdp-headers=".length).trim();
-      if (headersValue) {
-        childEnv.BB_BROWSER_CDP_HEADERS = headersValue;
-      }
-      continue;
-    }
-    args.push(arg);
-  }
+  const extracted = extractDaemonSecretArgs(daemonArgs, childEnv);
+  args.push(...extracted.args);
 
-  return { args, env: childEnv };
+  return { args, env: extracted.env };
 }
 
 export interface EnsureDaemonOptions {
@@ -1103,6 +1281,13 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
         protocolVersion: warmInfo.protocolVersion,
       });
       return;
+    }
+    if (isProcessAlive(warmInfo.pid)) {
+      assertDaemonLaunchConfigMatch(
+        warmInfo,
+        defaultProfileSpec?.profileKey,
+        defaultLaunchOptions,
+      );
     }
     // Quick re-check: is it still alive and CDP connected?
     let status: ReusableDaemonStatus | null = null;
@@ -1154,13 +1339,38 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
   // browser delegates provisioning to the daemon's two-phase boot (#295).
   const activeProfile = defaultProfileSpec;
   const requestedProfileKey = activeProfile?.profileKey;
+  const managedLaunchActive = hasManagedLaunchFlags(defaultLaunchOptions);
+  const explicitCdpTarget =
+    hasExplicitCdpOverride() ||
+    hasExplicitLaunchOverride(defaultLaunchOptions) ||
+    Boolean(defaultCdpOptions.host || defaultCdpOptions.port);
+
+  // Fail closed when explicit profile or managed launch flags conflict with a
+  // live daemon rather than silently stopping it and destroying open state.
+  if (info) {
+    assertDaemonLaunchConfigMatch(info, requestedProfileKey, defaultLaunchOptions);
+  }
+
   const discoverFn = options.discoverCdp ?? discoverCdpPort;
   let cdpInfo: CdpEndpoint | null;
-  if (activeProfile && info && isProfileMatch(info, requestedProfileKey) && info.cdpPort) {
-    // Same profile is already hosted by the live daemon; keep its isolated CDP endpoint.
+  const reuseIsolatedDaemonEndpoint = Boolean(
+    info &&
+      info.cdpPort &&
+      !explicitCdpTarget &&
+      (activeProfile ||
+        managedLaunchActive ||
+        info.profileKey ||
+        hasManagedLaunchFlags(info)) &&
+      isProfileMatch(info, requestedProfileKey) &&
+      isLaunchOptionsMatch(info, defaultLaunchOptions),
+  );
+  if (reuseIsolatedDaemonEndpoint && info && info.cdpPort) {
+    // Matching or inherited isolated daemon is already live; keep its CDP endpoint
+    // without probing unrelated local browsers.
     cdpInfo = {
       host: info.cdpHost ?? DAEMON_HOST,
       port: info.cdpPort,
+      ...(info.cdpProtocol ? { protocol: info.cdpProtocol } : {}),
       ...(info.cdpWsUrl ? { browserWebSocketUrl: info.cdpWsUrl } : {}),
     };
   } else {
@@ -1170,6 +1380,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
         ...(defaultLaunchOptions.cdpUrl ? { cdpUrl: defaultLaunchOptions.cdpUrl } : {}),
         ...(defaultLaunchOptions.cdpHeaders ? { cdpHeaders: defaultLaunchOptions.cdpHeaders } : {}),
         ...(activeProfile ? { profile: activeProfile.input } : {}),
+        ...(managedLaunchActive ? { managedLaunch: true } : {}),
         launchBrowser: async () => null,
       });
     } catch (error) {
@@ -1179,7 +1390,8 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
         hasExplicitCdpOverride() ||
         hasExplicitLaunchOverride(defaultLaunchOptions) ||
         defaultCdpOptions.host ||
-        activeProfile
+        activeProfile ||
+        managedLaunchActive
       ) {
         throw error;
       }
@@ -1191,15 +1403,19 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
     // No live endpoint and no explicit remote target: tell the daemon which
     // local port to manage (default 9222) and let it download/start Chrome.
     // An explicit --port / BB_BROWSER_CDP_URL is preserved as the spawn target.
-    // When `--profile` is active and port 9222 is already occupied (for example
-    // by the user's everyday Chrome), allocate a free loopback port so commands
-    // never attach to the wrong browser.
+    // When `--profile` or managed launch flags are active and port 9222 is
+    // already occupied (for example by the user's everyday Chrome), allocate a
+    // free loopback port so commands never attach to the wrong browser.
     const configured = getConfiguredCdpEndpoint({
       ...defaultCdpOptions,
       ...(defaultLaunchOptions.cdpUrl ? { cdpUrl: defaultLaunchOptions.cdpUrl } : {}),
     });
     let targetPort = configured.port ?? DEFAULT_CDP_PORT;
-    if (activeProfile && configured.port === undefined && (await isPortInUse(DAEMON_HOST, targetPort))) {
+    if (
+      (activeProfile || managedLaunchActive) &&
+      configured.port === undefined &&
+      (await isPortInUse(DAEMON_HOST, targetPort))
+    ) {
       targetPort = await findFreeLoopbackPort();
     }
     cdpInfo = {

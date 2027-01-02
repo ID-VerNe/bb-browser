@@ -6,8 +6,10 @@ import path from "node:path";
 import {
   computeCdpAuthHash,
   formatHostForUrl,
+  hasManagedLaunchFlags,
   parseCdpHeaders,
   parseCdpUrl,
+  parseProxyConfig,
   redactCdpUrl,
   redactSensitiveText,
   validateExecutablePath,
@@ -182,4 +184,66 @@ describe("validateExecutablePath", () => {
       assert.throws(() => validateExecutablePath(nonExec), /not executable/);
     });
   }
+});
+
+describe("hasManagedLaunchFlags", () => {
+  it("returns true for headless: true, proxy, proxyBypass, or executablePath", () => {
+    assert.equal(hasManagedLaunchFlags({ headless: true }), true);
+    assert.equal(hasManagedLaunchFlags({ proxy: "http://127.0.0.1:8080" }), true);
+    assert.equal(hasManagedLaunchFlags({ proxyBypass: "localhost" }), true);
+    assert.equal(hasManagedLaunchFlags({ executablePath: "/usr/bin/chromium" }), true);
+  });
+
+  it("returns false when unset or when headless is explicitly false without other flags", () => {
+    assert.equal(hasManagedLaunchFlags(undefined), false);
+    assert.equal(hasManagedLaunchFlags({}), false);
+    assert.equal(hasManagedLaunchFlags({ headless: false }), false);
+    assert.equal(hasManagedLaunchFlags({ proxy: "   " }), false);
+  });
+});
+
+describe("parseProxyConfig", () => {
+  it("strips credentials from HTTP/HTTPS proxy URLs and decodes percent-encoded credentials", () => {
+    assert.deepEqual(parseProxyConfig("http://alice:hunter%402@proxy.corp:8080"), {
+      server: "http://proxy.corp:8080",
+      credentials: { username: "alice", password: "hunter@2" },
+    });
+    assert.deepEqual(parseProxyConfig("https://user:pass@proxy.corp:8443/"), {
+      server: "https://proxy.corp:8443",
+      credentials: { username: "user", password: "pass" },
+    });
+  });
+
+  it("preserves unauthenticated HTTP, HTTPS, and SOCKS5 proxies without credentials", () => {
+    assert.deepEqual(parseProxyConfig("http://127.0.0.1:8080"), {
+      server: "http://127.0.0.1:8080",
+    });
+    assert.deepEqual(parseProxyConfig("socks5://127.0.0.1:1080"), {
+      server: "socks5://127.0.0.1:1080",
+    });
+    assert.deepEqual(parseProxyConfig("http=proxy1:8080;https=proxy2:8443"), {
+      server: "http=proxy1:8080;https=proxy2:8443",
+    });
+  });
+
+  it("fails fast with a redacted error on authenticated SOCKS5/SOCKS4 proxies", () => {
+    for (const url of [
+      "socks5://alice:supersecret@127.0.0.1:1080",
+      "socks5h://bob:topsecret@proxy.local:1080",
+      "socks4://carol:pw123@proxy.local:1080",
+    ]) {
+      assert.throws(
+        () => parseProxyConfig(url),
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.match(msg, /Authenticated SOCKS proxies/);
+          assert.match(msg, /<redacted>@/);
+          assert.ok(!msg.includes("supersecret"));
+          assert.ok(!msg.includes("topsecret"));
+          assert.ok(!msg.includes("pw123"));
+          return true;
+        },
+      );
+    }
+  });
 });

@@ -8,7 +8,11 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import type { ChildProcess } from "node:child_process";
 import type WebSocket from "ws";
-import { parseOptions } from "../index.js";
+import {
+  buildDaemonLaunchMetadata,
+  parseOptions,
+  shouldRejectExternalAdoption,
+} from "../index.js";
 import { shouldManageChrome } from "../chrome-management.js";
 import { createChromeManager } from "../chrome.js";
 import { buildChromeLaunchCommand, ManagedChromeSupervisor } from "../chrome-supervisor.js";
@@ -85,6 +89,77 @@ describe("daemon parseOptions (headless, proxy, executable-path, remote CDP)", (
     assert.equal(opts.cdpProtocol, "https");
     assert.deepEqual(opts.cdpHeaders, { "X-API-Key": "key_123" });
   });
+
+  it("reads BB_BROWSER_CDP_WS_URL alongside --cdp-host and --cdp-port while preserving CLI precedence", () => {
+    const fromEnv = parseOptions(["--cdp-host", "cloud.example", "--cdp-port", "443"], {
+      BB_BROWSER_CDP_WS_URL: "wss://cloud.example/devtools/browser/1?token=env_secret",
+    });
+    assert.equal(fromEnv.cdpHost, "cloud.example");
+    assert.equal(fromEnv.cdpPort, 443);
+    assert.equal(fromEnv.cdpProtocol, "https");
+    assert.equal(fromEnv.cdpWsUrl, "wss://cloud.example/devtools/browser/1?token=env_secret");
+
+    const cliWins = parseOptions(
+      ["--cdp-host", "cloud.example", "--cdp-port", "443", "--cdp-ws-url", "wss://cli.example/cdp"],
+      { BB_BROWSER_CDP_WS_URL: "wss://env.example/cdp" },
+    );
+    assert.equal(cliWins.cdpWsUrl, "wss://cli.example/cdp");
+  });
+
+  it("extracts proxyAuth credentials for HTTP/HTTPS proxies and rejects authenticated SOCKS5", () => {
+    const httpProxy = parseOptions([], {
+      BB_CHROME_PROXY: "http://alice:hunter2@proxy.corp:8080",
+    });
+    assert.equal(httpProxy.proxy, "http://alice:hunter2@proxy.corp:8080");
+    assert.deepEqual(httpProxy.proxyAuth, { username: "alice", password: "hunter2" });
+
+    assert.throws(
+      () => parseOptions(["--proxy", "socks5://alice:secret@127.0.0.1:1080"], {}),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /Authenticated SOCKS proxies/);
+        assert.ok(!msg.includes("secret"));
+        return true;
+      },
+    );
+  });
+});
+
+describe("managed launch external adoption & daemon.json metadata gating", () => {
+  it("refuses external browser adoption when managed launch flags are active", () => {
+    assert.equal(
+      shouldRejectExternalAdoption(true, { headless: true }, true),
+      true,
+    );
+    assert.equal(
+      shouldRejectExternalAdoption(true, { headless: false, proxy: "http://127.0.0.1:8080" }, true),
+      true,
+    );
+    assert.equal(
+      shouldRejectExternalAdoption(true, { headless: false }, true),
+      false,
+    );
+    assert.equal(
+      shouldRejectExternalAdoption(true, { headless: true }, false),
+      false,
+    );
+  });
+
+  it("records launch flags in daemon.json only when the daemon owns the managed browser", () => {
+    const opts = {
+      headless: true,
+      proxy: "http://alice:hunter2@proxy.corp:8080",
+      proxyBypass: "localhost",
+      executablePath: "/usr/bin/chromium",
+    };
+    assert.deepEqual(buildDaemonLaunchMetadata(opts, false), {});
+    assert.deepEqual(buildDaemonLaunchMetadata(opts, true), {
+      headless: true,
+      proxy: "http://<redacted>@proxy.corp:8080/",
+      proxyBypass: "localhost",
+      executablePath: "/usr/bin/chromium",
+    });
+  });
 });
 
 describe("shouldManageChrome", () => {
@@ -150,6 +225,29 @@ describe("ChromeManager.launch() headless, proxy, and executablePath", () => {
     assert.ok(spawnedArgs.includes("--headless=new"));
     assert.ok(spawnedArgs.includes("--proxy-server=http://127.0.0.1:8080"));
     assert.ok(spawnedArgs.includes("--proxy-bypass-list=localhost;127.0.0.1"));
+  });
+
+  it("strips username and password from --proxy-server argv even when passed via BB_CHROME_PROXY", () => {
+    let spawnedArgs: string[] = [];
+    const manager = createChromeManager({
+      findSystemChrome: () => fakeBinary,
+      spawn: ((_bin: string, args: readonly string[]) => {
+        spawnedArgs = [...args];
+        return createFakeChild();
+      }) as typeof import("node:child_process").spawn,
+    });
+
+    const prevProxy = process.env.BB_CHROME_PROXY;
+    process.env.BB_CHROME_PROXY = "http://alice:hunter2@proxy.corp:8080";
+    try {
+      manager.launch(19305, { userDataDir: path.join(tmpDir, "profile") });
+    } finally {
+      if (prevProxy === undefined) delete process.env.BB_CHROME_PROXY;
+      else process.env.BB_CHROME_PROXY = prevProxy;
+    }
+
+    assert.ok(spawnedArgs.includes("--proxy-server=http://proxy.corp:8080"));
+    assert.ok(!spawnedArgs.some((a) => a.includes("alice") || a.includes("hunter2")));
   });
 
   it("fails fast when explicit executablePath does not exist", () => {
@@ -296,6 +394,171 @@ describe("CdpConnection custom header forwarding and error redaction", () => {
     await assert.rejects(() => cdp.connect());
     if (cdp.lastError) {
       assert.ok(!cdp.lastError.includes("topsecret999"), "lastError must redact query tokens");
+    }
+  });
+
+  it("enables browser-level Fetch with handleAuthRequests for proxyAuth, answers Proxy challenges, cancels non-Proxy challenges, and continues non-auth requests", async () => {
+    const receivedCommands: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    let activeWs: WebSocket | null = null;
+
+    const wss = new WebSocketServer({ noServer: true });
+    wss.on("connection", (ws: WebSocket) => {
+      activeWs = ws;
+      ws.on("message", (raw: WebSocket.RawData) => {
+        const msg = JSON.parse(String(raw)) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        receivedCommands.push({ method: msg.method, params: msg.params });
+        if (msg.method === "Target.getTargets") {
+          ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: [] } }));
+        } else {
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        }
+      });
+    });
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+        wss.emit("connection", ws, req);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    const tabManager = new TabStateManager();
+    const cdp = new CdpConnection(
+      "127.0.0.1",
+      port,
+      tabManager,
+      `ws://127.0.0.1:${port}/devtools/browser/proxy-auth`,
+      {
+        autoReconnect: false,
+        proxyAuth: { username: "alice", password: "proxy-secret" },
+      },
+    );
+
+    try {
+      await cdp.connect();
+      assert.equal(cdp.connected, true);
+      assert.equal(cdp.browserFetchEnabled, true);
+
+      const fetchEnable = receivedCommands.find((c) => c.method === "Fetch.enable");
+      assert.ok(fetchEnable, "Fetch.enable must be called when proxyAuth is configured");
+      assert.equal(fetchEnable?.params?.handleAuthRequests, true);
+
+      // 1. Proxy auth challenge -> ProvideCredentials
+      activeWs!.send(
+        JSON.stringify({
+          method: "Fetch.authRequired",
+          params: {
+            requestId: "req-proxy-1",
+            authChallenge: { source: "Proxy", origin: "http://proxy.corp:8080", scheme: "Basic" },
+          },
+        }),
+      );
+      // 2. Non-proxy (Server) auth challenge -> CancelAuth (never leak proxy creds)
+      activeWs!.send(
+        JSON.stringify({
+          method: "Fetch.authRequired",
+          params: {
+            requestId: "req-server-1",
+            authChallenge: { source: "Server", origin: "https://example.com", scheme: "Basic" },
+          },
+        }),
+      );
+      // 3. Regular paused request with empty allowedDomains -> Fetch.continueRequest
+      activeWs!.send(
+        JSON.stringify({
+          method: "Fetch.requestPaused",
+          params: {
+            requestId: "req-normal-1",
+            request: { url: "https://example.com/page" },
+          },
+        }),
+      );
+
+      // Wait briefly for async event handlers to send CDP replies
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const proxyReply = receivedCommands.find(
+        (c) => c.method === "Fetch.continueWithAuth" && c.params?.requestId === "req-proxy-1",
+      );
+      assert.deepEqual(proxyReply?.params?.authChallengeResponse, {
+        response: "ProvideCredentials",
+        username: "alice",
+        password: "proxy-secret",
+      });
+
+      const serverReply = receivedCommands.find(
+        (c) => c.method === "Fetch.continueWithAuth" && c.params?.requestId === "req-server-1",
+      );
+      assert.deepEqual(serverReply?.params?.authChallengeResponse, {
+        response: "CancelAuth",
+      });
+
+      const continueReply = receivedCommands.find(
+        (c) => c.method === "Fetch.continueRequest" && c.params?.requestId === "req-normal-1",
+      );
+      assert.ok(continueReply, "non-auth paused request must be continued when allowedDomains is empty");
+    } finally {
+      cdp.disconnect();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("skips browser-level Fetch.enable when neither allowedDomains nor proxyAuth is configured", async () => {
+    const receivedMethods: string[] = [];
+    const wss = new WebSocketServer({ noServer: true });
+    wss.on("connection", (ws: WebSocket) => {
+      ws.on("message", (raw: WebSocket.RawData) => {
+        const msg = JSON.parse(String(raw)) as { id: number; method: string };
+        receivedMethods.push(msg.method);
+        if (msg.method === "Target.getTargets") {
+          ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: [] } }));
+        } else {
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        }
+      });
+    });
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+        wss.emit("connection", ws, req);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    const tabManager = new TabStateManager();
+    const cdp = new CdpConnection(
+      "127.0.0.1",
+      port,
+      tabManager,
+      `ws://127.0.0.1:${port}/devtools/browser/no-fetch`,
+      { autoReconnect: false },
+    );
+
+    try {
+      await cdp.connect();
+      assert.equal(cdp.browserFetchEnabled, false);
+      assert.ok(!receivedMethods.includes("Fetch.enable"));
+    } finally {
+      cdp.disconnect();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

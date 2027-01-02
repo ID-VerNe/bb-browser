@@ -4,9 +4,11 @@
 
 import {
   BUILD_VERSION,
+  hasManagedLaunchFlags,
   isLocalHost,
   parseCdpHeaders,
   parseCdpUrl,
+  parseProxyConfig,
   resolveProfileSpec,
   resolveSessionName,
 } from "@bb-browser/shared";
@@ -61,6 +63,7 @@ import { doctorCommand } from "./commands/doctor.js";
 import { profilesCommand } from "./commands/profiles.js";
 import { shutdownCommand, startCommand, statusCommand, resolveDaemonCli } from "./commands/daemon.js";
 import {
+  buildForegroundDaemonSpawnSpec,
   getDaemonPath,
   setDefaultLaunchOptions,
   setDefaultProfileOptions,
@@ -263,11 +266,18 @@ async function main(): Promise<void> {
         parsed.args[0] === "status");
 
     // Resolve global launch and remote CDP options before contacting daemon.
-    const effectiveHeadless = Boolean(
-      parsed.flags.headless ||
-        process.env.BB_CHROME_HEADLESS === "1" ||
-        process.env.BB_CHROME_HEADLESS === "true",
-    );
+    // Preserve tri-state headless (`true` | `false` | `undefined`) so omitted
+    // flags inherit the active daemon's mode while explicit `--headless=false`
+    // or `BB_CHROME_HEADLESS=0` detects conflicts.
+    const envHeadlessRaw = process.env.BB_CHROME_HEADLESS?.trim().toLowerCase();
+    const envHeadless =
+      envHeadlessRaw === "1" || envHeadlessRaw === "true"
+        ? true
+        : envHeadlessRaw === "0" || envHeadlessRaw === "false"
+          ? false
+          : undefined;
+    const effectiveHeadless: boolean | undefined =
+      parsed.flags.headless !== undefined ? parsed.flags.headless : envHeadless;
     const effectiveProxy =
       parsed.flags.proxy?.trim() || process.env.BB_CHROME_PROXY?.trim() || undefined;
     const effectiveProxyBypass =
@@ -284,7 +294,17 @@ async function main(): Promise<void> {
       process.env.BB_BROWSER_CDP_HEADERS?.trim() ||
       "";
     let effectiveCdpHeaders: Record<string, string> | undefined;
-    if (!nonBrowserCommands.has(parsed.command) && !isDaemonStopOrStatus) {
+    const isBrowserCommand = !nonBrowserCommands.has(parsed.command) && !isDaemonStopOrStatus;
+    if (isBrowserCommand) {
+      if (effectiveProxy) {
+        try {
+          parseProxyConfig(effectiveProxy);
+        } catch (error) {
+          throw new CliUsageError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
       if (effectiveCdpUrl) {
         try {
           parseCdpUrl(effectiveCdpUrl);
@@ -313,15 +333,28 @@ async function main(): Promise<void> {
       cdpHeaders: effectiveCdpHeaders,
     });
 
-    if (effectiveProfile && !nonBrowserCommands.has(parsed.command) && !isDaemonStopOrStatus) {
+    const managedLaunchActive = hasManagedLaunchFlags({
+      headless: effectiveHeadless,
+      proxy: effectiveProxy,
+      proxyBypass: effectiveProxyBypass,
+      executablePath: effectiveExecutablePath,
+    });
+
+    if ((effectiveProfile || managedLaunchActive) && isBrowserCommand) {
+      const label = effectiveProfile
+        ? "--profile"
+        : "managed launch flags (--headless/--proxy/--proxy-bypass/--executable-path)";
+      const reason = effectiveProfile
+        ? "cannot launch a local profile directory"
+        : "cannot apply to an external browser endpoint";
       if (effectiveCdpUrl) {
         throw new CliUsageError(
-          "--profile cannot be combined with --cdp-url because an explicit CDP endpoint cannot launch a local profile directory.",
+          `${label} cannot be combined with --cdp-url because an explicit CDP endpoint ${reason}.`,
         );
       }
       if (parsed.flags.cdpHost && !isLocalHost(parsed.flags.cdpHost)) {
         throw new CliUsageError(
-          `--profile cannot be combined with non-loopback --cdp-host (${parsed.flags.cdpHost}) because remote browsers cannot mount local profile directories.`,
+          `${label} cannot be combined with non-loopback --cdp-host (${parsed.flags.cdpHost}) because remote browsers ${effectiveProfile ? "cannot mount local profile directories" : "cannot apply local Chrome launch flags"}.`,
         );
       }
       const hasWsUrlFlag = process.argv.some(
@@ -329,11 +362,21 @@ async function main(): Promise<void> {
       );
       if (hasWsUrlFlag) {
         throw new CliUsageError(
-          "--profile cannot be combined with --cdp-ws-url because an explicit WebSocket endpoint cannot launch a local profile directory.",
+          `${label} cannot be combined with --cdp-ws-url because an explicit WebSocket endpoint ${reason}.`,
+        );
+      }
+      if (process.argv.includes("--no-chrome")) {
+        throw new CliUsageError(
+          `${label} cannot be combined with --no-chrome because an external browser ${reason}.`,
         );
       }
       const envCdpUrl = process.env.BB_BROWSER_CDP_URL?.trim();
       if (envCdpUrl) {
+        if (!effectiveProfile) {
+          throw new CliUsageError(
+            `${label} cannot be combined with BB_BROWSER_CDP_URL because an explicit CDP endpoint ${reason}.`,
+          );
+        }
         try {
           const parsedUrl = new URL(envCdpUrl);
           if (parsedUrl.protocol === "ws:" || parsedUrl.protocol === "wss:") {
@@ -350,7 +393,9 @@ async function main(): Promise<void> {
           if (urlError instanceof CliUsageError) throw urlError;
         }
       }
+    }
 
+    if (effectiveProfile && isBrowserCommand) {
       try {
         setDefaultProfileOptions(resolveProfileSpec(effectiveProfile));
       } catch (error) {
@@ -857,31 +902,15 @@ async function main(): Promise<void> {
 
         const daemonPath = getDaemonPath();
         const { spawn } = await import("node:child_process");
-        const fgArgs: string[] = [];
-        const fgEnv: NodeJS.ProcessEnv = { ...process.env };
-        if (effectiveCdpHeaders) {
-          fgEnv.BB_BROWSER_CDP_HEADERS = JSON.stringify(effectiveCdpHeaders);
-        }
-        for (let i = 0; i < action.args.length; i += 1) {
-          const arg = action.args[i];
-          if (arg === "--cdp-headers") {
-            const val = action.args[i + 1];
-            if (val !== undefined) {
-              if (val.trim()) fgEnv.BB_BROWSER_CDP_HEADERS = val.trim();
-              i += 1;
-            }
-            continue;
-          }
-          if (arg.startsWith("--cdp-headers=")) {
-            const val = arg.slice("--cdp-headers=".length).trim();
-            if (val) fgEnv.BB_BROWSER_CDP_HEADERS = val;
-            continue;
-          }
-          fgArgs.push(arg);
-        }
-        const child = spawn(process.execPath, [daemonPath, ...fgArgs], {
+        const fgSpec = buildForegroundDaemonSpawnSpec(
+          daemonPath,
+          action.args,
+          process.env,
+          effectiveCdpHeaders,
+        );
+        const child = spawn(process.execPath, fgSpec.args, {
           stdio: "inherit",
-          env: fgEnv,
+          env: fgSpec.env,
         });
         child.on("exit", (code, signal) => {
           if (signal) {

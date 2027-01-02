@@ -13,6 +13,7 @@ import { profilesCommand, formatProfilesTable } from "../commands/profiles.js";
 import { parseArgs } from "../parse-args.js";
 import { discoverCdpPort } from "../cdp-discovery.js";
 import {
+  assertDaemonLaunchConfigMatch,
   buildDaemonSpawnSpec,
   canUseFileWarmPath,
   hasCdpEndpointMoved,
@@ -153,7 +154,7 @@ describe("daemon profile mismatch detection & spawn spec", () => {
     resetDaemonCacheForTests();
   });
 
-  it("detects profile changes in hasCdpEndpointMoved()", () => {
+  it("inherits active profile when omitted and detects explicit profile conflicts", () => {
     const cdp = { host: "127.0.0.1", port: 9222 };
     const defaultInfo = { cdpHost: "127.0.0.1", cdpPort: 9222 };
     const workInfo = {
@@ -175,10 +176,21 @@ describe("daemon profile mismatch detection & spawn spec", () => {
       hasCdpEndpointMoved(workInfo, cdp, "path:/home/alice/.bb-profiles/staging"),
       true,
     );
-    assert.equal(hasCdpEndpointMoved(workInfo, cdp, undefined), true);
+    // Omitting --profile on follow-up commands inherits the running profile daemon.
+    assert.equal(hasCdpEndpointMoved(workInfo, cdp, undefined), false);
+
+    // Explicit profile conflict fails closed with recovery guidance.
+    assert.doesNotThrow(() => assertDaemonLaunchConfigMatch(workInfo, undefined));
+    assert.doesNotThrow(() =>
+      assertDaemonLaunchConfigMatch(workInfo, "named:/home/alice/.config/google-chrome::Profile 1"),
+    );
+    assert.throws(
+      () => assertDaemonLaunchConfigMatch(workInfo, "path:/home/alice/.bb-profiles/staging"),
+      /running daemon has a different launch configuration[\s\S]*bb-browser daemon stop/,
+    );
   });
 
-  it("blocks file warm reuse when requested profile differs from running daemon", () => {
+  it("reuses warm path when --profile is omitted or matches, and blocks on explicit mismatch", () => {
     const info = {
       pid: process.pid,
       host: "127.0.0.1",
@@ -187,6 +199,10 @@ describe("daemon profile mismatch detection & spawn spec", () => {
       version: BUILD_VERSION,
       profileKey: "path:/tmp/profile-a",
     };
+
+    // Omitted profile inherits the active profile daemon on the warm path.
+    setDefaultProfileOptions(null);
+    assert.equal(canUseFileWarmPath(info), true);
 
     setDefaultProfileOptions({
       kind: "path",
