@@ -5,6 +5,7 @@
  */
 
 import type { ReadOutlineItem } from "./protocol.js";
+import { isLiteralRegexPattern, validateSafeRegexPattern } from "./safe-regex.js";
 
 // ---------------------------------------------------------------------------
 // Constants & Safety Caps
@@ -20,6 +21,7 @@ export type ReadContentSource =
   | "llms-index"
   | "llms-full"
   | "html"
+  | "text"
   | "tab"
   | "raw";
 
@@ -284,6 +286,286 @@ function parseHtml(html: string): HtmlElement {
 }
 
 // ---------------------------------------------------------------------------
+// Zero-Dependency CSS Selector Matcher for Parsed HtmlElement Trees
+// ---------------------------------------------------------------------------
+
+interface CssAttrMatcher {
+  name: string;
+  value?: string;
+}
+
+interface CssCompoundSelector {
+  tag?: string; // lowercase tag name, or "*" for universal
+  id?: string;
+  classes: string[];
+  attrs: CssAttrMatcher[];
+}
+
+interface CssComplexPart {
+  compound: CssCompoundSelector;
+  combinatorToPrev: " " | ">" | null;
+}
+
+type CssComplexSelector = CssComplexPart[];
+
+function unsupportedSelectorError(selector: string, reason: string): Error {
+  return new Error(
+    `Unsupported CSS selector ${JSON.stringify(selector)} in direct-URL mode (${reason}). ` +
+      `Use active-tab mode (--tab <tabId>) for full browser CSS selector support.`,
+  );
+}
+
+function parseCssSelectorList(selector: string): CssComplexSelector[] {
+  const trimmed = selector.trim();
+  if (!trimmed) {
+    throw unsupportedSelectorError(selector, "selector cannot be empty");
+  }
+
+  let i = 0;
+  const len = trimmed.length;
+  const list: CssComplexSelector[] = [];
+
+  const skipWs = (): boolean => {
+    const start = i;
+    while (i < len && /\s/.test(trimmed[i])) i++;
+    return i > start;
+  };
+
+  const readIdent = (allowColon = false): string => {
+    const start = i;
+    const re = allowColon ? /[a-zA-Z0-9_:-]/ : /[a-zA-Z0-9_-]/;
+    while (i < len && re.test(trimmed[i])) i++;
+    return trimmed.slice(start, i);
+  };
+
+  const parseCompound = (): CssCompoundSelector => {
+    const compound: CssCompoundSelector = { classes: [], attrs: [] };
+    let matchedAny = false;
+
+    if (i < len && trimmed[i] === "*") {
+      compound.tag = "*";
+      i++;
+      matchedAny = true;
+    } else if (i < len && /[a-zA-Z]/.test(trimmed[i])) {
+      compound.tag = readIdent(false).toLowerCase();
+      matchedAny = true;
+    }
+
+    while (i < len) {
+      const ch = trimmed[i];
+      if (ch === "#") {
+        i++;
+        const id = readIdent(false);
+        if (!id) throw unsupportedSelectorError(selector, "empty #id selector");
+        if (compound.id !== undefined && compound.id !== id) {
+          // Multiple distinct IDs on one element can never match, but still parse cleanly.
+          compound.attrs.push({ name: "id", value: id });
+        } else {
+          compound.id = id;
+        }
+        matchedAny = true;
+        continue;
+      }
+      if (ch === ".") {
+        i++;
+        const cls = readIdent(false);
+        if (!cls) throw unsupportedSelectorError(selector, "empty .class selector");
+        compound.classes.push(cls);
+        matchedAny = true;
+        continue;
+      }
+      if (ch === "[") {
+        i++;
+        skipWs();
+        const attrName = readIdent(true).toLowerCase();
+        if (!attrName) {
+          throw unsupportedSelectorError(selector, "missing attribute name in [...]");
+        }
+        skipWs();
+        if (i < len && trimmed[i] === "]") {
+          i++;
+          compound.attrs.push({ name: attrName });
+          matchedAny = true;
+          continue;
+        }
+        if (i < len && trimmed[i] === "=") {
+          i++;
+          skipWs();
+          let value = "";
+          if (i < len && (trimmed[i] === '"' || trimmed[i] === "'")) {
+            const quote = trimmed[i++];
+            const valStart = i;
+            while (i < len && trimmed[i] !== quote) {
+              if (trimmed[i] === "\\" && i + 1 < len) {
+                i += 2;
+              } else {
+                i++;
+              }
+            }
+            if (i >= len || trimmed[i] !== quote) {
+              throw unsupportedSelectorError(selector, "unterminated quoted attribute value");
+            }
+            value = trimmed.slice(valStart, i).replace(/\\(.)/g, "$1");
+            i++;
+          } else {
+            const valStart = i;
+            while (i < len && !/[\s\]]/.test(trimmed[i])) i++;
+            value = trimmed.slice(valStart, i);
+            if (!value) {
+              throw unsupportedSelectorError(selector, "missing attribute value after '='");
+            }
+          }
+          skipWs();
+          if (i >= len || trimmed[i] !== "]") {
+            throw unsupportedSelectorError(selector, "expected ']' to close attribute selector");
+          }
+          i++;
+          compound.attrs.push({ name: attrName, value });
+          matchedAny = true;
+          continue;
+        }
+        throw unsupportedSelectorError(
+          selector,
+          `unsupported attribute operator near "${trimmed.slice(i, i + 4)}"`,
+        );
+      }
+      if (ch === ":") {
+        throw unsupportedSelectorError(selector, "pseudo-classes and pseudo-elements are not supported");
+      }
+      if (ch === "+" || ch === "~") {
+        throw unsupportedSelectorError(selector, `sibling combinator "${ch}" is not supported`);
+      }
+      if (ch === "," || ch === ">" || /\s/.test(ch)) {
+        break;
+      }
+      throw unsupportedSelectorError(selector, `unexpected token "${ch}"`);
+    }
+
+    if (!matchedAny) {
+      throw unsupportedSelectorError(selector, `expected selector near "${trimmed.slice(i, i + 10)}"`);
+    }
+    return compound;
+  };
+
+  while (i < len) {
+    skipWs();
+    const complex: CssComplexSelector = [];
+    complex.push({ compound: parseCompound(), combinatorToPrev: null });
+
+    while (i < len) {
+      const hadWs = skipWs();
+      if (i >= len) break;
+      const ch = trimmed[i];
+      if (ch === ",") {
+        i++;
+        skipWs();
+        if (i >= len) {
+          throw unsupportedSelectorError(selector, "trailing comma in selector list");
+        }
+        break;
+      }
+      if (ch === ">") {
+        i++;
+        skipWs();
+        complex.push({ compound: parseCompound(), combinatorToPrev: ">" });
+        continue;
+      }
+      if (ch === "+" || ch === "~") {
+        throw unsupportedSelectorError(selector, `sibling combinator "${ch}" is not supported`);
+      }
+      if (hadWs) {
+        complex.push({ compound: parseCompound(), combinatorToPrev: " " });
+        continue;
+      }
+      throw unsupportedSelectorError(selector, `unexpected token "${ch}"`);
+    }
+
+    list.push(complex);
+  }
+
+  return list;
+}
+
+function matchesCompoundSelector(el: HtmlElement, compound: CssCompoundSelector): boolean {
+  if (compound.tag && compound.tag !== "*" && el.tag !== compound.tag) {
+    return false;
+  }
+  if (compound.id !== undefined && el.attrs.id !== compound.id) {
+    return false;
+  }
+  if (compound.classes.length > 0) {
+    const classList = (el.attrs.class ?? "").split(/\s+/).filter(Boolean);
+    for (const cls of compound.classes) {
+      if (!classList.includes(cls)) return false;
+    }
+  }
+  for (const attr of compound.attrs) {
+    if (!Object.hasOwn(el.attrs, attr.name)) return false;
+    if (attr.value !== undefined && el.attrs[attr.name] !== attr.value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesComplexSelector(
+  el: HtmlElement,
+  ancestors: readonly HtmlElement[],
+  complex: CssComplexSelector,
+): boolean {
+  const lastIdx = complex.length - 1;
+  if (!matchesCompoundSelector(el, complex[lastIdx].compound)) {
+    return false;
+  }
+  if (lastIdx === 0) return true;
+
+  const matchPart = (partIdx: number, ancestorIdx: number): boolean => {
+    const combinator = complex[partIdx + 1].combinatorToPrev;
+    if (combinator === ">") {
+      if (ancestorIdx < 0) return false;
+      if (!matchesCompoundSelector(ancestors[ancestorIdx], complex[partIdx].compound)) {
+        return false;
+      }
+      return partIdx === 0 || matchPart(partIdx - 1, ancestorIdx - 1);
+    }
+    // Descendant combinator (" ")
+    for (let j = ancestorIdx; j >= 0; j--) {
+      if (matchesCompoundSelector(ancestors[j], complex[partIdx].compound)) {
+        if (partIdx === 0 || matchPart(partIdx - 1, j - 1)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  return matchPart(lastIdx - 1, ancestors.length - 1);
+}
+
+function querySelectorFirst(root: HtmlElement, selector: string): HtmlElement | undefined {
+  const selectorList = parseCssSelectorList(selector);
+  const ancestors: HtmlElement[] = [];
+
+  const visit = (node: HtmlElement): HtmlElement | undefined => {
+    for (const child of node.children) {
+      if (child.kind !== "element") continue;
+      for (const complex of selectorList) {
+        if (matchesComplexSelector(child, ancestors, complex)) {
+          return child;
+        }
+      }
+      ancestors.push(child);
+      const found = visit(child);
+      ancestors.pop();
+      if (found) return found;
+    }
+    return undefined;
+  };
+
+  return visit(root);
+}
+
+// ---------------------------------------------------------------------------
 // Readability / Boilerplate Stripping
 // ---------------------------------------------------------------------------
 
@@ -314,23 +596,33 @@ function isHiddenElement(el: HtmlElement): boolean {
   return false;
 }
 
-function isChromeElement(el: HtmlElement): boolean {
-  if (CHROME_TAGS.has(el.tag)) return true;
+const CONTENT_CONTAINER_TAGS = new Set(["article", "main", "section"]);
+
+function hasChromeClassOrId(el: HtmlElement): boolean {
+  const id = el.attrs.id ?? "";
+  const cls = el.attrs.class ?? "";
+  if (
+    (id && CHROME_CLASS_OR_ID_PATTERN.test(id)) ||
+    (cls && CHROME_CLASS_OR_ID_PATTERN.test(cls))
+  ) {
+    // Avoid stripping containers that explicitly declare main/article content
+    const combined = `${id} ${cls}`;
+    if (!/(?:^|[\s_-])(?:main|article|content|post|doc-body|markdown)(?:$|[\s_-])/i.test(combined)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isChromeElement(el: HtmlElement, insideContent = false): boolean {
   const role = el.attrs.role?.toLowerCase();
   if (role && CHROME_ROLES.has(role)) return true;
+  if (el.tag === "header" && insideContent) {
+    return hasChromeClassOrId(el);
+  }
+  if (CHROME_TAGS.has(el.tag)) return true;
   if (el.tag === "div" || el.tag === "section" || el.tag === "ul" || el.tag === "ol") {
-    const id = el.attrs.id ?? "";
-    const cls = el.attrs.class ?? "";
-    if (
-      (id && CHROME_CLASS_OR_ID_PATTERN.test(id)) ||
-      (cls && CHROME_CLASS_OR_ID_PATTERN.test(cls))
-    ) {
-      // Avoid stripping containers that explicitly declare main/article content
-      const combined = `${id} ${cls}`;
-      if (!/(?:^|[\s_-])(?:main|article|content|post|doc-body|markdown)(?:$|[\s_-])/i.test(combined)) {
-        return true;
-      }
-    }
+    return hasChromeClassOrId(el);
   }
   return false;
 }
@@ -439,7 +731,12 @@ function findBestContentNode(root: HtmlElement): HtmlElement {
   return bestNode ?? body;
 }
 
-function pruneNode(el: HtmlElement, stripChrome: boolean): HtmlElement {
+function pruneNode(
+  el: HtmlElement,
+  stripChrome: boolean,
+  insideContent = false,
+): HtmlElement {
+  const childInsideContent = insideContent || CONTENT_CONTAINER_TAGS.has(el.tag);
   const children: HtmlNode[] = [];
   for (const child of el.children) {
     if (child.kind === "text") {
@@ -449,10 +746,10 @@ function pruneNode(el: HtmlElement, stripChrome: boolean): HtmlElement {
     if (ALWAYS_STRIP_TAGS.has(child.tag) || isHiddenElement(child)) {
       continue;
     }
-    if (stripChrome && isChromeElement(child)) {
+    if (stripChrome && isChromeElement(child, childInsideContent)) {
       continue;
     }
-    children.push(pruneNode(child, stripChrome));
+    children.push(pruneNode(child, stripChrome, childInsideContent));
   }
   return { kind: "element", tag: el.tag, attrs: el.attrs, children };
 }
@@ -466,6 +763,8 @@ export interface HtmlToMarkdownOptions {
   baseUrl?: string;
   /** When true, convert the provided fragment without dropping chrome/main selection. */
   scoped?: boolean;
+  /** Optional CSS selector to scope extraction to the first matching element. */
+  selector?: string;
   /** Optional fallback title if `<title>` is absent. */
   title?: string;
 }
@@ -773,8 +1072,25 @@ export function extractReadableMarkdown(
     : "";
   const title = parsedTitle || options.title || undefined;
 
-  const targetNode = options.scoped ? doc : findBestContentNode(doc);
-  const cleaned = pruneNode(targetNode, !options.scoped);
+  let targetNode: HtmlElement;
+  let stripChrome: boolean;
+  if (options.selector !== undefined && options.selector.trim() !== "") {
+    const matched = querySelectorFirst(doc, options.selector);
+    if (!matched) {
+      throw new Error(`Selector not found: ${options.selector}`);
+    }
+    targetNode = matched;
+    stripChrome = false;
+  } else {
+    targetNode = options.scoped ? doc : findBestContentNode(doc);
+    stripChrome = !options.scoped;
+  }
+
+  const cleaned = pruneNode(
+    targetNode,
+    stripChrome,
+    CONTENT_CONTAINER_TAGS.has(targetNode.tag),
+  );
 
   const rawMarkdown = renderNode(cleaned, {
     baseUrl: options.baseUrl,
@@ -871,6 +1187,11 @@ export function formatOutline(outline: readonly ReadOutlineItem[]): string {
 }
 
 function buildSectionMatcher(pattern: string): (text: string) => boolean {
+  validateSafeRegexPattern(pattern, "Filter pattern");
+  if (isLiteralRegexPattern(pattern)) {
+    const lower = pattern.toLowerCase();
+    return (text: string) => text.toLowerCase().includes(lower);
+  }
   try {
     const re = new RegExp(pattern, "i");
     return (text: string) => re.test(text);
@@ -967,6 +1288,7 @@ export interface FetchReadableUrlOptions {
   raw?: boolean;
   filter?: string;
   outline?: boolean;
+  selector?: string;
   timeoutMs?: number;
   maxRedirects?: number;
   maxBytes?: number;
@@ -1250,11 +1572,25 @@ export async function fetchReadableUrl(
     fetchImpl,
   };
 
+  // Validate filter regex and CSS selector syntax early before any network I/O
+  if (options.filter) {
+    validateSafeRegexPattern(options.filter, "Filter pattern");
+  }
+  const hasSelector = options.selector !== undefined && options.selector.trim() !== "";
+  if (hasSelector) {
+    parseCssSelectorList(options.selector!);
+  }
+
   // Validate initial URL immediately before any probing
   await options.assertUrlAllowed?.(url);
 
   // 1. --llms index | full discovery
   if (options.llms) {
+    if (hasSelector) {
+      throw new Error(
+        `Cannot apply --selector ${JSON.stringify(options.selector)} to non-HTML --llms content`,
+      );
+    }
     const candidates = buildLlmsCandidateUrls(url, options.llms);
     const filename = options.llms === "full" ? "llms-full.txt" : "llms.txt";
     for (const candidate of candidates) {
@@ -1281,10 +1617,12 @@ export async function fetchReadableUrl(
     throw new Error(`Could not discover ${filename} for ${url}`);
   }
 
-  // 2. Primary fetch with Accept: text/markdown negotiation
+  // 2. Primary fetch with Accept: text/markdown negotiation (or text/html when --selector is set)
   const primary = await safeFetchText(
     url,
-    "text/markdown, text/plain;q=0.8, text/html;q=0.5, */*;q=0.1",
+    hasSelector
+      ? "text/html, application/xhtml+xml;q=0.9, */*;q=0.1"
+      : "text/markdown, text/plain;q=0.8, text/html;q=0.5, */*;q=0.1",
     fetchOpts,
   );
 
@@ -1296,6 +1634,11 @@ export async function fetchReadableUrl(
         !looksLikeHtmlDocument(primary.body)));
 
   if (primaryIsMd) {
+    if (hasSelector) {
+      throw new Error(
+        `Cannot apply --selector ${JSON.stringify(options.selector)} to non-HTML Markdown response (${primary.contentType || "text/markdown"})`,
+      );
+    }
     const processed = postProcessReadContent(primary.body, {
       filter: options.filter,
       outline: options.outline,
@@ -1310,8 +1653,8 @@ export async function fetchReadableUrl(
     };
   }
 
-  // 3. Try .md suffix fallback when primary did not return Markdown
-  const mdFallbackUrl = buildMarkdownFallbackUrl(primary.url);
+  // 3. Try .md suffix fallback when primary did not return Markdown (skip when --selector requests HTML)
+  const mdFallbackUrl = hasSelector ? null : buildMarkdownFallbackUrl(primary.url);
   if (mdFallbackUrl) {
     try {
       const mdRes = await safeFetchText(
@@ -1370,6 +1713,11 @@ export async function fetchReadableUrl(
   }
 
   if (isPlainTextContentType(primary.contentType) && !looksLikeHtmlDocument(primary.body)) {
+    if (hasSelector) {
+      throw new Error(
+        `Cannot apply --selector ${JSON.stringify(options.selector)} to non-HTML plain-text response (${primary.contentType || "text/plain"})`,
+      );
+    }
     const processed = postProcessReadContent(primary.body, {
       filter: options.filter,
       outline: options.outline,
@@ -1377,13 +1725,16 @@ export async function fetchReadableUrl(
     return {
       content: processed.content,
       url: primary.url,
-      source: "html",
+      source: "text",
       ...(processed.outline ? { outline: processed.outline } : {}),
       ...(primary.contentType ? { contentType: primary.contentType } : {}),
     };
   }
 
-  const extracted = extractReadableMarkdown(primary.body, { baseUrl: primary.url });
+  const extracted = extractReadableMarkdown(primary.body, {
+    baseUrl: primary.url,
+    ...(hasSelector ? { selector: options.selector } : {}),
+  });
   const processed = postProcessReadContent(extracted.markdown, {
     filter: options.filter,
     outline: options.outline,

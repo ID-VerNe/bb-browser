@@ -120,12 +120,12 @@ export function buildPdfRequest(
   };
 }
 
-function getDefaultPdfPath(): string {
+export function getDefaultPdfPath(): string {
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   return path.join(os.tmpdir(), `bb-pdf-${timestamp}.pdf`);
 }
 
-function saveBase64Pdf(dataUrl: string, filePath: string): void {
+export function saveBase64Pdf(dataUrl: string, filePath: string): void {
   const base64Data = dataUrl.replace(/^data:application\/pdf;base64,/, "");
   const buffer = Buffer.from(base64Data, "base64");
   const dir = path.dirname(filePath);

@@ -949,7 +949,7 @@ export interface ResponseData {
   /** Extracted Markdown, outline, or raw text (read command) */
   content?: string;
   /** How readable content was obtained (read command) or site adapter origin (site_info) */
-  source?: "markdown" | "md-fallback" | "llms-index" | "llms-full" | "html" | "tab" | "raw" | "local" | "community";
+  source?: "markdown" | "md-fallback" | "llms-index" | "llms-full" | "html" | "text" | "tab" | "raw" | "local" | "community";
   /** Structured heading tree extracted from Markdown (read command) */
   outline?: ReadOutlineItem[];
   /** HTTP Content-Type of directly fetched resource (read command) */

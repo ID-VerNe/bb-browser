@@ -41,6 +41,9 @@ export const COMMAND_TIMEOUT = Number(process.env.BB_BROWSER_TIMEOUT) || 30000; 
 /** `setTimeout` / Node 定时器接受的 32-bit 有符号毫秒上限（#183） */
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 
+/** Default upper bound (ms) for a batch when `timeoutMs` is omitted. */
+export const DEFAULT_BATCH_MAX_TIMEOUT_MS = 300_000;
+
 /**
  * `eval` 超时错误文案（#183）。
  *

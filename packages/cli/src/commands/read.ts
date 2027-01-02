@@ -205,6 +205,7 @@ async function runDirectReadStandalone(
       raw: request.raw,
       filter: request.filter,
       outline: request.outline,
+      selector: request.selector,
       timeoutMs: request.timeoutMs ?? options.timeoutMs,
       fetchImpl: options.fetchImpl,
       assertUrlAllowed: (hopUrl: string) => {
@@ -300,5 +301,28 @@ export async function readCommand(
     return;
   }
 
-  console.log(result.content ?? "");
+  const output = result.content ?? "";
+  console.log(output);
+
+  if (output.trim().length === 0) {
+    if (options.filter) {
+      console.error(
+        `Hint: No sections matched --filter ${JSON.stringify(options.filter)}. ` +
+          `Try a broader pattern, omit --filter, or run with --outline to list available headings.`,
+      );
+    } else if (options.outline) {
+      console.error(
+        "Hint: No headings were found for --outline. Try omitting --outline or passing --raw to inspect the full content.",
+      );
+    } else if (url) {
+      console.error(
+        "Hint: Extracted content is empty (the page may be rendered client-side with JavaScript). " +
+          "Try --raw to inspect the raw response, or open the page in Chrome and run 'bb-browser read --tab <tabId>'.",
+      );
+    } else {
+      console.error(
+        "Hint: Extracted content is empty. Try passing --raw or a narrower --selector <css> to inspect the page.",
+      );
+    }
+  }
 }

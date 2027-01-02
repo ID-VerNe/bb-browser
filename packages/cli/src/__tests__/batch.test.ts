@@ -1,8 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
+  COMMAND_TIMEOUT,
   COMMANDS,
+  DEFAULT_BATCH_MAX_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
   type BatchRequest,
   type BatchResponse,
   type Request,
@@ -12,8 +17,10 @@ import { CliUsageError } from "../cli-errors.js";
 import {
   DISALLOWED_BATCH_COMMANDS,
   batchCommand,
+  computeBatchTransportTimeoutMs,
   formatBatchSummary,
   parseBatchInput,
+  resolveBatchStepTimeoutMs,
   splitCommandLine,
   tokensToBatchRequest,
 } from "../commands/batch.js";
@@ -612,5 +619,333 @@ describe("shared CLI/batch request builder parity contract", () => {
         `expected CliUsageError for CLI-only flag: ${tokens.join(" ")}`,
       );
     }
+  });
+});
+
+describe("batch PDF post-processing, output parity, read exemption, segmented wait, and timeout budget", () => {
+  it("saves PDF files from batch responses, strips dataUrl in --json, and marks step failed on write error", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-batch-pdf-"));
+    const pdfFile = path.join(tmpDir, "report.pdf");
+    const pdfBytes = Buffer.from("%PDF-1.4\n%test\n", "utf8");
+    const dataUrl = `data:application/pdf;base64,${pdfBytes.toString("base64")}`;
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    const origExitCode = process.exitCode;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    process.exitCode = undefined;
+
+    try {
+      await batchCommand(["open https://example.com", `pdf ${pdfFile}`], {
+        json: true,
+        send: async () => ({
+          ok: true,
+          total: 2,
+          succeeded: 2,
+          failed: 0,
+          results: [
+            { index: 0, method: "open", ok: true, result: { tab: "t1" }, durationMs: 5 },
+            { index: 1, method: "pdf", ok: true, result: { tab: "t1", dataUrl }, durationMs: 8 },
+          ],
+        }),
+      });
+
+      assert.equal(process.exitCode, undefined);
+      assert.ok(fs.existsSync(pdfFile));
+      assert.deepEqual(fs.readFileSync(pdfFile), pdfBytes);
+      const parsed = JSON.parse(logs.join("\n")) as BatchResponse;
+      assert.equal(parsed.results[1].result?.pdfPath, pdfFile);
+      assert.equal(parsed.results[1].result?.dataUrl, undefined);
+
+      // Write failure (target path is an existing directory) marks step failed and recomputes counts
+      logs.length = 0;
+      await batchCommand([`pdf ${tmpDir}`], {
+        json: true,
+        send: async () => ({
+          ok: true,
+          total: 1,
+          succeeded: 1,
+          failed: 0,
+          results: [
+            { index: 0, method: "pdf", ok: true, result: { tab: "t1", dataUrl }, durationMs: 4 },
+          ],
+        }),
+      });
+      assert.equal(process.exitCode, 1);
+      const failedResp = JSON.parse(logs.join("\n")) as BatchResponse;
+      assert.equal(failedResp.ok, false);
+      assert.equal(failedResp.succeeded, 0);
+      assert.equal(failedResp.failed, 1);
+      assert.equal(failedResp.results[0].ok, false);
+      assert.match(failedResp.results[0].error?.message ?? "", /Failed to save PDF/);
+    } finally {
+      console.log = origLog;
+      process.exitCode = origExitCode;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders pdfPath, snapshotData diff/changed/fallbackReason, read content, find matches, cookies, storage, and state in formatBatchSummary", () => {
+    const lines = formatBatchSummary({
+      ok: true,
+      total: 8,
+      succeeded: 8,
+      failed: 0,
+      results: [
+        { index: 0, method: "pdf", ok: true, result: { pdfPath: "/tmp/out.pdf" }, durationMs: 2 },
+        {
+          index: 1,
+          method: "snap",
+          ok: true,
+          result: { snapshotData: { snapshot: "", refs: {}, diff: "+ button [ref=1]" } },
+          durationMs: 3,
+        },
+        {
+          index: 2,
+          method: "snap",
+          ok: true,
+          result: { snapshotData: { snapshot: "", refs: {}, changed: false, baseRevision: "r1" } },
+          durationMs: 2,
+        },
+        {
+          index: 3,
+          method: "snap",
+          ok: true,
+          result: { snapshotData: { snapshot: "root", refs: {}, fallbackReason: "navigated", revision: "r2" } },
+          durationMs: 2,
+        },
+        {
+          index: 4,
+          method: "read",
+          ok: true,
+          result: { source: "html", content: "# Hello\nWorld" },
+          durationMs: 4,
+        },
+        {
+          index: 5,
+          method: "find",
+          ok: true,
+          result: { matchCount: 1, matches: [{ index: 0, role: "button", name: "Go", visible: true }] },
+          durationMs: 3,
+        },
+        {
+          index: 6,
+          method: "cookies",
+          ok: true,
+          result: { cookies: [{ name: "sid", value: "abc", domain: "example.com", path: "/", expires: 0, httpOnly: true, secure: true }] },
+          durationMs: 2,
+        },
+        {
+          index: 7,
+          method: "state",
+          ok: true,
+          result: {
+            storageEntries: [{ name: "theme", value: "dark" }],
+            storageResult: { action: "list", type: "local" },
+            stateResult: { action: "save", path: "/tmp/state.json", cookieCount: 2, storageCount: 3 },
+          },
+          durationMs: 2,
+        },
+      ],
+    });
+    const out = lines.join("\n");
+    assert.ok(out.includes("saved=/tmp/out.pdf"));
+    assert.ok(out.includes("+ button [ref=1]"));
+    assert.ok(out.includes("No changes since r1"));
+    assert.ok(out.includes("Note: navigated (returning full snapshot as r2)"));
+    assert.ok(out.includes("source=html"));
+    assert.ok(out.includes("# Hello"));
+    assert.ok(out.includes('[0] role=button "Go"'));
+    assert.ok(out.includes("name=sid"));
+    assert.ok(out.includes("theme  (value-length=4)"));
+    assert.ok(out.includes("State snapshot saved: /tmp/state.json"));
+    assert.ok(out.includes("Cookies: 2, localStorage: 3"));
+  });
+
+  it("exempts direct-URL read JSONL requests from defaultTabId injection", () => {
+    const requests = parseBatchInput(
+      [],
+      '{"method":"read","url":"https://example.com/doc"}\n{"method":"read"}\n',
+      "tab-99",
+    );
+    assert.equal(requests[0].tabId, undefined);
+    assert.equal(requests[0].url, "https://example.com/doc");
+    assert.equal(requests[1].tabId, "tab-99");
+  });
+
+  it("executes segmented wait steps, propagates opened tabId, and enforces --continue-on-error and shared timeout", async () => {
+    const sentBatches: BatchRequest[] = [];
+    const sentSingles: Request[] = [];
+    const logs: string[] = [];
+    const origLog = console.log;
+    const origExitCode = process.exitCode;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    process.exitCode = undefined;
+
+    try {
+      await batchCommand(
+        ["open https://example.com", "wait --load load --timeout 500", "snap -i"],
+        {
+          json: true,
+          send: async (req) => {
+            sentBatches.push(req);
+            if (req.commands[0].method === "open") {
+              return {
+                ok: true,
+                total: 1,
+                succeeded: 1,
+                failed: 0,
+                results: [{ index: 0, method: "open", ok: true, result: { tab: "t42", url: "https://example.com" }, durationMs: 5 }],
+              };
+            }
+            return {
+              ok: true,
+              total: 1,
+              succeeded: 1,
+              failed: 0,
+              results: [{ index: 0, method: "snap", ok: true, result: { tab: "t42", snapshotData: { snapshot: "ok", refs: {} } }, durationMs: 4 }],
+            };
+          },
+          sendCommand: async (req) => {
+            sentSingles.push(req);
+            return { result: { result: true } };
+          },
+        },
+      );
+
+      assert.equal(sentBatches.length, 2);
+      assert.equal(sentSingles.length, 1);
+      assert.equal(sentSingles[0].method, "eval");
+      assert.equal(sentSingles[0].tabId, "t42");
+      assert.equal(sentBatches[1].commands[0].tabId, "t42");
+      const merged = JSON.parse(logs.join("\n")) as BatchResponse;
+      assert.equal(merged.ok, true);
+      assert.deepEqual(
+        merged.results.map((r) => [r.index, r.method]),
+        [[0, "open"], [1, "wait"], [2, "snap"]],
+      );
+
+      // Failing wait stops subsequent segments by default
+      logs.length = 0;
+      sentBatches.length = 0;
+      await batchCommand(
+        ["wait --text Missing --timeout 40", "snap -i"],
+        {
+          json: true,
+          tabId: "t42",
+          send: async (req) => {
+            sentBatches.push(req);
+            return { ok: true, total: 1, succeeded: 1, failed: 0, results: [{ index: 0, method: "snap", ok: true, result: {}, durationMs: 1 }] };
+          },
+          sendCommand: async () => ({ result: { result: false } }),
+        },
+      );
+      assert.equal(sentBatches.length, 0);
+      assert.equal(process.exitCode, 1);
+      const stoppedResp = JSON.parse(logs.join("\n")) as BatchResponse;
+      assert.equal(stoppedResp.stoppedEarly, true);
+      assert.equal(stoppedResp.failed, 1);
+
+      // With --continue-on-error, subsequent segment still runs
+      logs.length = 0;
+      sentBatches.length = 0;
+      process.exitCode = undefined;
+      await batchCommand(
+        ["wait --text Missing --timeout 40", "snap -i"],
+        {
+          json: true,
+          tabId: "t42",
+          continueOnError: true,
+          send: async (req) => {
+            sentBatches.push(req);
+            return { ok: true, total: 1, succeeded: 1, failed: 0, results: [{ index: 0, method: "snap", ok: true, result: {}, durationMs: 1 }] };
+          },
+          sendCommand: async () => ({ result: { result: false } }),
+        },
+      );
+      assert.equal(sentBatches.length, 1);
+      const contResp = JSON.parse(logs.join("\n")) as BatchResponse;
+      assert.equal(contResp.succeeded, 1);
+      assert.equal(contResp.failed, 1);
+      assert.equal(contResp.results.length, 2);
+
+      // Invalid wait argument fails fast before sending any segment
+      sentBatches.length = 0;
+      await assert.rejects(
+        () =>
+          batchCommand(["open https://example.com", "wait --load bogus"], {
+            send: async (req) => {
+              sentBatches.push(req);
+              return { ok: true, total: 1, succeeded: 1, failed: 0, results: [] };
+            },
+          }),
+        CliUsageError,
+      );
+      assert.equal(sentBatches.length, 0);
+    } finally {
+      console.log = origLog;
+      process.exitCode = origExitCode;
+    }
+  });
+
+  it("sums per-step eval/download timeouts for CLI batch transport budget with clamping and malformed JSONL fallback", async () => {
+    assert.equal(resolveBatchStepTimeoutMs({ method: "eval", timeoutMs: 90_000 }), 90_000);
+    assert.equal(resolveBatchStepTimeoutMs({ method: "download", timeoutMs: 120_000 }), 120_000);
+    assert.equal(resolveBatchStepTimeoutMs({ method: "snap", timeoutMs: 90_000 }), COMMAND_TIMEOUT);
+    assert.equal(resolveBatchStepTimeoutMs({ method: "eval", timeoutMs: -5 }), COMMAND_TIMEOUT);
+    assert.equal(
+      resolveBatchStepTimeoutMs({ method: "eval", timeoutMs: "bad" as unknown as number }),
+      COMMAND_TIMEOUT,
+    );
+
+    // Single eval --timeout 90000 => 90000 + 5000 buffer
+    assert.equal(
+      computeBatchTransportTimeoutMs([{ method: "eval", timeoutMs: 90_000 }]),
+      95_000,
+    );
+
+    // Summed steps exceeding DEFAULT_BATCH_MAX_TIMEOUT_MS cap at 300_000 + 5_000
+    assert.equal(
+      computeBatchTransportTimeoutMs([
+        { method: "eval", timeoutMs: 200_000 },
+        { method: "download", timeoutMs: 200_000 },
+      ]),
+      DEFAULT_BATCH_MAX_TIMEOUT_MS + 5_000,
+    );
+
+    // Explicit top-level timeoutMs overrides ceiling, clamped to MAX_TIMEOUT_MS
+    assert.equal(
+      computeBatchTransportTimeoutMs([{ method: "eval", timeoutMs: 10_000 }], 400_000),
+      405_000,
+    );
+    assert.equal(
+      computeBatchTransportTimeoutMs([{ method: "eval", timeoutMs: 10_000 }], MAX_TIMEOUT_MS),
+      MAX_TIMEOUT_MS,
+    );
+
+    // End-to-end verification via batchCommand send seam
+    let observedTransportTimeout: number | undefined;
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      await batchCommand(["eval '1+1' --timeout 90000 --tab t1", "snap -i --tab t1"], {
+        send: async (_req, opts) => {
+          observedTransportTimeout = opts?.timeoutMs;
+          return {
+            ok: true,
+            total: 2,
+            succeeded: 2,
+            failed: 0,
+            results: [
+              { index: 0, method: "eval", ok: true, result: { result: 2 }, durationMs: 1 },
+              { index: 1, method: "snap", ok: true, result: {}, durationMs: 1 },
+            ],
+          };
+        },
+      });
+    } finally {
+      console.log = origLog;
+    }
+    assert.equal(observedTransportTimeout, 90_000 + COMMAND_TIMEOUT + 5_000);
   });
 });

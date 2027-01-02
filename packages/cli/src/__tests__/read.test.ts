@@ -199,4 +199,62 @@ describe("readCommand execution", () => {
       },
     );
   });
+
+  it("forwards --selector in standalone direct-URL mode and writes stderr hints on empty non-JSON output", async () => {
+    await withServer(
+      (req, res) => {
+        if (req.url === "/spa") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end("<html><body><div id='root'></div><script>app()</script></body></html>");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end("<html><body><div id='target'><h2>Scoped</h2><p>Body</p></div><p>Other</p></body></html>");
+      },
+      async (baseUrl) => {
+        const scopedOut = await captureLogs(async () => {
+          await readCommand(`${baseUrl}/page`, {
+            selector: "#target",
+            isDaemonRunning: () => false,
+          });
+        });
+        assert.ok(scopedOut.join("\n").includes("## Scoped"));
+        assert.ok(!scopedOut.join("\n").includes("Other"));
+
+        // Empty SPA output emits stderr hint while keeping exitCode clean
+        const origErr = console.error;
+        const errs: string[] = [];
+        console.error = (...args: unknown[]) => errs.push(args.map(String).join(" "));
+        try {
+          const emptyOut = await captureLogs(async () => {
+            await readCommand(`${baseUrl}/spa`, { isDaemonRunning: () => false });
+          });
+          assert.equal(emptyOut.join("\n").trim(), "");
+          assert.ok(errs.some((e) => e.includes("--raw") && e.includes("--tab")));
+
+          // Zero-match --filter hint
+          errs.length = 0;
+          await captureLogs(async () => {
+            await readCommand(`${baseUrl}/page`, {
+              filter: "nonexistent-heading",
+              isDaemonRunning: () => false,
+            });
+          });
+          assert.ok(errs.some((e) => e.includes("--filter") && e.includes("--outline")));
+
+          // Empty --outline hint
+          errs.length = 0;
+          await captureLogs(async () => {
+            await readCommand(`${baseUrl}/spa`, {
+              outline: true,
+              isDaemonRunning: () => false,
+            });
+          });
+          assert.ok(errs.some((e) => e.includes("--outline") && e.includes("--raw")));
+        } finally {
+          console.error = origErr;
+        }
+      },
+    );
+  });
 });

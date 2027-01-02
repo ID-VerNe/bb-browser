@@ -203,4 +203,73 @@ describe("daemon dispatchRequest read command", () => {
     assert.ok(rawRes.result?.content?.includes("<h1>Main Title</h1>"));
     assert.ok(rawRes.result?.content?.includes(`nonce="${nonce}"`));
   });
+
+  it("forwards --selector and returns source: 'text' in direct-URL mode, and rejects ReDoS filters before fetch or CDP", async () => {
+    let fetchHits = 0;
+    await withServer(
+      (req, res) => {
+        fetchHits += 1;
+        if (req.url === "/plain") {
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("hello plain");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end("<html><body><div id='keep'><h2>Kept</h2></div><div id='drop'>Dropped</div></body></html>");
+      },
+      async (baseUrl) => {
+        const cdp = createNoChromeCdp();
+
+        // Early ReDoS filter rejection before HTTP fetch
+        const badDirect = await dispatchRequest(cdp, {
+          method: "read",
+          url: `${baseUrl}/doc`,
+          filter: "(a+)+$",
+        });
+        assert.ok(badDirect.error);
+        assert.match(badDirect.error.message, /unsafe regex/i);
+        assert.equal(fetchHits, 0);
+
+        // Direct URL with --selector
+        const selRes = await dispatchRequest(cdp, {
+          method: "read",
+          url: `${baseUrl}/doc`,
+          selector: "#keep",
+        });
+        assert.equal(selRes.error, undefined);
+        assert.equal(selRes.result?.content, "## Kept");
+
+        // Direct URL plain text returns source: "text"
+        const plainRes = await dispatchRequest(cdp, {
+          method: "read",
+          url: `${baseUrl}/plain`,
+        });
+        assert.equal(plainRes.error, undefined);
+        assert.equal(plainRes.result?.source, "text");
+        assert.equal(plainRes.result?.content, "hello plain");
+      },
+    );
+
+    // Active-tab ReDoS filter rejection fails fast before CDP evaluation
+    let cdpCalled = false;
+    const { cdp: tabCdp } = createMockTabCdp({
+      url: "https://example.com",
+      title: "T",
+      html: "<h1>Hello</h1>",
+    });
+    const origSend = tabCdp.sessionCommand.bind(tabCdp);
+    tabCdp.sessionCommand = (async (...args: Parameters<typeof origSend>) => {
+      cdpCalled = true;
+      return origSend(...args);
+    }) as typeof tabCdp.sessionCommand;
+
+    const badTab = await dispatchRequest(tabCdp, {
+      method: "read",
+      tabId: "rd01",
+      filter: "(a+)+$",
+    });
+    assert.ok(badTab.error);
+    assert.match(badTab.error.message, /unsafe regex/i);
+    assert.equal(cdpCalled, false);
+  });
 });
