@@ -720,17 +720,26 @@ export const COMMAND_HELP_EN: Record<string, CommandHelpEn> = {
   },
   mcp: {
     summary:
-      "Start the native stdio MCP server (JSON-RPC 2.0) so MCP clients such as Claude Code and Cursor can call browser and site tools directly.",
+      "Start the native MCP server (stdio JSON-RPC 2.0 by default, or Streamable HTTP on /mcp when --http-port is given) so MCP clients such as Claude Code and Cursor can call browser and site tools directly.",
     options: {
       "--group <groups>":
-        "Expose only the given tool groups (comma-separated: navigate,observe,interact,tab,frame,site,debug)",
+        "Expose only the given tool groups (comma-separated: navigate,observe,interact,tab,frame,site,debug; the wait tool belongs to the observe group)",
       "--session <name>":
         "Bind a default isolated session name (BB_BROWSER_SESSION can also be set)",
       "--port <n>": "Specify the Chrome CDP port",
       "--cdp-host <host>": "Specify the Chrome CDP host (default 127.0.0.1)",
+      "--http-port <n>":
+        "Enable Streamable HTTP mode and serve the /mcp endpoint on this port",
+      "--host <host>":
+        "HTTP listen address (default 127.0.0.1; non-loopback hosts also require --allowed-hosts)",
+      "--allowed-hosts <hosts>":
+        "Comma-separated allowlist of Host header values in HTTP mode (defaults to loopback hosts for DNS-rebinding protection)",
+      "--image-responses <allow|omit|only>":
+        "Control screenshot image payloads: allow (default, image + metadata), omit (metadata only), or only (image only)",
     },
     notes: [
-      "stdout is reserved strictly for MCP JSON-RPC frames; internal logs and diagnostics go to stderr.",
+      "In stdio mode stdout is reserved strictly for MCP JSON-RPC frames; internal logs and diagnostics go to stderr.",
+      "HTTP mode binds 127.0.0.1 by default and validates the Host header; explicit --host and --allowed-hosts are required before accepting non-loopback Host headers.",
       "On stdin EOF, SIGINT, or SIGTERM it exits cleanly without terminating the shared background daemon.",
     ],
   },

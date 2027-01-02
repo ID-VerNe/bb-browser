@@ -1202,6 +1202,10 @@ async function main(): Promise<void> {
           session: resolvedSession,
           port: parsed.flags.port,
           cdpHost: parsed.flags.cdpHost,
+          httpPort: parsed.flags.httpPort,
+          host: parsed.flags.host,
+          allowedHosts: parsed.flags.allowedHosts,
+          imageResponses: parsed.flags.imageResponses as "allow" | "omit" | "only" | undefined,
         });
         break;
       }

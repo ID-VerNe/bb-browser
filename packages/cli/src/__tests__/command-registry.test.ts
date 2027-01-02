@@ -213,10 +213,11 @@ describe("global flag table", () => {
     // plus --secure/--http-only/--all boolean flags; #298 added the --name
     // value and --exact boolean flags for `find`; #356 added eval --file
     // (the --stdin boolean flag already existed for batch); read added --llms
-    // value flag and --outline/--raw/--require-md boolean flags).
-    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 70);
+    // value flag and --outline/--raw/--require-md boolean flags; MCP HTTP
+    // parity added --http-port/--host/--allowed-hosts/--image-responses).
+    assert.equal(FLAG_SPECS.filter((f) => f.kind !== "boolean").length, 74);
     assert.equal(FLAG_SPECS.filter((f) => f.kind === "boolean").length, 44);
-    assert.equal(Object.keys(VALUE_FLAGS).length, 70);
+    assert.equal(Object.keys(VALUE_FLAGS).length, 74);
     assert.equal(Object.keys(BOOLEAN_FLAGS).length, 44);
 
     for (const spec of FLAG_SPECS) {
