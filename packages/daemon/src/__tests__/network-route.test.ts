@@ -319,6 +319,23 @@ class FakeCdp {
     return undefined as T;
   }
 
+  async attachAndEnable(targetId: string): Promise<string> {
+    return `session-${targetId}`;
+  }
+
+  async sendToSession<T = unknown>(
+    _sessionId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<T> {
+    if (this.enableDelayMs > 0 && method === "Fetch.enable") {
+      await new Promise((resolve) => setTimeout(resolve, this.enableDelayMs));
+    }
+    if (this.failOn === method) throw new Error(`${method} failed`);
+    this.sessionCommands.push({ method, params });
+    return {} as T;
+  }
+
   async sessionCommand<T = unknown>(_targetId: string, method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (this.enableDelayMs > 0 && method === "Fetch.enable") {
       await new Promise((resolve) => setTimeout(resolve, this.enableDelayMs));
@@ -496,32 +513,66 @@ describe("CdpConnection.reapplyNetworkRoutes", () => {
   function makeConnection() {
     const tabManager = new TabStateManager();
     const conn = new CdpConnection("127.0.0.1", 9333, tabManager);
-    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
-    // Replace the real CDP transport — we only care about the commands issued.
-    (conn as unknown as { sessionCommand: unknown }).sessionCommand = async (
-      _targetId: string,
+    const calls: Array<{ sessionId: string; method: string; params: Record<string, unknown> }> = [];
+    // Replace the session-scoped CDP transport — reapplyNetworkRoutes must never
+    // fall back to sessionCommand (which can re-enter attachAndEnable inside withRouteLock).
+    (conn as unknown as { sendSessionCommand: unknown }).sendSessionCommand = async (
+      sessionId: string,
       method: string,
       params: Record<string, unknown> = {},
     ) => {
-      calls.push({ method, params });
+      calls.push({ sessionId, method, params });
       return {};
+    };
+    (conn as unknown as { sessionCommand: unknown }).sessionCommand = async () => {
+      throw new Error("reapplyNetworkRoutes must not call sessionCommand");
     };
     return { conn, tabManager, calls };
   }
 
-  it("re-enables interception after Chrome creates a new session", async () => {
+  it("re-enables interception on the explicit session after Chrome creates a new session", async () => {
     const { conn, tabManager, calls } = makeConnection();
     const tab = tabManager.addTab("target-1");
     tab.networkRoutes = [createRoute("*/api/preview", { body: "{}" })];
     tab.fetchEnabled = true; // stale: the old session is gone
 
-    (conn as unknown as { reapplyNetworkRoutes: (id: string) => void }).reapplyNetworkRoutes("target-1");
+    (conn as unknown as { reapplyNetworkRoutes: (id: string, sid?: string) => Promise<void> }).reapplyNetworkRoutes(
+      "target-1",
+      "session-new-1",
+    );
     // Queue behind the per-tab lock so the async reapply has finished.
     await withRouteLock(tab, async () => {});
 
     assert.deepEqual(calls, [
-      { method: "Fetch.enable", params: { patterns: [{ urlPattern: "**/api/preview*", requestStage: "Request" }] } },
+      {
+        sessionId: "session-new-1",
+        method: "Fetch.enable",
+        params: { patterns: [{ urlPattern: "**/api/preview*", requestStage: "Request" }] },
+      },
     ]);
+    assert.equal(tab.fetchEnabled, true);
+  });
+
+  it("falls back to sessions.get(targetId) when sessionId is omitted and skips when detached", async () => {
+    const { conn, tabManager, calls } = makeConnection();
+    const tab = tabManager.addTab("target-detached");
+    tab.networkRoutes = [createRoute("*/api/preview", { body: "{}" })];
+
+    // No session in map -> returns early without calling sessionCommand or sendSessionCommand
+    await (conn as unknown as { reapplyNetworkRoutes: (id: string) => Promise<void> }).reapplyNetworkRoutes(
+      "target-detached",
+    );
+    assert.equal(calls.length, 0);
+    assert.equal(tab.fetchEnabled, false);
+
+    // Populating sessions map allows session-scoped reapply
+    (conn as unknown as { sessions: Map<string, string> }).sessions.set("target-detached", "session-mapped");
+    await (conn as unknown as { reapplyNetworkRoutes: (id: string) => Promise<void> }).reapplyNetworkRoutes(
+      "target-detached",
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].sessionId, "session-mapped");
+    assert.equal(calls[0].method, "Fetch.enable");
     assert.equal(tab.fetchEnabled, true);
   });
 
@@ -529,8 +580,10 @@ describe("CdpConnection.reapplyNetworkRoutes", () => {
     const { conn, tabManager, calls } = makeConnection();
     const tab = tabManager.addTab("target-2");
 
-    (conn as unknown as { reapplyNetworkRoutes: (id: string) => void }).reapplyNetworkRoutes("target-2");
-    await withRouteLock(tab, async () => {});
+    await (conn as unknown as { reapplyNetworkRoutes: (id: string, sid?: string) => Promise<void> }).reapplyNetworkRoutes(
+      "target-2",
+      "session-2",
+    );
 
     assert.deepEqual(calls, []);
     assert.equal(tab.fetchEnabled, false);
@@ -538,7 +591,10 @@ describe("CdpConnection.reapplyNetworkRoutes", () => {
 
   it("ignores an unknown target", async () => {
     const { conn, calls } = makeConnection();
-    (conn as unknown as { reapplyNetworkRoutes: (id: string) => void }).reapplyNetworkRoutes("nope");
+    await (conn as unknown as { reapplyNetworkRoutes: (id: string, sid?: string) => Promise<void> }).reapplyNetworkRoutes(
+      "nope",
+      "session-nope",
+    );
     assert.deepEqual(calls, []);
   });
 });

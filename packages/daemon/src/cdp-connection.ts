@@ -23,7 +23,12 @@ import {
   type CdpProtocol,
 } from "@bb-browser/shared";
 import { TabStateManager, type NamedSession, type TabState } from "./tab-state.js";
-import { respondToPausedRequest, syncFetchInterception, withRouteLock } from "./network-routes.js";
+import {
+  respondToPausedRequest,
+  syncFetchInterception,
+  toFetchPatterns,
+  withRouteLock,
+} from "./network-routes.js";
 import { applyEmulationState } from "./emulation.js";
 import {
   assertRemoteUrlPublic,
@@ -193,10 +198,11 @@ function normalizeHeaders(headers: unknown): Record<string, string> | undefined 
  * 记录刚弹出的对话框。无论是否已 arm 都要记：`Page.javascriptDialogOpening`
  * 事件一闪而过，之后才执行的 `dialog` 命令只能靠这份快照知道页面被什么卡住。
  */
-function recordDialogOpening(tab: TabState, params: JsonObject): void {
+function recordDialogOpening(tab: TabState, params: JsonObject, sessionId?: string): void {
   tab.pendingDialog = {
     type: String(params.type ?? "alert"),
     message: String(params.message ?? ""),
+    ...(sessionId ? { sessionId } : {}),
   };
 }
 
@@ -1176,9 +1182,9 @@ export class CdpConnection {
             }).catch(() => {});
 
             // Fetch rules and offline emulation do not survive the session, so re-install them
-            void this.reapplyNetworkRoutes(targetId);
-            this.reapplyNetworkConditions(targetId);
-            this.reapplyEmulation(targetId);
+            void this.reapplyNetworkRoutes(targetId, sessionId);
+            this.reapplyNetworkConditions(targetId, sessionId);
+            this.reapplyEmulation(targetId, sessionId);
 
             // Re-inject human capture if this tab is being traced
             if (this.tabManager.isTraced(targetId)) {
@@ -1576,10 +1582,16 @@ export class CdpConnection {
     url: string,
     method?: string,
     resourceType?: string,
+    sessionId?: string,
   ): Promise<void> {
     const tab = this.tabManager.getTab(targetId);
+    const send = sessionId
+      ? (cdpMethod: string, params: JsonObject) =>
+          this.sendSessionCommand(sessionId, cdpMethod, params)
+      : (cdpMethod: string, params: JsonObject) =>
+          this.sessionCommand(targetId, cdpMethod, params);
     await respondToPausedRequest(
-      (cdpMethod, params) => this.sessionCommand(targetId, cdpMethod, params),
+      send,
       tab?.networkRoutes ?? [],
       requestId,
       url,
@@ -1637,21 +1649,115 @@ export class CdpConnection {
    * Runs under the same per-tab lock as `route`/`unroute` so it cannot race with
    * a concurrent `unroute` into "Fetch on, zero rules".
    */
+  private async syncTabFetchInterceptionUnlocked(
+    targetId: string,
+    tab: TabState,
+    mainSessionId: string,
+    allowedDomains: readonly string[],
+  ): Promise<{ error?: string }> {
+    const options = {
+      browserFetchActive: this._browserFetchEnabled,
+      blockPrivateNetwork: this.blockPrivateNetwork,
+    };
+    const mainResult = await syncFetchInterception(
+      (method, params) => this.sendSessionCommand(mainSessionId, method, params),
+      tab,
+      allowedDomains,
+      options,
+    );
+    if (mainResult.error) return mainResult;
+
+    const children = this.getChildSessionsForTab(targetId);
+    if (children.length > 0) {
+      const patterns = toFetchPatterns(tab.networkRoutes, allowedDomains, options);
+      await Promise.allSettled(
+        children.map((child) =>
+          patterns.length > 0
+            ? this.sendSessionCommand(child.sessionId, "Fetch.enable", { patterns }).catch(() => {})
+            : this.sendSessionCommand(child.sessionId, "Fetch.disable", {}).catch(() => {}),
+        ),
+      );
+    }
+    return {};
+  }
+
+  /**
+   * Synchronize Fetch interception across the main tab session and all
+   * attached OOPIF child sessions. Enforces attach-before-route lock order:
+   * attaches before acquiring `withRouteLock`, and only uses direct
+   * session-scoped sends inside `withRouteLock`.
+   */
+  async syncTabFetchInterception(
+    targetId: string,
+    options?: {
+      sessionId?: string;
+      allowedDomains?: readonly string[];
+      locked?: boolean;
+    },
+  ): Promise<{ error?: string }> {
+    const tab = this.tabManager.getTab(targetId);
+    if (!tab) return {};
+    const allowedDomains = options?.allowedDomains ?? this.allowedDomains;
+    if (options?.locked) {
+      const mainSessionId = options.sessionId ?? this.sessions.get(targetId);
+      if (!mainSessionId) return { error: "No active CDP session for tab" };
+      return this.syncTabFetchInterceptionUnlocked(targetId, tab, mainSessionId, allowedDomains);
+    }
+    const mainSessionId = options?.sessionId ?? (await this.attachAndEnable(targetId));
+    return withRouteLock(tab, () =>
+      this.syncTabFetchInterceptionUnlocked(targetId, tab, mainSessionId, allowedDomains),
+    );
+  }
+
+  /**
+   * Apply offline network emulation across the main tab session and all
+   * attached OOPIF child sessions under `withRouteLock`, attaching before
+   * acquiring the lock and ignoring transient detach errors on closing child
+   * sessions.
+   */
+  async setTabOffline(targetId: string, offline: boolean): Promise<void> {
+    const sessionId = await this.attachAndEnable(targetId);
+    const tab = this.tabManager.getTab(targetId);
+    const params = {
+      offline,
+      latency: 0,
+      downloadThroughput: -1,
+      uploadThroughput: -1,
+    };
+    if (!tab) {
+      await this.sendSessionCommand(sessionId, "Network.emulateNetworkConditions", params);
+      return;
+    }
+    await withRouteLock(tab, async () => {
+      await this.sendSessionCommand(sessionId, "Network.emulateNetworkConditions", params);
+      tab.offline = offline;
+      const children = this.getChildSessionsForTab(targetId);
+      if (children.length > 0) {
+        await Promise.allSettled(
+          children.map((child) =>
+            this.sendSessionCommand(child.sessionId, "Network.emulateNetworkConditions", params).catch(
+              () => {},
+            ),
+          ),
+        );
+      }
+    });
+  }
+
   private reapplyNetworkRoutes(targetId: string, sessionId?: string): Promise<void> {
     const tab = this.tabManager.getTab(targetId);
     if (!tab) return Promise.resolve();
-    // When called from attachAndEnableNow, stay on the explicit session so a
-    // detach mid-attach cannot bounce back into the in-flight attach promise.
-    const send = sessionId
-      ? (method: string, params: JsonObject) => this.sendSessionCommand(sessionId, method, params)
-      : (method: string, params: JsonObject) => this.sessionCommand(targetId, method, params);
+    const resolvedSessionId = sessionId ?? this.sessions.get(targetId);
+    if (!resolvedSessionId) return Promise.resolve();
     return withRouteLock(tab, async () => {
       // A brand-new session never has Fetch enabled.
       tab.fetchEnabled = false;
-      const applied = await syncFetchInterception(send, tab, this.allowedDomains, {
-        browserFetchActive: this._browserFetchEnabled,
-        blockPrivateNetwork: this.blockPrivateNetwork,
-      });
+      const applied = await this.syncTabFetchInterceptionUnlocked(
+        targetId,
+        tab,
+        resolvedSessionId,
+        this.allowedDomains,
+      );
       if (applied.error) tab.fetchEnabled = false;
     });
   }
@@ -1709,6 +1815,7 @@ export class CdpConnection {
     const enableCalls: Promise<void>[] = [
       this.enableSessionDomain(sessionId, "Page.enable"),
       this.enableSessionDomain(sessionId, "Runtime.enable"),
+      this.enableSessionDomain(sessionId, "Network.enable"),
       this.enableSessionDomain(sessionId, "DOM.enable"),
       this.enableSessionDomain(sessionId, "Target.setAutoAttach", {
         autoAttach: true,
@@ -1716,10 +1823,28 @@ export class CdpConnection {
         flatten: true,
       }),
     ];
-    if (this.blockPrivateNetwork || (!this._browserFetchEnabled && this.allowedDomains.length > 0)) {
+    if (parentTab?.offline) {
+      enableCalls.push(
+        this.enableSessionDomain(sessionId, "Network.emulateNetworkConditions", {
+          offline: true,
+          latency: 0,
+          downloadThroughput: -1,
+          uploadThroughput: -1,
+        }),
+      );
+    }
+    const fetchPatterns = toFetchPatterns(
+      parentTab?.networkRoutes ?? [],
+      this.allowedDomains,
+      {
+        browserFetchActive: this._browserFetchEnabled,
+        blockPrivateNetwork: this.blockPrivateNetwork,
+      },
+    );
+    if (fetchPatterns.length > 0) {
       enableCalls.push(
         this.enableSessionDomain(sessionId, "Fetch.enable", {
-          patterns: [{ urlPattern: "*", requestStage: "Request" }],
+          patterns: fetchPatterns,
         }),
       );
     }
@@ -1743,6 +1868,10 @@ export class CdpConnection {
       const parentTab = this.tabManager.getTab(child.parentTabTargetId);
       if (parentTab) {
         parentTab.removeSessionsBySessionId(sessionId);
+        parentTab.clearPendingNetworkRequests(sessionId);
+        if (parentTab.pendingDialog?.sessionId === sessionId) {
+          parentTab.pendingDialog = null;
+        }
         if (
           parentTab.activeFrameId &&
           (parentTab.activeFrameId === child.rootFrameId ||
@@ -1918,6 +2047,282 @@ export class CdpConnection {
       }
       return;
     }
+
+    if (!parentTab) return;
+    await this.handleSharedSessionEvent(
+      child.parentTabTargetId,
+      parentTab,
+      method,
+      params,
+      child.sessionId,
+      true,
+    );
+  }
+
+  /**
+   * Shared CDP event processor for both top-level page sessions and attached
+   * OOPIF child sessions: dialogs, network lifecycle, console logs, and JS errors.
+   */
+  private async handleSharedSessionEvent(
+    targetId: string,
+    tab: TabState,
+    method: string,
+    params: JsonObject,
+    sessionId?: string,
+    isChildSession = false,
+  ): Promise<boolean> {
+    // Dialog handling
+    if (method === "Page.javascriptDialogOpening") {
+      recordDialogOpening(tab, params, sessionId);
+      const sendDialog = (dialogParams: JsonObject) =>
+        isChildSession && sessionId
+          ? this.sendSessionCommand(sessionId, "Page.handleJavaScriptDialog", dialogParams)
+          : this.sessionCommand(targetId, "Page.handleJavaScriptDialog", dialogParams);
+      if (tab.dialogHandler) {
+        // 处理失败会抛出，pendingDialog 保持不变，后续 `dialog` 命令还能重试。
+        await sendDialog({
+          accept: tab.dialogHandler.accept,
+          ...(tab.dialogHandler.promptText !== undefined
+            ? { promptText: tab.dialogHandler.promptText }
+            : {}),
+        });
+        tab.pendingDialog = null;
+      } else if (
+        this.autoDialog &&
+        (tab.pendingDialog?.type === "alert" || tab.pendingDialog?.type === "beforeunload")
+      ) {
+        const dialog = tab.pendingDialog;
+        try {
+          await sendDialog({ accept: true });
+          tab.pendingDialog = null;
+          tab.recordAutoHandledDialog(dialog.type, dialog.message);
+        } catch {
+          // Keep tab.pendingDialog intact so fail-fast guard and `dialog` command can recover.
+        }
+      }
+      return true;
+    }
+
+    // Chrome 在对话框关闭（无论是被处理还是被页面自己关掉）后发这个事件，
+    // 是 pendingDialog 的权威清除点。
+    if (method === "Page.javascriptDialogClosed") {
+      if (!tab.pendingDialog?.sessionId || !sessionId || tab.pendingDialog.sessionId === sessionId) {
+        tab.pendingDialog = null;
+      }
+      return true;
+    }
+
+    // Network events
+    if (method === "Network.requestWillBeSent") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
+      const request = params.request as JsonObject | undefined;
+      if (!requestId || !request) return true;
+      const url = String(request.url ?? "");
+      const reqMethod = String(request.method ?? "GET");
+      const resourceType = String(params.type ?? "Other");
+      const headers = normalizeHeaders(request.headers);
+      const body = typeof request.postData === "string" ? request.postData : undefined;
+      tab.addNetworkRequest(
+        requestId,
+        {
+          url,
+          method: reqMethod,
+          type: resourceType,
+          timestamp: Math.round(Number(params.timestamp ?? Date.now()) * 1000),
+          requestHeaders: headers,
+          requestBody: body,
+        },
+        sessionId,
+      );
+      // Push to trace timeline
+      if (this.tabManager.isTraced(targetId)) {
+        const now = Date.now();
+        const ownerSession = this.tabManager.getSessionForTarget(targetId);
+        this.tabManager.tracePush(
+          {
+            seq: this.tabManager.nextSeq(),
+            ts: now,
+            tab: tab.shortId,
+            type: "request",
+            requestId,
+            method: reqMethod,
+            url,
+            resourceType,
+            headers,
+            body,
+            triggerSeq: this.tabManager.inferTriggerSeq(now, ownerSession),
+          },
+          ownerSession,
+        );
+      }
+      return true;
+    }
+
+    if (method === "Network.responseReceived") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
+      const response = params.response as JsonObject | undefined;
+      if (!requestId || !response) return true;
+      const status = typeof response.status === "number" ? response.status : 0;
+      const mimeType = typeof response.mimeType === "string" ? response.mimeType : undefined;
+      tab.updateNetworkResponse(
+        requestId,
+        {
+          status: typeof response.status === "number" ? response.status : undefined,
+          statusText: typeof response.statusText === "string" ? response.statusText : undefined,
+          responseHeaders: normalizeHeaders(response.headers),
+          mimeType,
+        },
+        sessionId,
+      );
+      // Push to trace timeline
+      if (this.tabManager.isTraced(targetId)) {
+        this.tabManager.tracePush(
+          {
+            seq: this.tabManager.nextSeq(),
+            ts: Date.now(),
+            tab: tab.shortId,
+            type: "response",
+            requestId,
+            status,
+            mimeType,
+          },
+          this.tabManager.getSessionForTarget(targetId),
+        );
+      }
+      return true;
+    }
+
+    if (method === "Network.loadingFailed") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
+      if (!requestId) return true;
+      tab.updateNetworkFailure(
+        requestId,
+        typeof params.errorText === "string" ? params.errorText : "Unknown error",
+        sessionId,
+      );
+      return true;
+    }
+
+    if (method === "Network.loadingFinished") {
+      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
+      if (requestId) tab.finishNetworkRequest(requestId, sessionId);
+      return true;
+    }
+
+    // Console events
+    if (method === "Runtime.consoleAPICalled") {
+      const type = String(params.type ?? "log");
+      const args = Array.isArray(params.args) ? (params.args as JsonObject[]) : [];
+      const text = args
+        .map((arg) => {
+          if (typeof arg.value === "string") return arg.value;
+          if (arg.value !== undefined) return String(arg.value);
+          if (typeof arg.description === "string") return arg.description;
+          return "";
+        })
+        .filter(Boolean)
+        .join(" ");
+      const stack = params.stackTrace as JsonObject | undefined;
+      const firstCallFrame = Array.isArray(stack?.callFrames)
+        ? (stack?.callFrames[0] as JsonObject | undefined)
+        : undefined;
+      // Chrome CDP sends "warning" for console.warn(); normalize it
+      const consoleTypeMap: Record<string, string> = { warning: "warn" };
+      const normalizedType = consoleTypeMap[type] || type;
+      const level = ["log", "info", "warn", "error", "debug"].includes(normalizedType)
+        ? (normalizedType as "log" | "info" | "warn" | "error" | "debug")
+        : "log";
+      const consoleUrl =
+        typeof firstCallFrame?.url === "string" ? firstCallFrame.url : undefined;
+      const consoleLine =
+        typeof firstCallFrame?.lineNumber === "number"
+          ? firstCallFrame.lineNumber
+          : undefined;
+      tab.addConsoleMessage({
+        type: level,
+        text,
+        timestamp: Math.round(Number(params.timestamp ?? Date.now())),
+        url: consoleUrl,
+        lineNumber: consoleLine,
+      });
+      if (this.tabManager.isTraced(targetId)) {
+        this.tabManager.tracePush(
+          {
+            seq: this.tabManager.nextSeq(),
+            ts: Date.now(),
+            tab: tab.shortId,
+            type: "console",
+            level,
+            text,
+            ...(consoleUrl ? { url: consoleUrl } : {}),
+            ...(consoleLine !== undefined ? { lineNumber: consoleLine } : {}),
+          },
+          this.tabManager.getSessionForTarget(targetId),
+        );
+      }
+      return true;
+    }
+
+    // JS Error events
+    if (method === "Runtime.exceptionThrown") {
+      const details = params.exceptionDetails as JsonObject | undefined;
+      if (!details) return true;
+      const exception = details.exception as JsonObject | undefined;
+      const stackTrace = details.stackTrace as JsonObject | undefined;
+      const callFrames = Array.isArray(stackTrace?.callFrames)
+        ? (stackTrace.callFrames as JsonObject[])
+        : [];
+      const errMessage =
+        typeof exception?.description === "string"
+          ? exception.description
+          : String(details.text ?? "JavaScript exception");
+      const errUrl =
+        typeof details.url === "string"
+          ? details.url
+          : typeof callFrames[0]?.url === "string"
+            ? String(callFrames[0].url)
+            : undefined;
+      const errLine =
+        typeof details.lineNumber === "number" ? details.lineNumber : undefined;
+      const errCol =
+        typeof details.columnNumber === "number" ? details.columnNumber : undefined;
+      const errStack =
+        callFrames.length > 0
+          ? callFrames
+              .map(
+                (frame) =>
+                  `${String(frame.functionName ?? "<anonymous>")} (${String(frame.url ?? "")}:${String(frame.lineNumber ?? 0)}:${String(frame.columnNumber ?? 0)})`,
+              )
+              .join("\n")
+          : undefined;
+      tab.addJSError({
+        message: errMessage,
+        url: errUrl,
+        lineNumber: errLine,
+        columnNumber: errCol,
+        stackTrace: errStack,
+        timestamp: Date.now(),
+      });
+      if (this.tabManager.isTraced(targetId)) {
+        this.tabManager.tracePush(
+          {
+            seq: this.tabManager.nextSeq(),
+            ts: Date.now(),
+            tab: tab.shortId,
+            type: "error",
+            message: errMessage,
+            ...(errUrl ? { url: errUrl } : {}),
+            ...(errLine !== undefined ? { lineNumber: errLine } : {}),
+            ...(errCol !== undefined ? { columnNumber: errCol } : {}),
+            ...(errStack ? { stackTrace: errStack } : {}),
+          },
+          this.tabManager.getSessionForTarget(targetId),
+        );
+      }
+      return true;
+    }
+
+    return false;
   }
 
   private async handleSessionEvent(
@@ -1976,7 +2381,14 @@ export class CdpConnection {
       const requestMethod = typeof request?.method === "string" ? request.method : undefined;
       const resourceType =
         typeof params.resourceType === "string" ? params.resourceType : undefined;
-      await this.handleFetchPaused(targetId, requestId, url, requestMethod, resourceType);
+      await this.handleFetchPaused(
+        targetId,
+        requestId,
+        url,
+        requestMethod,
+        resourceType,
+        sessionId,
+      );
       return;
     }
 
@@ -2054,241 +2466,8 @@ export class CdpConnection {
       return;
     }
 
-    // Dialog handling
-    if (method === "Page.javascriptDialogOpening") {
-      recordDialogOpening(tab, params);
-      if (tab.dialogHandler) {
-        // 处理失败会抛出，pendingDialog 保持不变，后续 `dialog` 命令还能重试。
-        await this.sessionCommand(targetId, "Page.handleJavaScriptDialog", {
-          accept: tab.dialogHandler.accept,
-          ...(tab.dialogHandler.promptText !== undefined
-            ? { promptText: tab.dialogHandler.promptText }
-            : {}),
-        });
-        tab.pendingDialog = null;
-      } else if (
-        this.autoDialog &&
-        (tab.pendingDialog?.type === "alert" || tab.pendingDialog?.type === "beforeunload")
-      ) {
-        const dialog = tab.pendingDialog;
-        try {
-          await this.sessionCommand(targetId, "Page.handleJavaScriptDialog", {
-            accept: true,
-          });
-          tab.pendingDialog = null;
-          tab.recordAutoHandledDialog(dialog.type, dialog.message);
-        } catch {
-          // Keep tab.pendingDialog intact so fail-fast guard and `dialog` command can recover.
-        }
-      }
+    if (await this.handleSharedSessionEvent(targetId, tab, method, params, sessionId, false)) {
       return;
-    }
-
-    // Chrome 在对话框关闭（无论是被处理还是被页面自己关掉）后发这个事件，
-    // 是 pendingDialog 的权威清除点。
-    if (method === "Page.javascriptDialogClosed") {
-      tab.pendingDialog = null;
-      return;
-    }
-
-    // Network events
-    if (method === "Network.requestWillBeSent") {
-      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
-      const request = params.request as JsonObject | undefined;
-      if (!requestId || !request) return;
-      const url = String(request.url ?? "");
-      const reqMethod = String(request.method ?? "GET");
-      const resourceType = String(params.type ?? "Other");
-      const headers = normalizeHeaders(request.headers);
-      const body = typeof request.postData === "string" ? request.postData : undefined;
-      tab.addNetworkRequest(requestId, {
-        url,
-        method: reqMethod,
-        type: resourceType,
-        timestamp: Math.round(Number(params.timestamp ?? Date.now()) * 1000),
-        requestHeaders: headers,
-        requestBody: body,
-      });
-      // Push to trace timeline
-      if (this.tabManager.isTraced(targetId)) {
-        const now = Date.now();
-        const ownerSession = this.tabManager.getSessionForTarget(targetId);
-        this.tabManager.tracePush(
-          {
-            seq: this.tabManager.nextSeq(),
-            ts: now,
-            tab: tab.shortId,
-            type: 'request',
-            requestId,
-            method: reqMethod,
-            url,
-            resourceType,
-            headers,
-            body,
-            triggerSeq: this.tabManager.inferTriggerSeq(now, ownerSession),
-          },
-          ownerSession,
-        );
-      }
-      return;
-    }
-
-    if (method === "Network.responseReceived") {
-      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
-      const response = params.response as JsonObject | undefined;
-      if (!requestId || !response) return;
-      const status = typeof response.status === "number" ? response.status : 0;
-      const mimeType = typeof response.mimeType === "string" ? response.mimeType : undefined;
-      tab.updateNetworkResponse(requestId, {
-        status: typeof response.status === "number" ? response.status : undefined,
-        statusText: typeof response.statusText === "string" ? response.statusText : undefined,
-        responseHeaders: normalizeHeaders(response.headers),
-        mimeType,
-      });
-      // Push to trace timeline
-      if (this.tabManager.isTraced(targetId)) {
-        this.tabManager.tracePush(
-          {
-            seq: this.tabManager.nextSeq(),
-            ts: Date.now(),
-            tab: tab.shortId,
-            type: 'response',
-            requestId,
-            status,
-            mimeType,
-          },
-          this.tabManager.getSessionForTarget(targetId),
-        );
-      }
-      return;
-    }
-
-    if (method === "Network.loadingFailed") {
-      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
-      if (!requestId) return;
-      tab.updateNetworkFailure(
-        requestId,
-        typeof params.errorText === "string" ? params.errorText : "Unknown error",
-      );
-      return;
-    }
-
-    if (method === "Network.loadingFinished") {
-      const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
-      if (requestId) tab.finishNetworkRequest(requestId);
-      return;
-    }
-
-    // Console events
-    if (method === "Runtime.consoleAPICalled") {
-      const type = String(params.type ?? "log");
-      const args = Array.isArray(params.args) ? (params.args as JsonObject[]) : [];
-      const text = args
-        .map((arg) => {
-          if (typeof arg.value === "string") return arg.value;
-          if (arg.value !== undefined) return String(arg.value);
-          if (typeof arg.description === "string") return arg.description;
-          return "";
-        })
-        .filter(Boolean)
-        .join(" ");
-      const stack = params.stackTrace as JsonObject | undefined;
-      const firstCallFrame = Array.isArray(stack?.callFrames)
-        ? (stack?.callFrames[0] as JsonObject | undefined)
-        : undefined;
-      // Chrome CDP sends "warning" for console.warn(); normalize it
-      const consoleTypeMap: Record<string, string> = { warning: "warn" };
-      const normalizedType = consoleTypeMap[type] || type;
-      const level = ["log", "info", "warn", "error", "debug"].includes(normalizedType)
-        ? (normalizedType as "log" | "info" | "warn" | "error" | "debug")
-        : "log";
-      const consoleUrl =
-        typeof firstCallFrame?.url === "string" ? firstCallFrame.url : undefined;
-      const consoleLine =
-        typeof firstCallFrame?.lineNumber === "number"
-          ? firstCallFrame.lineNumber
-          : undefined;
-      tab.addConsoleMessage({
-        type: level,
-        text,
-        timestamp: Math.round(Number(params.timestamp ?? Date.now())),
-        url: consoleUrl,
-        lineNumber: consoleLine,
-      });
-      if (this.tabManager.isTraced(targetId)) {
-        this.tabManager.tracePush(
-          {
-            seq: this.tabManager.nextSeq(),
-            ts: Date.now(),
-            tab: tab.shortId,
-            type: "console",
-            level,
-            text,
-            ...(consoleUrl ? { url: consoleUrl } : {}),
-            ...(consoleLine !== undefined ? { lineNumber: consoleLine } : {}),
-          },
-          this.tabManager.getSessionForTarget(targetId),
-        );
-      }
-      return;
-    }
-
-    // JS Error events
-    if (method === "Runtime.exceptionThrown") {
-      const details = params.exceptionDetails as JsonObject | undefined;
-      if (!details) return;
-      const exception = details.exception as JsonObject | undefined;
-      const stackTrace = details.stackTrace as JsonObject | undefined;
-      const callFrames = Array.isArray(stackTrace?.callFrames)
-        ? (stackTrace.callFrames as JsonObject[])
-        : [];
-      const errMessage =
-        typeof exception?.description === "string"
-          ? exception.description
-          : String(details.text ?? "JavaScript exception");
-      const errUrl =
-        typeof details.url === "string"
-          ? details.url
-          : typeof callFrames[0]?.url === "string"
-            ? String(callFrames[0].url)
-            : undefined;
-      const errLine =
-        typeof details.lineNumber === "number" ? details.lineNumber : undefined;
-      const errCol =
-        typeof details.columnNumber === "number" ? details.columnNumber : undefined;
-      const errStack =
-        callFrames.length > 0
-          ? callFrames
-              .map(
-                (frame) =>
-                  `${String(frame.functionName ?? "<anonymous>")} (${String(frame.url ?? "")}:${String(frame.lineNumber ?? 0)}:${String(frame.columnNumber ?? 0)})`,
-              )
-              .join("\n")
-          : undefined;
-      tab.addJSError({
-        message: errMessage,
-        url: errUrl,
-        lineNumber: errLine,
-        columnNumber: errCol,
-        stackTrace: errStack,
-        timestamp: Date.now(),
-      });
-      if (this.tabManager.isTraced(targetId)) {
-        this.tabManager.tracePush(
-          {
-            seq: this.tabManager.nextSeq(),
-            ts: Date.now(),
-            tab: tab.shortId,
-            type: "error",
-            message: errMessage,
-            ...(errUrl ? { url: errUrl } : {}),
-            ...(errLine !== undefined ? { lineNumber: errLine } : {}),
-            ...(errCol !== undefined ? { columnNumber: errCol } : {}),
-            ...(errStack ? { stackTrace: errStack } : {}),
-          },
-          this.tabManager.getSessionForTarget(targetId),
-        );
-      }
     }
 
     // Human action capture via Runtime.bindingCalled

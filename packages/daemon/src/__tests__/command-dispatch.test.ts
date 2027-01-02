@@ -5600,4 +5600,44 @@ describe("dispatchRequest find (#298)", () => {
     assert.match(expr, /"name":"Submit"/);
     assert.match(expr, /"exact":true/);
   });
+
+  it("caps loc: refs written by normalizeElementTarget while preserving numeric snapshot refs", async () => {
+    const cdp = fakeConnection();
+    const origPageCommand = cdp.pageCommand.bind(cdp);
+    cdp.pageCommand = async <T = unknown>(
+      targetId: string,
+      method: string,
+      params: Record<string, unknown> = {},
+    ): Promise<T> => {
+      if (method === "DOM.querySelectorAll") {
+        return { nodeIds: [2] } as T;
+      }
+      if (method === "DOM.describeNode" && params.nodeId === 2) {
+        return { node: { backendNodeId: 505, nodeName: "DIV" } } as T;
+      }
+      return origPageCommand(targetId, method, params);
+    };
+    const tab = cdp.tabManager.getTab(cdp.target.id)!;
+    tab.refs["0"] = { backendDOMNodeId: 999, role: "button", rootChain: [] };
+    tab.refs["1"] = { backendDOMNodeId: 1000, role: "link", rootChain: [] };
+
+    // Pre-populate 200 loc: entries, then resolve one more CSS selector via get text.
+    for (let i = 0; i < 200; i += 1) {
+      tab.refs[`loc:css:.pre-${i}`] = { backendDOMNodeId: i + 1, role: "", rootChain: [] };
+    }
+
+    const res = await dispatchRequest(cdp, {
+      method: "get",
+      attribute: "text",
+      ref: ".fresh-selector",
+    } satisfies Request);
+
+    assert.equal(res.error, undefined, res.error?.message);
+    const locKeys = Object.keys(tab.refs).filter((k) => k.startsWith("loc:"));
+    assert.equal(locKeys.length, 200);
+    assert.equal(tab.refs["loc:css:.pre-0"], undefined, "oldest loc: ref must be evicted");
+    assert.ok(tab.refs["loc:css:.fresh-selector"], "newest loc: ref must be kept");
+    assert.equal(tab.refs["0"]?.backendDOMNodeId, 999, "numeric snapshot ref 0 must stay intact");
+    assert.equal(tab.refs["1"]?.backendDOMNodeId, 1000, "numeric snapshot ref 1 must stay intact");
+  });
 });

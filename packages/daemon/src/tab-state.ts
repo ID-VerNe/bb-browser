@@ -103,7 +103,7 @@ export interface ActionDetail {
 // Seq-tagged event wrappers
 // ---------------------------------------------------------------------------
 
-export type SeqNetworkRequest = NetworkRequestInfo & { seq: number };
+export type SeqNetworkRequest = NetworkRequestInfo & { seq: number; sessionId?: string };
 export type SeqConsoleMessage = ConsoleMessageInfo & { seq: number };
 export type SeqJSError = JSErrorInfo & { seq: number };
 
@@ -217,7 +217,7 @@ export class TabState {
    * 当前已弹出但未处理的对话框。没有它就只能靠 `Page.javascriptDialogOpening`
    * 事件驱动，而事件在弹窗那一刻就已过去，之后的 `dialog` 命令无从得知。
    */
-  pendingDialog: { type: string; message: string } | null = null;
+  pendingDialog: { type: string; message: string; sessionId?: string } | null = null;
 
   /**
    * Auto-handled dialog notices queued to be surfaced once in
@@ -323,19 +323,34 @@ export class TabState {
 
   // --------------- Network events ---------------
 
-  addNetworkRequest(requestId: string, info: Omit<NetworkRequestInfo, "requestId">): void {
+  private static networkKey(requestId: string, sessionId?: string): string {
+    return sessionId ? `${sessionId}\0${requestId}` : requestId;
+  }
+
+  addNetworkRequest(
+    requestId: string,
+    info: Omit<NetworkRequestInfo, "requestId">,
+    sessionId?: string,
+  ): void {
     const seq = this.nextSeq();
-    const entry: SeqNetworkRequest = { ...info, requestId, seq };
+    const key = TabState.networkKey(requestId, sessionId);
+    const entry: SeqNetworkRequest = {
+      ...info,
+      requestId,
+      seq,
+      ...(sessionId ? { sessionId } : {}),
+    };
     const evicted = this.networkRequests.push(entry);
     if (evicted) {
       // Only drop the lookup when it still points at this exact entry; a
       // redirect may have reused requestId and mapped a newer hop already.
-      if (this.networkByRequestId.get(evicted.requestId) === evicted) {
-        this.networkByRequestId.delete(evicted.requestId);
+      const evictedKey = TabState.networkKey(evicted.requestId, evicted.sessionId);
+      if (this.networkByRequestId.get(evictedKey) === evicted) {
+        this.networkByRequestId.delete(evictedKey);
       }
     }
-    this.networkByRequestId.set(requestId, entry);
-    this.pendingNetwork.set(requestId, info.type);
+    this.networkByRequestId.set(key, entry);
+    this.pendingNetwork.set(key, info.type);
   }
 
   updateNetworkResponse(
@@ -346,8 +361,9 @@ export class TabState {
       responseHeaders?: Record<string, string>;
       mimeType?: string;
     },
+    sessionId?: string,
   ): void {
-    const existing = this.networkByRequestId.get(requestId);
+    const existing = this.networkByRequestId.get(TabState.networkKey(requestId, sessionId));
     if (!existing) return;
     if (data.status !== undefined) existing.status = data.status;
     if (data.statusText !== undefined) existing.statusText = data.statusText;
@@ -355,26 +371,37 @@ export class TabState {
     if (data.mimeType !== undefined) existing.mimeType = data.mimeType;
   }
 
-  updateNetworkFailure(requestId: string, reason: string): void {
-    const existing = this.networkByRequestId.get(requestId);
-    this.pendingNetwork.delete(requestId);
+  updateNetworkFailure(requestId: string, reason: string, sessionId?: string): void {
+    const key = TabState.networkKey(requestId, sessionId);
+    const existing = this.networkByRequestId.get(key);
+    this.pendingNetwork.delete(key);
     if (!existing) return;
     existing.failed = true;
     existing.failureReason = reason;
   }
 
   /** Mark a request as fully loaded (Network.loadingFinished). */
-  finishNetworkRequest(requestId: string): void {
-    this.pendingNetwork.delete(requestId);
+  finishNetworkRequest(requestId: string, sessionId?: string): void {
+    this.pendingNetwork.delete(TabState.networkKey(requestId, sessionId));
   }
 
   /**
    * Drop in-flight bookkeeping when the CDP session that owned those requests
    * is replaced (detach/reattach). Their loadingFinished events can only arrive
    * on the dead session, so keeping them would count them as pending forever.
+   * When `sessionId` is provided, only requests belonging to that session are cleared.
    */
-  clearPendingNetworkRequests(): void {
-    this.pendingNetwork.clear();
+  clearPendingNetworkRequests(sessionId?: string): void {
+    if (!sessionId) {
+      this.pendingNetwork.clear();
+      return;
+    }
+    const prefix = `${sessionId}\0`;
+    for (const key of this.pendingNetwork.keys()) {
+      if (key.startsWith(prefix)) {
+        this.pendingNetwork.delete(key);
+      }
+    }
   }
 
   /**

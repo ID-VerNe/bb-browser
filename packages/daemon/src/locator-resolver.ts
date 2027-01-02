@@ -440,14 +440,14 @@ async function collectInFrame(
   }
 }
 
-/** Select the nth matched element's remote object in the active frame. */
+/** Select the nth matched element's backend node ID in the active frame. */
 async function selectNodeInFrame(
   cdp: CdpConnection,
   targetId: string,
   frameTarget: ActiveFrameTarget,
   parsed: ParsedLocator,
   index: number,
-): Promise<{ objectId?: string; backendNodeId?: number }> {
+): Promise<{ backendNodeId?: number }> {
   const args = {
     kind: parsed.kind,
     value: parsed.value,
@@ -482,10 +482,24 @@ async function selectNodeInFrame(
     evalResult.result?.subtype === "null" ? undefined : evalResult.result?.objectId;
   if (!objectId) return {};
 
-  const described = await sendOnFrameSession<{
-    node?: { backendNodeId?: number };
-  }>(cdp, targetId, frameTarget.sessionId, "DOM.describeNode", { objectId });
-  return { objectId, backendNodeId: described?.node?.backendNodeId };
+  try {
+    const described = await sendOnFrameSession<{
+      node?: { backendNodeId?: number };
+    }>(cdp, targetId, frameTarget.sessionId, "DOM.describeNode", { objectId });
+    return { backendNodeId: described?.node?.backendNodeId };
+  } finally {
+    try {
+      await sendOnFrameSession(
+        cdp,
+        targetId,
+        frameTarget.sessionId,
+        "Runtime.releaseObject",
+        { objectId },
+      );
+    } catch {
+      // Frame or execution context may have closed; never break resolution or mask errors.
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -494,6 +508,33 @@ async function selectNodeInFrame(
 
 export const DEFAULT_FIND_LIMIT = 50;
 export const MAX_FIND_LIMIT = 500;
+
+/** Maximum number of `loc:` entries retained per tab in `tab.refs`. */
+export const MAX_LOCATOR_REFS = 200;
+
+/**
+ * Insert or update a `loc:` cache entry in `tab.refs`, preserving recency order
+ * and evicting the oldest `loc:` entries above `maxLocatorRefs`.
+ * Numeric snapshot refs (`@N`) are never touched or evicted.
+ */
+export function setLocatorRef(
+  refs: Record<string, RefInfo>,
+  key: string,
+  refInfo: RefInfo,
+  maxLocatorRefs: number = MAX_LOCATOR_REFS,
+): void {
+  if (Object.prototype.hasOwnProperty.call(refs, key)) {
+    delete refs[key];
+  }
+  refs[key] = refInfo;
+
+  const limit = Math.max(0, Math.floor(maxLocatorRefs));
+  const locatorKeys = Object.keys(refs).filter((k) => k.startsWith("loc:"));
+  const overflow = locatorKeys.length - limit;
+  for (let i = 0; i < overflow; i += 1) {
+    delete refs[locatorKeys[i]];
+  }
+}
 
 /** Canonical cache key for a resolved locator (also used as tab.refs key). */
 export function locatorCacheKey(parsed: ParsedLocator, nth: number): string {
@@ -704,7 +745,7 @@ export async function resolveElement(
     frameId,
     rootChain: [],
   };
-  tab.refs[key] = refInfo;
+  setLocatorRef(tab.refs, key, refInfo);
 
   const traceSelector =
     parsed.kind === "css" ? parsed.value : undefined;

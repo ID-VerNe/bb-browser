@@ -61,6 +61,7 @@ import {
   parseLocatorInput,
   rememberLocatorWarning,
   resolveElement,
+  setLocatorRef,
   takeLocatorWarning,
 } from "./locator-resolver.js";
 import {
@@ -169,9 +170,32 @@ import {
  * under the same per-tab lock (see `withRouteLock`), otherwise a concurrent
  * `route` / `unroute` could leave the domain enabled with no rules.
  */
-function tabSender(cdp: CdpConnection, tab: TabState) {
+function tabSender(cdp: CdpConnection, tab: TabState, sessionId?: string) {
+  if (sessionId && typeof cdp.sendToSession === "function") {
+    return (method: string, params: Record<string, unknown>) =>
+      cdp.sendToSession(sessionId, method, params);
+  }
   return (method: string, params: Record<string, unknown>) =>
     cdp.sessionCommand(tab.targetId, method, params);
+}
+
+async function syncTabRoutes(
+  cdp: CdpConnection,
+  tab: TabState,
+  sessionId: string | undefined,
+  allowedDomains?: readonly string[],
+): Promise<{ error?: string }> {
+  if (typeof cdp.syncTabFetchInterception === "function") {
+    return cdp.syncTabFetchInterception(tab.targetId, {
+      sessionId,
+      allowedDomains,
+      locked: true,
+    });
+  }
+  return syncFetchInterception(tabSender(cdp, tab, sessionId), tab, allowedDomains, {
+    browserFetchActive: Boolean(cdp.browserFetchEnabled),
+    blockPrivateNetwork: Boolean(cdp.blockPrivateNetwork),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -554,17 +578,22 @@ async function normalizeElementTarget(
     );
     const key = locatorCacheKey(parsed, 0);
     const existing = tab.refs[key];
-    if (existing) {
-      existing.backendDOMNodeId = backendNodeId;
-      existing.frameId = frameTarget.frameId ?? existing.frameId;
-    } else {
-      tab.refs[key] = {
-        backendDOMNodeId: backendNodeId,
-        role: "",
-        frameId: frameTarget.frameId ?? undefined,
-        rootChain: [],
-      };
-    }
+    setLocatorRef(
+      tab.refs,
+      key,
+      existing
+        ? {
+            ...existing,
+            backendDOMNodeId: backendNodeId,
+            frameId: frameTarget.frameId ?? existing.frameId,
+          }
+        : {
+            backendDOMNodeId: backendNodeId,
+            role: "",
+            frameId: frameTarget.frameId ?? undefined,
+            rootChain: [],
+          },
+    );
     request[field] = key;
     if (isPrimary) {
       request.selector = parsed.value;
@@ -3528,6 +3557,93 @@ function wrapEvalResultIfEnabled(
     type: "eval",
     origin: resolveOriginSafe(url),
   });
+}
+
+/**
+ * Central response boundary sanitizer for diagnostic read commands.
+ * Wraps untrusted page-controlled text fields in `networkRequests` (`responseBody`),
+ * `consoleMessages` (`text`), `jsErrors` (`message`, `stackTrace`), and
+ * `sourceResults` (`matches` items) when `--content-boundaries` is active,
+ * without mutating TabState ring buffers or changing response schemas.
+ */
+function applyDiagnosticContentBoundaries(
+  response: Response,
+  nonce: string | undefined,
+  pageUrl?: string,
+): Response {
+  if (!nonce || response.error || !response.result) return response;
+  const result = response.result as ExtResponseData;
+  let updated: ExtResponseData | null = null;
+
+  if (Array.isArray(result.networkRequests)) {
+    let changed = false;
+    const wrapped = result.networkRequests.map((entry) => {
+      if (typeof entry.responseBody !== "string") return entry;
+      changed = true;
+      return {
+        ...entry,
+        responseBody: wrapContentIfEnabled(
+          entry.responseBody,
+          nonce,
+          "network:responseBody",
+          entry.url || pageUrl,
+        ),
+      };
+    });
+    if (changed) {
+      updated = { ...(updated ?? result), networkRequests: wrapped };
+    }
+  }
+
+  if (Array.isArray(result.consoleMessages) && result.consoleMessages.length > 0) {
+    const wrapped = result.consoleMessages.map((entry) => ({
+      ...entry,
+      text: wrapContentIfEnabled(entry.text, nonce, "console:text", entry.url || pageUrl),
+    }));
+    updated = { ...(updated ?? result), consoleMessages: wrapped };
+  }
+
+  if (Array.isArray(result.jsErrors) && result.jsErrors.length > 0) {
+    const wrapped = result.jsErrors.map((entry) => ({
+      ...entry,
+      message: wrapContentIfEnabled(
+        entry.message,
+        nonce,
+        "errors:message",
+        entry.url || pageUrl,
+      ),
+      ...(typeof entry.stackTrace === "string"
+        ? {
+            stackTrace: wrapContentIfEnabled(
+              entry.stackTrace,
+              nonce,
+              "errors:stackTrace",
+              entry.url || pageUrl,
+            ),
+          }
+        : {}),
+    }));
+    updated = { ...(updated ?? result), jsErrors: wrapped };
+  }
+
+  if (Array.isArray(result.sourceResults) && result.sourceResults.length > 0) {
+    const wrapped = result.sourceResults.map((entry) => ({
+      ...entry,
+      matches: entry.matches.map((match) =>
+        wrapContentIfEnabled(
+          match,
+          nonce,
+          "source:grep",
+          entry.url.startsWith("http://") || entry.url.startsWith("https://")
+            ? entry.url
+            : pageUrl,
+        ),
+      ),
+    }));
+    updated = { ...(updated ?? result), sourceResults: wrapped };
+  }
+
+  return updated ? { ...response, result: updated as ResponseData } : response;
 }
 
 /**
@@ -6835,7 +6951,9 @@ export async function dispatchRequest(
 
       if (dialogAction === "status") {
         // Read-only inspection: never mutate tab state or call Page.enable.
-        const pendingDialog = tab.pendingDialog ? { ...tab.pendingDialog } : null;
+        const pendingDialog = tab.pendingDialog
+          ? { type: tab.pendingDialog.type, message: tab.pendingDialog.message }
+          : null;
         const dialogHandler = tab.dialogHandler ? { ...tab.dialogHandler } : null;
         const autoDialog = cdp.autoDialog ?? true;
         return ok({
@@ -6879,10 +6997,15 @@ export async function dispatchRequest(
       // 此时绝不能再 `Page.enable`——弹窗阻塞渲染线程期间它会一直挂住。
       const pending = tab.pendingDialog;
       if (pending) {
-        await cdp.sessionCommand(target.id, "Page.handleJavaScriptDialog", {
+        const dialogParams = {
           accept,
           ...(request.promptText !== undefined ? { promptText: request.promptText } : {}),
-        });
+        };
+        if (pending.sessionId && typeof cdp.sendToSession === "function") {
+          await cdp.sendToSession(pending.sessionId, "Page.handleJavaScriptDialog", dialogParams);
+        } else {
+          await cdp.sessionCommand(target.id, "Page.handleJavaScriptDialog", dialogParams);
+        }
         tab.pendingDialog = null;
         return ok({
           dialogInfo: { type: pending.type, message: pending.message, handled: true },
@@ -7005,11 +7128,18 @@ export async function dispatchRequest(
                   return item;
                 }
                 try {
-                  const body = await cdp.sessionCommand<{ body: string; base64Encoded: boolean }>(
-                    target.id,
-                    "Network.getResponseBody",
-                    { requestId: item.requestId },
-                  );
+                  const body =
+                    item.sessionId && typeof cdp.sendToSession === "function"
+                      ? await cdp.sendToSession<{ body: string; base64Encoded: boolean }>(
+                          item.sessionId,
+                          "Network.getResponseBody",
+                          { requestId: item.requestId },
+                        )
+                      : await cdp.sessionCommand<{ body: string; base64Encoded: boolean }>(
+                          target.id,
+                          "Network.getResponseBody",
+                          { requestId: item.requestId },
+                        );
                   return {
                     ...item,
                     responseBody: body.body,
@@ -7041,13 +7171,16 @@ export async function dispatchRequest(
           } catch (error) {
             return fail(error);
           }
+          // Enforce attach-before-route lock order so nothing inside withRouteLock
+          // ever calls attachAndEnable or awaits CdpConnection.attaching.
+          const sessionId =
+            typeof cdp.attachAndEnable === "function"
+              ? await cdp.attachAndEnable(tab.targetId)
+              : undefined;
           return withRouteLock(tab, async () => {
             const previous = tab.networkRoutes;
             tab.networkRoutes = upsertRoute(previous, route);
-            const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains, {
-              browserFetchActive: Boolean(cdp.browserFetchEnabled),
-              blockPrivateNetwork: Boolean(cdp.blockPrivateNetwork),
-            });
+            const applied = await syncTabRoutes(cdp, tab, sessionId, effectiveAllowedDomains);
             if (applied.error) {
               // Restore the exact previous set (not just drop the pattern — the
               // new rule may have replaced an older one).
@@ -7066,13 +7199,14 @@ export async function dispatchRequest(
               return fail(error);
             }
           }
+          const sessionId =
+            typeof cdp.attachAndEnable === "function"
+              ? await cdp.attachAndEnable(tab.targetId)
+              : undefined;
           return withRouteLock(tab, async () => {
             const previous = tab.networkRoutes;
             tab.networkRoutes = removeRoute(previous, request.url, resourceType);
-            const applied = await syncFetchInterception(tabSender(cdp, tab), tab, effectiveAllowedDomains, {
-              browserFetchActive: Boolean(cdp.browserFetchEnabled),
-              blockPrivateNetwork: Boolean(cdp.blockPrivateNetwork),
-            });
+            const applied = await syncTabRoutes(cdp, tab, sessionId, effectiveAllowedDomains);
             if (applied.error) {
               tab.networkRoutes = previous;
               return fail(`Failed to remove route: ${applied.error}`);
@@ -7101,13 +7235,17 @@ export async function dispatchRequest(
               `Invalid offline: expected a boolean, got ${describeInvalidValue(request.offline)}`,
             );
           }
-          await cdp.sessionCommand(target.id, "Network.emulateNetworkConditions", {
-            offline: request.offline,
-            latency: 0,
-            downloadThroughput: -1,
-            uploadThroughput: -1,
-          });
-          tab.offline = request.offline;
+          if (typeof cdp.setTabOffline === "function") {
+            await cdp.setTabOffline(tab.targetId, request.offline);
+          } else {
+            await cdp.sessionCommand(target.id, "Network.emulateNetworkConditions", {
+              offline: request.offline,
+              latency: 0,
+              downloadThroughput: -1,
+              uploadThroughput: -1,
+            });
+            tab.offline = request.offline;
+          }
           return ok({ offline: tab.offline, tab: shortId });
         }
         case "clear":
@@ -8063,5 +8201,10 @@ export async function dispatchRequest(
   const skipDialogWarning =
     (request.method === "dialog" && request.dialogResponse === "status") ||
     (request.method === "open" && tabRef === undefined);
-  return attachAutoDialogWarning(tab, response, skipDialogWarning);
+  const boundedResponse = applyDiagnosticContentBoundaries(
+    response,
+    contentBoundaryNonce,
+    target.url,
+  );
+  return attachAutoDialogWarning(tab, boundedResponse, skipDialogWarning);
 }
