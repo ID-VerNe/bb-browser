@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -290,6 +290,21 @@ describe("TabState screenshot baseline cache", () => {
 });
 
 describe("daemon dispatch: screenshot --if-changed", () => {
+  let prevPinixHome: string | undefined;
+  let tempPinixHome: string;
+
+  before(() => {
+    prevPinixHome = process.env.PINIX_HOME;
+    tempPinixHome = mkdtempSync(path.join(tmpdir(), "bb-screenshot-if-changed-"));
+    process.env.PINIX_HOME = tempPinixHome;
+  });
+
+  after(() => {
+    if (prevPinixHome === undefined) delete process.env.PINIX_HOME;
+    else process.env.PINIX_HOME = prevPinixHome;
+    rmSync(tempPinixHome, { recursive: true, force: true });
+  });
+
   it("returns changed: true s1 on first capture, changed: false s1 on unchanged, and s2 on mutation above threshold", async () => {
     const img1 = makePng(4, 4, [255, 255, 255, 255]);
     const img2SmallChange = makePng(4, 4, [255, 255, 255, 255], {
@@ -379,6 +394,21 @@ describe("daemon dispatch: screenshot --if-changed", () => {
 });
 
 describe("daemon dispatch: diff screenshot & diff url", () => {
+  let prevPinixHome: string | undefined;
+  let tempPinixHome: string;
+
+  before(() => {
+    prevPinixHome = process.env.PINIX_HOME;
+    tempPinixHome = mkdtempSync(path.join(tmpdir(), "bb-diff-pinix-home-"));
+    process.env.PINIX_HOME = tempPinixHome;
+  });
+
+  after(() => {
+    if (prevPinixHome === undefined) delete process.env.PINIX_HOME;
+    else process.env.PINIX_HOME = prevPinixHome;
+    rmSync(tempPinixHome, { recursive: true, force: true });
+  });
+
   it("diffs current capture against local baseline PNG and supports --selector", async () => {
     const tmp = mkdtempSync(path.join(tmpdir(), "bb-diff-daemon-"));
     try {
