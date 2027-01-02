@@ -21,6 +21,7 @@ import {
   redactSensitiveText,
   validateSessionName,
   type CdpProtocol,
+  type InitScriptInfo,
 } from "@bb-browser/shared";
 import { TabStateManager, type NamedSession, type TabState } from "./tab-state.js";
 import {
@@ -247,6 +248,25 @@ export interface CdpUnavailableDescription {
   launchCommand: string | null;
 }
 
+export interface InitScriptInput {
+  /** Resolved local file path (or synthetic path/label in tests). */
+  path: string;
+  /** Optional display label (defaults to `path`). */
+  label?: string;
+  /** JavaScript source evaluated before page scripts on every new document. */
+  source: string;
+  /** Whether registered at daemon startup or added at runtime. */
+  origin?: "startup" | "runtime";
+}
+
+interface RegisteredInitScript {
+  id: string;
+  path: string;
+  label: string;
+  source: string;
+  origin: "startup" | "runtime";
+}
+
 export interface CdpConnectionOptions {
   /** Reconnect automatically after an unexpected socket close. Default true. */
   autoReconnect?: boolean;
@@ -294,6 +314,8 @@ export interface CdpConnectionOptions {
   headers?: Record<string, string>;
   /** Optional proxy credentials answered over CDP `Fetch.authRequired` (HTTP/HTTPS proxies). */
   proxyAuth?: { username: string; password: string };
+  /** Ordered pre-navigation init scripts registered at daemon startup. */
+  initScripts?: ReadonlyArray<InitScriptInput>;
 }
 
 export class CdpConnection {
@@ -327,6 +349,19 @@ export class CdpConnection {
    * frame contexts.
    */
   private sessionFrameContexts = new Map<string, Map<string, number>>();
+  /**
+   * Ordered registry of user-managed pre-navigation init scripts (startup and
+   * runtime). Kept strictly separate from `HUMAN_CAPTURE_SCRIPT` so
+   * `clearInitScripts()` never removes internal `__bb_trace` instrumentation.
+   */
+  private initScripts: RegisteredInitScript[] = [];
+  private nextInitScriptSeq = 1;
+  /**
+   * sessionId -> (scriptId -> CDP Page.ScriptIdentifier).
+   * Cleaned up whenever a session detaches, target is destroyed, or socket
+   * reconnects so stale identifiers never leak or break removal.
+   */
+  private sessionInitScriptIdentifiers = new Map<string, Map<string, string>>();
 
   /**
    * targetId -> frameId -> default execution context id view for top-level
@@ -449,6 +484,16 @@ export class CdpConnection {
     this.chromeStatus = options.chromeStatus;
     this.onConnectionSuccess = options.onConnectionSuccess;
     this.onConnectionFailure = options.onConnectionFailure;
+    if (options.initScripts) {
+      for (const script of options.initScripts) {
+        this.registerInitScriptEntry({
+          path: script.path,
+          label: script.label ?? script.path,
+          source: script.source,
+          origin: script.origin ?? "startup",
+        });
+      }
+    }
   }
 
   get connected(): boolean {
@@ -663,6 +708,7 @@ export class CdpConnection {
     this.childSessionEnabling.clear();
     this.attaching.clear();
     this.sessionFrameContexts.clear();
+    this.sessionInitScriptIdentifiers?.clear();
     this.creatingSessions.clear();
     this.tabManager.clearNamedSessions();
     this.currentTargetId = undefined;
@@ -1153,6 +1199,7 @@ export class CdpConnection {
           const previousSessionId = this.sessions.get(targetId);
           if (previousSessionId && previousSessionId !== sessionId) {
             this.sessionFrameContexts.delete(previousSessionId);
+            this.sessionInitScriptIdentifiers.delete(previousSessionId);
           }
           this.sessions.set(targetId, sessionId);
           this.attachedTargets.set(sessionId, targetId);
@@ -1168,6 +1215,7 @@ export class CdpConnection {
             // A new session replaces the old one; context ids from the old
             // session are dead and will be re-emitted by Runtime.enable below.
             this.sessionFrameContexts.delete(sessionId);
+            this.sessionInitScriptIdentifiers.delete(sessionId);
             // A new session replaces the old one; requests still marked
             // in-flight from it will never emit loadingFinished here.
             existingTab.clearPendingNetworkRequests();
@@ -1185,6 +1233,7 @@ export class CdpConnection {
             void this.reapplyNetworkRoutes(targetId, sessionId);
             this.reapplyNetworkConditions(targetId, sessionId);
             this.reapplyEmulation(targetId, sessionId);
+            void this.reapplyInitScripts(sessionId);
 
             // Re-inject human capture if this tab is being traced
             if (this.tabManager.isTraced(targetId)) {
@@ -1212,10 +1261,13 @@ export class CdpConnection {
           if (targetId) {
             this.attachedTargets.delete(sessionId);
             this.sessionFrameContexts.delete(sessionId);
+            this.sessionInitScriptIdentifiers.delete(sessionId);
             if (this.sessions.get(targetId) === sessionId) {
               this.sessions.delete(targetId);
             }
             this.tabManager.getTab(targetId)?.removeSessionsBySessionId(sessionId);
+          } else {
+            this.sessionInitScriptIdentifiers.delete(sessionId);
           }
           // Do NOT call tabManager.removeTab() here — detach can happen
           // during same-tab navigation (cross-origin). The tab target still
@@ -1282,6 +1334,7 @@ export class CdpConnection {
             this.sessions.delete(targetId);
             this.attachedTargets.delete(sessionId);
             this.sessionFrameContexts.delete(sessionId);
+            this.sessionInitScriptIdentifiers.delete(sessionId);
             // No reply will ever arrive for commands sent to the closed tab.
             this.rejectSessionCommandsForSession(sessionId, `Target closed: ${targetId}`);
           }
@@ -2576,12 +2629,14 @@ export class CdpConnection {
     const previousSessionId = this.sessions.get(targetId);
     if (previousSessionId && previousSessionId !== sessionId) {
       this.sessionFrameContexts.delete(previousSessionId);
+      this.sessionInitScriptIdentifiers.delete(previousSessionId);
     }
     this.attachedTargets.set(sessionId, targetId);
     // A new session re-emits every existing execution context once Runtime is
     // enabled below; drop ids from the old session so a stale frame entry
     // cannot resolve to a dead context.
     this.sessionFrameContexts.delete(sessionId);
+    this.sessionInitScriptIdentifiers.delete(sessionId);
 
     // Register in tab state manager
     const tab = this.tabManager.addTab(targetId);
@@ -2623,12 +2678,185 @@ export class CdpConnection {
     }
     this.sessions.set(targetId, sessionId);
 
-    // Re-attaching creates a new session — restore any `network route` rules and offline state
+    // Re-attaching creates a new session — restore any `network route` rules, offline state,
+    // emulation overrides, and registered pre-navigation init scripts.
     await this.reapplyNetworkRoutes(targetId, sessionId);
     this.reapplyNetworkConditions(targetId, sessionId);
     this.reapplyEmulation(targetId, sessionId);
+    await this.reapplyInitScripts(sessionId);
 
     return sessionId;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pre-navigation init scripts registry (isolated from HUMAN_CAPTURE_SCRIPT)
+  // ---------------------------------------------------------------------------
+
+  private registerInitScriptEntry(entry: {
+    path: string;
+    label: string;
+    source: string;
+    origin: "startup" | "runtime";
+  }): RegisteredInitScript {
+    const registered: RegisteredInitScript = {
+      id: `init-${this.nextInitScriptSeq++}`,
+      path: entry.path,
+      label: entry.label,
+      source: entry.source,
+      origin: entry.origin,
+    };
+    this.initScripts.push(registered);
+    return registered;
+  }
+
+  private toInitScriptInfo(entry: RegisteredInitScript): InitScriptInfo {
+    return {
+      id: entry.id,
+      path: entry.path,
+      label: entry.label,
+      origin: entry.origin,
+    };
+  }
+
+  /** Apply all registered init scripts to a single attached page session in registration order. */
+  private async reapplyInitScripts(sessionId: string): Promise<void> {
+    if (this.initScripts.length === 0) return;
+    let idMap = this.sessionInitScriptIdentifiers.get(sessionId);
+    if (!idMap) {
+      idMap = new Map<string, string>();
+      this.sessionInitScriptIdentifiers.set(sessionId, idMap);
+    }
+    // Snapshot the ordered list so concurrent mutations cannot corrupt iteration;
+    // execute sequentially so script execution order matches registration order.
+    const scripts = [...this.initScripts];
+    for (const script of scripts) {
+      if (!this.attachedTargets.has(sessionId)) {
+        this.sessionInitScriptIdentifiers.delete(sessionId);
+        return;
+      }
+      if (idMap.has(script.id)) continue;
+      try {
+        const res = await this.sendSessionCommand<{ identifier?: string }>(
+          sessionId,
+          "Page.addScriptToEvaluateOnNewDocument",
+          { source: script.source },
+        );
+        if (!this.attachedTargets.has(sessionId)) {
+          this.sessionInitScriptIdentifiers.delete(sessionId);
+          return;
+        }
+        // Only record if the script is still registered (it may have been removed mid-await).
+        const stillRegistered = this.initScripts.some((s) => s.id === script.id);
+        if (res?.identifier) {
+          if (stillRegistered) {
+            idMap.set(script.id, res.identifier);
+          } else {
+            await this.sendSessionCommand(
+              sessionId,
+              "Page.removeScriptToEvaluateOnNewDocument",
+              { identifier: res.identifier },
+            ).catch(() => {});
+          }
+        }
+      } catch {
+        // Session may have detached mid-attach; cleanup happens on detach/teardown.
+      }
+    }
+    if (!this.attachedTargets.has(sessionId) || idMap.size === 0) {
+      if (!this.attachedTargets.has(sessionId)) {
+        this.sessionInitScriptIdentifiers.delete(sessionId);
+      }
+    }
+  }
+
+  /** Return ordered metadata for all active user init scripts. */
+  listInitScripts(): InitScriptInfo[] {
+    return this.initScripts.map((entry) => this.toInitScriptInfo(entry));
+  }
+
+  /**
+   * Register a pre-navigation init script and immediately install it on all
+   * currently attached top-level page sessions.
+   */
+  async addInitScript(input: InitScriptInput): Promise<InitScriptInfo> {
+    const entry = this.registerInitScriptEntry({
+      path: input.path,
+      label: input.label ?? input.path,
+      source: input.source,
+      origin: input.origin ?? "runtime",
+    });
+    const sessionIds = Array.from(new Set(this.sessions.values()));
+    for (const sessionId of sessionIds) {
+      if (!this.attachedTargets.has(sessionId)) continue;
+      let idMap = this.sessionInitScriptIdentifiers.get(sessionId);
+      if (!idMap) {
+        idMap = new Map<string, string>();
+        this.sessionInitScriptIdentifiers.set(sessionId, idMap);
+      }
+      if (idMap.has(entry.id)) continue;
+      try {
+        const res = await this.sendSessionCommand<{ identifier?: string }>(
+          sessionId,
+          "Page.addScriptToEvaluateOnNewDocument",
+          { source: entry.source },
+        );
+        if (res?.identifier && this.attachedTargets.has(sessionId)) {
+          idMap.set(entry.id, res.identifier);
+        }
+      } catch {
+        // Session may have detached concurrently.
+      }
+    }
+    return this.toInitScriptInfo(entry);
+  }
+
+  /**
+   * Remove a single init script by ID from the registry and call
+   * `Page.removeScriptToEvaluateOnNewDocument` on every attached session.
+   */
+  async removeInitScript(id: string): Promise<boolean> {
+    const index = this.initScripts.findIndex((entry) => entry.id === id);
+    if (index < 0) return false;
+    this.initScripts.splice(index, 1);
+
+    for (const [sessionId, idMap] of [...this.sessionInitScriptIdentifiers.entries()]) {
+      const cdpIdentifier = idMap.get(id);
+      if (cdpIdentifier === undefined) continue;
+      idMap.delete(id);
+      if (idMap.size === 0) {
+        this.sessionInitScriptIdentifiers.delete(sessionId);
+      }
+      if (this.attachedTargets.has(sessionId)) {
+        await this.sendSessionCommand(
+          sessionId,
+          "Page.removeScriptToEvaluateOnNewDocument",
+          { identifier: cdpIdentifier },
+        ).catch(() => {});
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Remove all user-registered init scripts from the registry and every
+   * attached session. Never removes internal `HUMAN_CAPTURE_SCRIPT`.
+   */
+  async clearInitScripts(): Promise<string[]> {
+    const removedIds = this.initScripts.map((entry) => entry.id);
+    this.initScripts = [];
+
+    for (const [sessionId, idMap] of [...this.sessionInitScriptIdentifiers.entries()]) {
+      this.sessionInitScriptIdentifiers.delete(sessionId);
+      if (!this.attachedTargets.has(sessionId)) continue;
+      for (const cdpIdentifier of idMap.values()) {
+        await this.sendSessionCommand(
+          sessionId,
+          "Page.removeScriptToEvaluateOnNewDocument",
+          { identifier: cdpIdentifier },
+        ).catch(() => {});
+      }
+    }
+    return removedIds;
   }
 
   // ---------------------------------------------------------------------------

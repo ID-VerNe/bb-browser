@@ -171,6 +171,9 @@ export const REMOTE_ALLOWED_COMMANDS = [
  *   these as remote-allowed; the classification was tightened during review
  *   to match the current default-deny policy for newly added stateful
  *   browser-override primitives.)
+ * - `init_script` reads local JavaScript files and injects arbitrary JS via
+ *   `Page.addScriptToEvaluateOnNewDocument` into every document before page
+ *   scripts execute, with full access to all origins and page globals.
  */
 export const REMOTE_SENSITIVE_COMMANDS = [
   "eval",
@@ -193,6 +196,7 @@ export const REMOTE_SENSITIVE_COMMANDS = [
   "mouse",
   "resize",
   "emulate",
+  "init_script",
 ] as const;
 
 const REMOTE_ALLOWED = new Set<string>(REMOTE_ALLOWED_COMMANDS);

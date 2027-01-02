@@ -80,6 +80,7 @@ const NO_TAB_PROPAGATION_METHODS = new Set([
   "session_list",
   "session_close",
   "session_close_all",
+  "init_script",
 ]);
 
 /**
@@ -141,6 +142,8 @@ export interface HttpServerOptions {
   allowedDomains?: readonly string[];
   /** Per-process CSPRNG nonce when `--content-boundaries` is enabled. */
   contentBoundaryNonce?: string;
+  /** Resolved startup `--init-script` paths reported in `/status`. */
+  initScripts?: readonly string[];
 }
 
 export class HttpServer {
@@ -157,6 +160,7 @@ export class HttpServer {
   private readonly portFallback: boolean;
   private readonly allowedDomains?: readonly string[];
   private readonly contentBoundaryNonce?: string;
+  private readonly initScripts?: readonly string[];
   private startTime = 0;
 
   constructor(options: HttpServerOptions) {
@@ -172,6 +176,7 @@ export class HttpServer {
     this.portFallback = options.portFallback ?? true;
     this.allowedDomains = options.allowedDomains;
     this.contentBoundaryNonce = options.contentBoundaryNonce;
+    this.initScripts = options.initScripts;
   }
 
   /**
@@ -742,6 +747,7 @@ export class HttpServer {
       currentTargetId: this.cdp.currentTargetId,
       allowedDomains: this.allowedDomains ? [...this.allowedDomains] : [],
       contentBoundaries: Boolean(this.contentBoundaryNonce),
+      initScripts: this.initScripts ? [...this.initScripts] : [],
       tabs,
     };
 

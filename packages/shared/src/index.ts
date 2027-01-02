@@ -21,6 +21,7 @@ export {
   type FindLocatorKind,
   type FindResult,
   type FrameListEntry,
+  type InitScriptInfo,
   type JSErrorInfo,
   type MouseButton,
   type NetworkRequestInfo,
@@ -264,3 +265,11 @@ export {
   normalizeMarkdown,
   postProcessReadContent,
 } from "./read.js";
+
+export {
+  type LoadedInitScript,
+  parseInitScriptsEnv,
+  normalizeInitScriptPath,
+  loadInitScriptSync,
+  loadInitScriptAsync,
+} from "./init-scripts.js";

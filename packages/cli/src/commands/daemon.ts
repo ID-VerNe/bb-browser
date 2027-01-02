@@ -37,6 +37,7 @@ interface DaemonStatusMessages {
   allowedDomains: (domains: string) => string;
   unrestricted: string;
   contentBoundaries: (enabled: boolean) => string;
+  initScripts: (scripts: string) => string;
   daemonStopped: string;
   daemonStopFailed: string;
   daemonWasNotRunning: string;
@@ -84,6 +85,7 @@ const DAEMON_STATUS_MESSAGES: Record<Locale, DaemonStatusMessages> = {
     allowedDomains: (domains) => `Allowed domains:    ${domains}`,
     unrestricted: "(unrestricted)",
     contentBoundaries: (enabled) => `Content boundaries: ${enabled ? "enabled" : "disabled"}`,
+    initScripts: (scripts) => `Init scripts:       ${scripts}`,
     daemonStopped: "Daemon stopped",
     daemonStopFailed: "Daemon stop failed; the daemon record was preserved.",
     daemonWasNotRunning: "Daemon was not running",
@@ -138,6 +140,7 @@ const DAEMON_STATUS_MESSAGES: Record<Locale, DaemonStatusMessages> = {
     allowedDomains: (domains) => `允许的域名：    ${domains}`,
     unrestricted: "（无限制）",
     contentBoundaries: (enabled) => `内容边界：      ${enabled ? "已启用" : "未启用"}`,
+    initScripts: (scripts) => `初始化脚本：    ${scripts}`,
     daemonStopped: "守护进程已停止",
     daemonStopFailed: "停止守护进程失败；已保留 daemon 记录。",
     daemonWasNotRunning: "守护进程未在运行",
@@ -497,6 +500,12 @@ function printContainmentPolicy(
   const domainsLabel = allowedDomains.length > 0 ? allowedDomains.join(", ") : m.unrestricted;
   console.log(m.allowedDomains(domainsLabel));
   console.log(m.contentBoundaries(status.contentBoundaries === true));
+  const initScripts = Array.isArray(status.initScripts)
+    ? status.initScripts.filter((s): s is string => typeof s === "string")
+    : [];
+  if (initScripts.length > 0) {
+    console.log(m.initScripts(initScripts.join(", ")));
+  }
 }
 
 export async function shutdownCommand(

@@ -24,6 +24,7 @@ import {
   createProfileSnapshot,
   hasManagedLaunchFlags,
   isDaemonStartupInProgress,
+  normalizeInitScriptPath,
   redactCdpUrl,
   redactSensitiveText,
   type DaemonInfo,
@@ -61,6 +62,7 @@ export interface DaemonLaunchOptions {
   executablePath?: string;
   cdpUrl?: string;
   cdpHeaders?: Record<string, string>;
+  initScripts?: string[];
 }
 
 let cachedInfo: DaemonInfo | null = null;
@@ -92,6 +94,9 @@ export function setDefaultLaunchOptions(options: DaemonLaunchOptions): void {
     ...(options.cdpUrl ? { cdpUrl: options.cdpUrl } : {}),
     ...(options.cdpHeaders && Object.keys(options.cdpHeaders).length > 0
       ? { cdpHeaders: { ...options.cdpHeaders } }
+      : {}),
+    ...(options.initScripts && options.initScripts.length > 0
+      ? { initScripts: [...options.initScripts] }
       : {}),
   };
 }
@@ -239,6 +244,7 @@ export function canUseFileWarmPath(
   if (options.daemonArgs && options.daemonArgs.length > 0) return false;
   if (hasExplicitCdpOverride()) return false;
   if (hasExplicitLaunchOverride(defaultLaunchOptions)) return false;
+  if (defaultLaunchOptions.initScripts && defaultLaunchOptions.initScripts.length > 0) return false;
   if (defaultCdpOptions.host || defaultCdpOptions.port) return false;
   if (!isProcessAlive(info.pid)) return false;
   if (!isDaemonVersionMatch({ version: info.version })) return false;
@@ -482,6 +488,8 @@ export interface ReusableDaemonStatus {
   allowedDomains?: string[];
   /** Whether per-process content boundary wrapping is enabled. */
   contentBoundaries?: boolean;
+  /** Ordered resolved paths of startup pre-navigation init scripts. */
+  initScripts?: string[];
 }
 
 /**
@@ -1012,6 +1020,7 @@ export interface DaemonProfileLaunchSpec {
 export interface RequestedContainmentPolicy {
   allowedDomains?: string[];
   contentBoundaries?: boolean;
+  initScripts?: string[];
 }
 
 function normalizeDomainList(values: readonly string[]): string[] {
@@ -1030,9 +1039,12 @@ function normalizeDomainList(values: readonly string[]): string[] {
  */
 export function extractRequestedContainmentPolicy(
   daemonArgs: readonly string[] = [],
+  cwd: string = process.cwd(),
 ): RequestedContainmentPolicy {
   let allowedDomains: string[] | undefined;
   let contentBoundaries: boolean | undefined;
+  const initScripts: string[] = [];
+  let sawInitScriptFlag = false;
   for (let i = 0; i < daemonArgs.length; i += 1) {
     const arg = daemonArgs[i];
     if (arg === "--allowed-domains") {
@@ -1051,11 +1063,28 @@ export function extractRequestedContainmentPolicy(
     }
     if (arg === "--content-boundaries") {
       contentBoundaries = true;
+      continue;
+    }
+    if (arg === "--init-script") {
+      sawInitScriptFlag = true;
+      const next = daemonArgs[i + 1];
+      if (next !== undefined) {
+        const trimmed = next.trim();
+        if (trimmed) initScripts.push(normalizeInitScriptPath(trimmed, cwd));
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith("--init-script=")) {
+      sawInitScriptFlag = true;
+      const trimmed = arg.slice("--init-script=".length).trim();
+      if (trimmed) initScripts.push(normalizeInitScriptPath(trimmed, cwd));
     }
   }
   return {
     ...(allowedDomains !== undefined ? { allowedDomains } : {}),
     ...(contentBoundaries !== undefined ? { contentBoundaries } : {}),
+    ...(sawInitScriptFlag ? { initScripts } : {}),
   };
 }
 
@@ -1110,10 +1139,25 @@ export function redactDaemonArgsForDisplay(daemonArgs: readonly string[]): strin
 export function assertDaemonPolicyMatch(
   status: ReusableDaemonStatus,
   daemonArgs?: readonly string[],
+  fallbackInitScripts?: readonly string[],
 ): void {
-  if (!daemonArgs || daemonArgs.length === 0) return;
-  const requested = extractRequestedContainmentPolicy(daemonArgs);
-  if (requested.allowedDomains === undefined && requested.contentBoundaries === undefined) {
+  const requestedFromArgs =
+    daemonArgs && daemonArgs.length > 0
+      ? extractRequestedContainmentPolicy(daemonArgs)
+      : {};
+  const requested: RequestedContainmentPolicy = {
+    ...requestedFromArgs,
+    ...(requestedFromArgs.initScripts === undefined &&
+    fallbackInitScripts &&
+    fallbackInitScripts.length > 0
+      ? { initScripts: fallbackInitScripts.map((entry) => normalizeInitScriptPath(entry)) }
+      : {}),
+  };
+  if (
+    requested.allowedDomains === undefined &&
+    requested.contentBoundaries === undefined &&
+    requested.initScripts === undefined
+  ) {
     return;
   }
 
@@ -1151,8 +1195,35 @@ export function assertDaemonPolicyMatch(
     mismatches.push(`contentBoundaries (running: ${activeLabel}, requested: enabled)`);
   }
 
+  if (requested.initScripts !== undefined) {
+    const activeScripts = Array.isArray(status.initScripts)
+      ? status.initScripts.filter((entry): entry is string => typeof entry === "string")
+      : null;
+    const sameScripts =
+      activeScripts !== null &&
+      activeScripts.length === requested.initScripts.length &&
+      activeScripts.every((script, index) => script === requested.initScripts![index]);
+    if (!sameScripts) {
+      const activeLabel =
+        activeScripts === null
+          ? "unknown (older daemon)"
+          : activeScripts.length > 0
+            ? activeScripts.join(", ")
+            : "(none)";
+      const requestedLabel =
+        requested.initScripts.length > 0
+          ? requested.initScripts.join(", ")
+          : "(none)";
+      mismatches.push(`initScripts (running: ${activeLabel}, requested: ${requestedLabel})`);
+    }
+  }
+
   if (mismatches.length > 0) {
-    const safeArgs = redactDaemonArgsForDisplay(daemonArgs).join(" ");
+    const displayArgs =
+      daemonArgs && daemonArgs.length > 0
+        ? daemonArgs
+        : (requested.initScripts ?? []).flatMap((scriptPath) => ["--init-script", scriptPath]);
+    const safeArgs = redactDaemonArgsForDisplay(displayArgs).join(" ");
     throw new Error(
       `bb-browser: running daemon has a different security policy: ${mismatches.join("; ")}.\n` +
         "Stop the running daemon first and restart with the desired flags:\n" +
@@ -1309,6 +1380,18 @@ export function buildDaemonSpawnSpec(
   if (launchOptions?.cdpHeaders && Object.keys(launchOptions.cdpHeaders).length > 0) {
     childEnv.BB_BROWSER_CDP_HEADERS = JSON.stringify(launchOptions.cdpHeaders);
   }
+  const hasInitScriptInDaemonArgs = daemonArgs.some(
+    (arg) => arg === "--init-script" || arg.startsWith("--init-script="),
+  );
+  if (
+    !hasInitScriptInDaemonArgs &&
+    launchOptions?.initScripts &&
+    launchOptions.initScripts.length > 0
+  ) {
+    for (const scriptPath of launchOptions.initScripts) {
+      args.push("--init-script", scriptPath);
+    }
+  }
 
   if (profileLaunch) {
     args.push("--user-data-dir", profileLaunch.userDataDir);
@@ -1401,7 +1484,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
 
     if (status && isReusableDaemonStatus(status)) {
       if (isDaemonVersionMatch(status)) {
-        assertDaemonPolicyMatch(status, options.daemonArgs);
+        assertDaemonPolicyMatch(status, options.daemonArgs, defaultLaunchOptions.initScripts);
         // Warn only when we actually keep it — a daemon about to be stopped
         // would make the "still in use" advice false.
         warnIfProtocolMismatch(status);
@@ -1591,7 +1674,7 @@ export async function ensureDaemon(options: EnsureDaemonOptions = {}): Promise<v
 
       if (isReusableDaemonStatus(status)) {
         if (isDaemonVersionMatch(status)) {
-          assertDaemonPolicyMatch(status, options.daemonArgs);
+          assertDaemonPolicyMatch(status, options.daemonArgs, defaultLaunchOptions.initScripts);
           warnIfProtocolMismatch(status);
           cachedInfo = activeInfo;
           daemonReady = true;

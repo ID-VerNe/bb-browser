@@ -128,6 +128,8 @@ export interface ParsedArgs {
     noSubmit?: boolean;
     /** Repeatable --header "Name: Value" values (network route). */
     headers?: string[];
+    /** Repeatable --init-script <path> values (daemon startup / global launch). */
+    initScripts?: string[];
     /** --resource-type <type> filter (network route / unroute). */
     resourceType?: string;
     /** --screenshots capture per-action viewport screenshots (trace start). */

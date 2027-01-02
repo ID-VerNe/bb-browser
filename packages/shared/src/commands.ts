@@ -672,6 +672,16 @@ export const COMMANDS: CommandDef[] = [
     },
   },
   {
+    method: "init_script", group: "debug",
+    description: "Manage pre-navigation init scripts evaluated before page scripts on every document load (add, list, remove, clear)",
+    requiresTab: false,
+    params: {
+      action: { type: "string", required: true, position: 0, description: "Sub-command: add, list, remove, clear" },
+      path: { type: "string", required: false, position: 1, description: "Local JavaScript file path (for add)" },
+      scriptId: { type: "string", required: false, description: "Init script ID to remove (for remove)" },
+    },
+  },
+  {
     method: "auth", group: "interact",
     description: "Manage AES-256-GCM encrypted login profiles and fill credentials without exposing passwords",
     requiresTab: false,

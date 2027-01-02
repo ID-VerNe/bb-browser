@@ -55,6 +55,7 @@ import { cookiesCommand } from "./commands/cookies.js";
 import { storageCommand } from "./commands/storage.js";
 import { stateCommand } from "./commands/state.js";
 import { sourceCommand as sourceCmd } from "./commands/source.js";
+import { initScriptCommand } from "./commands/init-script.js";
 import { siteCommand } from "./commands/site.js";
 import { configCommand } from "./commands/config.js";
 import { mcpCommand } from "./commands/mcp.js";
@@ -330,6 +331,7 @@ async function main(): Promise<void> {
       executablePath: effectiveExecutablePath,
       cdpUrl: effectiveCdpUrl,
       cdpHeaders: effectiveCdpHeaders,
+      initScripts: parsed.flags.initScripts,
     });
 
     const managedLaunchActive = hasManagedLaunchFlags({
@@ -1188,6 +1190,11 @@ async function main(): Promise<void> {
           tabId: globalTabId,
           cursor: parsed.flags.cursor,
         });
+        break;
+      }
+
+      case "init-script": {
+        await initScriptCommand(parsed.args, { json: parsed.flags.json });
         break;
       }
 

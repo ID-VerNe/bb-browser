@@ -36,6 +36,7 @@ import { buildGetRequest } from "./commands/get.js";
 import { buildFindRequest } from "./commands/find.js";
 import { buildGotoRequest } from "./commands/goto.js";
 import { buildHoverRequest } from "./commands/hover.js";
+import { buildInitScriptRequest } from "./commands/init-script.js";
 import { buildBackRequest, buildForwardRequest, buildReloadRequest } from "./commands/nav.js";
 import { buildNetworkRequest } from "./commands/network.js";
 import { buildOpenRequest } from "./commands/open.js";
@@ -107,6 +108,7 @@ export const COMMAND_REQUEST_BUILDERS: Readonly<Record<string, CommandRequestBui
   storage: buildStorageRequest,
   state: buildStateRequest,
   source: buildSourceRequest,
+  "init-script": buildInitScriptRequest,
   auth: buildAuthRequest,
 };
 

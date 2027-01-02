@@ -38,8 +38,8 @@ function stripAllowed(text: string): string {
 }
 
 describe("per-command English help coverage (#361)", () => {
-  it("locks the command count at 56 (no registry count change)", () => {
-    assert.equal(Object.keys(COMMAND_REGISTRY).length, 56);
+  it("locks the command count at 57 (includes init-script)", () => {
+    assert.equal(Object.keys(COMMAND_REGISTRY).length, 57);
   });
 
   it("renders every command in English without unexpected CJK", () => {

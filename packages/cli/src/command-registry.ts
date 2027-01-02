@@ -857,10 +857,29 @@ const COMMAND_HELP_RAW: Record<string, CommandHelpEntry> = {
       ["--hub-token <token>", "Hub 认证 token（透传 daemon）"],
       ["--allowed-domains <list>", "逗号分隔的允许域名白名单（如 example.com,*.example.com，也可设 BB_ALLOWED_DOMAINS）"],
       ["--content-boundaries", "使用每进程随机 nonce 边界包裹 snap/get/eval 返回的页面内容（也可设 BB_CONTENT_BOUNDARIES=1）"],
+      ["--init-script <path>", "启动时注入的预导航初始化脚本路径（可重复传入，未传时回退 BB_BROWSER_INIT_SCRIPTS）"],
     ],
     notes: [
       "不带额外参数调用 daemon start 会复用已运行的健康 daemon。",
-      "若运行中的 daemon 与请求的 --allowed-domains 或 --content-boundaries 策略不一致，daemon start 会失败退出；需先执行 bb-browser daemon stop 再重新启动以切换安全策略。",
+      "若运行中的 daemon 与请求的 --allowed-domains、--content-boundaries 或 --init-script 策略不一致，daemon start 会失败退出；需先执行 bb-browser daemon stop 再重新启动以切换配置。",
+    ],
+  },
+  "init-script": {
+    usage: [
+      "bb-browser init-script add <path>",
+      "bb-browser init-script [list]",
+      "bb-browser init-script remove <id>",
+      "bb-browser init-script clear",
+    ],
+    summary: "管理预导航初始化脚本（在每个文档加载时先于页面脚本执行），无需重启 daemon。",
+    args: [
+      ["action", "子命令：add | list（默认）| remove | clear"],
+      ["path", "本地 JavaScript 文件路径（add 使用）"],
+      ["id", "初始化脚本稳定 ID（remove 使用，可通过 list 查看）"],
+    ],
+    notes: [
+      "add 会校验本地文件并立即安装到所有已附加标签页及后续新建/导航的标签页。",
+      "remove 和 clear 会同步从所有已附加标签页移除对应脚本，不影响内部 trace 采集脚本。",
     ],
   },
   config: {
@@ -1170,6 +1189,7 @@ export const FLAG_SPECS: readonly FlagSpec[] = [
   { name: "--password-selector", field: "passwordSelector", kind: "string" },
   { name: "--submit-selector", field: "submitSelector", kind: "string" },
   { name: "--header", field: "headers", kind: "string", repeatable: true },
+  { name: "--init-script", field: "initScripts", kind: "string", repeatable: true },
   { name: "--resource-type", field: "resourceType", kind: "string" },
   { name: "--group", field: "group", kind: "string" },
   { name: "--button", field: "button", kind: "string" },
