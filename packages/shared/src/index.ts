@@ -172,6 +172,12 @@ export {
 } from "./pinix-carrier.js";
 
 export {
+  type ParsedContentBoundary,
+  parseContentBoundary,
+  rewrapContentBoundary,
+} from "./content-boundary.js";
+
+export {
   SITE_SCAN_CONCURRENCY,
   type SiteArgDef,
   type SiteMeta,

@@ -44,9 +44,39 @@ export type { SiteMeta };
 // implementation.
 export { matchSiteSearch };
 
+export interface SiteAdapterError {
+  message: string;
+  hint?: string;
+  action?: string;
+}
+
 export interface SiteRunResult {
   tab?: string;
   result: unknown;
+  /** Present when the adapter returned a structured `{ error, hint?, action? }` object. */
+  adapterError?: SiteAdapterError;
+}
+
+/**
+ * Detect structured adapter error objects (`{ error, hint?, action? }`) so the
+ * daemon can promote them to protocol-level `Response.error` instead of
+ * wrapping them inside untrusted content boundary markers.
+ */
+export function extractSiteAdapterError(value: unknown): SiteAdapterError | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.error !== "string" || obj.error.length === 0) {
+    return undefined;
+  }
+  const hint = typeof obj.hint === "string" && obj.hint.length > 0 ? obj.hint : undefined;
+  const action = typeof obj.action === "string" && obj.action.length > 0 ? obj.action : undefined;
+  return {
+    message: obj.error,
+    ...(hint !== undefined ? { hint } : {}),
+    ...(action !== undefined ? { action } : {}),
+  };
 }
 
 export interface ExecuteSiteAdapterOptions {
@@ -986,20 +1016,21 @@ export async function executeSiteAdapter(
       }
       targetId = created.targetId;
       shortId = cdp.tabManager.getTab(created.targetId)?.shortId;
-      // The created tab is dedicated to this adapter run. For strictDomain
-      // adapters, require it to finish loading on the exact expected domain;
-      // if it redirects off-domain (e.g. an external SSO/login page), close it
-      // so retries never leak tabs and return a structured recovery error
-      // (after enforcing security guards on the redirected URL).
+      // The created tab is dedicated to this adapter run. Require it to finish
+      // loading on the adapter's domain (exact host when strictDomain is true,
+      // same-root subdomain otherwise); if it redirects off-domain (e.g. an
+      // external SSO/login page), close it so retries never leak tabs and
+      // return a structured recovery error (after enforcing security guards on
+      // the redirected URL).
       const ready = await waitForSiteReady(
         cdp,
         targetId,
-        site.strictDomain ? site.domain : undefined,
+        site.domain,
         {
           timeoutMs: remainingMs(),
           pollMs,
           strictDomain: site.strictDomain,
-          failFastOffDomain: site.strictDomain === true,
+          failFastOffDomain: true,
         },
       );
       if (!ready.ready) {
@@ -1011,12 +1042,18 @@ export async function executeSiteAdapter(
             effectiveAllowedDomains,
             options.resolveAddresses,
           );
+          const errorPayload = {
+            error: `Login required: ${startUrl} redirected off-domain to ${ready.href}`,
+            hint: `The background tab redirected away from ${site.domain} (commonly an SSO or login page) and was closed. Open https://${site.domain} in your browser, sign in, and retry.`,
+            action: `bb-browser open https://${site.domain}`,
+          };
           return {
             tab: undefined,
-            result: {
-              error: `Login required: ${startUrl} redirected off-domain to ${ready.href}`,
-              hint: `The background tab redirected away from ${site.domain} (commonly an SSO or login page) and was closed. Open https://${site.domain} in your browser, sign in, and retry.`,
-              action: `bb-browser open https://${site.domain}`,
+            result: errorPayload,
+            adapterError: {
+              message: errorPayload.error,
+              hint: errorPayload.hint,
+              action: errorPayload.action,
             },
           };
         }
@@ -1069,10 +1106,19 @@ export async function executeSiteAdapter(
   // functions (e.g. findTransactionIdGenerator for Twitter) are available.
   const adapterDir = dirname(site.filePath);
   const helperPath = join(adapterDir, "_helper.js");
-  const [helperContent, jsContent] = await Promise.all([
-    readFile(helperPath, "utf-8").catch(() => null),
-    readFile(site.filePath, "utf-8"),
-  ]);
+  let helperContent: string | null;
+  let jsContent: string;
+  try {
+    [helperContent, jsContent] = await Promise.all([
+      readFile(helperPath, "utf-8").catch(() => null),
+      readFile(site.filePath, "utf-8"),
+    ]);
+  } catch (error) {
+    if (createdTargetId) {
+      await closeTargetQuietly(cdp, createdTargetId);
+    }
+    throw error;
+  }
   const helperScript = helperContent !== null ? helperContent + "\n" : "";
   const jsBody = jsContent.replace(/\/\*\s*@meta[\s\S]*?\*\//, "").trim();
   const argsJson = JSON.stringify(args);
@@ -1092,6 +1138,9 @@ export async function executeSiteAdapter(
       break;
     } catch (error) {
       if (site.readOnly !== true || !isContextLostError(error) || attempt >= 2) {
+        if (createdTargetId) {
+          await closeTargetQuietly(cdp, createdTargetId);
+        }
         throw error;
       }
       const ready = await waitForSiteReady(
@@ -1100,7 +1149,12 @@ export async function executeSiteAdapter(
         expectedDomainOnRetry,
         { timeoutMs: remainingMs(), pollMs, strictDomain: site.strictDomain },
       );
-      if (!ready.ready) throw error;
+      if (!ready.ready) {
+        if (createdTargetId) {
+          await closeTargetQuietly(cdp, createdTargetId);
+        }
+        throw error;
+      }
       if (ready.href) {
         try {
           await guardSiteUrl(
@@ -1121,6 +1175,18 @@ export async function executeSiteAdapter(
   }
 
   const unwrapped = unwrapPinixSiteResult(result, options.rawEnvelope === true);
+  const adapterError = extractSiteAdapterError(unwrapped);
+  if (adapterError) {
+    if (createdTargetId) {
+      await closeTargetQuietly(cdp, createdTargetId);
+    }
+    return {
+      tab: createdTargetId ? undefined : shortId,
+      result: unwrapped,
+      adapterError,
+    };
+  }
+
   let finalResult: unknown = unwrapped;
   if (options.contentBoundaryNonce && options.rawEnvelope !== true) {
     const serialized = typeof unwrapped === "string" ? unwrapped : JSON.stringify(unwrapped);

@@ -49,10 +49,28 @@ const LEGACY_ARG_ALIASES: Record<string, string> = {
   limit: "count",
 };
 
+const NEGATIVE_NUMBER_RE = /^-\d+(?:\.\d+)?$/;
+
 function formatValidAdapterFlags(argDefs: SiteArgsMeta): string {
   const keys = Object.keys(argDefs);
   if (keys.length === 0) return "(none)";
   return keys.map((k) => `--${k}`).join(", ");
+}
+
+function assertAdapterFlagValue(
+  rawFlag: string,
+  next: string | undefined,
+  argDefs: SiteArgsMeta,
+  adapterName?: string,
+): string {
+  if (next === undefined || (next.startsWith("-") && !NEGATIVE_NUMBER_RE.test(next))) {
+    const infoCmd = `bb-browser site info ${adapterName ?? "<adapter>"}`;
+    throw new CliUsageError(
+      `Option "--${rawFlag}" requires a value${adapterName ? ` for site adapter "${adapterName}"` : ""}. Valid adapter options: ${formatValidAdapterFlags(argDefs)}.`,
+      `Pass a value after "--${rawFlag}" (or use "--${rawFlag}=<value>" if the value starts with "-"). Run '${infoCmd}' to see supported arguments.`,
+    );
+  }
+  return next;
 }
 
 /**
@@ -96,11 +114,8 @@ export function parseSiteArgs(
         if (inline !== undefined) {
           named[flag] = inline;
         } else {
-          const next = rawArgs[i + 1];
-          if (next !== undefined) {
-            named[flag] = next;
-            i++;
-          }
+          named[flag] = assertAdapterFlagValue(flag, rawArgs[i + 1], argDefs, adapterName);
+          i++;
         }
         continue;
       }
@@ -109,11 +124,9 @@ export function parseSiteArgs(
         if (inline !== undefined) {
           if (named[canonical] === undefined) named[canonical] = inline;
         } else {
-          const next = rawArgs[i + 1];
-          if (next !== undefined) {
-            if (named[canonical] === undefined) named[canonical] = next;
-            i++;
-          }
+          const val = assertAdapterFlagValue(flag, rawArgs[i + 1], argDefs, adapterName);
+          if (named[canonical] === undefined) named[canonical] = val;
+          i++;
         }
         continue;
       }
@@ -156,6 +169,14 @@ export function parseSiteArgs(
     if (result[argName] !== undefined) continue;
     if (posIdx >= positional.length) continue;
     result[argName] = positional[posIdx++];
+  }
+  if (posIdx < positional.length) {
+    const extra = positional.slice(posIdx);
+    const infoCmd = `bb-browser site info ${adapterName ?? "<adapter>"}`;
+    throw new CliUsageError(
+      `Too many positional arguments${adapterName ? ` for site adapter "${adapterName}"` : ""}: unexpected ${extra.map((a) => JSON.stringify(a)).join(", ")}. Valid adapter options: ${formatValidAdapterFlags(argDefs)}.`,
+      `Run '${infoCmd}' to see supported arguments.`,
+    );
   }
   return result;
 }

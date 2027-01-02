@@ -21,8 +21,11 @@ import {
   findSite,
   getAllSites,
   matchSiteSearch,
+  parseContentBoundary,
+  rewrapContentBoundary,
   scanSites,
   unwrapPinixSiteResult,
+  type ParsedContentBoundary,
   type Request,
   type Response,
   type SiteMeta,
@@ -43,6 +46,9 @@ import { parseSiteArgs, sliceAfter } from "../site-args.js";
 import {
   existsSync,
   mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
 } from "node:fs";
 import { resolveSiteErrorHint, type SiteBrowserMode } from "../site-errors.js";
 import { join } from "node:path";
@@ -139,11 +145,21 @@ function emitSiteOutput(
   data: unknown,
   options: SiteOptions,
   renderText: () => void,
-  { envelope = false }: { envelope?: boolean } = {},
+  {
+    envelope = false,
+    boundary,
+  }: { envelope?: boolean; boundary?: ParsedContentBoundary | null } = {},
 ): void {
   if (options.jq) {
     const expr = normalizeSiteJqExpr(data, options.jq);
     const results = applyJq(data, expr);
+    if (boundary) {
+      if (results.length > 0) {
+        const lines = results.map((r) => (typeof r === "string" ? r : JSON.stringify(r)));
+        console.log(rewrapContentBoundary(lines.join("\n"), boundary));
+      }
+      return;
+    }
     for (const r of results) {
       console.log(typeof r === "string" ? r : JSON.stringify(r));
     }
@@ -151,7 +167,21 @@ function emitSiteOutput(
   }
 
   if (options.json) {
-    console.log(envelope ? JSON.stringify({ result: data }) : JSON.stringify(data, null, 2));
+    if (envelope) {
+      const payload = boundary
+        ? {
+            result: data,
+            contentBoundary: {
+              nonce: boundary.nonce,
+              ...(boundary.type !== undefined ? { type: boundary.type } : {}),
+              ...(boundary.origin !== undefined ? { origin: boundary.origin } : {}),
+            },
+          }
+        : { result: data };
+      console.log(JSON.stringify(payload));
+    } else {
+      console.log(JSON.stringify(data, null, 2));
+    }
     return;
   }
 
@@ -697,10 +727,15 @@ export function runCommunitySitesUpdate(
   const commands = getSiteUpdatePullCommands(branch);
   runGitWithLockRetry(commands.fetch, dir);
   runGitWithLockRetry(commands.merge, dir);
+  touchSilentUpdateStamp(dir, Date.now());
   return { branch, commands };
 }
 
 // ── 社区库更新（后台静默）────────────────────────────────────────
+
+/** 后台静默更新冷却窗口（15 分钟），避免频繁起 git 进程与锁争用 */
+export const SILENT_UPDATE_COOLDOWN_MS = 15 * 60 * 1000;
+const SILENT_UPDATE_STAMP_FILE = ".bb-last-silent-update";
 
 /** `site update` 已经在当前进程里更新过，不需要再跑后台更新 */
 export function shouldSilentUpdate(subCommand: string | undefined): boolean {
@@ -729,17 +764,52 @@ const defaultSpawn: SpawnFn = (command, args, options) => spawn(command, args, o
 export interface SilentUpdateDeps {
   /** 仓库目录，默认 ~/.bb-browser/bb-sites */
   dir?: string;
-  /** 解析当前分支（本地 rev-parse，不联网）；返回 null 表示跳过 */
+  /** 解析当前分支（直接读 .git/HEAD，不联网也不起子进程）；返回 null 表示跳过 */
   resolveBranch?: (dir: string) => string | null;
   spawn?: SpawnFn;
+  /** 静默更新冷却窗口（毫秒），默认 SILENT_UPDATE_COOLDOWN_MS */
+  cooldownMs?: number;
+  /** 当前时间戳（毫秒），默认 Date.now */
+  now?: () => number;
 }
 
-/** 本地 rev-parse 取分支；detached HEAD 或失败返回 null */
-function resolveCommunitySitesBranch(dir: string): string | null {
+/**
+ * 直接读取 `.git/HEAD` 获取当前分支，避免每次命令退出都同步 spawn `git rev-parse`。
+ * detached HEAD、gitdir 指针文件或文件不可读时返回 null。
+ */
+export function resolveCommunitySitesBranch(dir: string): string | null {
   try {
-    return parseSiteUpdateBranch(runGitSync(["rev-parse", "--abbrev-ref", "HEAD"], dir));
+    const content = readFileSync(join(dir, ".git", "HEAD"), "utf8").trim();
+    const prefix = "ref: refs/heads/";
+    if (!content.startsWith(prefix)) return null;
+    const branch = content.slice(prefix.length).trim();
+    return branch || null;
   } catch {
     return null;
+  }
+}
+
+function touchSilentUpdateStamp(dir: string, nowMs: number): void {
+  try {
+    writeFileSync(join(dir, ".git", SILENT_UPDATE_STAMP_FILE), `${nowMs}\n`, "utf8");
+  } catch {
+    // Ignore write errors on read-only filesystems so user commands never fail.
+  }
+}
+
+function isWithinSilentUpdateCooldown(dir: string, cooldownMs: number, nowMs: number): boolean {
+  if (cooldownMs <= 0) return false;
+  const stampPath = join(dir, ".git", SILENT_UPDATE_STAMP_FILE);
+  try {
+    const raw = readFileSync(stampPath, "utf8").trim();
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return nowMs - parsed < cooldownMs;
+    }
+    const mtimeMs = statSync(stampPath).mtimeMs;
+    return nowMs - mtimeMs < cooldownMs;
+  } catch {
+    return false;
   }
 }
 
@@ -755,9 +825,16 @@ export function startSilentUpdate(
 
   const dir = deps.dir ?? COMMUNITY_SITES_DIR;
   if (!existsSync(join(dir, ".git"))) return false;
+  if (existsSync(join(dir, ".git", "index.lock"))) return false;
+
+  const nowMs = (deps.now ?? Date.now)();
+  const cooldownMs = deps.cooldownMs ?? SILENT_UPDATE_COOLDOWN_MS;
+  if (isWithinSilentUpdateCooldown(dir, cooldownMs, nowMs)) return false;
 
   const branch = (deps.resolveBranch ?? resolveCommunitySitesBranch)(dir);
   if (!branch) return false;
+
+  touchSilentUpdateStamp(dir, nowMs);
 
   const child = (deps.spawn ?? defaultSpawn)("git", getSilentUpdatePullArgs(branch), {
     cwd: dir,
@@ -828,6 +905,7 @@ async function siteUpdate(options: SiteOptions = {}): Promise<void> {
     const cloneArgs = getSiteUpdateCloneArgs(communityRepo, COMMUNITY_SITES_DIR);
     try {
       runGitSync(cloneArgs, BB_DIR);
+      touchSilentUpdateStamp(COMMUNITY_SITES_DIR, Date.now());
       if (!options.json) {
         console.log("克隆完成。");
         console.log("");
@@ -1055,7 +1133,11 @@ async function siteRun(
       hint = "Check the adapter usage and provide all required arguments, then retry.";
     } else {
       const browserMode = await resolveActiveBrowserMode(options);
-      const resolved = resolveSiteErrorHint({ error: errMessage }, domain, { browserMode });
+      const resolved = resolveSiteErrorHint(
+        { error: errMessage, hint: resp.error.hint, action: resp.error.action },
+        domain,
+        { browserMode },
+      );
       hint = resolved.hint;
       action = resolved.action;
       reportable = resolved.reportable;
@@ -1084,17 +1166,28 @@ async function siteRun(
     return;
   }
 
+  // Unwrap verified outer content boundary envelope before JSON.parse so
+  // text mode, --json, --jq, and defense-in-depth error detection operate on
+  // the structured payload without double-encoding or spoofed-marker escapes.
+  const boundary = typeof result === "string" ? parseContentBoundary(result) : null;
+  const rawPayload = boundary ? boundary.content : result;
+
   // Parse output
   let parsed: unknown;
   try {
-    parsed = typeof result === "string" ? JSON.parse(result) : result;
+    parsed = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
   } catch {
-    parsed = result;
+    parsed = rawPayload;
   }
   parsed = unwrapPinixSiteResult(parsed, options.rawEnvelope === true);
 
   // Check for adapter-returned error
-  if (typeof parsed === "object" && parsed !== null && "error" in parsed) {
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    "error" in parsed &&
+    typeof (parsed as Record<string, unknown>).error === "string"
+  ) {
     const errObj = parsed as { error: string; hint?: string; action?: string };
     const domain = site.domain;
     const browserMode = await resolveActiveBrowserMode(options);
@@ -1110,9 +1203,14 @@ async function siteRun(
     parsed,
     options,
     () => {
-      console.log(JSON.stringify(parsed, null, 2));
+      if (boundary) {
+        const formatted = typeof parsed === "string" ? parsed : JSON.stringify(parsed, null, 2);
+        console.log(rewrapContentBoundary(formatted, boundary));
+      } else {
+        console.log(JSON.stringify(parsed, null, 2));
+      }
     },
-    { envelope: true },
+    { envelope: true, boundary },
   );
 }
 

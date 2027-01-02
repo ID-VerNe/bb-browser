@@ -97,12 +97,70 @@ test("派生的 CLI 全局 value/boolean flag（如 --session / --timeout / --ra
   );
 });
 
-test("超出声明数量的位置参数被忽略", () => {
-  assert.deepEqual(parseSiteArgs(["a", "b", "c", "d"], ARGS), {
-    status: "a",
-    bizId: "b",
-    size: "c",
-  });
+test("超出声明数量的位置参数抛 CliUsageError", () => {
+  assert.throws(
+    () => parseSiteArgs(["a", "b", "c", "d"], ARGS, "demo/tasks"),
+    (err: unknown) =>
+      err instanceof CliUsageError
+      && /Too many positional arguments/.test(err.message)
+      && /"d"/.test(err.message)
+      && /--status/.test(err.message),
+  );
+  // Also when named flags already filled some slots
+  assert.throws(
+    () => parseSiteArgs(["--status", "FAIL", "biz_1", "20", "extra"], ARGS, "demo/tasks"),
+    (err: unknown) => err instanceof CliUsageError && /"extra"/.test(err.message),
+  );
+  // Also when adapter declares zero args
+  assert.throws(
+    () => parseSiteArgs(["unexpected"], {}, "demo/empty"),
+    (err: unknown) => err instanceof CliUsageError && /Too many positional arguments/.test(err.message),
+  );
+});
+
+test("缺值 adapter flag 与 legacy alias 抛 CliUsageError，允许负数与 --flag=value 语法", () => {
+  const searchArgs = { query: { required: true }, count: { required: false }, offset: { required: false } };
+
+  // Valueless flag followed by another flag
+  assert.throws(
+    () => parseSiteArgs(["--query", "--count", "5"], searchArgs, "twitter/search"),
+    (err: unknown) =>
+      err instanceof CliUsageError
+      && /--query/.test(err.message)
+      && /requires a value/.test(err.message),
+  );
+
+  // Valueless flag at end of argv
+  assert.throws(
+    () => parseSiteArgs(["--query"], searchArgs, "twitter/search"),
+    (err: unknown) => err instanceof CliUsageError && /--query/.test(err.message),
+  );
+
+  // Valueless legacy alias followed by another flag or at end of argv
+  assert.throws(
+    () => parseSiteArgs(["--keyword", "--max", "5"], searchArgs, "twitter/search"),
+    (err: unknown) => err instanceof CliUsageError && /--keyword/.test(err.message),
+  );
+  assert.throws(
+    () => parseSiteArgs(["--keyword"], searchArgs, "twitter/search"),
+    (err: unknown) => err instanceof CliUsageError && /--keyword/.test(err.message),
+  );
+
+  // Negative numbers are allowed as flag values
+  assert.deepEqual(
+    parseSiteArgs(["--query", "ai", "--offset", "-5"], searchArgs),
+    { query: "ai", offset: "-5" },
+  );
+  assert.deepEqual(
+    parseSiteArgs(["--query", "ai", "--offset", "-33.86"], searchArgs),
+    { query: "ai", offset: "-33.86" },
+  );
+
+  // Explicit --flag=value allows dash-prefixed values and empty strings
+  assert.deepEqual(
+    parseSiteArgs(["--query=--literal", "--count="], searchArgs),
+    { query: "--literal", count: "" },
+  );
 });
 
 test("adapter 没有参数声明时不报错", () => {
